@@ -7,9 +7,13 @@ services:
     ports:
       - "8080:8080"
     environment:
-      PSTV_ACCESS_CODE: ${PSTV_ACCESS_CODE:-}   # optional: a code people type before using the site
+      PSTV_ACCESS_CODE: ${PSTV_ACCESS_CODE:-}   # optional: a code people type before using the site (8+ characters)
       PSTV_MAX_PARALLEL_JOBS: "2"
-      # Behind an HTTPS reverse proxy, also set PSTV_SECURE_COOKIES=1 and add "--proxy" to the command.
+      # Names people type to reach the site, if not this server's own name or an IP address:
+      # PSTV_ALLOWED_HOSTS: "pst.example.com"
+      # Behind an HTTPS reverse proxy, also set these (use the proxy's address as seen from the container):
+      # PSTV_PROXY: "1"
+      # PSTV_PROXY_IPS: "172.16.0.0/12"
     volumes:
       - work:/data/work                          # uploads while in use; needs about 2.2 x the largest file
       - ./dist/downloads:/data/downloads:ro      # desktop app downloads (python packaging/build_bundles.py)
@@ -18,6 +22,8 @@ services:
     read_only: true
     security_opt:
       - no-new-privileges:true
+    # The entrypoint starts as root only to give /data/work to the pstv user (uid 10001), then runs as that user.
+    stop_grace_period: 15s
 
 volumes:
   work:

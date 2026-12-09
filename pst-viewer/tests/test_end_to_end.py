@@ -48,6 +48,15 @@ def server(tmp_path_factory):
     yield base, work
     proc.terminate()
     proc.wait(timeout=10)
+    # stopping deletes this copy's temporary files
+    assert not list(work.glob("pst-viewer-work/run-*")), list(work.rglob("*"))
+
+
+def _session_dir(work: Path, sid: str) -> Path:
+    """Sessions live in <work>/pst-viewer-work/run-<id>/<session id>."""
+    found = list(work.glob(f"pst-viewer-work/run-*/{sid}"))
+    assert len(found) == 1, found
+    return found[0]
 
 
 def _upload(c, data: bytes, name: str, chunk: int = 256 * 1024) -> str:
@@ -138,13 +147,15 @@ def test_full_flow(server):
         assert names and not any(n.startswith(("/", "..")) or "/../" in n for n in names)
 
     # removing it really deletes everything on disk
+    folder = _session_dir(work, sid)
+    assert folder.is_dir() and (folder / "mail.db").is_file()
     assert c.delete(base, headers=H).status_code in (200, 204)
     assert c.get(base).status_code == 404
     for _ in range(40):
-        if not (work / sid).exists():
+        if not folder.exists():
             break
         time.sleep(0.25)
-    assert not (work / sid).exists()
+    assert not folder.exists()
 
 
 def test_not_an_outlook_file_is_refused(server):

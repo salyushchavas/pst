@@ -97,7 +97,8 @@
     return i === 0 ? `${v} bytes` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ${u[i]}`;
   }
   const dShort = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric" });
-  const dLong = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  // The reading pane names the time zone, so nobody wonders whether a time is the sender's or their own.
+  const dLong = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" });
   const dTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
   const dTable = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
   function fmtDateTime(iso) { const d = parseDate(iso); return d ? dTable.format(d) : ""; }
@@ -106,6 +107,20 @@
   function fmtDate(iso) { const d = parseDate(iso); return d ? dShort.format(d) : ""; }
   function fmtDateLong(iso) { const d = parseDate(iso); return d ? dLong.format(d) : ""; }
   function fmtMonth(ym) { const d = parseDate(ym + "-01T00:00:00Z"); return d ? dMonth.format(d) : ym; }
+  // Date-only values (all-day events, task dates, birthdays) are stored as midnight UTC of the intended day.
+  // Showing them in UTC keeps them on that day wherever the reader is; turning them into local time would move them.
+  const dDay = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+  const dDayLong = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+  function fmtDay(iso) { const d = parseDate(iso); return d ? dDay.format(d) : ""; }
+  function fmtDayLong(iso) { const d = parseDate(iso); return d ? dDayLong.format(d) : ""; }
+  /** All-day span: "Mon, 1 Jan 2012" or "Mon, 1 Jan 2012 – Wed, 3 Jan 2012" (Outlook stores the end as the next midnight). */
+  function fmtDaySpan(startIso, endIso, long) {
+    const f = long ? fmtDayLong : fmtDay;
+    const a = parseDate(startIso), b = parseDate(endIso);
+    if (!a) return "";
+    if (!b || b - a <= 86400000) return f(startIso);
+    return `${f(startIso)} – ${f(new Date(b.getTime() - 86400000).toISOString())}`;
+  }
   function fmtDuration(sec) {
     if (!isFinite(sec) || sec < 0) return "";
     if (sec < 60) return "less than a minute";
@@ -125,6 +140,30 @@
     let t;
     return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
   }
+  /** Re-draw part of the page without losing the keyboard position: the element with the same data-key gets focus back. */
+  function keepFocus(root, render, fallback) {
+    const a = document.activeElement;
+    const had = !!a && a !== document.body && root.contains(a);
+    const key = had ? a.dataset.key : null;
+    render();
+    if (!had || (document.activeElement && document.activeElement !== document.body && root.contains(document.activeElement))) return;
+    let n = key ? root.querySelector(`[data-key="${CSS.escape(key)}"]`) : null;
+    if (!n && fallback) n = fallback();
+    if (n) n.focus({ preventScroll: true });
+  }
+  const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  /** Short one-way hash (cyrb53), so the browser's storage never holds a file name. */
+  function hash53(str) {
+    let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+  }
   /** Turn server snippet markers (\x02 … \x03) into <mark> elements, as text. */
   function snippetNodes(s) {
     const out = [];
@@ -139,9 +178,10 @@
 
   // ================================================================ server calls
   class ApiError extends Error {
-    constructor(message, status) { super(message); this.status = status; }
+    constructor(message, status, code) { super(message); this.status = status; this.code = code || ""; }
   }
-  async function api(path, { method = "GET", body } = {}) {
+  async function api(path, { method = "GET", body, retried } = {}) {
+    if (App.stopped) throw new ApiError(App.stopped, 401, "start_again");
     const opts = { method, headers: {}, credentials: "same-origin", cache: "no-store" };
     if (method !== "GET" && method !== "HEAD") opts.headers["X-PSTV"] = "1";
     if (body !== undefined) {
@@ -156,10 +196,28 @@
     if ((r.headers.get("content-type") || "").includes("application/json")) data = await r.json().catch(() => null);
     if (!r.ok) {
       const msg = (data && data.error) || `Something went wrong (error ${r.status}).`;
-      if (msg === "access_code_required") { App.cfg.access_ok = false; route(); }
-      throw new ApiError(msg, r.status);
+      const code = (data && data.code) || "";
+      // The desktop app was restarted or this tab was not opened by it: only a fresh start helps.
+      if (r.status === 401 && code === "start_again") { startAgain(msg); throw new ApiError(msg, 401, code); }
+      if (msg === "access_code_required" || code === "access_code_required") { App.cfg.access_ok = false; route(); }
+      // An old browser cookie was just replaced by the server: the same request works the second time.
+      else if (r.status === 401 && !code && !retried) return api(path, { method, body, retried: true });
+      throw new ApiError(msg, r.status, code);
     }
     return data;
+  }
+
+  /** Shown when the desktop app no longer recognises this tab (it was restarted, or the tab was opened by hand). */
+  function startAgain(message) {
+    if (App.stopped) return;
+    App.stopped = message || "Start PST Viewer again from its icon.";
+    if (App.cleanup) { try { App.cleanup(); } catch (e) { /* ignore */ } App.cleanup = null; }
+    if (dlg.open) dlg.close();
+    document.body.classList.remove("in-viewer");
+    setView(h("div", { class: "gate" },
+      h("h1", null, "Start PST Viewer again"),
+      h("p", null, App.stopped),
+      h("p", { class: "muted" }, "Close this tab, then open PST Viewer the way you did before: double-click “Start PST Viewer”. Your Outlook file has not been changed.")));
   }
 
   function toast(message, kind) {
@@ -226,12 +284,14 @@
     return new Promise((resolve) => {
       let ok = false;
       const okBtn = h("button", { class: danger ? "btn danger-solid" : "btn primary", type: "button", onclick: () => { ok = true; dlg.close(); } }, okLabel || "OK");
+      const cancelBtn = h("button", { class: "btn", type: "button", onclick: () => dlg.close() }, "Cancel");
       openDialog({
         title, body: h("p", null, text),
-        foot: [h("button", { class: "btn", type: "button", onclick: () => dlg.close() }, "Cancel"), okBtn],
+        foot: [cancelBtn, okBtn],
         onClose: () => resolve(ok),
       });
-      okBtn.focus();
+      // Pressing Enter in a dialog that erases something must not erase it by accident.
+      (danger ? cancelBtn : okBtn).focus();
     });
   }
 
@@ -283,21 +343,77 @@
   }
 
   // ================================================================ uploads (tus protocol, resumable)
+  // An interrupted upload can continue later. The browser keeps a one-way hash of the file's name, size and date
+  // (never the name itself) with the upload's id, and forgets both once the server would have deleted the upload.
+  const Resume = {
+    key: (f) => "pstv-up:" + hash53(`${f.name}\u0000${f.size}\u0000${f.lastModified}`),
+    get(f) {
+      try { const v = JSON.parse(localStorage.getItem(this.key(f)) || "null"); return v && v.sid ? v.sid : null; } catch (e) { return null; }
+    },
+    set(f, sid) { try { localStorage.setItem(this.key(f), JSON.stringify({ sid, t: Date.now() })); } catch (e) { /* storage full or blocked */ } },
+    drop(f) { try { localStorage.removeItem(this.key(f)); } catch (e) { /* ignore */ } },
+    sweep(maxHours) {
+      try {
+        const limit = Date.now() - (maxHours || 12) * 3600e3;
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const k = localStorage.key(i);
+          if (!k) continue;
+          if (k.startsWith("pstv-upload:")) { localStorage.removeItem(k); continue; } // older versions kept the file name
+          if (!k.startsWith("pstv-up:")) continue;
+          let t = 0;
+          try { t = JSON.parse(localStorage.getItem(k)).t || 0; } catch (e) { /* unreadable: drop it */ }
+          if (t < limit) localStorage.removeItem(k);
+        }
+      } catch (e) { /* storage blocked */ }
+    },
+  };
+  // Compression of upload pieces, in a background worker when the browser allows one.
+  const Gzip = {
+    worker: null, seq: 0, waiting: new Map(),
+    usable: () => typeof CompressionStream === "function" && !!(App.cfg && App.cfg.upload_gzip),
+    compress(blob) {
+      if (this.worker === null) {
+        try {
+          this.worker = new Worker("/static/gzip-worker.js");
+          this.worker.onmessage = (e) => {
+            const w = this.waiting.get(e.data.id);
+            if (!w) return;
+            this.waiting.delete(e.data.id);
+            if (e.data.error) w.reject(new Error(e.data.error)); else w.resolve(e.data.blob);
+          };
+          this.worker.onerror = () => {
+            for (const w of this.waiting.values()) w.reject(new Error("compression stopped"));
+            this.waiting.clear();
+            this.worker = false;
+          };
+        } catch (e) { this.worker = false; }
+      }
+      if (!this.worker) return new Response(blob.stream().pipeThrough(new CompressionStream("gzip"))).blob();
+      const id = ++this.seq;
+      return new Promise((resolve, reject) => { this.waiting.set(id, { resolve, reject }); this.worker.postMessage({ id, blob }); });
+    },
+  };
+
   const Uploads = {
     list: [],          // {key, file, sid, state: waiting|uploading|error|done, sent, error, rate}
     running: false,
     seq: 0,
     add(files) {
+      const problems = [];
+      let last = null;
       for (const f of files) {
         if (!/\.(pst|ost)$/i.test(f.name)) {
-          toast(`"${f.name}" is not an Outlook data file. Please choose a file ending in .pst or .ost.`, "error");
+          problems.push(`“${f.name}” is not an Outlook data file. Choose a file whose name ends in .pst or .ost.`);
           continue;
         }
-        if (f.size === 0) { toast(`"${f.name}" is empty.`, "error"); continue; }
+        if (f.size === 0) { problems.push(`“${f.name}” is empty, so there is nothing to read.`); continue; }
         const max = App.cfg.max_file_bytes;
-        if (max && f.size > max) { toast(`"${f.name}" is larger than the ${size(max)} limit for this page.`, "error"); continue; }
-        this.list.push({ key: ++this.seq, file: f, sid: null, state: "waiting", sent: 0, error: "", rate: 0 });
+        if (max && f.size > max) { problems.push(`“${f.name}” is larger than the ${size(max)} limit for this page. The desktop app has no limit.`); continue; }
+        last = { key: ++this.seq, file: f, sid: null, state: "waiting", sent: 0, error: "", rate: 0, announced: -1 };
+        this.list.push(last);
       }
+      Home.showProblems(problems);
+      if (last) Home.scrollToKey = "u" + last.key;
       this.pump();
       Home.refresh();
     },
@@ -314,11 +430,10 @@
       u.cancelled = true;
       if (u.ctrl) u.ctrl.abort();
       this.list = this.list.filter((x) => x !== u);
-      localStorage.removeItem(this.fingerprint(u.file));
+      Resume.drop(u.file);
       if (u.sid) await fetch(`/api/uploads/${u.sid}`, { method: "DELETE", headers: { "X-PSTV": "1", "Tus-Resumable": "1.0.0" } }).catch(() => {});
       Home.refresh();
     },
-    fingerprint(f) { return `pstv-upload:${f.name}:${f.size}:${f.lastModified}`; },
     async head(sid) {
       const r = await fetch(`/api/uploads/${sid}`, { method: "HEAD", headers: { "Tus-Resumable": "1.0.0" }, cache: "no-store" }).catch(() => null);
       if (!r) return { status: 0 };
@@ -326,43 +441,64 @@
     },
     async run(u) {
       const f = u.file;
-      const fp = this.fingerprint(f);
       const chunk = App.cfg.chunk_bytes || 16 * 1024 * 1024;
       u.state = "uploading";
       u.ctrl = new AbortController();
       Home.refresh();
       try {
-        let sid = localStorage.getItem(fp);
+        let sid = Resume.get(f);
         let offset = 0;
         if (sid) {
           const hd = await this.head(sid);
           if (hd.status === 200) offset = hd.offset;
-          else { sid = null; localStorage.removeItem(fp); }
+          else { sid = null; Resume.drop(f); }
         }
         if (!sid) {
-          const r = await fetch("/api/uploads", {
+          const create = () => fetch("/api/uploads", {
             method: "POST",
             headers: { "X-PSTV": "1", "Tus-Resumable": "1.0.0", "Upload-Length": String(f.size), "Upload-Metadata": "filename " + b64utf8(f.name) },
           });
+          let r = await create();
+          if (r.status === 401) r = await create(); // the server just replaced an old browser cookie
           const d = await r.json().catch(() => ({}));
           if (!r.ok) throw new Error(d.error || `The upload could not start (error ${r.status}).`);
           sid = d.id;
-          localStorage.setItem(fp, sid);
+          Resume.set(f, sid);
         }
         u.sid = sid;
         u.sent = offset;
         let failures = 0;
         let t0 = performance.now(), b0 = offset;
+        // Speed: when the network is the slow part (anything under about 40 MB/s), each piece is compressed first
+        // (Outlook files shrink to about a third) and the next piece is compressed while this one is on its way.
+        // On a fast office network the pieces go as they are. A file that does not shrink is sent as it is.
+        let squeeze = Gzip.usable() ? null : false; // null: not decided yet
+        let poor = 0;
+        let ahead = null; // { start, end, promise } the next piece, already being compressed
+        const prepare = (start) => {
+          const end = Math.min(start + chunk, f.size);
+          return { start, end, promise: Gzip.compress(f.slice(start, end)).catch(() => null) };
+        };
         while (offset < f.size) {
           if (u.cancelled) return;
-          const end = Math.min(offset + chunk, f.size);
+          const from = offset;
+          const end = Math.min(from + chunk, f.size);
+          let body = f.slice(from, end), packed = false;
+          if (squeeze) {
+            const piece = ahead && ahead.start === from ? ahead : prepare(from);
+            ahead = null;
+            const z = await piece.promise;
+            if (u.cancelled) return;
+            if (z && z.size < (end - from) * 0.9) { body = z; packed = true; poor = 0; }
+            else if (++poor >= 3) squeeze = false;
+            if (squeeze && end < f.size) ahead = prepare(end);
+          }
+          const headers = { "X-PSTV": "1", "Tus-Resumable": "1.0.0", "Upload-Offset": String(from), "Content-Type": "application/offset+octet-stream" };
+          if (packed) headers["Content-Encoding"] = "gzip";
+          const sentAt = performance.now();
           let r = null;
           try {
-            r = await fetch(`/api/uploads/${sid}`, {
-              method: "PATCH", signal: u.ctrl.signal,
-              headers: { "X-PSTV": "1", "Tus-Resumable": "1.0.0", "Upload-Offset": String(offset), "Content-Type": "application/offset+octet-stream" },
-              body: f.slice(offset, end),
-            });
+            r = await fetch(`/api/uploads/${sid}`, { method: "PATCH", signal: u.ctrl.signal, headers, body });
           } catch (e) { if (u.cancelled) return; }
           if (r && r.status === 204) {
             offset = parseInt(r.headers.get("Upload-Offset") || String(end), 10);
@@ -370,12 +506,29 @@
             u.sent = offset;
             const dt = (performance.now() - t0) / 1000;
             if (dt > 2) { u.rate = (offset - b0) / dt; }
+            if (squeeze === null) {
+              const secs = Math.max(0.001, (performance.now() - sentAt) / 1000);
+              squeeze = (end - from) / secs < 40e6;
+            }
             Home.updateUpload(u);
             continue;
           }
+          const d = r ? await r.json().catch(() => ({})) : {};
+          if (r && packed && ["bad_gzip", "gzip_truncated", "piece_too_large", "unsupported_encoding"].includes(d.code)) {
+            // The server could not take a compressed piece: carry on without compression from where it got to.
+            squeeze = false;
+            ahead = null;
+            const at = parseInt(r.headers.get("Upload-Offset") || "", 10);
+            if (!isNaN(at)) { offset = at; u.sent = at; continue; }
+            const hd = await this.head(sid);
+            if (hd.status === 200) { offset = hd.offset; continue; }
+          }
+          if (r && r.status === 507) {
+            // Out of space on the server: what arrived is kept, so the same file can continue later.
+            throw new Error(`${d.error || "The server has no room for this file right now."} Choose the same file again later to continue where it stopped.`);
+          }
           if (r && r.status >= 400 && r.status < 500 && r.status !== 409 && r.status !== 408 && r.status !== 429) {
-            const d = await r.json().catch(() => ({}));
-            localStorage.removeItem(fp);
+            Resume.drop(f);
             throw new Error(d.error || `The upload was refused (error ${r.status}).`);
           }
           failures += 1;
@@ -384,10 +537,11 @@
           Home.updateUpload(u);
           await sleep(Math.min(30000, 1000 * 2 ** Math.min(failures, 5)));
           const hd = await this.head(sid);
+          ahead = null;
           if (hd.status === 200) { offset = hd.offset; t0 = performance.now(); b0 = offset; u.error = ""; }
-          else if (hd.status === 404) { localStorage.removeItem(fp); throw new Error("This upload is no longer on the server. Please start again."); }
+          else if (hd.status === 404) { Resume.drop(f); throw new Error("This upload is no longer on the server. Please start again."); }
         }
-        localStorage.removeItem(fp);
+        Resume.drop(f);
         u.state = "done";
       } catch (e) {
         u.state = "error";
@@ -421,7 +575,8 @@
         ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); Uploads.add([...e.dataTransfer.files]); },
       },
       icon("inbox", "hero"),
-      h("div", { class: "big" }, App.cfg.local_files ? "Open an Outlook file from this computer" : "Drag your Outlook file here"),
+      h("div", { class: "big" }, App.cfg.local_files ? "Open an Outlook file from this computer"
+        : window.matchMedia("(pointer: coarse)").matches ? "Choose your Outlook file" : "Drag your Outlook file here"),
       h("div", { class: "muted" }, "Any .pst or .ost file, of any size. Password-protected files open too."),
       h("button", { class: "btn primary", type: "button", tabindex: "-1" }, icon(App.cfg.local_files ? "folder" : "upload"), "Choose file…"),
       input);
@@ -438,6 +593,8 @@
           "The file is read where it is: nothing is uploaded or copied, and your original file is never changed. ",
           h("button", { class: "linkish", type: "button", onclick: () => { pathForm.hidden = !pathForm.hidden; if (!pathForm.hidden) pathInput.focus(); } }, "Type the file location instead"),
           pathForm);
+      } else if (cfg.draining) {
+        note = h("p", { class: "drop-error" }, "This viewer is being updated, so it cannot open new files for a few minutes. Files that are already open keep working. Please try again shortly.");
       } else {
         note = h("p", { class: "drop-note" }, cfg.max_now_bytes
           ? `This server can take a file of up to about ${size(cfg.max_now_bytes)} right now.`
@@ -446,6 +603,11 @@
       this.listEl = h("div", { class: "files" });
       this.importEl = h("div");
       this.cards = new Map();
+      this.seen = new Map();
+      // Problems with a chosen file stay on screen (and are read out) until the next choice.
+      this.errEl = h("div", { class: "drop-error", role: "alert" });
+      // Upload and reading progress for screen readers, in steps rather than every second.
+      this.liveEl = h("div", { class: "sr-only", "aria-live": "polite" });
       const keepText = cfg.local_files
         ? (cfg.exit_minutes > 0 && cfg.exit_minutes < cfg.idle_minutes
           ? `What the viewer reads is kept only while you use it. About ${cfg.exit_minutes} minutes after you close this page the viewer stops by itself and deletes it. Your file itself is never changed.`
@@ -455,6 +617,7 @@
         h("h1", null, "Open an old Outlook file"),
         h("p", { class: "lead" }, "Read emails, calendar, contacts and attachments from a .pst or .ost file, without Outlook. Search, filter and sort everything, or download a readable copy."),
         drop,
+        this.errEl,
         note,
         h("ul", { class: "assurances" },
           h("li", null, icon("shield"), h("b", null, "Nothing is kept"), h("span", null, keepText)),
@@ -468,7 +631,8 @@
         h("h2", { class: "section-title" }, "Your files"),
         this.listEl,
         this.importEl,
-        this.desktopSection()));
+        this.desktopSection(),
+        this.liveEl));
       if (cfg.import_enabled) this.loadImports();
       document.addEventListener("dragover", this.pageDrag);
       document.addEventListener("drop", this.pageDrop);
@@ -478,9 +642,16 @@
         document.removeEventListener("dragover", this.pageDrag);
         document.removeEventListener("drop", this.pageDrop);
         this.listEl = null;
+        this.errEl = null;
+        this.liveEl = null;
       };
       this.refresh();
     },
+    showProblems(list) {
+      if (!this.errEl) { for (const m of list) toast(m, "error"); return; }
+      this.errEl.replaceChildren(...list.map((m) => h("p", null, m)));
+    },
+    announce(text) { if (this.liveEl) this.liveEl.textContent = text; },
     async pick() {
       if (this.picking) return;
       this.picking = true;
@@ -576,8 +747,22 @@
       } else {
         const keep = new Set();
         const nodes = entries.map((e) => { keep.add(e.key); return this.card(e); });
-        this.listEl.replaceChildren(...nodes);
+        keepFocus(this.listEl, () => this.listEl.replaceChildren(...nodes));
         for (const k of [...this.cards.keys()]) if (!keep.has(k)) this.cards.delete(k);
+      }
+      if (this.scrollToKey) {
+        const el = this.listEl.querySelector(`[data-card="${this.scrollToKey}"]`);
+        this.scrollToKey = null;
+        if (el) el.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" });
+      }
+      // Say when a file becomes ready or fails, without the person having to look.
+      for (const s of sessions) {
+        const before = this.seen.get(s.id);
+        if (before && before !== s.state) {
+          if (s.state === "ready") this.announce(`“${s.filename}” is ready to open.`);
+          else if (s.state === "failed") this.announce(`“${s.filename}” could not be read.`);
+        }
+        this.seen.set(s.id, s.state);
       }
       const busy = Uploads.active() || sessions.some((s) => ["uploading", "queued", "processing"].includes(s.state));
       this.timer = setTimeout(() => this.refresh(), busy ? 1500 : 20000);
@@ -586,10 +771,19 @@
       const c = this.cards.get("u" + u.key);
       if (c) this.fillUpload(c, u);
     },
+    setBar(c, pct) {
+      c.bar.style.width = pct.toFixed(1) + "%";
+      c.progress.setAttribute("aria-valuenow", String(Math.floor(pct)));
+    },
     fillUpload(c, u) {
       const f = u.file;
       const pct = f.size ? (u.sent / f.size) * 100 : 0;
-      c.bar.style.width = pct.toFixed(1) + "%";
+      this.setBar(c, pct);
+      const step = Math.floor(pct / 10);
+      if (u.state === "uploading" && step !== u.announced) {
+        u.announced = step;
+        this.announce(`Uploading “${f.name}”: ${Math.floor(pct)}%`);
+      }
       if (u.state === "waiting") c.status.textContent = "Waiting to upload…";
       else if (u.error && u.state === "uploading") c.status.textContent = u.error;
       else {
@@ -602,30 +796,32 @@
       const name = s ? s.filename : u.file.name;
       const status = h("div", { class: "status" });
       const bar = h("div");
-      const progress = h("div", { class: "progress" }, bar);
+      // No aria-valuenow while the length of a step is unknown: screen readers then say "busy" instead of a number.
+      const progress = h("div", { class: "progress", role: "progressbar", "aria-label": `Progress of “${name}”`, "aria-valuemin": "0", "aria-valuemax": "100" }, bar);
       const actions = h("div", { class: "actions" });
-      const card = h("div", { class: "file-card" }, h("span", { class: "fic" }, icon("file")), h("div", { class: "name" }, name), status, progress, actions);
-      const c = { status, bar };
+      const card = h("div", { class: "file-card", dataset: { card: key } }, h("span", { class: "fic" }, icon("file")), h("div", { class: "name" }, name), status, progress, actions);
+      const c = { status, bar, progress };
       this.cards.set(key, c);
-      const del = () => h("button", { class: Removal.local() ? "btn" : "btn danger", type: "button", title: Removal.hint(),
-        onclick: () => this.remove(s, u) }, icon(Removal.icon()), Removal.short());
+      const k = (what) => ({ key: `${key}:${what}` });
+      const del = () => h("button", { class: Removal.local() ? "btn" : "btn danger", type: "button", title: Removal.hint(), dataset: k("remove"),
+        "aria-label": `${Removal.short()} “${name}”`, onclick: () => this.remove(s, u) }, icon(Removal.icon()), Removal.short());
 
       if (u && u.state === "error") {
         status.textContent = (s && s.state === "failed" && s.message) || u.error;
         status.classList.add("error");
         progress.hidden = true;
-        actions.append(h("button", { class: "btn", type: "button", onclick: () => this.remove(s, u) }, "Remove"));
+        actions.append(h("button", { class: "btn", type: "button", dataset: k("remove"), "aria-label": `Remove “${name}” from this list`, onclick: () => this.remove(s, u) }, "Remove"));
         return card;
       }
       if (u && (u.state === "uploading" || u.state === "waiting")) {
         this.fillUpload(c, u);
-        actions.append(h("button", { class: "btn", type: "button", onclick: () => Uploads.cancel(u) }, "Cancel"));
+        actions.append(h("button", { class: "btn", type: "button", dataset: k("cancel"), "aria-label": `Cancel the upload of “${name}”`, onclick: () => Uploads.cancel(u) }, "Cancel"));
         return card;
       }
       const st = s.state;
       if (st === "uploading") {
         const pct = s.size ? (s.uploaded / s.size) * 100 : 0;
-        bar.style.width = pct.toFixed(1) + "%";
+        this.setBar(c, pct);
         status.textContent = `Upload stopped at ${Math.floor(pct)}%. Choose the same file again to continue where it stopped.`;
         actions.append(del());
       } else if (st === "queued") {
@@ -637,7 +833,7 @@
       } else if (st === "processing") {
         const p = s.progress || {};
         if (p.phase === "reading" && p.total) {
-          bar.style.width = Math.min(100, (p.done / p.total) * 100).toFixed(1) + "%";
+          this.setBar(c, Math.min(100, (p.done / p.total) * 100));
           status.textContent = `Reading… ${num(p.done)} of ${num(p.total)} items` + (p.folder ? ` (folder “${p.folder}”)` : "");
         } else if (p.phase === "finishing" || p.phase === "done") {
           progress.classList.add("indeterminate");
@@ -646,7 +842,7 @@
           progress.classList.add("indeterminate");
           status.textContent = "Opening the file…";
         }
-        if (p.done > 0) actions.append(h("a", { class: "btn", href: `#/f/${s.id}` }, "Start looking"));
+        if (p.done > 0) actions.append(h("a", { class: "btn", href: `#/f/${s.id}`, dataset: k("open") }, "Start looking"));
         actions.append(del());
       } else if (st === "ready") {
         progress.hidden = true;
@@ -658,12 +854,12 @@
         status.textContent = bits.join(" · ");
         status.append(h("br"), h("span", { class: "small" },
           `${Removal.local() ? "Cleared" : "Erased from the server"} automatically at ${clockTime(s.expires_at)} unless you keep looking at it.`));
-        actions.append(h("a", { class: "btn primary", href: `#/f/${s.id}` }, "Open"), del());
+        actions.append(h("a", { class: "btn primary", href: `#/f/${s.id}`, dataset: k("open"), "aria-label": `Open “${name}”` }, "Open"), del());
       } else if (st === "failed") {
         progress.hidden = true;
         status.textContent = s.message || "This file could not be read.";
         status.classList.add("error");
-        actions.append(h("button", { class: "btn", type: "button", onclick: () => this.remove(s, u) }, "Remove"));
+        actions.append(h("button", { class: "btn", type: "button", dataset: k("remove"), "aria-label": `Remove “${name}” from this list`, onclick: () => this.remove(s, u) }, "Remove"));
       }
       return card;
     },
@@ -702,21 +898,26 @@
     ["relevance", "Best match"], ["newest", "Newest first"], ["oldest", "Oldest first"], ["sender", "Sender (A–Z)"],
     ["subject", "Subject (A–Z)"], ["largest", "Largest first"], ["attachments", "Most attachments"], ["conversation", "Biggest conversations"],
   ];
-  const FOLDER_ICONS = { root: "layers", inbox: "inbox", sent: "send", deleted: "trash", calendar: "calendar", contacts: "person", tasks: "task", notes: "note", journal: "note", recovered: "layers", outbox: "send", drafts: "note" };
+  const FOLDER_ICONS = { root: "layers", inbox: "inbox", sent: "send", deleted: "trash", calendar: "calendar", contacts: "person", tasks: "task", notes: "note", journal: "note", recovered: "layers", outbox: "send", drafts: "note", search: "search" };
   const ITEM_ICONS = { appointment: "calendar", meeting: "calendar", contact: "person", distlist: "person", task: "task", note: "note", journal: "note" };
   const FILTER_KEYS = ["sender", "domain", "year", "month", "after", "before", "has_att", "att_kind", "unread", "flagged",
     "important", "recovered", "direction", "tag", "topic", "category", "hide_dups"];
   const PARAM_KEYS = ["q", "folder", "type", "sender", "domain", "year", "month", "after", "before", "has_att", "att_kind",
     "unread", "flagged", "important", "recovered", "direction", "tag", "topic", "category", "hide_dups", "thread", "sort"];
+  // Detail fields that hold a day rather than a moment (see fmtDay).
+  const DATE_ONLY_KEYS = new Set(["due", "start", "start_date", "due_date", "date_completed", "completed", "birthday", "anniversary"]);
   const DETAIL_LABELS = {
     company: "Company", job_title: "Job title", department: "Department", emails: "Email", business_phone: "Work phone",
     mobile_phone: "Mobile", home_phone: "Home phone", business_address: "Work address", home_address: "Home address",
     birthday: "Birthday", web: "Website", notes: "Notes", organizer: "Organiser", attendees: "Attendees",
-    due: "Due", status: "Status", percent_complete: "Done", owner: "Owner", members: "Members", color: "Colour",
+    due: "Due", status: "Status", percent_complete: "Done", percent: "Done", owner: "Owner", members: "Members", color: "Colour",
+    start: "Starts", completed: "Completed", anniversary: "Anniversary", time_zone: "Time zone", list_name: "List name",
+    changed_occurrences: "Changed dates", flag: "Follow up",
     nickname: "Nickname", display_name: "Name", given_name: "First name", surname: "Last name",
   };
 
   // ================================================================ viewer
+  const LIST_TABLE_MIN = 480; // px: narrower lists show cards instead of the table
   const Viewer = {
     sid: null, s: null, params: {}, folders: [], fmap: new Map(), types: {}, collapsed: new Set(),
     items: [], total: 0, loadingMore: false, seq: 0, selected: null, detail: null, el: {}, timers: [],
@@ -724,7 +925,8 @@
     // "columns": folders | table | message on the right (default). "stacked": the message below the table.
     layout: localStorage.getItem("pstv-layout") === "stacked" ? "stacked" : "columns",
     narrow: () => window.matchMedia("(max-width: 860px)").matches,
-    tableMode() { return !this.narrow(); },
+    // The table needs room; when the list itself is narrow (a small window with the message beside it) it shows cards.
+    tableMode() { return !this.narrow() && this.listWide !== false; },
 
     async open(sid, hashParams) {
       this.sid = sid;
@@ -755,6 +957,7 @@
       this.timers = [];
       document.removeEventListener("keydown", this.onKey);
       if (this.mql) this.mql.removeEventListener("change", this.onWidth);
+      if (this.ro) { this.ro.disconnect(); this.ro = null; }
       this.tbody = null;
       this.sid = null;
     },
@@ -862,10 +1065,11 @@
         if (e.key === "Enter") { e.preventDefault(); doSearch(); }
         if (e.key === "Escape") { el.search.value = ""; doSearch(); }
       });
-      el.title = h("div", { class: "title" }, h("b", { title: this.s.filename }, this.s.filename),
+      el.title = h("div", { class: "title" }, h("h1", { class: "file-name", title: this.s.filename }, this.s.filename),
         h("span", { title: `Temporary: deleted automatically ${App.cfg.idle_minutes} minutes after you close this page` }, this.subtitle()));
-      const act = (ic, label, onclick, cls, hint) => h("button", { class: "btn" + (cls ? " " + cls : ""), type: "button", onclick, title: hint || label },
-        icon(ic), h("span", { class: "lbl" }, label));
+      // The name stays on the button even when its words are hidden, so screen readers always have it.
+      const act = (ic, label, onclick, cls, hint, short) => h("button", { class: "btn" + (cls ? " " + cls : ""), type: "button", onclick, title: hint || label, "aria-label": label },
+        icon(ic), h("span", { class: "lbl" }, label), h("span", { class: "lbl-short", "aria-hidden": "true" }, short || label));
       const vbar = h("header", { class: "vbar" },
         h("a", { class: "vbar-home", href: "#/", title: "Back to your files", "aria-label": "Back to your files" },
           h("img", { src: "/static/icon.svg", alt: "", width: "26", height: "26" })),
@@ -873,29 +1077,33 @@
         h("div", { class: "searchbox", role: "search" }, icon("search"), el.search,
           h("button", { class: "tips", type: "button", onclick: () => Help.open(), title: "How to search" }, "Tips")),
         h("div", { class: "vbar-actions" },
-          act("chart", "Overview", () => Overview.open()),
-          act("download", "Download", () => Exports.open()),
-          act(Removal.icon(), Removal.button(), () => this.deleteNow(), Removal.local() ? "" : "danger", Removal.hint()),
-          h("button", { class: "btn ghost icon-only", type: "button", title: "Help", "aria-label": "Help", onclick: () => Help.open() }, icon("help"))));
+          act("chart", "Overview", () => Overview.open(), "", "What is in this file: counts, people, dates"),
+          act("download", "Save a copy", () => Exports.open(), "", "Save these emails to your computer as web pages, Outlook email files or a spreadsheet", "Save"),
+          act(Removal.icon(), Removal.button(), () => this.deleteNow(), Removal.local() ? "" : "danger", Removal.hint(), Removal.short()),
+          h("button", { class: "btn ghost icon-only", type: "button", title: "Help", "aria-label": "Help", onclick: () => Help.open() },
+            icon("help"), h("span", { class: "lbl-short", "aria-hidden": "true" }, "Help"))));
       el.banner = h("div", { class: "banner info", hidden: !this.partial });
       if (this.partial) this.fillBanner();
 
       el.sideTabs = h("div", { class: "side-tabs", role: "tablist", "aria-label": "Folders or filters" });
       el.sideBody = h("div", { class: "side-body", role: "tabpanel" });
-      el.side = h("nav", { class: "pane side", "aria-label": "Folders and filters" }, el.sideTabs, el.sideBody);
+      el.side = h("nav", { class: "pane side", id: "side-panel", "aria-label": "Folders and filters" }, el.sideTabs, el.sideBody);
       this.sideTab = "folders";
       el.crumb = h("div", { class: "crumb" });
       el.total = h("div", { class: "total", role: "status" }, "Loading…");
       el.layoutBtn = h("button", { class: "btn small ghost icon-only layout-btn", type: "button", onclick: () => this.toggleLayout() });
       el.sort = h("select", { "aria-label": "Sort by", onchange: () => { this.params.sort = el.sort.value; this.changed({ keepFacets: true }); } });
       el.chips = h("div", { class: "chips", hidden: true });
-      el.rows = h("div", { class: "rows", role: "listbox", "aria-label": "Items", tabindex: "-1" });
+      el.rows = h("div", { class: "rows", "aria-label": "Items", tabindex: "-1" });
       el.rows.addEventListener("scroll", () => {
         if (el.rows.scrollTop + el.rows.clientHeight > el.rows.scrollHeight - 400) this.loadMore();
       });
+      // Phones show the folder tree and filters as a panel over the list.
+      el.sideBtn = h("button", { class: "btn small only-narrow", type: "button", "aria-controls": "side-panel", "aria-expanded": "false",
+        onclick: () => this.openDrawer(this.sideTab || "folders") }, icon("folder"), "Folders & filters");
       const listPane = h("section", { class: "pane list-pane", "aria-label": "Item list" },
         h("div", { class: "list-head" },
-          h("button", { class: "btn small only-narrow", type: "button", onclick: () => this.showSide("filters") }, icon("filter"), "Filters"),
+          el.sideBtn,
           el.crumb, el.total, h("label", { class: "sort-label" }, h("span", { class: "sort-word" }, "Sort"), el.sort), el.layoutBtn),
         el.chips, el.rows);
       el.read = h("section", { class: "pane read-pane", "aria-label": "Reading pane" });
@@ -911,9 +1119,17 @@
       el.root = h("div", { class: "viewer" }, vbar, el.banner, el.panes);
       this.applyLayout();
       setView(el.root);
+      this.listWide = listPane.getBoundingClientRect().width >= LIST_TABLE_MIN;
+      this.ro = new ResizeObserver(() => {
+        const wide = listPane.getBoundingClientRect().width >= LIST_TABLE_MIN;
+        if (wide === this.listWide) return;
+        this.listWide = wide;
+        if (this.items.length) this.renderRows(true);
+      });
+      this.ro.observe(listPane);
       document.addEventListener("keydown", this.onKey);
       this.mql = window.matchMedia("(max-width: 860px)");
-      this.onWidth = () => this.renderRows(true);
+      this.onWidth = () => { if (!this.narrow()) this.closeDrawer(null); this.renderRows(true); };
       this.mql.addEventListener("change", this.onWidth);
     },
 
@@ -968,20 +1184,30 @@
       });
     },
 
+    // Keyboard shortcuts. They never act while someone types, uses a shortcut of the browser or screen reader,
+    // or is inside another control: the arrow keys move through the list only when the list (or nothing) has focus.
     onKey: (e) => {
       const v = Viewer;
-      if (!v.sid || dlg.open) return;
-      const tag = (e.target.tagName || "").toLowerCase();
-      if (tag === "input" || tag === "select" || tag === "textarea") return;
+      if (!v.sid || dlg.open || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "Escape" && v.el.side.classList.contains("show")) { e.preventDefault(); v.closeDrawer(v.el.sideBtn); return; }
+      const t = e.target;
+      const tag = (t.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "select" || tag === "textarea" || t.isContentEditable) return;
       if (e.key === "/") { e.preventDefault(); v.el.search.focus(); v.el.search.select(); return; }
+      const inList = t === document.body || t === document.documentElement || (t.closest && t.closest(".rows"));
+      if (!inList || (t.closest && t.closest(".grid thead"))) return;
       if (e.key === "ArrowDown" || e.key === "j") { e.preventDefault(); v.step(1); }
-      if (e.key === "ArrowUp" || e.key === "k") { e.preventDefault(); v.step(-1); }
+      else if (e.key === "ArrowUp" || e.key === "k") { e.preventDefault(); v.step(-1); }
+      else if (e.key === "Home") { e.preventDefault(); v.step(-Infinity); }
+      else if (e.key === "End") { e.preventDefault(); v.step(Infinity); }
     },
 
     step(delta) {
       if (!this.items.length) return;
       let i = this.items.findIndex((x) => x.id === this.selected);
       i = i < 0 ? 0 : Math.max(0, Math.min(this.items.length - 1, i + delta));
+      if (delta === -Infinity) i = 0;
+      if (delta === Infinity) i = this.items.length - 1;
       this.select(this.items[i].id);
       const row = this.el.rows.querySelector(`[data-id="${this.items[i].id}"]`);
       if (row) { row.scrollIntoView({ block: "nearest" }); row.focus({ preventScroll: true }); }
@@ -1004,7 +1230,7 @@
     setParam(k, v, extra) {
       if (v === null || v === undefined || v === "") delete this.params[k]; else this.params[k] = String(v);
       if (extra) for (const [ek, ev] of Object.entries(extra)) { if (ev === null) delete this.params[ek]; else this.params[ek] = ev; }
-      this.el.side.classList.remove("show");
+      this.closeDrawer(this.el.rows);
       this.changed();
     },
 
@@ -1025,41 +1251,78 @@
       } catch (e) { toast(e.message, "error"); }
     },
 
-    sideItem({ label, count, active, iconName, onclick, depth = 0, twist, unread, title, root }) {
-      const b = h("button", { class: "tree-item" + (active ? " active" : "") + (root ? " root-item" : ""), type: "button", onclick, title: title || label, "aria-current": active ? "true" : null },
-        twist || (depth ? h("span", { class: "twist" }) : null),
+    sideItem({ label, count, active, iconName, onclick, depth = 0, unread, title, root, key, damaged }) {
+      const b = h("button", { class: "tree-item" + (active ? " active" : "") + (root ? " root-item" : ""), type: "button", onclick, title: title || label,
+        "aria-current": active ? "true" : null, dataset: key ? { key } : null },
+        depth ? h("span", { class: "twist", "aria-hidden": "true" }) : null,
         iconName ? icon(iconName) : null,
         h("span", { class: "label" }, label),
-        unread ? h("span", { class: "unread", title: `${num(unread)} unread` }, num(unread)) : null,
-        count !== undefined && count !== null ? h("span", { class: "count" }, num(count)) : null);
+        damaged ? h("span", { class: "damaged", title: `${plural(damaged, "item")} in this folder could not be read` },
+          h("span", { "aria-hidden": "true" }, "!"), h("span", { class: "sr-only" }, `, ${plural(damaged, "item")} could not be read`)) : null,
+        unread ? h("span", { class: "unread", title: `${plural(unread, "unread item")} of ${num(count || 0)}` }, `${num(unread)} unread`)
+          : count !== undefined && count !== null ? h("span", { class: "count", "aria-label": plural(count, "item") }, num(count)) : null);
       if (depth) b.style.paddingLeft = `${8 + depth * 14}px`;
       return b;
     },
 
-    showSide(tab) {
+    openDrawer(tab) {
       this.sideTab = tab;
       this.renderSide(this.lastFacets);
+      if (!this.narrow()) return;
       this.el.side.classList.add("show");
+      // While the panel covers the list, nothing behind it can be reached by keyboard or screen reader.
+      this.el.main.inert = true;
+      this.el.sideBtn.setAttribute("aria-expanded", "true");
+      const t = this.el.sideTabs.querySelector('[aria-selected="true"]');
+      if (t) t.focus();
+    },
+
+    /** Close the phone panel; focus goes to `focusTo` (the opener, the list), or stays put when null. */
+    closeDrawer(focusTo) {
+      if (!this.el.side || !this.el.side.classList.contains("show")) return;
+      const wasInside = this.el.side.contains(document.activeElement);
+      this.el.side.classList.remove("show");
+      this.el.main.inert = false;
+      this.el.sideBtn.setAttribute("aria-expanded", "false");
+      if (focusTo && wasInside) focusTo.focus({ preventScroll: true });
     },
 
     renderSide(facets) {
       const p = this.params;
       const nActive = FILTER_KEYS.filter((k) => p[k]).length;
-      const tab = (id, label, badge) => h("button", { class: "side-tab", type: "button", role: "tab", "aria-selected": this.sideTab === id ? "true" : "false",
-        onclick: () => { this.sideTab = id; this.renderSide(this.lastFacets); } },
-      label, badge ? h("span", { class: "badge", title: `${badge} active` }, String(badge)) : null);
-      this.el.sideTabs.replaceChildren(tab("folders", "Folders"), tab("filters", "Filters", nActive));
-      const out = [h("button", { class: "btn small only-narrow", type: "button", onclick: () => this.el.side.classList.remove("show") },
+      const ids = ["folders", "filters"];
+      const pick = (id) => { this.sideTab = id; this.renderSide(this.lastFacets); };
+      const tab = (id, label, badge) => {
+        const on = this.sideTab === id;
+        return h("button", { class: "side-tab", type: "button", role: "tab", id: `side-tab-${id}`, "aria-selected": on ? "true" : "false",
+          "aria-controls": "side-body", tabindex: on ? "0" : "-1", dataset: { key: `tab-${id}` }, onclick: () => pick(id),
+          onkeydown: (e) => {
+            // tabs: the arrow keys move between them, as people expect from tabs everywhere else
+            if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+            e.preventDefault();
+            const i = ids.indexOf(id);
+            const next = e.key === "Home" ? 0 : e.key === "End" ? ids.length - 1 : (i + (e.key === "ArrowRight" ? 1 : -1) + ids.length) % ids.length;
+            pick(ids[next]);
+            const n = this.el.sideTabs.querySelector(`#side-tab-${ids[next]}`);
+            if (n) n.focus();
+          } },
+        label, badge ? h("span", { class: "badge" }, h("span", { "aria-hidden": "true" }, String(badge)), h("span", { class: "sr-only" }, `, ${badge} in use`)) : null);
+      };
+      keepFocus(this.el.sideTabs, () => this.el.sideTabs.replaceChildren(tab("folders", "Folders"), tab("filters", "Filters", nActive)));
+      this.el.sideBody.id = "side-body";
+      this.el.sideBody.setAttribute("aria-labelledby", `side-tab-${this.sideTab}`);
+      const out = [h("button", { class: "btn small only-narrow", type: "button", dataset: { key: "back" }, onclick: () => this.closeDrawer(this.el.sideBtn) },
         icon("back"), "Back to the list")];
       if (this.sideTab === "filters") this.renderFilters(out, facets);
       else this.renderFolders(out);
-      this.el.sideBody.replaceChildren(...out);
+      keepFocus(this.el.sideBody, () => this.el.sideBody.replaceChildren(...out),
+        () => this.el.sideBody.querySelector(".tree-item.active, .facet-item, .toggle input, .tree-item"));
     },
 
     renderFolders(out) {
       const p = this.params;
       const allCount = Object.values(this.types).reduce((a, b) => a + b, 0);
-      out.push(this.sideItem({ label: this.s.filename, count: allCount, iconName: "file", title: `${this.s.filename}: everything`, root: true,
+      out.push(this.sideItem({ label: this.s.filename, count: allCount, iconName: "file", title: `${this.s.filename}: everything`, root: true, key: "f-root",
         active: !p.folder && !p.type, onclick: () => this.setParam("folder", null, { type: null, thread: null }) }));
       if (this.folders.length) {
         const kids = new Map();
@@ -1077,23 +1340,28 @@
         const root = this.folders.find((f) => f.kind === "root");
         // Hide folders with nothing in them (Outlook keeps many hidden system folders), and skip
         // wrapper folders such as "Root - Mailbox" or "IPM_SUBTREE" so real folders sit at the top.
-        const visible = (f) => this.showEmpty || (f.total || f.count || 0) > 0 || String(p.folder || "") === String(f.id);
-        const hiddenCount = this.folders.filter((f) => f !== root && !(f.total || f.count)).length;
+        const visible = (f) => this.showEmpty || (f.total || f.count || f.errors || 0) > 0 || String(p.folder || "") === String(f.id);
+        const hiddenCount = this.folders.filter((f) => f !== root && !(f.total || f.count || f.errors)).length;
         const walk = (f, depth) => {
           if (!visible(f)) return;
           const children = (kids.get(f.id) || []).filter(visible);
           if (WRAPPER.test(f.name || "") && !f.count && !this.showEmpty) { for (const c of children) walk(c, depth); return; }
           const open = !this.collapsed.has(f.id);
-          let twist = null;
-          if (children.length) {
-            twist = h("span", { class: "twist" + (open ? " open" : ""), role: "button", tabindex: "-1", "aria-label": open ? "Collapse" : "Expand",
-              onclick: (e) => { e.stopPropagation(); if (open) this.collapsed.add(f.id); else this.collapsed.delete(f.id); this.renderSide(this.lastFacets); } }, icon("chev"));
-          } else twist = h("span", { class: "twist" });
           let count = f.total !== undefined && f.total !== null && children.length && !open ? f.total : f.count;
           if (!count && children.length) count = null; // a folder that only holds other folders
-          out.push(this.sideItem({ label: f.name || "(no name)", count, unread: f.unread, depth, twist, title: f.path || f.name,
-            iconName: FOLDER_ICONS[f.kind] || "folder", active: String(p.folder || "") === String(f.id),
-            onclick: () => this.setParam("folder", f.id, { type: null, thread: null }) }));
+          const name = f.name || "(no name)";
+          const item = this.sideItem({ label: name, count, unread: f.unread, depth: Math.max(depth, 1), damaged: f.errors || 0,
+            title: f.errors ? `${readablePath(f.path) || name}: ${plural(f.errors, "item")} could not be read` : readablePath(f.path) || name,
+            iconName: FOLDER_ICONS[f.kind] || "folder", active: String(p.folder || "") === String(f.id), key: `f-${f.id}`,
+            onclick: () => this.setParam("folder", f.id, { type: null, thread: null }) });
+          if (children.length) {
+            // The arrow is a button of its own next to the folder (a button inside a button cannot be used by keyboard).
+            const tw = h("button", { class: "twist-btn", type: "button", "aria-expanded": open ? "true" : "false", "aria-label": `Folders inside ${name}`,
+              title: open ? "Hide the folders inside" : "Show the folders inside", dataset: { key: `tw-${f.id}` },
+              onclick: () => { if (open) this.collapsed.add(f.id); else this.collapsed.delete(f.id); this.renderSide(this.lastFacets); } }, icon("chev"));
+            tw.style.left = `${8 + Math.max(depth, 1) * 14}px`;
+            out.push(h("div", { class: "tree-row" }, tw, item));
+          } else out.push(item);
           if (open) for (const c of children) walk(c, depth + 1);
         };
         if (root) {
@@ -1102,7 +1370,7 @@
         } else for (const c of kids.get(0) || []) walk(c, 1);
         for (const f of this.folders) if (!this.fmap.has(f.parent_id) && f !== root && f.parent_id && !root) walk(f, 1);
         if (hiddenCount) {
-          out.push(h("button", { class: "linkish facet-more", type: "button",
+          out.push(h("button", { class: "linkish facet-more", type: "button", dataset: { key: "more-empty" },
             onclick: () => { this.showEmpty = !this.showEmpty; this.renderSide(this.lastFacets); } },
           this.showEmpty ? "Hide empty folders" : `Show ${plural(hiddenCount, "empty folder")}`));
         }
@@ -1113,7 +1381,7 @@
       if (types.length > 1) {
         out.push(h("div", { class: "side-label" }, "By type"));
         for (const [key, label, ic, count] of types) {
-          out.push(this.sideItem({ label, count, iconName: ic, active: p.type === key && !p.folder,
+          out.push(this.sideItem({ label, count, iconName: ic, active: p.type === key && !p.folder, key: `type-${key}`,
             onclick: () => this.setParam("type", key, { folder: null, thread: null }) }));
         }
       }
@@ -1128,7 +1396,7 @@
         const toggles = h("div", { class: "toggles" });
         const tog = (key, label, count, always) => {
           if (!always && !count && !p[key]) return;
-          const cb = h("input", { type: "checkbox", checked: !!p[key], onchange: () => this.setParam(key, cb.checked ? "1" : null) });
+          const cb = h("input", { type: "checkbox", checked: !!p[key], dataset: { key: `tog-${key}` }, onchange: () => this.setParam(key, cb.checked ? "1" : null) });
           toggles.append(h("label", { class: "toggle" }, cb, h("span", { class: "label" }, label), h("span", { class: "count" }, num(count))));
         };
         tog("has_att", "Has attachments", fl.has_att);
@@ -1138,9 +1406,9 @@
         tog("hide_dups", "Hide duplicate copies", fl.duplicates);
         tog("recovered", "Recovered (deleted) items", fl.recovered);
         out.push(toggles);
-        const after = h("input", { type: "date", value: p.after || "", "aria-label": "From date", onchange: () => this.setParam("after", after.value) });
+        const after = h("input", { type: "date", value: p.after || "", "aria-label": "From date", dataset: { key: "date-after" }, onchange: () => this.setParam("after", after.value) });
         const beforeVal = p.before ? addDays(p.before, -1) : "";
-        const before = h("input", { type: "date", value: beforeVal, "aria-label": "To date", onchange: () => this.setParam("before", before.value ? addDays(before.value, 1) : "") });
+        const before = h("input", { type: "date", value: beforeVal, "aria-label": "To date", dataset: { key: "date-before" }, onchange: () => this.setParam("before", before.value ? addDays(before.value, 1) : "") });
         out.push(h("div", { class: "side-label" }, "Dates"));
         out.push(h("div", { class: "dates" }, h("span", { class: "muted" }, "From"), after, h("span", { class: "muted" }, "To"), before));
 
@@ -1153,7 +1421,7 @@
         this.facetGroup(out, "Outlook categories", "category", (facets.categories || []).map(([k, n]) => [k, k, n]));
         this.facetGroup(out, "Direction", "direction", Object.entries(facets.direction || {}).map(([k, n]) => [k, DIRECTION_LABELS[k] || k, n]));
         if (FILTER_KEYS.some((k) => p[k])) {
-          out.push(h("button", { class: "btn small clear-filters", type: "button", onclick: () => {
+          out.push(h("button", { class: "btn small clear-filters", type: "button", dataset: { key: "clear-filters" }, onclick: () => {
             for (const k of FILTER_KEYS) delete p[k];
             this.changed();
           } }, "Clear all filters"));
@@ -1172,11 +1440,11 @@
       for (const [value, label, count, tip] of shown) {
         const active = String(p[key] || "") === String(value);
         out.push(h("button", { class: "facet-item" + (active ? " active" : ""), type: "button", title: tip || label, "aria-pressed": active ? "true" : "false",
-          onclick: () => this.setParam(key, active ? null : value) },
+          dataset: { key: `fac-${key}-${value}` }, onclick: () => this.setParam(key, active ? null : value) },
         h("span", { class: "label" }, label), count !== null ? h("span", { class: "count" }, num(count)) : null));
       }
       if (rows.length > 6) {
-        out.push(h("button", { class: "linkish facet-more", type: "button",
+        out.push(h("button", { class: "linkish facet-more", type: "button", dataset: { key: `more-${key}` },
           onclick: () => { if (all) this.showAllFacets.delete(key); else this.showAllFacets.add(key); this.renderSide(this.lastFacets); } },
         all ? "Show fewer" : `Show all ${rows.length}`));
       }
@@ -1267,7 +1535,7 @@
       const p = this.params;
       const chips = [];
       const chip = (label, keys) => chips.push(h("span", { class: "chip" }, h("span", { title: label }, label),
-        h("button", { type: "button", "aria-label": `Remove filter: ${label}`, onclick: () => {
+        h("button", { type: "button", "aria-label": `Remove filter: ${label}`, title: "Remove this filter", dataset: { key: `chip-${keys.join("-")}` }, onclick: () => {
           for (const k of keys) delete p[k];
           if (keys.includes("q")) this.el.search.value = "";
           if (keys.includes("q") && p.sort === "relevance") delete p.sort;
@@ -1294,15 +1562,18 @@
       if (p.topic) chip(`Topic: ${p.topic}`, ["topic"]);
       if (p.category) chip(`Category: ${p.category}`, ["category"]);
       if (chips.length > 1) {
-        chips.push(h("button", { class: "linkish small", type: "button", onclick: () => {
+        chips.push(h("button", { class: "linkish small", type: "button", dataset: { key: "chip-clear" }, onclick: () => {
           const sort = p.sort;
           this.params = sort && sort !== "relevance" ? { sort } : {};
           this.el.search.value = "";
           this.changed();
         } }, "Clear all"));
       }
-      this.el.chips.hidden = !chips.length;
-      this.el.chips.replaceChildren(...chips);
+      const box = this.el.chips;
+      const hadFocus = box.contains(document.activeElement);
+      keepFocus(box, () => { box.replaceChildren(...chips); box.hidden = !chips.length; },
+        () => box.querySelector("button") || this.el.search);
+      if (hadFocus && !chips.length) this.el.search.focus({ preventScroll: true });
     },
 
     renderRows(reset, added) {
@@ -1310,24 +1581,46 @@
       if (reset && !this.items.length) {
         this.tbody = null;
         rows.scrollTop = 0;
-        const filtered = Object.keys(this.params).some((k) => k !== "sort");
-        rows.replaceChildren(h("div", { class: "list-empty" },
-          h("b", null, filtered ? "Nothing matches" : "This folder is empty"),
-          filtered ? "Try fewer words, or remove a filter above." : ""));
+        rows.removeAttribute("role");
+        const p = this.params;
+        const filtered = Object.keys(p).some((k) => !["sort", "folder", "type"].includes(k));
+        const TYPE_WORDS = { mail: "emails", calendar: "calendar items", contacts: "contacts", tasks: "tasks", notes: "notes", other: "other items" };
+        let title, hint = "";
+        if (filtered) { title = "Nothing matches"; hint = "Try fewer words, or remove a filter above."; }
+        else if (this.partial) { title = "Nothing read here yet"; hint = "Items appear here as the file is read."; }
+        else if (p.folder && (this.fmap.get(Number(p.folder)) || {}).errors) {
+          title = "The items in this folder could not be read";
+          hint = "They are damaged inside the file. Everything that could be read is in the other folders.";
+        } else if (p.folder) title = "This folder is empty";
+        else if (p.type) title = `This file has no ${TYPE_WORDS[p.type] || "items of this kind"}`;
+        else { title = "This file has no emails or other items"; hint = "It may be a new or empty Outlook file."; }
+        rows.replaceChildren(h("div", { class: "list-empty", role: "status" }, h("b", null, title), hint));
         return;
       }
-      if (this.tableMode()) return this.renderTable(reset, added);
+      if (this.tableMode()) { rows.removeAttribute("role"); return this.renderTable(reset, added); }
       this.tbody = null;
+      // Cards: one list, one Tab stop (the chosen item); the arrow keys move inside it.
+      rows.setAttribute("role", "listbox");
       if (reset) {
         rows.scrollTop = 0;
-        rows.replaceChildren(...this.items.map((it) => this.row(it)));
+        keepFocus(rows, () => rows.replaceChildren(...this.items.map((it) => this.row(it))), () => rows);
       } else {
         const foot = rows.querySelector(".list-foot");
         if (foot) foot.remove();
         rows.append(...added.map((it) => this.row(it)));
       }
-      if (this.items.length < this.total) rows.append(h("div", { class: "list-foot" }, "Loading more…"));
-      else if (this.total > 100) rows.append(h("div", { class: "list-foot" }, `End of the list · ${plural(this.total, "item")}`));
+      if (this.items.length < this.total) rows.append(h("div", { class: "list-foot", role: "presentation" }, "Loading more…"));
+      else if (this.total > 100) rows.append(h("div", { class: "list-foot", role: "presentation" }, `End of the list · ${plural(this.total, "item")}`));
+      this.ensureTabStop();
+    },
+
+    /** Exactly one item of the list can be reached with Tab: the chosen one, or else the first. */
+    ensureTabStop() {
+      const all = this.el.rows.querySelectorAll("[data-id]");
+      if (!all.length) return;
+      let stop = null;
+      for (const r of all) { if (r.tabIndex === 0) { if (stop) r.tabIndex = -1; else stop = r; } }
+      if (!stop) all[0].tabIndex = 0;
     },
 
     tableColumns() {
@@ -1335,8 +1628,8 @@
       const ic = { key: "icons", label: "", cls: "c-ic", sort: "attachments", title: "Sort by number of attachments" };
       const t = this.params.type;
       if (t === "calendar") return [n, ic, { key: "subject", label: "Subject", sort: "subject", cls: "c-subj" },
-        { key: "start", label: "Starts", sort: "date", cls: "c-date" }, { key: "end", label: "Ends", cls: "c-date" },
-        { key: "location", label: "Where", cls: "c-loc" }, { key: "organizer", label: "Organiser", cls: "c-from" }];
+        { key: "start", label: "Starts", sort: "date", cls: "c-date" }, { key: "end", label: "Ends", cls: "c-date c-end" },
+        { key: "location", label: "Where", cls: "c-loc" }, { key: "organizer", label: "Organiser", cls: "c-org" }];
       if (t === "contacts") return [n, { key: "name", label: "Name", sort: "subject", cls: "c-from" },
         { key: "company", label: "Company", cls: "c-to" }, { key: "job", label: "Job title", cls: "c-to" },
         { key: "email", label: "Email", cls: "c-subj" }];
@@ -1356,27 +1649,30 @@
         const sort = this.currentSort || "newest";
         const head = h("tr", null, cols.map((c) => {
           let active = false, arrow = "";
+          // A to Z sorts go up; newest, largest and most go down.
           if (c.sort === "date") { active = sort === "newest" || sort === "oldest"; arrow = sort === "oldest" ? "▲" : "▼"; }
-          else if (c.sort) { active = sort === c.sort; arrow = "▼"; }
-          const th = h("th", { class: `${c.cls}${c.sort ? " sortable" : ""}${active ? " sorted" : ""}`, scope: "col", title: c.title || (c.sort ? `Sort by ${c.label.toLowerCase()}` : null),
-            "aria-sort": active ? (arrow === "▲" ? "ascending" : "descending") : null },
-          c.key === "icons" ? icon("clip") : c.label, active ? h("span", { class: "arrow" }, arrow) : null);
+          else if (c.sort) { active = sort === c.sort; arrow = c.sort === "sender" || c.sort === "subject" ? "▲" : "▼"; }
+          const what = c.key === "icons" ? [icon("clip"), h("span", { class: "sr-only" }, "Attachments")]
+            : c.key === "n" ? [h("span", { "aria-hidden": "true" }, "#"), h("span", { class: "sr-only" }, "Number")] : [c.label];
+          const th = h("th", { class: `${c.cls}${c.sort ? " sortable" : ""}${active ? " sorted" : ""}`, scope: "col",
+            "aria-sort": active ? (arrow === "▲" ? "ascending" : "descending") : null });
           if (c.sort) {
-            th.tabIndex = 0;
             const go = () => {
               let next = c.sort;
               if (c.sort === "date") next = sort === "newest" ? "oldest" : "newest";
               this.params.sort = next;
               this.changed({ keepFacets: true });
             };
-            th.addEventListener("click", go);
-            th.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
-          }
+            th.append(h("button", { class: "th-btn", type: "button", onclick: go, dataset: { key: `sort-${c.key}` },
+              title: c.title || (c.sort === "date" && active ? (sort === "newest" ? "Show the oldest first" : "Show the newest first") : `Sort by ${(c.label || "attachments").toLowerCase()}`) },
+            what, active ? h("span", { class: "arrow", "aria-hidden": "true" }, arrow) : null));
+          } else th.append(...what);
           return th;
         }));
         this.tbody = h("tbody");
         this.tbody.append(...this.items.map((it, i) => this.trow(it, i)));
-        rows.replaceChildren(h("table", { class: "grid", role: "grid" }, h("thead", null, head), this.tbody));
+        keepFocus(rows, () => rows.replaceChildren(h("table", { class: "grid", "aria-label": "Items", "aria-rowcount": String(this.total + 1) },
+          h("thead", null, head), this.tbody)), () => rows);
       } else {
         const start = this.items.length - added.length;
         this.tbody.append(...added.map((it, i) => this.trow(it, start + i)));
@@ -1384,6 +1680,7 @@
       const foot = rows.querySelector(".list-foot");
       if (foot) foot.remove();
       if (this.items.length < this.total) rows.append(h("div", { class: "list-foot" }, "Loading more…"));
+      this.ensureTabStop();
     },
 
     trow(it, index) {
@@ -1391,21 +1688,23 @@
       const unread = !it.is_read && (t === "mail" || t === "post" || t === "report");
       const det = it.contact || {};
       const td = (cls, ...kids) => h("td", { class: cls }, ...kids);
-      const tr = h("tr", { class: "trow" + (unread ? " unread" : "") + (it.id === this.selected ? " active" : ""), tabindex: "0",
-        "aria-selected": it.id === this.selected ? "true" : "false", dataset: { id: it.id },
-        onclick: () => this.select(it.id), onkeydown: (e) => { if (e.key === "Enter") this.select(it.id); } });
+      const chosen = it.id === this.selected;
+      const tr = h("tr", { class: "trow" + (unread ? " unread" : "") + (chosen ? " active" : ""), tabindex: chosen ? "0" : "-1",
+        "aria-current": chosen ? "true" : null, "aria-rowindex": String(index + 2), dataset: { id: it.id, key: `row-${it.id}` },
+        onclick: () => this.select(it.id), onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); this.select(it.id); } } });
       for (const c of this.cols) {
         switch (c.key) {
           case "n": tr.append(td(c.cls, num(index + 1))); break;
           case "icons": {
+            // pictures for the eye, the same facts in words for screen readers
             const cell = td(c.cls);
-            const base = ITEM_ICONS[t] || (unread ? "mail" : "mailOpen");
-            const i0 = icon(base); i0.setAttribute("aria-label", unread ? "Unread" : "Read");
-            cell.append(i0);
-            if (it.att_count) { const a = icon("clip"); a.setAttribute("aria-label", plural(it.att_count, "attachment")); cell.append(a); }
+            cell.append(icon(ITEM_ICONS[t] || (unread ? "mail" : "mailOpen")));
+            if (it.att_count) cell.append(icon("clip"));
             if (it.is_flagged) cell.append(icon("flag", "flag"));
             if (it.crypto) cell.append(icon("lock"));
-            if (it.importance === 2) cell.append(h("span", { class: "imp", title: "Important" }, "!"));
+            if (it.importance === 2) cell.append(h("span", { class: "imp", title: "Important", "aria-hidden": "true" }, "!"));
+            const said = this.statusWords(it, unread);
+            if (said) cell.append(h("span", { class: "sr-only" }, said));
             tr.append(cell);
             break;
           }
@@ -1430,15 +1729,16 @@
           case "cc": tr.append(td(c.cls, h("span", { title: it.cc_text || "" }, it.cc_text || ""))); break;
           case "date": tr.append(td(c.cls, fmtDateTime(it.date))); break;
           case "size": tr.append(td(c.cls, size(it.size))); break;
-          case "start": tr.append(td(c.cls, it.all_day ? fmtDate(it.start_at) : fmtDateTime(it.start_at || it.date))); break;
-          case "end": tr.append(td(c.cls, it.all_day ? "all day" : fmtDateTime(it.end_at))); break;
+          case "start": tr.append(td(c.cls, it.all_day ? fmtDay(it.start_at) : fmtDateTime(it.start_at || it.date))); break;
+          case "end": tr.append(td(c.cls, it.all_day ? (parseDate(it.end_at) - parseDate(it.start_at) > 86400000
+            ? `${fmtDay(new Date(parseDate(it.end_at).getTime() - 86400000).toISOString())} (all day)` : "all day") : fmtDateTime(it.end_at))); break;
           case "location": tr.append(td(c.cls, it.location || "")); break;
           case "organizer": tr.append(td(c.cls, it.sender_name || it.sender_email || "")); break;
           case "name": tr.append(td(c.cls, it.subject || it.sender_name || "(no name)")); break;
           case "company": tr.append(td(c.cls, det.company || "")); break;
           case "job": tr.append(td(c.cls, det.job_title || "")); break;
           case "email": tr.append(td(c.cls, det.emails ? [].concat(det.emails).join("; ") : "")); break;
-          case "due": tr.append(td(c.cls, it.task && it.task.due ? fmtDate(it.task.due) : "")); break;
+          case "due": tr.append(td(c.cls, it.task && it.task.due ? fmtDay(it.task.due) : "")); break;
           case "status": tr.append(td(c.cls, (it.task && it.task.status) || "")); break;
           default: tr.append(td(c.cls, ""));
         }
@@ -1446,13 +1746,28 @@
       return tr;
     },
 
+    statusWords(it, unread) {
+      const w = [];
+      if (unread) w.push("Unread");
+      if (it.att_count) w.push(plural(it.att_count, "attachment"));
+      if (it.is_flagged) w.push("Flagged");
+      if (it.importance === 2) w.push("Important");
+      if (it.crypto) w.push("Encrypted or signed");
+      return w.join(", ");
+    },
+
     row(it) {
       const t = it.item_type;
       let who, when, subj, prev;
       if (t === "appointment" || t === "meeting") {
         who = it.subject || "(no title)";
-        when = fmtDate(it.start_at || it.date);
-        subj = [fmtDateLong(it.start_at), it.location ? `· ${it.location}` : ""].join(" ").trim() || "";
+        when = it.all_day ? fmtDay(it.start_at) : fmtDate(it.start_at || it.date);
+        // the day is already on the right, so this line says the time (or "All day") and the place
+        const a = parseDate(it.start_at), b = parseDate(it.end_at);
+        const span = it.all_day
+          ? (a && b && b - a > 86400000 ? `All day, until ${fmtDay(new Date(b.getTime() - 86400000).toISOString())}` : "All day")
+          : a ? [dTime.format(a), b ? dTime.format(b) : ""].filter(Boolean).join(" – ") : "";
+        subj = [span, it.location].filter(Boolean).join(" · ");
       } else if (t === "contact" || t === "distlist") {
         who = it.subject || it.sender_name || "(no name)";
         when = "";
@@ -1461,7 +1776,7 @@
       } else if (t === "task") {
         who = it.subject || "(no title)";
         const tk = it.task || {};
-        when = tk.due ? `Due ${fmtDate(tk.due)}` : fmtDate(it.date);
+        when = tk.due ? `Due ${fmtDay(tk.due)}` : fmtDate(it.date);
         subj = tk.status || "";
       } else {
         who = it.direction === "sent" && it.to_text ? `To: ${it.to_text}` : (it.sender_name || it.sender_email || "(unknown sender)");
@@ -1472,7 +1787,7 @@
       const icons = h("span", { class: "icons" });
       if (ITEM_ICONS[t] && t !== "appointment" && t !== "meeting") icons.append(icon(ITEM_ICONS[t]));
       if (t === "meeting") icons.append(icon("calendar"));
-      if (it.importance === 2) icons.append(h("span", { class: "imp", title: "Important" }, "!"));
+      if (it.importance === 2) icons.append(h("span", { class: "imp", title: "Important", "aria-hidden": "true" }, "!"));
       if (it.is_flagged) icons.append(icon("flag", "flag"));
       if (it.crypto) icons.append(icon("lock"));
       if (it.att_count) { const s = h("span", { title: plural(it.att_count, "attachment") }); s.append(icon("clip")); icons.append(s); }
@@ -1483,12 +1798,15 @@
       if (it.parent_item_id) pills.push(h("span", { class: "pill blue" }, "Inside another email"));
       for (const tag of (it.tags || []).slice(0, 2)) if (TAG_LABELS[tag]) pills.push(h("span", { class: "pill" }, TAG_LABELS[tag]));
       const unread = !it.is_read && (t === "mail" || t === "post" || t === "report");
+      const chosen = it.id === this.selected;
+      const said = this.statusWords(it, unread);
       const row = h("div", {
-        class: "row" + (unread ? " unread" : "") + (it.id === this.selected ? " active" : ""), role: "option", tabindex: "0",
-        "aria-selected": it.id === this.selected ? "true" : "false", dataset: { id: it.id },
+        class: "row" + (unread ? " unread" : "") + (chosen ? " active" : ""), role: "option", tabindex: chosen ? "0" : "-1",
+        "aria-selected": chosen ? "true" : "false", dataset: { id: it.id, key: `row-${it.id}` },
         onclick: () => this.select(it.id),
-        onkeydown: (e) => { if (e.key === "Enter") this.select(it.id); },
+        onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); this.select(it.id); } },
       },
+      said ? h("span", { class: "sr-only" }, `${said}. `) : null,
       h("div", { class: "who" }, who), h("div", { class: "when" }, when),
       h("div", { class: "subj" }, subj), icons,
       prev && (typeof prev === "string" ? prev.trim() : prev.length) ? h("div", { class: "prev" }, prev) : null,
@@ -1504,12 +1822,24 @@
 
     async select(id, { keepHash } = {}) {
       this.selected = id;
-      for (const r of this.el.rows.querySelectorAll("[data-id].active")) { r.classList.remove("active"); r.setAttribute("aria-selected", "false"); }
+      const mark = (r, on) => {
+        r.classList.toggle("active", on);
+        r.tabIndex = on ? 0 : -1;
+        if (r.tagName === "TR") { if (on) r.setAttribute("aria-current", "true"); else r.removeAttribute("aria-current"); }
+        else r.setAttribute("aria-selected", on ? "true" : "false");
+      };
+      for (const r of this.el.rows.querySelectorAll('[data-id].active, [data-id][tabindex="0"]')) mark(r, false);
       const row = this.el.rows.querySelector(`[data-id="${id}"]`);
       if (row) {
-        row.classList.add("active"); row.setAttribute("aria-selected", "true");
-        if (row.classList.contains("unread")) row.classList.remove("unread");
-      }
+        mark(row, true);
+        if (row.classList.contains("unread")) {
+          row.classList.remove("unread");
+          const said = row.querySelector(".sr-only");
+          if (said) said.textContent = said.textContent.replace(/^Unread(, |\. )?/, "");
+        }
+      } else this.ensureTabStop();
+      // On phones the message replaces the list, so the reader's heading takes the focus.
+      this.focusReader = this.narrow();
       if (!keepHash) this.writeHash();
       this.el.root.classList.add("reading");
       const seq = ++this.readSeq || (this.readSeq = 1);
@@ -1522,19 +1852,34 @@
       if (seq !== this.readSeq) return;
       this.detail = d;
       this.renderReader(d);
+      if (this.focusReader) {
+        this.focusReader = false;
+        const h2 = this.el.read.querySelector(".read-subject");
+        if (h2) h2.focus({ preventScroll: true });
+      }
+    },
+
+    backToList() {
+      this.el.root.classList.remove("reading");
+      const r = this.el.rows.querySelector(`[data-id="${this.selected}"]`) || this.el.rows.querySelector("[data-id]");
+      if (r) { r.scrollIntoView({ block: "nearest" }); r.focus({ preventScroll: true }); } else this.el.rows.focus();
     },
 
     renderReader(d) {
       const base = `/api/sessions/${this.sid}`;
       const t = d.item_type;
       const ext = t === "appointment" ? ".ics" : t === "contact" ? ".vcf" : ".eml";
+      const save = ext === ".ics" ? ["Save to calendar", "Save as a calendar file (.ics) that Outlook, Google Calendar and Apple Calendar can open"]
+        : ext === ".vcf" ? ["Save contact card", "Save as a contact card (.vcf) that Outlook and phones can open"]
+          : ["mail", "post", "report", "meeting"].includes(t) ? ["Save email", "Save as an email file (.eml) that opens in Outlook"]
+            : ["Save item", "Save as a file (.eml) that opens in Outlook"];
       const tools = h("div", { class: "read-tools" },
-        h("button", { class: "btn small only-narrow", type: "button", onclick: () => this.el.root.classList.remove("reading") }, icon("back"), "List"),
+        h("button", { class: "btn small only-narrow", type: "button", onclick: () => this.backToList() }, icon("back"), "Back to the list"),
         d.thread && d.thread.length > 1 && d.thread_key ? h("button", { class: "btn small", type: "button", title: "Show every message of this conversation in the list",
           onclick: () => this.setParam("thread", d.thread_key, { q: null, folder: null, type: null }) }, icon("thread"), "Conversation") : null,
         h("a", { class: "btn small", href: `${base}/items/${d.id}/print`, target: "_blank", rel: "noopener", title: "Open a printable page. Choose “Save as PDF” in the print window to keep a PDF." },
           icon("print"), "Print / PDF"),
-        h("a", { class: "btn small", href: `${base}/items/${d.id}/download`, download: "", title: `Save this item as a ${ext} file` }, icon("download"), `Save ${ext}`));
+        h("a", { class: "btn small", href: `${base}/items/${d.id}/download`, download: "", title: save[1] }, icon("download"), save[0]));
 
       const hdr = h("dl", { class: "hdr" });
       const row = (label, ...value) => { if (value.some((v) => v && (typeof v !== "string" || v.trim()))) hdr.append(h("dt", null, label), h("dd", null, value)); };
@@ -1545,7 +1890,13 @@
       };
 
       if (t === "contact" || t === "distlist") {
-        // contact header is shown in the details table
+        // a contact's own details are in the details table; a contact group lists its members here
+        const members = (d.recipients || []).filter((x) => x.kind === "member");
+        if (members.length) {
+          const dd = [];
+          members.forEach((x, i) => { if (i) dd.push("; "); dd.push(...person(x.name, x.email)); });
+          row(`Members (${num(members.length)})`, ...dd);
+        }
       } else {
         row("From", ...(d.sender_name || d.sender_email ? person(d.sender_name, d.sender_email) : [""]));
         for (const [kind, label] of [["to", "To"], ["cc", "Cc"], ["bcc", "Bcc"]]) {
@@ -1566,15 +1917,16 @@
         }
       }
       if (t === "appointment" || t === "meeting") {
-        const when = d.all_day ? `${fmtDate(d.start_at)} (all day)` : `${fmtDateLong(d.start_at)}${d.end_at ? " – " + fmtDateLong(d.end_at) : ""}`;
+        const when = d.all_day ? `${fmtDaySpan(d.start_at, d.end_at, true)} (all day)` : `${fmtDateLong(d.start_at)}${d.end_at ? " – " + fmtDateLong(d.end_at) : ""}`;
         row("When", d.start_at ? when : "");
         row("Where", d.location || "");
         row("Repeats", d.recurrence || "");
-      }
+      } else if (t === "task") row("Repeats", d.recurrence || "");
       if (t !== "contact" && t !== "distlist") row("Date", fmtDateLong(d.sent_at || d.received_at || d.date));
       row("Folder", readablePath(d.folder));
 
       const notices = [];
+      if (d.details && d.details.note) notices.push(h("div", { class: "notice warn" }, icon("info"), h("span", null, d.details.note)));
       if (d.crypto_note) notices.push(h("div", { class: "notice warn" }, icon("lock"), h("span", null, d.crypto_note)));
       if (d.remote_images) notices.push(h("div", { class: "notice info" },
         `${plural(d.remote_images, "picture")} from the internet ${d.remote_images === 1 ? "was" : "were"} not loaded, to protect your privacy. Pictures included in the email are shown.`));
@@ -1594,16 +1946,24 @@
       // details table (contacts, tasks, meetings, lists)
       let table = null;
       const det = d.details || {};
-      const detRows = Object.entries(det).filter(([k, v]) => v !== null && v !== "" && !(Array.isArray(v) && !v.length)
+      const detRows = Object.entries(det).filter(([k, v]) => k !== "note" && v !== null && v !== "" && !(Array.isArray(v) && !v.length)
         && !/x500|legacy_dn|entry_id/i.test(k) && !/^\/o=/i.test(String(v)));
       if (detRows.length) {
         table = h("table", { class: "details-table" });
         for (const [k, v] of detRows) {
           let val = v;
-          if (Array.isArray(v)) val = v.map((x) => (typeof x === "object" && x ? [x.name, x.email].filter(Boolean).join(" ") : x)).join("; ");
+          if (k === "changed_occurrences" && Array.isArray(v)) {
+            // one changed date per line
+            const td = h("td");
+            v.forEach((x, i) => { if (i) td.append(h("br")); td.append(String(x)); });
+            table.append(h("tr", null, h("th", null, DETAIL_LABELS[k]), td));
+            continue;
+          }
+          if ((k === "percent" || k === "percent_complete") && typeof v === "number") val = `${v}%`;
+          else if (Array.isArray(v)) val = v.map((x) => (typeof x === "object" && x ? [x.name, x.email].filter(Boolean).join(" ") : x)).join("; ");
           else if (typeof v === "object") val = Object.entries(v).map(([a, b]) => `${a}: ${b}`).join("; ");
           else if (typeof v === "boolean") val = v ? "Yes" : "No";
-          else if (/^\d{4}-\d{2}-\d{2}T/.test(String(v))) val = fmtDateLong(v);
+          else if (/^\d{4}-\d{2}-\d{2}T/.test(String(v))) val = DATE_ONLY_KEYS.has(k) ? fmtDayLong(v) : fmtDateLong(v);
           table.append(h("tr", null, h("th", null, DETAIL_LABELS[k] || capitalise(k.replace(/_/g, " "))), h("td", null, String(val))));
         }
       }
@@ -1659,7 +2019,7 @@
         ].filter(Boolean).join("\n")));
 
       const head = h("div", { class: "read-head" },
-        tools, h("h2", { class: "read-subject" }, d.subject || (t === "contact" ? "(no name)" : "(no subject)")),
+        tools, h("h2", { class: "read-subject", tabindex: "-1" }, d.subject || (t === "contact" ? "(no name)" : "(no subject)")),
         hdr, pills.length ? h("div", { class: "tagline" }, pills) : null, notices, table, attBox, thread, tech);
       const nodes = [head];
       if (d.has_body || !(t === "contact" || t === "distlist" || t === "task")) {
@@ -1726,17 +2086,31 @@
       const add = (k, val) => { if (val) kv.append(h("dt", null, k), h("dd", null, val)); };
       const fi = st.file || v.s.file || {};
       add("File", `${v.s.filename} (${size(v.s.size)})`);
-      add("Format", fi.format);
-      add("Scrambling", { none: "None", compressible: "Outlook \u201ccompressible\u201d scrambling, undone automatically",
-        high: "Outlook \u201chigh\u201d scrambling, undone automatically" }[fi.encryption] || fi.encryption);
       if (fi.password_protected) add("Password", "Set in Outlook, not needed here");
       add("Mailbox owner", st.owner_email);
-      add("Items read", st.items !== undefined ? num(st.items) : "");
-      if (st.outlook_reported_items) add("Items Outlook listed", num(st.outlook_reported_items));
-      if (st.recovered_items) add("Recovered deleted items", num(st.recovered_items));
-      if (st.errors) add("Items that could not be read", num(st.errors));
-      add("Read with", st.parser);
-      grid.append(h("section", null, h("h3", null, "About this file"), kv));
+      if (st.read !== undefined) {
+        // Outlook's own count = read + left out + damaged, so the numbers can be checked against Outlook.
+        if (st.outlook_reported_items) add("Items Outlook lists", num(st.outlook_reported_items));
+        add("Items read and shown", num(st.read));
+        if (st.skipped) add("Outlook system items left out", num(st.skipped));
+        if (st.unreadable) add("Damaged items that could not be read", num(st.unreadable));
+        if (st.recovered_items) add("Deleted items recovered", num(st.recovered_items));
+        if (st.duplicates) add("Duplicate copies", num(st.duplicates));
+      } else {
+        add("Items read", st.items !== undefined ? num(st.items) : "");
+        if (st.outlook_reported_items) add("Items Outlook listed", num(st.outlook_reported_items));
+        if (st.recovered_items) add("Recovered deleted items", num(st.recovered_items));
+        if (st.errors) add("Items that could not be read", num(st.errors));
+      }
+      const techKv = h("dl", { class: "kv" });
+      const tech = (k, val) => { if (val) techKv.append(h("dt", null, k), h("dd", null, val)); };
+      tech("Format", fi.format);
+      tech("Scrambling", { none: "None", compressible: "Outlook \u201ccompressible\u201d scrambling, undone automatically",
+        high: "Outlook \u201chigh\u201d scrambling, undone automatically" }[fi.encryption] || fi.encryption);
+      tech("Read with", st.parser);
+      if (st.search_folder_items) tech("Search folder entries", `${num(st.search_folder_items)} (shortcuts to items already counted)`);
+      grid.append(h("section", null, h("h3", null, "About this file"), kv,
+        techKv.childElementCount ? h("details", { class: "tech" }, h("summary", null, "Technical details"), techKv) : null));
       parts.push(grid);
       body.replaceChildren(...parts);
     },
@@ -1814,7 +2188,7 @@
   const Exports = {
     open() {
       const v = Viewer;
-      if (v.partial) { toast("Please wait until the whole file has been read, then download.", "error"); return; }
+      if (v.partial) { toast("Please wait until the whole file has been read, then save a copy.", "error"); return; }
       const filtered = Object.keys(v.params).some((k) => k !== "sort");
       const fmt = (value, title, text, checked) => h("label", { class: "choice" },
         h("input", { type: "radio", name: "fmt", value, checked }), h("div", null, h("b", null, title), h("span", null, text)));
@@ -1830,11 +2204,15 @@
       const status = h("div", { class: "small muted", role: "status" });
       const bar = h("div");
       const progress = h("div", { class: "progress", hidden: true }, bar);
-      const go = h("button", { class: "btn primary", type: "button" }, "Prepare download");
-      const body = h("div", null, formats, h("h3", { class: "dlg-sub" }, "What to include"), scope, h("div", { class: "export-progress" }, progress, status),
-        h("p", { class: "small muted" }, "The download is prepared on the server and deleted together with this file."));
+      const go = h("button", { class: "btn primary", type: "button" }, "Make the copy");
+      const body = h("div", null,
+        h("p", { class: "muted dlg-lead" }, "Keep these emails on your computer, to read later without this viewer or Outlook, or to hand to someone else."),
+        h("h3", { class: "dlg-sub" }, "As"), formats, h("h3", { class: "dlg-sub" }, "What to include"), scope, h("div", { class: "export-progress" }, progress, status),
+        h("p", { class: "small muted" }, Removal.local()
+          ? "The copy is made on this computer, then saved to your Downloads folder."
+          : "The copy is made on the server and then downloaded to your computer. The server deletes it together with this file."));
       let poll = null;
-      openDialog({ title: "Download a copy", body, foot: [h("button", { class: "btn", type: "button", onclick: () => dlg.close() }, "Close"), go],
+      openDialog({ title: "Save a copy to your computer", body, foot: [h("button", { class: "btn", type: "button", onclick: () => dlg.close() }, "Close"), go],
         onClose: () => clearInterval(poll) });
       go.onclick = async () => {
         const f = body.querySelector("input[name=fmt]:checked").value;
@@ -1844,7 +2222,7 @@
         go.disabled = true;
         progress.hidden = false;
         progress.classList.add("indeterminate");
-        status.textContent = "Preparing…";
+        status.textContent = "Making the copy…";
         let eid;
         try { eid = (await api(`/api/sessions/${v.sid}/exports`, { method: "POST", body: { format: f, params } })).id; } catch (e) {
           status.textContent = e.message; go.disabled = false; progress.hidden = true; return;
@@ -1856,21 +2234,22 @@
             if (x.total) {
               progress.classList.remove("indeterminate");
               bar.style.width = `${Math.min(100, (x.done / x.total) * 100).toFixed(1)}%`;
-              status.textContent = `Preparing… ${num(x.done)} of ${num(x.total)} items`;
+              status.textContent = `Making the copy… ${num(x.done)} of ${num(x.total)} items`;
             }
           } else if (x.status === "ready") {
             clearInterval(poll);
             progress.classList.remove("indeterminate");
             bar.style.width = "100%";
             status.replaceChildren(`Ready: ${plural(x.items || 0, "item")}, ${size(x.size || 0)}. `);
-            const link = h("a", { class: "btn primary", href: `/api/sessions/${v.sid}/exports/${eid}/download`, download: "" }, icon("download"), "Save the download");
+            const link = h("a", { class: "btn primary", href: `/api/sessions/${v.sid}/exports/${eid}/download`, download: "" }, icon("download"), "Download the copy");
             go.replaceWith(link);
             link.focus();
-            const tip = { html: "Unzip it, then open index.html.", eml: "Unzip it, then double-click any .eml file.", csv: "Unzip it, then open items.csv in Excel." }[f];
+            const open = "It arrives as one .zip file: open it (on Windows, right-click it and choose “Extract All”), then ";
+            const tip = open + { html: "open index.html.", eml: "double-click any email to open it in Outlook.", csv: "open items.csv in Excel." }[f];
             status.append(tip);
           } else {
             clearInterval(poll);
-            status.textContent = x.message || "The download could not be prepared.";
+            status.textContent = x.message || "The copy could not be made. Please try again.";
             progress.hidden = true;
             go.disabled = false;
           }
@@ -1907,9 +2286,14 @@
           table,
           h("h3", null, "Filters and sorting"),
           h("ul", null,
-            h("li", null, "Pick a folder on the left. Below the folders you can show only email, calendar, contacts or tasks."),
+            h("li", null, "Pick a folder on the left (on a phone, tap “Folders & filters” above the list). Below the folders you can show only email, calendar, contacts or tasks."),
             h("li", null, "Open the “Filters” tab to narrow the list by year, sender, attachment type or topic. Click a filter again to remove it."),
-            h("li", null, "Click a column heading to sort by it, or use “Sort” above the list.")),
+            h("li", null, "Click a column heading to sort by it, or use “Sort” above the list."),
+            h("li", null, "With the keyboard: ↑ and ↓ move through the list, Home and End jump to the first and last, and / goes to the search box.")),
+          h("h3", null, "Keeping a copy"),
+          h("ul", null,
+            h("li", null, "“Save a copy” at the top saves everything, or only what the list shows after a search or filter, to your computer: as web pages that open in any browser, as email files for Outlook, or as a list for Excel."),
+            h("li", null, "To keep one email, open it and choose “Save email” or “Print / PDF”. Each attachment has its own download button, and “Download all” saves them together in one .zip file.")),
           h("h3", null, "What happens to my file?"),
           h("ul", null,
             h("li", null, `It is kept only while you use it, and deleted automatically ${App.cfg.idle_minutes} minutes after you close the page (always within ${App.cfg.max_hours} hours).`),
@@ -1922,7 +2306,8 @@
           h("ul", null,
             h("li", null, "Encrypted emails (marked with a lock) cannot be read without the original certificate. The subject and sender are still shown."),
             h("li", null, "“Recovered” items were deleted in Outlook but still found inside the file."),
-            h("li", null, "“Duplicate” means the same email is stored more than once in this file."))),
+            h("li", null, "“Duplicate” means the same email is stored more than once in this file."),
+            h("li", null, "A yellow “!” next to a folder means some items in it are damaged inside the file and could not be read. Everything else is still shown."))),
         foot: [h("button", { class: "btn primary", type: "button", onclick: () => dlg.close() }, "Close")],
       });
     },
@@ -1933,7 +2318,9 @@
     $("#help-btn").addEventListener("click", () => Help.open());
     try {
       App.cfg = await api("/api/config");
+      Resume.sweep(App.cfg.max_hours);
     } catch (e) {
+      if (App.stopped) return;
       setView(h("div", { class: "gate" }, h("h1", null, "The viewer is not reachable"), h("p", { class: "muted" }, e.message)));
       return;
     }

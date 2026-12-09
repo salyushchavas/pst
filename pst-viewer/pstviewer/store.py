@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS folders(
     unread INTEGER NOT NULL DEFAULT 0,
     total INTEGER NOT NULL DEFAULT 0,
     done INTEGER NOT NULL DEFAULT 0,
+    skipped INTEGER NOT NULL DEFAULT 0,  -- items deliberately not shown (internal Outlook items, empty stubs)
+    errors INTEGER NOT NULL DEFAULT 0,   -- items that could not be read
     position INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS items(
@@ -55,7 +57,8 @@ CREATE TABLE IF NOT EXISTS items(
     thread_key TEXT,
     thread_size INTEGER NOT NULL DEFAULT 1,
     body_kind TEXT NOT NULL DEFAULT 'none',
-    body_text TEXT NOT NULL DEFAULT '',
+    body_text TEXT NOT NULL DEFAULT '',   -- first MAX_BODY_TEXT characters (search index copy)
+    body_full BLOB,                       -- zlib: the whole text, only when longer than body_text
     body_html TEXT,
     raw_html BLOB,
     remote_images INTEGER NOT NULL DEFAULT 0,
@@ -71,7 +74,11 @@ CREATE TABLE IF NOT EXISTS items(
     location TEXT,
     recurrence TEXT,
     all_day INTEGER NOT NULL DEFAULT 0,
-    details TEXT NOT NULL DEFAULT '{}'
+    details TEXT NOT NULL DEFAULT '{}',
+    extra_text TEXT NOT NULL DEFAULT '',  -- searchable contact/calendar/task fields
+    cal_data TEXT,                        -- JSON: recurrence rule, exceptions, time zone (for .ics)
+    dup_key TEXT,
+    quality TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_items_folder_date ON items(folder_id, date);
 CREATE INDEX IF NOT EXISTS ix_items_date ON items(date);
@@ -112,7 +119,7 @@ CREATE TABLE IF NOT EXISTS errors(
     message TEXT
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
-    subject, sender_text, recipients_text, body_text, att_names,
+    subject, sender_text, recipients_text, body_text, att_names, extra_text,
     content='items', content_rowid='id',
     tokenize='unicode61 remove_diacritics 2', prefix='2 3'
 );

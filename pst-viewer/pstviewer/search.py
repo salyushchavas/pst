@@ -21,6 +21,7 @@ FIELD_COLUMNS = {
     "to": "recipients_text", "cc": "recipients_text", "bcc": "recipients_text",
     "subject": "subject", "body": "body_text",
     "file": "att_names", "attachment": "att_names", "filename": "att_names",
+    "location": "extra_text", "company": "extra_text", "phone": "extra_text",
 }
 
 SORTS = {
@@ -47,7 +48,9 @@ class Query:
 
 def _fts_term(text: str, phrase: bool) -> str | None:
     text = text.strip()
-    if not text:
+    # A term with no letters or digits ("-", "&", "/", "@") has nothing the index can match and
+    # would make the whole search return nothing, so it is left out.
+    if not any(ch.isalnum() for ch in text):
         return None
     quoted = '"' + text.replace('"', '""') + '"'
     if not phrase and len(text) >= 2 and re.search(r"\w$", text):
@@ -215,7 +218,7 @@ def list_items(db: sqlite3.Connection, params: dict, offset: int = 0, limit: int
                         snippet(fts, 3, char(2), char(3), ' … ', 14) AS snip
                       FROM fts JOIN items i ON i.id = fts.rowid
                       WHERE fts MATCH ? AND {jwhere}
-                      ORDER BY bm25(fts, 6.0, 4.0, 2.0, 1.0, 3.0), i.date DESC LIMIT ? OFFSET ?"""
+                      ORDER BY bm25(fts, 6.0, 4.0, 2.0, 1.0, 3.0, 2.0), i.date DESC LIMIT ? OFFSET ?"""
             rows = db.execute(sql, [query.match, *jargs, limit, offset]).fetchall()
         else:
             order = SORTS.get(sort, SORTS["newest"])
@@ -239,7 +242,7 @@ def list_items(db: sqlite3.Connection, params: dict, offset: int = 0, limit: int
         if d["item_type"] == "contact":
             d["contact"] = {k: details.get(k) for k in ("company", "job_title", "emails") if details.get(k)}
         if d["item_type"] == "task":
-            d["task"] = {k: details.get(k) for k in ("due", "status") if details.get(k)}
+            d["task"] = {k: details.get(k) for k in ("start", "due", "status", "percent") if details.get(k) is not None}
         items.append(d)
     return {"total": total, "offset": offset, "items": items, "sort": sort}
 
@@ -297,7 +300,8 @@ def overview(db: sqlite3.Connection) -> dict:
             f"""SELECT sender_email, MAX(sender_name), COUNT(*) n FROM items WHERE {top} AND sender_email <> ''
                 AND item_type IN ('mail','meeting','post','report') GROUP BY 1 ORDER BY n DESC LIMIT 10""")],
         "top_domains": [[r[0], r[1]] for r in q(
-            f"SELECT sender_domain, COUNT(*) n FROM items WHERE {top} AND sender_domain <> '' GROUP BY 1 ORDER BY n DESC LIMIT 10")],
+            f"SELECT sender_domain, COUNT(*) n FROM items WHERE {top} AND sender_domain <> '' "
+            "AND item_type IN ('mail','meeting','post','report') GROUP BY 1 ORDER BY n DESC LIMIT 10")],
         "topics": [[r[0], r[1]] for r in q(
             f"SELECT j.value, COUNT(*) n FROM items, json_each(items.topics) j WHERE {top} GROUP BY 1 ORDER BY n DESC")],
         "tags": [[r[0], r[1]] for r in q(

@@ -29,9 +29,26 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PY_MINOR = "3.12"
-REQUIREMENTS = ["fastapi", "uvicorn", "httptools", "libpff-python", "nh3", "striprtf", "compressed-rtf", "lark"]
+# Exact versions, so every download contains what was tested (pyproject.toml allows compatible ranges).
+REQUIREMENTS = [
+    "fastapi==0.166.0", "starlette==1.10.0", "pydantic==2.14.4", "pydantic-core==2.50.5", "anyio==4.16.0",
+    "annotated-types==0.8.0", "annotated-doc==0.0.7", "typing-extensions==4.16.0", "typing-inspection==0.4.5",
+    "idna==3.21", "uvicorn==0.56.0", "h11==0.16.0", "click==8.5.1", "httptools==0.9.0",
+    "libpff-python==20261030", "nh3==0.3.8", "striprtf==0.0.35", "compressed-rtf==1.0.7", "lark==1.3.1",
+]
 # RTFDE only needs oletools' codepage table; their full dependency list drags in cryptography and other unused parts.
-NO_DEPS = ["RTFDE", "oletools"]
+NO_DEPS = ["RTFDE==0.1.2.2", "oletools==0.60.2"]
+
+
+def app_version() -> str:
+    text = (ROOT / "pstviewer" / "__init__.py").read_text(encoding="utf-8")
+    for line in text.splitlines():
+        if line.startswith("__version__"):
+            return line.split("=", 1)[1].strip().strip("\"'")
+    return "0"
+
+
+VERSION = app_version()
 RELEASES = "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=6"
 
 # name -> (python-build-standalone triple, uv --python-platform, python inside the runtime, site-packages inside it)
@@ -43,25 +60,39 @@ RUNTIMES = {
 }
 # download -> (file name, folder inside it, runtimes)
 BUNDLES = {
-    "windows": ("PST-Viewer-Windows.zip", "PST Viewer", ["windows-x64"]),
-    "mac": ("PST-Viewer-Mac.zip", "PST Viewer", ["mac-arm64", "mac-x64"]),
-    "linux": ("PST-Viewer-Linux.tar.gz", "pst-viewer", ["linux-x64"]),
+    "windows": (f"PST-Viewer-{VERSION}-Windows.zip", "PST Viewer", ["windows-x64"]),
+    "mac": (f"PST-Viewer-{VERSION}-Mac.zip", "PST Viewer", ["mac-arm64", "mac-x64"]),
+    "linux": (f"PST-Viewer-{VERSION}-Linux.tar.gz", "pst-viewer", ["linux-x64"]),
 }
 PRUNE = {"test", "tests", "idlelib", "turtledemo", "ensurepip", "lib2to3", "pydoc_data", "__phello__"}
 
 START_BAT = r"""@echo off
 title PST Viewer
 cd /d "%~dp0"
-echo Starting PST Viewer. Your browser opens in a moment.
-echo.
-echo Keep this window open while you use it. Close it to stop the viewer.
-echo It also stops by itself a few minutes after you close the browser tab.
-echo.
-"%~dp0runtime\windows-x64\python\python.exe" -I -m pstviewer %*
+set "PSTV_PY=%~dp0runtime\windows-x64\python\python.exe"
+set "PSTV_UNATTENDED="
+echo %* | findstr /i /c:"--server" >nul && set "PSTV_UNATTENDED=1"
+if not exist "%PSTV_PY%" (
+  echo PST Viewer cannot start: its files are missing.
+  echo If you opened it from inside the zip file, extract the zip first:
+  echo right-click the zip file, choose "Extract All", then start it from the extracted folder.
+  if not defined PSTV_UNATTENDED pause
+  exit /b 1
+)
+if not defined PSTV_UNATTENDED (
+  echo Starting PST Viewer. Your browser opens in a moment.
+  echo.
+  echo Keep this window open while you use it. Close it to stop the viewer.
+  echo It also stops by itself a few minutes after you close the browser tab.
+  echo If the page says "Start PST Viewer again", double-click "Start PST Viewer" again.
+  echo.
+)
+"%PSTV_PY%" -I -X utf8 -m pstviewer %*
 if errorlevel 1 (
   echo.
   echo PST Viewer stopped because of a problem. The message above says what happened.
-  pause
+  if not defined PSTV_UNATTENDED pause
+  exit /b 1
 )
 """
 
@@ -77,16 +108,17 @@ echo "Starting PST Viewer. Your browser opens in a moment."
 echo
 echo "Keep this window open while you use it. Close it to stop the viewer."
 echo "It also stops by itself a few minutes after you close the browser tab."
+echo "If the page says \u201cStart PST Viewer again\u201d, double-click \u201cStart PST Viewer\u201d again."
 echo
-exec "$RT/python/bin/python3" -I -m pstviewer "$@"
+exec "$RT/python/bin/python3" -I -X utf8 -m pstviewer "$@"
 """
 
 START_LINUX = """#!/bin/sh
-# Start PST Viewer. Your browser opens by itself.
+# Start PST Viewer. Your browser opens by itself; on a computer without a screen, open the link it prints.
 DIR="$(cd "$(dirname "$0")" && pwd)"
-echo "Starting PST Viewer. Your browser opens in a moment."
+echo "Starting PST Viewer. Your browser opens in a moment (if not, open the link printed below)."
 echo "Keep this window open while you use it. Close it (or press Ctrl+C) to stop the viewer."
-exec "$DIR/runtime/linux-x64/python/bin/python3" -I -m pstviewer "$@"
+exec "$DIR/runtime/linux-x64/python/bin/python3" -I -X utf8 -m pstviewer "$@"
 """
 
 README = {
@@ -100,6 +132,7 @@ README = {
 
 The file is read where it is: it is not copied, uploaded or changed. What the viewer reads is deleted
 when you close the black window, or a few minutes after you close the browser tab.
+If the page ever says "Start PST Viewer again", double-click "Start PST Viewer" again.
 """,
     "mac": """PST Viewer for Mac
 ==================
@@ -113,15 +146,17 @@ when you close the black window, or a few minutes after you close the browser ta
 
 The file is read where it is: it is not copied, uploaded or changed. What the viewer reads is deleted
 when you close the Terminal window, or a few minutes after you close the browser tab.
+If the page ever says "Start PST Viewer again", double-click "Start PST Viewer" again.
 Works on Macs with Apple chips (M1 and newer) and with Intel chips.
 """,
     "linux": """PST Viewer for Linux (64-bit Intel/AMD)
 =======================================
 
-    tar xzf PST-Viewer-Linux.tar.gz
+    tar xzf PST-Viewer-{version}-Linux.tar.gz
     ./pst-viewer/start-pst-viewer.sh
 
-Your browser opens the viewer. Options: --no-browser, --port N, --server (office server mode), --help.
+Your browser opens the viewer. Without a screen (or with --no-browser) it prints a one-time link to open instead.
+Options: --no-browser, --port N, --server (office server mode), --help.
 The file is read where it is: it is not copied, uploaded or changed.
 """,
 }
@@ -255,6 +290,13 @@ def write_notices(folder: Path, runtime: Path, site: str) -> None:
     (folder / "THIRD-PARTY-NOTICES.txt").write_text("\n".join(lines), encoding="utf-8")
 
 
+def _anonymous(info: tarfile.TarInfo) -> tarfile.TarInfo:
+    """Do not record the builder's user name and ids in the download."""
+    info.uid = info.gid = 0
+    info.uname = info.gname = "root"
+    return info
+
+
 def write_zip(out: Path, folder: Path, top: str) -> None:
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for p in sorted(folder.rglob("*")):
@@ -281,16 +323,17 @@ def build(target: str, assets, cache: Path, out_dir: Path) -> Path:
         starter = {"windows": ("Start PST Viewer.bat", START_BAT.replace("\n", "\r\n")),
                    "mac": ("Start PST Viewer.command", START_MAC),
                    "linux": ("start-pst-viewer.sh", START_LINUX)}[target]
-        (folder / starter[0]).write_text(starter[1], newline="")
+        (folder / starter[0]).write_text(starter[1], encoding="utf-8", newline="")
         (folder / starter[0]).chmod(0o755)
         write_notices(folder, folder / "runtime" / runtimes[0], RUNTIMES[runtimes[0]][3])
-        readme = README[target].replace("\n", "\r\n") if target == "windows" else README[target]
+        readme = README[target].replace("{version}", VERSION)
+        readme = readme.replace("\n", "\r\n") if target == "windows" else readme
         (folder / ("How to use.txt" if target != "linux" else "README.txt")).write_text(readme, newline="")
         out = out_dir / filename
         tmp_out = out.with_name(out.name + ".part")
         if filename.endswith(".tar.gz"):
             with tarfile.open(tmp_out, "w:gz", compresslevel=9) as t:
-                t.add(folder, arcname=top)
+                t.add(folder, arcname=top, filter=_anonymous)
         else:
             write_zip(tmp_out, folder, top)
         tmp_out.replace(out)
@@ -313,6 +356,12 @@ def main() -> None:
     args.cache.mkdir(parents=True, exist_ok=True)
     assets = python_assets(args.cache)
     built = [build(t, assets, args.cache, args.out) for t in (args.systems or list(BUNDLES))]
+    # Downloads from an earlier version (or from before names carried the version) would still be offered.
+    current = {name for name, _, _ in BUNDLES.values()}
+    for p in args.out.glob("PST-Viewer-*"):
+        if p.is_file() and p.name not in current:
+            p.unlink()
+            log(f"  removed the old download {p.name}")
     sums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in sorted(args.out.iterdir())
                    if p.is_file() and not p.name.endswith((".part", ".txt")))
     (args.out / "SHA256SUMS.txt").write_text(sums)

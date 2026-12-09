@@ -10,34 +10,90 @@ import json
 import re
 import sqlite3
 import time
+import unicodedata
 import zipfile
+from datetime import timedelta
 from pathlib import Path
 from typing import Callable
+from urllib.parse import quote
 
 from . import emlbuild, search
+from .mapi import parse_iso
 
-_BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
-_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+_BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f]+')
+_RESERVED_BASE = {"con", "prn", "aux", "nul", "conin$", "conout$"}
+_RESERVED_NUM = re.compile(r"^(com|lpt)[0-9\u00b9\u00b2\u00b3]$")
 _CID_SRC = re.compile(r'src="cid:([^"]+)"', re.I)
 _STORE_EXTS = {"jpg", "jpeg", "png", "gif", "zip", "rar", "7z", "gz", "docx", "xlsx", "pptx", "pdf", "mp3", "mp4", "heic", "webp"}
+# Pictures shown inside an email: only these types, never anything a browser would run.
+_SAFE_IMAGE_MIMES = {"image/png", "image/jpeg", "image/gif", "image/bmp", "image/webp"}
+_MIME_ALIASES = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg", "image/x-ms-bmp": "image/bmp",
+                 "image/x-png": "image/png"}
+_IMAGE_BY_EXT = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "jpe": "image/jpeg",
+                 "gif": "image/gif", "bmp": "image/bmp", "webp": "image/webp"}
+_CSV_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 
 INLINE_IMAGE_MAX = 3 * 1024 * 1024
 INLINE_TOTAL_MAX = 15 * 1024 * 1024
+MAX_NAME_BYTES = 240      # file names in downloads and zips (most file systems allow 255 bytes)
+MAX_EML_PATH = 150        # characters of a relative path inside the .eml zip (Windows: 260 in all)
+MAX_EML_FOLDER = 90       # characters of the folder part of that path
+
+
+def _is_reserved(name: str) -> bool:
+    """Windows device names (CON, COM1, LPT\u00b9 ...), with or without an extension; Windows ignores
+    trailing spaces and dots, so "con .txt" counts too."""
+    base = name.split(".", 1)[0].rstrip(" .").lower()
+    return base in _RESERVED_BASE or bool(_RESERVED_NUM.match(base))
+
+
+def _cut_bytes(s: str, n: int) -> str:
+    data = s.encode("utf-8")
+    if len(data) <= n:
+        return s
+    return data[:n].decode("utf-8", "ignore")
 
 
 def safe_name(name: str, limit: int = 120) -> str:
-    name = _BAD_CHARS.sub("_", name or "").strip(" .")
+    """A file name that is safe on Windows, macOS and Linux and inside a zip.
+
+    Removes path characters, control characters and invisible format characters (such as the
+    right-to-left override U+202E that can disguise "invoice\u202efdp.exe" as "invoiceexe.pdf"),
+    avoids Windows device names and keeps the name under `limit` characters and MAX_NAME_BYTES bytes."""
+    name = "".join(ch for ch in (name or "") if unicodedata.category(ch) not in ("Cf", "Cc", "Cs", "Co"))
+    name = _BAD_CHARS.sub("_", name)
+    name = re.sub(r"\s+", " ", name).strip(" .")
     if not name:
         name = "untitled"
     stem, dot, ext = name.rpartition(".")
-    if dot and len(ext) <= 10:
-        stem = stem[: max(1, limit - len(ext) - 1)]
+    if dot and stem and 0 < len(ext) <= 10 and " " not in ext:
+        room = max(1, limit - len(ext) - 1)
+        stem = _cut_bytes(stem[:room], max(1, MAX_NAME_BYTES - len(ext.encode("utf-8")) - 1)).rstrip(" .") or "_"
         name = f"{stem}.{ext}"
     else:
-        name = name[:limit]
-    if name.split(".")[0].lower() in _RESERVED:
+        name = _cut_bytes(name[:limit], MAX_NAME_BYTES).rstrip(" .") or "untitled"
+    if _is_reserved(name):
         name = "_" + name
     return name
+
+
+def att_file_name(a) -> str:
+    """The name an attachment gets inside an export zip (position keeps same-named files apart)."""
+    return safe_name(f"{a['position']}-{a['filename'] or 'attachment'}")
+
+
+def _url(path: str) -> str:
+    """A relative link to a file in the export: each part percent-encoded ("#", "%", "?" ...)."""
+    return "/".join(quote(part, safe="") if part not in ("..", ".") else part for part in path.split("/"))
+
+
+def _image_mime(mime: str | None, filename: str) -> str:
+    m = (mime or "").lower().split(";")[0].strip()
+    m = _MIME_ALIASES.get(m, m)
+    if m in _SAFE_IMAGE_MIMES:
+        return m
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    return _IMAGE_BY_EXT.get(ext, "")
 
 
 def inline_images(db: sqlite3.Connection, blobs: Path, item_id: int, body: str, mode: str = "data",
@@ -45,7 +101,9 @@ def inline_images(db: sqlite3.Connection, blobs: Path, item_id: int, body: str, 
     """Replace cid: image references with the real attachment.
 
     mode "data": embed small images as data: URIs (used in the viewer, which blocks all other loads).
-    mode "relative": point at the copied attachment file (used in the web-page export)."""
+    mode "relative": point at the copied attachment file (used in the web-page export).
+    This runs after the HTML sanitiser, so every value written here is escaped and only plain
+    picture types are used."""
     if "cid:" not in body.lower():
         return body
     rows = db.execute("SELECT id, position, filename, mime, blob, content_id, size FROM attachments "
@@ -54,23 +112,29 @@ def inline_images(db: sqlite3.Connection, blobs: Path, item_id: int, body: str, 
     total = [0]
 
     def repl(m):
-        r = by_cid.get(m.group(1).strip("<>").lower())
+        r = by_cid.get(html.unescape(m.group(1)).strip("<>").lower())
         if r is None:
             return 'src=""'
         if mode == "relative":
-            return f'src="{html.escape(rel_prefix + str(r["position"]) + "-" + safe_name(r["filename"]), quote=True)}"'
-        mime = (r["mime"] or "").lower()
-        if not mime.startswith("image/") or mime == "image/svg+xml":
-            ext = (r["filename"].rsplit(".", 1)[-1] if "." in r["filename"] else "").lower()
-            mime = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
-                    "bmp": "image/bmp", "webp": "image/webp"}.get(ext, "")
+            if not r["blob"]:
+                return 'src=""'
+            return f'src="{html.escape(rel_prefix + _url(att_file_name(r)), quote=True)}"'
+        mime = _image_mime(r["mime"], r["filename"] or "")
         path = emlbuild.blob_path(blobs, r["blob"])
         if not mime or path is None or r["size"] > INLINE_IMAGE_MAX or total[0] + r["size"] > INLINE_TOTAL_MAX:
             return 'src=""'
         total[0] += r["size"]
-        return f'src="data:{mime};base64,{base64.b64encode(path.read_bytes()).decode()}"'
+        src = f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
+        return f'src="{html.escape(src, quote=True)}"'
 
     return _CID_SRC.sub(repl, body)
+
+
+def csv_cell(value) -> str:
+    """A spreadsheet cell that is never run as a formula (CSV injection): text starting with
+    = + - @ tab or carriage return gets a leading apostrophe."""
+    s = "" if value is None else str(value)
+    return "'" + s if s.startswith(_CSV_FORMULA_START) else s
 
 
 def _item_ids(db: sqlite3.Connection, params: dict) -> list[int]:
@@ -81,6 +145,18 @@ def _item_ids(db: sqlite3.Connection, params: dict) -> list[int]:
 
 def _fmt_date(iso: str | None) -> str:
     return iso.replace("T", " ").rstrip("Z")[:16] + " UTC" if iso else ""
+
+
+def _fmt_day(iso: str | None) -> str:
+    """A date-only value (UTC midnight of the day): the day, without a time."""
+    return iso[:10] if iso else ""
+
+
+_ONE_DAY = timedelta(days=1)
+
+
+def _when(r, iso: str | None) -> str:
+    return _fmt_day(iso) if r["all_day"] else _fmt_date(iso)
 
 
 def _size(n: int | None) -> str:
@@ -136,23 +212,43 @@ class Exporter:
         for n, iid in enumerate(ids, 1):
             r = self.db.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
             atts = [a[0] for a in self.db.execute("SELECT filename FROM attachments WHERE item_id=? AND inline=0", (iid,))]
-            w.writerow([folders.get(r["folder_id"], ""), r["item_type"], _fmt_date(r["date"]), r["sender_name"],
-                        r["sender_email"], r["to_text"], r["cc_text"], r["subject"], "; ".join(atts),
-                        ", ".join(json.loads(r["categories"])), ", ".join(json.loads(r["topics"])),
-                        ", ".join(json.loads(r["tags"])), "yes" if not r["is_read"] else "",
-                        "yes" if r["is_flagged"] else "", r["preview"]])
+            date = _fmt_day(r["date"]) if r["all_day"] else _fmt_date(r["date"])
+            w.writerow([csv_cell(v) for v in (
+                folders.get(r["folder_id"], ""), r["item_type"], date, r["sender_name"],
+                r["sender_email"], r["to_text"], r["cc_text"], r["subject"], "; ".join(atts),
+                ", ".join(json.loads(r["categories"])), ", ".join(json.loads(r["topics"])),
+                ", ".join(json.loads(r["tags"])), "yes" if not r["is_read"] else "",
+                "yes" if r["is_flagged"] else "", r["preview"])])
             self._tick(n, len(ids))
         z.writestr("items.csv", "﻿" + buf.getvalue())
 
     # ------------------------------------------------------------------ EML
+    def _folder_dirs(self) -> dict[int, str]:
+        """A short, unique folder path for every folder, so no path in the zip gets too long for
+        Windows ("Extract All" fails past 260 characters)."""
+        out: dict[int, str] = {}
+        used: set[str] = set()
+        for r in self.db.execute("SELECT id, path, name FROM folders ORDER BY position"):
+            parts = [safe_name(p, 40) for p in (r["path"] or "Mailbox").split("/") if p] or ["Mailbox"]
+            d = "/".join(parts)
+            if len(d) > MAX_EML_FOLDER:
+                # keep the top folder and the folder itself; the levels between are left out
+                d = f"{parts[0][:30]}/{parts[-1][:40]}" if len(parts) > 1 else parts[0][:60]
+            base, k = d, 2
+            while d.lower() in used:
+                d = f"{base} ({k})"
+                k += 1
+            used.add(d.lower())
+            out[r["id"]] = d
+        return out
+
     def _eml(self, z: zipfile.ZipFile, ids: list[int]):
-        folders = {r[0]: r[1] for r in self.db.execute("SELECT id, path FROM folders")}
+        dirs = self._folder_dirs()
         used: set[str] = set()
         for n, iid in enumerate(ids, 1):
             r = self.db.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
-            fpath = "/".join(safe_name(p, 60) for p in (folders.get(r["folder_id"]) or "Mailbox").split("/"))
+            fpath = dirs.get(r["folder_id"]) or "Mailbox"
             stamp = (r["date"] or "").replace("T", " ").replace(":", "")[:15].rstrip("Z") or "no-date"
-            base = safe_name(f"{stamp} {r['subject'] or '(no subject)'}", 100)
             if r["item_type"] == "appointment":
                 data, ext = emlbuild.build_ics(r), "ics"
             elif r["item_type"] == "contact":
@@ -162,6 +258,8 @@ class Exporter:
                     data, ext = emlbuild.build_eml(self.db, self.blobs, iid), "eml"
                 except Exception as exc:
                     data, ext = f"This item could not be converted: {exc}".encode(), "txt"
+            room = max(20, MAX_EML_PATH - len(fpath) - len(ext) - 2 - 5)  # "/", ".", " (99)"
+            base = safe_name(f"{stamp} {r['subject'] or '(no subject)'}", min(100, room))
             name = f"{fpath}/{base}.{ext}"
             k = 2
             while name.lower() in used:
@@ -174,43 +272,58 @@ class Exporter:
 
     # ------------------------------------------------------------------ HTML
     def _html(self, z: zipfile.ZipFile, ids: list[int]):
+        """Web pages. Memory stays about the same for any mailbox size: one item is read at a time
+        and the folder pages are built from the database at the end, not from a list in memory."""
         db = self.db
-        folders = db.execute("SELECT * FROM folders ORDER BY position").fetchall()
         z.writestr("style.css", EXPORT_CSS)
-        by_folder: dict[int, list] = {}
-        all_ids = set(ids)
-        # include attached emails of exported items, so their links work
-        extra = [r[0] for r in db.execute(
-            f"SELECT embedded_item_id FROM attachments WHERE embedded_item_id IS NOT NULL AND item_id IN "
-            f"(SELECT value FROM json_each(?))", (json.dumps(ids),))]
-        for e in extra:
-            all_ids.add(e)
-        total = len(all_ids)
-        for n, iid in enumerate(sorted(all_ids), 1):
-            r = db.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
-            if r["parent_item_id"] is None:
-                by_folder.setdefault(r["folder_id"], []).append(r)
-            z.writestr(f"items/{iid}.html", self._item_page(r))
-            for a in db.execute("SELECT * FROM attachments WHERE item_id=? ORDER BY position", (iid,)):
-                path = emlbuild.blob_path(self.blobs, a["blob"])
-                if path is not None:
-                    comp = zipfile.ZIP_STORED if a["ext"] in _STORE_EXTS else zipfile.ZIP_DEFLATED
-                    z.write(path, f"files/{iid}/{a['position']}-{safe_name(a['filename'])}", compress_type=comp)
-            self._tick(n, total)
+        db.execute("CREATE TEMP TABLE IF NOT EXISTS export_ids(id INTEGER PRIMARY KEY)")
+        db.execute("DELETE FROM temp.export_ids")
+        db.executemany("INSERT OR IGNORE INTO temp.export_ids(id) VALUES(?)", ((i,) for i in ids))
+        # include attached emails of exported items, and theirs in turn, so every link works
+        while True:
+            cur = db.execute("""INSERT OR IGNORE INTO temp.export_ids(id)
+                                SELECT a.embedded_item_id FROM attachments a JOIN temp.export_ids e ON e.id = a.item_id
+                                WHERE a.embedded_item_id IS NOT NULL
+                                AND a.embedded_item_id NOT IN (SELECT id FROM temp.export_ids)""")
+            if cur.rowcount <= 0:
+                break
+        total = db.execute("SELECT COUNT(*) FROM temp.export_ids").fetchone()[0]
+        last = 0
+        n = 0
+        while True:
+            batch = [x[0] for x in db.execute("SELECT id FROM temp.export_ids WHERE id > ? ORDER BY id LIMIT 500", (last,))]
+            if not batch:
+                break
+            last = batch[-1]
+            for iid in batch:
+                n += 1
+                r = db.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
+                if r is None:
+                    continue
+                z.writestr(f"items/{iid}.html", self._item_page(r))
+                for a in db.execute("SELECT position, filename, blob, ext FROM attachments WHERE item_id=? ORDER BY position", (iid,)):
+                    path = emlbuild.blob_path(self.blobs, a["blob"])
+                    if path is not None:
+                        comp = zipfile.ZIP_STORED if a["ext"] in _STORE_EXTS else zipfile.ZIP_DEFLATED
+                        z.write(path, f"files/{iid}/{att_file_name(a)}", compress_type=comp)
+                self._tick(n, total)
         # folder pages
         page_size = 500
         index_rows = []
-        for f in folders:
-            rows = sorted(by_folder.get(f["id"], []), key=lambda r: r["date"] or "", reverse=True)
-            if not rows:
+        cols = "i.id, i.item_type, i.all_day, i.date, i.start_at, i.sender_name, i.sender_email, i.subject, i.att_count"
+        for f in db.execute("SELECT * FROM folders ORDER BY position").fetchall():
+            where = "FROM items i JOIN temp.export_ids e ON e.id = i.id WHERE i.folder_id = ? AND i.parent_item_id IS NULL"
+            count = db.execute(f"SELECT COUNT(*) {where}", (f["id"],)).fetchone()[0]
+            if not count:
                 continue
-            pages = max(1, (len(rows) + page_size - 1) // page_size)
+            pages = max(1, (count + page_size - 1) // page_size)
+            cur = db.execute(f"SELECT {cols} {where} ORDER BY COALESCE(i.date, '') DESC, i.id", (f["id"],))
             for p in range(pages):
-                chunk = rows[p * page_size:(p + 1) * page_size]
+                chunk = cur.fetchmany(page_size)
                 z.writestr(f"folders/{f['id']}-{p + 1}.html", self._folder_page(f, chunk, p + 1, pages))
             index_rows.append(f'<tr><td style="padding-left:{8 + 14 * max(0, f["depth"] - 1)}px">'
                               f'<a href="folders/{f["id"]}-1.html">{html.escape(f["name"])}</a></td>'
-                              f'<td class="num">{len(rows)}</td></tr>')
+                              f'<td class="num">{count}</td></tr>')
         stats = json.loads((db.execute("SELECT value FROM meta WHERE key='stats'").fetchone() or ["{}"])[0])
         z.writestr("index.html", _page(self.title, f"""
             <h1>{html.escape(self.title)}</h1>
@@ -226,7 +339,7 @@ class Exporter:
         for r in rows:
             who = r["sender_name"] or r["sender_email"]
             if r["item_type"] in ("appointment", "meeting"):
-                when = _fmt_date(r["start_at"] or r["date"])
+                when = _when(r, r["start_at"] or r["date"])
             else:
                 when = _fmt_date(r["date"])
             clip = " 📎" if r["att_count"] else ""
@@ -266,12 +379,20 @@ class Exporter:
         row("Bcc", r["bcc_text"])
         row("Sent", _fmt_date(r["sent_at"]))
         row("Received", _fmt_date(r["received_at"]))
+        details = json.loads(r["details"] or "{}")
         if r["item_type"] in ("appointment", "meeting"):
-            row("Starts", _fmt_date(r["start_at"]))
-            row("Ends", _fmt_date(r["end_at"]))
+            if r["all_day"]:
+                start, end = parse_iso(r["start_at"]), parse_iso(r["end_at"])
+                last = _fmt_day((end - _ONE_DAY).strftime("%Y-%m-%dT%H:%M:%SZ")) if start and end and end - _ONE_DAY > start else ""
+                row("When", f"{_fmt_day(r['start_at'])}{' to ' + last if last else ''} (all day)" if r["start_at"] else "")
+            else:
+                row("Starts", _fmt_date(r["start_at"]))
+                row("Ends", _fmt_date(r["end_at"]))
             row("Where", r["location"])
             row("Repeats", r["recurrence"])
-        details = json.loads(r["details"] or "{}")
+            row("Time zone", details.get("time_zone"))
+            for line in details.get("changed_occurrences") or []:
+                row("Changed occurrence", line)
         if r["item_type"] == "contact":
             for k, label in (("company", "Company"), ("job_title", "Job title"), ("department", "Department")):
                 row(label, details.get(k))
@@ -280,10 +401,19 @@ class Exporter:
                 row(f"Phone ({label})", num)
             for label, addr in (details.get("addresses") or {}).items():
                 row(f"Address ({label})", addr)
-            row("Birthday", details.get("birthday"))
+            row("Birthday", _fmt_day(details.get("birthday")))
         if r["item_type"] == "task":
-            row("Due", _fmt_date(details.get("due")))
+            row("Start date", _fmt_day(details.get("start")))
+            row("Due", _fmt_day(details.get("due")))
             row("Status", details.get("status"))
+            if details.get("percent") is not None:
+                row("% complete", f"{details['percent']}%")
+            row("Owner", details.get("owner"))
+            row("Repeats", r["recurrence"])
+        if r["item_type"] == "distlist":
+            for m in db.execute("SELECT name, email FROM recipients WHERE item_id=? AND kind='member'", (r["id"],)):
+                row("Member", f"{m['name']} <{m['email']}>" if m["email"] and m["name"] != m["email"] else (m["name"] or m["email"]))
+        row("Note", details.get("note"))
         cats = json.loads(r["categories"] or "[]")
         row("Categories", ", ".join(cats))
         body = r["body_html"] or ""
@@ -293,8 +423,8 @@ class Exporter:
             if a["embedded_item_id"]:
                 atts.append(f'<li>✉ <a href="{a["embedded_item_id"]}.html">{html.escape(a["filename"])}</a> (attached email)</li>')
             elif a["blob"]:
-                atts.append(f'<li><a href="../files/{r["id"]}/{html.escape(str(a["position"]) + "-" + safe_name(a["filename"]), quote=True)}">'
-                            f'{html.escape(a["filename"])}</a> <span class="muted">{_size(a["size"])}</span></li>')
+                href = html.escape(f"../files/{r['id']}/" + _url(att_file_name(a)), quote=True)
+                atts.append(f'<li><a href="{href}">{html.escape(a["filename"])}</a> <span class="muted">{_size(a["size"])}</span></li>')
             else:
                 atts.append(f'<li>{html.escape(a["filename"])} <span class="muted">{html.escape(a["note"] or "")}</span></li>')
         crypto_note = ""

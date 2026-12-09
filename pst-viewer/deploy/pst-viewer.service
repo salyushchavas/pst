@@ -10,12 +10,20 @@ Wants=network-online.target
 [Service]
 User=pstviewer
 StateDirectory=pst-viewer
-Environment=PSTV_WORK_DIR=/var/lib/pst-viewer/work
+StateDirectoryMode=0700
+UMask=0077
+Environment=PSTV_WORK_DIR=/var/lib/pst-viewer
 Environment=PSTV_DOWNLOADS_DIR=/opt/pst-viewer/downloads
-# Environment=PSTV_ACCESS_CODE=change-me
+# Environment=PSTV_ACCESS_CODE=change-me-to-8-or-more-characters
+# Behind a reverse proxy on this machine, listen on 127.0.0.1 only and trust its X-Forwarded-For:
+#   ExecStart=/opt/pst-viewer/.venv/bin/pst-viewer --server --proxy --port 8080
+# and set the name people use: Environment=PSTV_ALLOWED_HOSTS=pst.example.com
 ExecStart=/opt/pst-viewer/.venv/bin/pst-viewer --server --host 0.0.0.0 --port 8080
+# Even if the program was killed, delete what it left behind (copies that are still running are not touched).
+ExecStopPost=/opt/pst-viewer/.venv/bin/pst-viewer --cleanup
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=20
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
