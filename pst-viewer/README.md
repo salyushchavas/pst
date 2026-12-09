@@ -95,7 +95,9 @@ never uploads anything.
    Source, set **Root Directory** to `pst-viewer`. Railway then finds the `Dockerfile` by itself. (Without this
    setting the build stops with "Railpack failed to prepare the build".) The first build takes about 5 minutes,
    because it also builds the Windows, Mac and Linux downloads that the home page offers.
-2. In the service's **Variables**, add `PSTV_ACCESS_CODE` (8 or more characters). Optional: `PSTV_MAX_FILE_GB`,
+2. In the service's **Variables**, add `PSTV_ACCESS_CODE` (8 or more characters) if only your staff should use it.
+   Recommended: `PSTV_MAX_FILE_GB` (for example `10`), which the home page states as the biggest file people
+   can upload, pointing bigger files to the desktop app; keep it at or below (volume size - 0.5 GB) / 2.2. Optional:
    `PSTV_ALLOWED_HOSTS` for a custom domain, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=15`.
 3. Add a **Volume** mounted at `/data`. Uploads and what is read from them live there while in use; size it at
    about 2.2 times the largest file. (The image gives the folder to its own user; no `RAILWAY_RUN_UID` needed.)
@@ -176,7 +178,7 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_IDLE_MINUTES` | 30 | a file is deleted this long after its browser tab is closed |
 | `PSTV_MAX_HOURS` | 12 | a file is always deleted after this long |
 | `PSTV_UPLOAD_STALL_MINUTES` | 30 | an unfinished upload that receives nothing for this long is deleted |
-| `PSTV_MAX_FILE_GB` | 0 | 0 means no fixed limit; only free disk space limits the size |
+| `PSTV_MAX_FILE_GB` | 0 | the biggest file people may upload; the home page states it and points bigger files to the desktop app. 0 means no fixed limit (only free space limits the size, and no number is shown) |
 | `PSTV_DISK_RESERVE_GB` | 2 | free space always kept on the disk |
 | `PSTV_SPACE_FACTOR` | 2.2 | disk space needed per byte of upload (file plus what is read from it) |
 | `PSTV_CHUNK_MB` | 16 | size of the upload pieces the browser sends |

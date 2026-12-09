@@ -134,7 +134,13 @@ def _install_windows_close_handler(server, manager) -> None:
 
 
 def _setup_logging(log_file: str) -> None:
-    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    # Ordinary messages go to standard output and only errors to standard error, because hosting dashboards
+    # (Railway, Docker) show everything written to standard error as an error.
+    out = logging.StreamHandler(sys.stdout)
+    out.addFilter(lambda record: record.levelno < logging.ERROR)
+    err = logging.StreamHandler(sys.stderr)
+    err.setLevel(logging.ERROR)
+    handlers: list[logging.Handler] = [out, err]
     if log_file:
         try:
             handlers.append(logging.FileHandler(log_file, encoding="utf-8"))

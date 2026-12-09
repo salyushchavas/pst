@@ -588,7 +588,7 @@
       h("div", { class: "big" }, App.cfg.local_files ? "Open an Outlook file from this computer"
         : window.matchMedia("(pointer: coarse)").matches ? "Choose your Outlook file" : "Drag your Outlook file here"),
       h("div", { class: "muted" }, App.cfg.local_files ? "Any .pst or .ost file, of any size. Password-protected files open too."
-        : Home.uploadLimit() ? `Any .pst or .ost file up to ${size(Home.uploadLimit())}. Password-protected files open too.`
+        : Home.uploadLimit() ? `Outlook .pst or .ost files of up to ${size(Home.uploadLimit())}. Password-protected files open too.`
         : "Any .pst or .ost file. Password-protected files open too."),
       h("button", { class: "btn primary", type: "button", tabindex: "-1" }, icon(App.cfg.local_files ? "folder" : "upload"), "Choose file…"),
       input);
@@ -610,12 +610,15 @@
       } else {
         // Say plainly where the file goes: on the website it is uploaded; the app keeps it on the computer and has no
         // size limit. How much space the server has is never shown (the site is public).
+        // The size limit shown is the one IT set (PSTV_MAX_FILE_GB), never the server's own space.
+        const limit = this.uploadLimit();
+        const bigger = limit ? ["For files bigger than ", h("strong", null, size(limit)), ", or"] : ["For very large files, or"];
         note = h("p", { class: "drop-note" },
           "Your file is uploaded to this server to be read. ",
+          bigger, " to keep your file on your own computer, ",
           this.hasApp()
-            ? ["For very large files, or to keep your file on your own computer, ", this.appButton("get the app"),
-              ": it opens files of any size without uploading them. "]
-            : "For very large files, ask IT for the PST Viewer desktop app. ",
+            ? [this.appButton("download the desktop app"), ": it opens files of any size without uploading them. "]
+            : "ask IT for the PST Viewer desktop app: it opens files of any size without uploading them. ",
           cfg.has_room === false ? "The server is busy right now, so new files may have to wait. Please try again later." : null);
       }
       this.listEl = h("div", { class: "files" });
