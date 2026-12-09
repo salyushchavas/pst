@@ -48,9 +48,6 @@
     send: "M22 2L11 13M22 2l-7 20-4-9-9-4z",
     trash: "M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6",
     x: "M6 6l12 12M18 6L6 18",
-    phone: "M8 2.5h8a1.5 1.5 0 0 1 1.5 1.5v16a1.5 1.5 0 0 1-1.5 1.5H8A1.5 1.5 0 0 1 6.5 20V4A1.5 1.5 0 0 1 8 2.5zM11 18.5h2",
-    check: "M5 12.5l4.5 4.5L19 7.5",
-    plus: "M12 5v14M5 12h14",
     download: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3",
     upload: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12",
     print: "M6 9V2h12v7M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2M6 14h12v8H6z",
@@ -205,44 +202,7 @@
       if (/Linux|X11|CrOS/i.test(ua)) return "linux";
       return "";
     },
-    ios: () => /iPhone|iPad|iPod/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1),
   };
-
-  // "Add to home screen": browsers that support it hand us a prompt; Safari needs the Share menu instead.
-  const Install = {
-    prompt: null,
-    slots: new Set(),
-    installed: () => window.matchMedia("(display-mode: standalone)").matches || navigator.standalone === true,
-    mount(slot, mine) {
-      slot._mine = mine;
-      this.slots.add(slot);
-      this.fill(slot);
-    },
-    fill(slot) {
-      if (!slot.isConnected && slot._filled) { this.slots.delete(slot); return; }
-      slot._filled = true;
-      if (this.installed()) {
-        slot.replaceChildren(h("span", { class: "app-done" }, icon("check"), "Installed"));
-      } else if (Device.kind() !== "phone") {
-        slot.replaceChildren(h("span", { class: "app-missing" }, "On your phone, open ", h("b", { class: "addr" }, location.host)));
-      } else if (this.prompt) {
-        slot.replaceChildren(h("button", { class: slot._mine ? "btn primary" : "btn", type: "button", onclick: () => this.run() }, icon("plus"), "Add to home screen"));
-      } else {
-        slot.replaceChildren(h("span", { class: "app-missing" }, Device.ios() ? "In Safari: Share, then “Add to Home Screen”." : "Use your browser menu: “Add to Home screen”."));
-      }
-    },
-    refresh() { for (const s of [...this.slots]) this.fill(s); },
-    async run() {
-      const p = this.prompt;
-      if (!p) return;
-      this.prompt = null;
-      p.prompt();
-      try { await p.userChoice; } catch (e) { /* dismissed */ }
-      this.refresh();
-    },
-  };
-  window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); Install.prompt = e; Install.refresh(); });
-  window.addEventListener("appinstalled", () => { Install.prompt = null; Install.refresh(); toast("Added. Open it from your home screen or apps list."); });
 
   // What "remove" means depends on where the viewer runs: on the office server it erases the uploaded
   // copy; on the person's own computer it only clears what the viewer read. The original is never changed.
@@ -557,19 +517,13 @@
         { key: "windows", name: "Windows", note: "Windows 10 or 11" },
         { key: "mac", name: "Mac", note: "macOS 11 or newer, Apple or Intel chip" },
         { key: "linux", name: "Linux", note: "64-bit Intel or AMD" },
-        { key: "phone", name: "Phone or tablet", note: "iPhone, iPad and Android" },
       ].sort((a, b) => (b.key === device) - (a.key === device));
 
       const list = h("div", { class: "apps", role: "list" });
       for (const r of rows) {
         const mine = r.key === device;
         let action;
-        let detail = r.note;
-        if (r.key === "phone") {
-          detail = "Phones cannot read Outlook files themselves, so this website reads the file for them. Add it to your home screen to open it like an app.";
-          action = h("div", { class: "app-act" });
-          Install.mount(action, mine);
-        } else if (by[r.key]) {
+        if (by[r.key]) {
           const d = by[r.key];
           action = h("a", { class: mine ? "btn primary" : "btn", href: d.url, download: "",
             "aria-label": `Download for ${r.name}, ${size(d.size)}` }, icon("download"), "Download", h("span", { class: "dl-size" }, size(d.size)));
@@ -577,10 +531,10 @@
           action = h("span", { class: "app-missing" }, "Not on this server yet. Ask IT to add it.");
         }
         list.append(h("div", { class: "app-row" + (mine ? " mine" : ""), role: "listitem" },
-          icon(r.key === "phone" ? "phone" : "laptop"),
+          icon("laptop"),
           h("div", { class: "app-txt" },
             h("div", { class: "app-name" }, r.name, mine ? h("span", { class: "this-device" }, "This device") : null),
-            h("div", { class: "app-note" }, detail)),
+            h("div", { class: "app-note" }, r.note)),
           action));
       }
       const steps = (title, ...items) => h("div", { class: "how" }, h("h3", null, title), h("ol", null, items.map((t) => h("li", null, t))));
@@ -597,10 +551,7 @@
             steps("Mac",
               "Double-click the downloaded file, then open the “PST Viewer” folder.",
               "Double-click “Start PST Viewer”.",
-              "The first time, macOS says it cannot check the app. Open System Settings, choose Privacy & Security, scroll down and click “Open Anyway”."),
-            steps("Phone or tablet",
-              "iPhone or iPad: in Safari, tap the Share button, then “Add to Home Screen”.",
-              "Android: in Chrome, tap the ⋮ menu, then “Add to Home screen” or “Install app”."))),
+              "The first time, macOS says it cannot check the app. Open System Settings, choose Privacy & Security, scroll down and click “Open Anyway”."))),
         h("p", { class: "small muted app-foot" }, "Your browser opens the viewer by itself. It stops a few minutes after you close the browser tab and deletes what it read; the Outlook file itself is never changed."));
     },
     pageDrag(e) { e.preventDefault(); },
