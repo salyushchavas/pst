@@ -16,7 +16,7 @@ services:
       # PSTV_PROXY_IPS: "172.16.0.0/12"
     volumes:
       - work:/data/work                          # uploads while in use; needs about 2.2 x the largest file
-      - ./dist/downloads:/data/downloads:ro      # desktop app downloads (python packaging/build_bundles.py)
+    # The desktop app downloads are built into the image (see the Dockerfile), so nothing to mount for them.
     tmpfs:
       - /tmp
     read_only: true

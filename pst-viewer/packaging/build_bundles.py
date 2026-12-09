@@ -10,6 +10,8 @@ computer that runs it.
 
 Needs: internet access and `uv` (https://docs.astral.sh/uv/) on the PATH. The office server lists whatever is in
 dist/downloads (or PSTV_DOWNLOADS_DIR) on its home page, so building there is all it takes to offer the downloads.
+The Docker image runs this while it is built, so a server started from the image (Railway, docker compose) offers
+the downloads by itself.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -50,6 +53,12 @@ def app_version() -> str:
 
 VERSION = app_version()
 RELEASES = "https://api.github.com/repos/astral-sh/python-build-standalone/releases?per_page=6"
+# The exact Python build the downloads were tested with. Pinned, so a build (for example inside the Docker image on
+# a hosting service) gives the same result and needs no GitHub API call, which is rate limited on shared machines.
+# Set PSTV_PYTHON_RELEASE=latest to use the newest release that has Python {PY_MINOR} for every system instead.
+PBS_TAG = "20261208"
+PY_FULL = "3.12.16"
+PBS_DOWNLOAD = "https://github.com/astral-sh/python-build-standalone/releases/download"
 
 # name -> (python-build-standalone triple, uv --python-platform, python inside the runtime, site-packages inside it)
 RUNTIMES = {
@@ -179,7 +188,16 @@ def fetch(url: str, dest: Path) -> Path:
 
 
 def python_assets(cache: Path) -> dict[str, tuple[str, str]]:
-    """The newest python-build-standalone release that has a {PY_MINOR} build for every system: triple -> (url, sha256 url)."""
+    """The python-build-standalone files to use: triple -> (url, sha256 list url). The pinned release unless
+    PSTV_PYTHON_RELEASE=latest, then the newest release that has a {PY_MINOR} build for every system."""
+    tag = os.environ.get("PSTV_PYTHON_RELEASE", PBS_TAG)
+    if tag != "latest":
+        if tag != PBS_TAG:
+            sys.exit("To pin another release, change PBS_TAG and PY_FULL in build_bundles.py.")
+        log(f"  Python {PY_FULL} from python-build-standalone {tag}")
+        base = f"{PBS_DOWNLOAD}/{tag}"
+        return {t: (f"{base}/cpython-{PY_FULL}%2B{tag}-{t}-install_only_stripped.tar.gz", f"{base}/SHA256SUMS")
+                for t, *_ in RUNTIMES.values()}
     req = urllib.request.Request(RELEASES, headers={"User-Agent": "pst-viewer-build", "Accept": "application/vnd.github+json"})
     with urllib.request.urlopen(req, timeout=60) as r:
         releases = json.load(r)
@@ -203,9 +221,12 @@ def verify(path: Path, sums_url: str, cache: Path) -> None:
     if not sums_url:
         return
     sums = fetch(sums_url, cache / ("SHA256SUMS-" + hashlib.sha256(sums_url.encode()).hexdigest()[:12])).read_text()
-    want = next((line.split()[0] for line in sums.splitlines() if line.strip().endswith(path.name)), None)
+    # The list names the file "cpython-3.12.x+tag-...", the saved copy is named after its URL ("%2B" for "+").
+    name = urllib.parse.unquote(path.name)
+    want = next((line.split()[0] for line in sums.splitlines() if line.split()[-1:] == [name]), None)
     if want is None:
-        return
+        path.unlink()
+        sys.exit(f"{name} is not in the release's checksum list; the download was deleted.")
     got = hashlib.sha256(path.read_bytes()).hexdigest()
     if got != want:
         path.unlink()

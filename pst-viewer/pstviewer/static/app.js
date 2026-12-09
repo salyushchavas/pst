@@ -596,9 +596,18 @@
       } else if (cfg.draining) {
         note = h("p", { class: "drop-error" }, "This viewer is being updated, so it cannot open new files for a few minutes. Files that are already open keep working. Please try again shortly.");
       } else {
-        note = h("p", { class: "drop-note" }, cfg.max_now_bytes
-          ? `This server can take a file of up to about ${size(cfg.max_now_bytes)} right now.`
-          : "The server is low on free space right now. Ask IT if your file does not upload.");
+        // Say plainly where the file goes: on the website it is uploaded; only the app keeps it on the computer.
+        const hasApp = (cfg.downloads || []).length > 0;
+        note = h("p", { class: "drop-note" },
+          "Your file is uploaded to this server to be read. ",
+          hasApp ? ["To read it on your own computer without uploading it, ",
+            h("button", { class: "linkish", type: "button", onclick: () => {
+              const el = document.getElementById("get-app");
+              if (el) { el.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" }); (el.querySelector(".app-row.mine a.btn") || el.querySelector("a.btn"))?.focus({ preventScroll: true }); }
+            } }, "get the app"), ". "] : null,
+          cfg.max_now_bytes
+            ? `This server can take a file of up to about ${size(cfg.max_now_bytes)} right now.`
+            : "The server is low on free space right now. Ask IT if your file does not upload.");
       }
       this.listEl = h("div", { class: "files" });
       this.importEl = h("div");

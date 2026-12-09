@@ -90,8 +90,10 @@ The Docker image works on Railway as it is. Your mailboxes are uploaded to Railw
 pick) and stored there while they are open, so check this is allowed for the data you handle. The desktop app
 never uploads anything.
 
-1. New project, "Deploy from GitHub repo", choose this repository and set **Root Directory** to `pst-viewer`.
-   Railway finds the `Dockerfile` by itself.
+1. New project, "Deploy from GitHub repo", choose this repository. Then in the service's **Settings**, under
+   Source, set **Root Directory** to `pst-viewer`. Railway then finds the `Dockerfile` by itself. (Without this
+   setting the build stops with "Railpack failed to prepare the build".) The first build takes about 5 minutes,
+   because it also builds the Windows, Mac and Linux downloads that the home page offers.
 2. In the service's **Variables**, add `PSTV_ACCESS_CODE` (8 or more characters). Optional: `PSTV_MAX_FILE_GB`,
    `PSTV_ALLOWED_HOSTS` for a custom domain, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=15`.
 3. Add a **Volume** mounted at `/data`. Uploads and what is read from them live there while in use; size it at
@@ -198,9 +200,12 @@ again from its icon: a second start finds the running copy (whatever port it use
 python packaging/build_bundles.py            # Windows, Mac and Linux, from any one computer
 ```
 
-Needs internet access and [`uv`](https://docs.astral.sh/uv/). Each download carries its own Python and the
+The Docker image (and so Railway and `docker compose`) builds them by itself while the image is built; add
+`--build-arg DOWNLOADS=0` to `docker build` to leave them out. To build them on a computer instead:
+needs internet access and [`uv`](https://docs.astral.sh/uv/). Each download carries its own Python and the
 libraries prebuilt for that system, so nothing has to be installed on staff computers. The site lists whatever is
-in `dist/downloads` (`SHA256SUMS.txt` there has the checksums). Every download includes `THIRD-PARTY-NOTICES.txt`
+in `dist/downloads` (`SHA256SUMS.txt` there has the checksums). The Python inside them is a fixed, checked
+release (`PBS_TAG` in `packaging/build_bundles.py`). Every download includes `THIRD-PARTY-NOTICES.txt`
 with the licence of each bundled component (two are LGPL-3.0 and are shipped as separate, replaceable files).
 
 ### Putting the desktop app on staff computers without warnings
