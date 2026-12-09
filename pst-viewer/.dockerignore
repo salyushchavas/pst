@@ -1,0 +1,5 @@
+.venv
+dist
+tests
+packaging
+**/__pycache__

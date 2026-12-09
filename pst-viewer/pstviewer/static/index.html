@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Outlook File Viewer</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1d2128" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-title" content="PST Viewer">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#/">
+    <img src="/static/icon.svg" alt="" width="26" height="26">
+    <span>Outlook File Viewer</span>
+  </a>
+  <span class="badge-temp" title="Files are deleted automatically. Nothing is kept on the server.">Temporary · nothing is kept</span>
+  <span class="spacer"></span>
+  <button type="button" class="btn ghost" id="get-app-btn" hidden>Get the app</button>
+  <button type="button" class="btn ghost" id="help-btn">Help</button>
+</header>
+<main id="view" tabindex="-1">
+  <div class="boot">Loading…</div>
+</main>
+<div id="toasts" aria-live="polite"></div>
+<dialog id="dlg"></dialog>
+<noscript><p class="noscript">This page needs JavaScript turned on.</p></noscript>
+</body>
+</html>

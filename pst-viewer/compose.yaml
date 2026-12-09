@@ -1,0 +1,23 @@
+# docker compose up -d   then open http://<this server>:8080
+services:
+  pst-viewer:
+    build: .
+    image: pst-viewer:1.0.0
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      PSTV_ACCESS_CODE: ${PSTV_ACCESS_CODE:-}   # optional: a code people type before using the site
+      PSTV_MAX_PARALLEL_JOBS: "2"
+      # Behind an HTTPS reverse proxy, also set PSTV_SECURE_COOKIES=1 and add "--proxy" to the command.
+    volumes:
+      - work:/data/work                          # uploads while in use; needs about 2.2 x the largest file
+      - ./dist/downloads:/data/downloads:ro      # desktop app downloads (python packaging/build_bundles.py)
+    tmpfs:
+      - /tmp
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  work:

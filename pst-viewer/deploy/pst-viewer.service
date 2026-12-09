@@ -1,0 +1,30 @@
+# Linux service for the office website.
+#   sudo useradd --system --home /opt/pst-viewer pstviewer
+#   sudo python3 -m venv /opt/pst-viewer/.venv && sudo /opt/pst-viewer/.venv/bin/pip install /path/to/pst-viewer
+#   sudo cp deploy/pst-viewer.service /etc/systemd/system/ && sudo systemctl enable --now pst-viewer
+[Unit]
+Description=PST Viewer (office website)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pstviewer
+StateDirectory=pst-viewer
+Environment=PSTV_WORK_DIR=/var/lib/pst-viewer/work
+Environment=PSTV_DOWNLOADS_DIR=/opt/pst-viewer/downloads
+# Environment=PSTV_ACCESS_CODE=change-me
+ExecStart=/opt/pst-viewer/.venv/bin/pst-viewer --server --host 0.0.0.0 --port 8080
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/pst-viewer
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
