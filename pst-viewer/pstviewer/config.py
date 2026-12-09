@@ -54,6 +54,7 @@ SPACE_FACTOR = _float("PSTV_SPACE_FACTOR", 2.2)   # file + extracted attachments
 MAX_PARALLEL_JOBS = max(1, _int("PSTV_MAX_PARALLEL_JOBS", 2))
 MAX_SESSIONS_PER_BROWSER = _int("PSTV_MAX_SESSIONS_PER_BROWSER", 5)
 MAX_UPLOADS_PER_IP = _int("PSTV_MAX_UPLOADS_PER_IP", 10)  # unfinished uploads from one network address
+UPLOAD_PROBES_PER_IP = _int("PSTV_UPLOAD_PROBES_PER_IP", 20)  # uploads refused for space or cancelled at once, per 15 min
 CHUNK_MB = _int("PSTV_CHUNK_MB", 16)              # upload piece size used by the browser
 MAX_PATCH_MB = 512                                # largest single upload piece the server accepts
 MAX_JSON_BYTES = 64 * 1024                        # largest request body other than an upload piece

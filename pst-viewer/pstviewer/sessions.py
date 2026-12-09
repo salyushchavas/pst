@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import multiprocessing
 import re
 import secrets
@@ -31,10 +32,14 @@ DRAINING = ("The viewer is about to be restarted for maintenance, so it is not t
             "Please try again in a few minutes.")
 
 
+SIZE_STEP = 256 * 1024 * 1024   # website space checks round file sizes up to this step
+
+
 class SessionError(Exception):
-    def __init__(self, message: str, status: int = 400):
+    def __init__(self, message: str, status: int = 400, code: str = ""):
         super().__init__(message)
         self.status = status
+        self.code = code
 
 
 class _NotOpenable(Exception):
@@ -174,6 +179,36 @@ class Manager:
         except OSError:
             return 0
 
+    def _own_bytes(self) -> int:
+        """Disk space taken by this viewer's own files (uploads and what was read from them)."""
+        total, stack = 0, [str(self.root)]
+        while stack:
+            try:
+                with os.scandir(stack.pop()) as entries:
+                    for e in entries:
+                        try:
+                            if e.is_dir(follow_symlinks=False):
+                                stack.append(e.path)
+                            elif e.is_file(follow_symlinks=False):
+                                total += e.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return total
+
+    def max_ever_bytes(self, factor: float | None = None) -> int | None:
+        """The largest file this viewer could take with none of its own files open: the space it may use is what is
+        free plus what its own files take. Other programs' data, and space that only the system may use, do not
+        count. 0 = no file can ever fit; None = unknown."""
+        try:
+            where = self.run.path if self.run is not None and not self.run.closed else config.WORK_DIR
+            free = shutil.disk_usage(where).free
+        except OSError:
+            return None
+        room = free + self._own_bytes() - int(config.DISK_RESERVE_GB * config.GB)
+        return max(0, int(room / (config.SPACE_FACTOR if factor is None else factor)))
+
     def _reserved(self) -> int:
         """Space still needed by files that are uploading or being read. An upload holds space only for what
         has actually arrived (to read it later), never for data that has not been sent yet."""
@@ -195,17 +230,35 @@ class Manager:
         """Is there space to store (and later read) nbytes more of an upload?"""
         return self.available_bytes() >= int(nbytes * config.SPACE_FACTOR)
 
-    def capacity_for(self, length: int, factor: float | None = None) -> tuple[bool, str]:
+    def capacity_for(self, length: int, factor: float | None = None) -> tuple[bool, str, int, str]:
+        """(ok, message, HTTP status, code): 413 "too_big" when the file can never fit here, 507 "no_room" when
+        there is no room right now. The website never says how much space the server has: only the desktop app
+        (the person's own computer) gives numbers."""
+        website = config.MODE == "server"
+        app_hint = ("Use the PST Viewer desktop app instead: it opens files of any size on your own computer, "
+                    "without uploading them.")
         limit = config.max_file_bytes()
         if limit and length > limit:
-            return False, f"This file is larger than the {config.MAX_FILE_GB:g} GB limit set for this portal."
+            if not website:
+                return False, f"This file is larger than the {config.MAX_FILE_GB:g} GB limit set for this viewer.", 413, "too_big"
+            return False, f"This file is larger than the {config.MAX_FILE_GB:g} GB limit set for this website. {app_hint}", \
+                413, "too_big"
+        if website and factor is None:
+            # Sizes are compared in 256 MB steps, so trying many sizes does not reveal exactly how much space there is.
+            length = -(-length // SIZE_STEP) * SIZE_STEP
         need = int(length * (config.SPACE_FACTOR if factor is None else factor))
         available = self.available_bytes()
         if need > available:
-            return False, ("There is not enough free space on the server for this file right now "
-                           f"(needs about {size_text(need)}, available {size_text(max(0, available))}). "
-                           "Please try again later or ask IT.")
-        return True, ""
+            if not website:
+                return False, ("There is not enough free space on this computer for this file right now "
+                               f"(needs about {size_text(need)}, available {size_text(max(0, available))})."), 507, "no_room"
+            ever = self.max_ever_bytes(factor) if factor is None else None
+            if ever is not None and length > ever:
+                # Waiting will not help: even with nothing else open it would not fit. The desktop app reads it in place.
+                return False, f"This file is too big for this website. {app_hint}", 413, "too_big"
+            return False, ("The server does not have room for this file right now. Please try again later, or use the "
+                           "PST Viewer desktop app: it opens files of any size without uploading them."), 507, "no_room"
+        return True, "", 200, ""
 
     # ------------------------------------------------------------------ sessions
     def _check_limits(self, owner: str, client: str, upload: bool) -> None:
@@ -226,9 +279,9 @@ class Manager:
             raise SessionError(DRAINING, 503)
         with self.lock:
             self._check_limits(owner, client, upload=True)
-            ok, why = self.capacity_for(length)
+            ok, why, status, code = self.capacity_for(length)
             if not ok:
-                raise SessionError(why, 507)
+                raise SessionError(why, status, code)
             sid = secrets.token_urlsafe(24)
             d = self.root / sid
             d.mkdir(mode=0o700)
@@ -268,9 +321,9 @@ class Manager:
                 if s.owner == owner and s.original == p and s.state != "failed":
                     return s
             self._check_limits(owner, client, upload=False)
-            ok, why = self.capacity_for(length, config.SPACE_FACTOR - 1)
+            ok, why, status, code = self.capacity_for(length, config.SPACE_FACTOR - 1)
             if not ok:
-                raise SessionError(why, 507)
+                raise SessionError(why, status, code)
             sid = secrets.token_urlsafe(24)
             d = self.root / sid
             d.mkdir(mode=0o700)

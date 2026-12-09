@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -20,7 +21,8 @@ from starlette.testclient import TestClient  # noqa: E402
 
 from pstviewer import app as web  # noqa: E402
 from pstviewer import config, workfolder, worker  # noqa: E402
-from pstviewer.sessions import Session, manager  # noqa: E402
+from pstviewer import sessions  # noqa: E402
+from pstviewer.sessions import SIZE_STEP, Session, manager  # noqa: E402
 
 H = {"X-PSTV": "1"}
 TUS = {"X-PSTV": "1", "Tus-Resumable": "1.0.0"}
@@ -34,6 +36,7 @@ def site(tmp_path, monkeypatch):
     web._fails_by_ip.clear()
     web._fails_all.clear()
     web._used_tickets.clear()
+    web._probes_by_ip.clear()
 
     def make(mode="server", host="127.0.0.1", addr=("203.0.113.5", 50000), scheme="http", **settings):
         if state["main"] is None:
@@ -267,13 +270,71 @@ def test_large_bodies_are_refused_before_reading(site):
 # ---------------------------------------------------------------------- 8. uploads
 def test_an_announced_upload_does_not_hold_space(site):
     a = site()
-    before = a.get("/api/config").json()["max_now_bytes"]
-    assert before > 0
-    assert _create(a, before).status_code == 201          # announces everything, sends nothing
+    before = web._max_now()
+    assert before > SIZE_STEP
+    assert _create(a, before // SIZE_STEP * SIZE_STEP).status_code == 201   # announces everything, sends nothing
     b = site(addr=("203.0.113.9", 1))
-    after = b.get("/api/config").json()["max_now_bytes"]
-    assert after > before * 0.9
+    assert web._max_now() > before * 0.9
     assert _create(b, 14_000_000).status_code == 201
+
+
+def test_website_does_not_show_how_much_space_the_server_has(site, monkeypatch):
+    c = site()
+    cfg = c.get("/api/config").json()
+    assert cfg["has_room"] is True
+    assert not {"free_bytes", "max_now_bytes", "max_ever_bytes"} & set(cfg)
+    assert not {"free_bytes", "reserve_bytes"} & set(c.get("/healthz").json())
+    # bigger than the whole disk: refused at once, pointed to the desktop app, no sizes in the answer
+    r = _create(c, 10 ** 15)
+    assert r.status_code == 413 and r.json()["code"] == "too_big"
+    assert "desktop app" in r.json()["error"] and not re.search(r"\d", r.json()["error"])
+    # fits the disk but not right now: try later, again with no sizes
+    monkeypatch.setattr(manager, "available_bytes", lambda: 0)
+    r = _create(c, 1000)
+    assert r.status_code == 507 and r.json()["code"] == "no_room" and not re.search(r"\d", r.json()["error"])
+    assert c.get("/api/config").json()["has_room"] is False
+
+
+def test_sizes_are_compared_in_steps(site, monkeypatch):
+    c = site()
+    monkeypatch.setattr(manager, "available_bytes", lambda: int(SIZE_STEP * config.SPACE_FACTOR))
+    assert _create(c, 1).status_code == 201
+    assert _create(c, SIZE_STEP).status_code == 201
+    assert _create(c, SIZE_STEP + 1).status_code == 507   # the next step: refused like any bigger size
+
+
+def test_trying_many_sizes_is_limited(site):
+    c = site(UPLOAD_PROBES_PER_IP=3)
+    for _ in range(2):
+        assert _create(c, 10 ** 15).status_code == 413          # refused for space: counts
+    sid = _create(c, 1000).json()["id"]
+    assert c.delete(f"/api/uploads/{sid}", headers=TUS).status_code == 204   # cancelled before any data: counts
+    r = _create(c, 1000)
+    assert r.status_code == 429 and r.json()["code"] == "too_many_tries"
+    assert _create(site(addr=("198.51.100.7", 1)), 1000).status_code == 201   # another address is not affected
+
+
+def test_a_disk_smaller_than_the_reserve_says_too_big(site, monkeypatch):
+    c = site()
+    usage = type(shutil.disk_usage("/"))(config.GB, config.GB // 2, config.GB // 2)
+    monkeypatch.setattr(sessions.shutil, "disk_usage", lambda _p: usage)
+    r = _create(c, 10 * config.MB)
+    assert r.status_code == 413 and r.json()["code"] == "too_big"    # waiting would never help
+
+
+def test_space_used_by_other_programs_does_not_count(site, monkeypatch):
+    c = site()
+    # a 100 GB disk, 95 GB used by other programs: a 4 GB file can never fit, whatever the disk size says
+    usage = type(shutil.disk_usage("/"))(100 * config.GB, 95 * config.GB, 5 * config.GB)
+    monkeypatch.setattr(sessions.shutil, "disk_usage", lambda _p: usage)
+    r = _create(c, 4 * config.GB)
+    assert r.status_code == 413 and r.json()["code"] == "too_big"
+
+
+def test_desktop_limit_message_does_not_send_people_to_the_desktop_app(site):
+    site(mode="local", MAX_FILE_GB=1)
+    ok, why, status, code = manager.capacity_for(2 * config.GB)
+    assert not ok and status == 413 and "this viewer" in why and "desktop app" not in why
 
 
 def test_uploads_per_address_are_capped(site):
@@ -325,9 +386,10 @@ def test_drain_flag_refuses_new_files(site):
 def test_healthz_reports_low_disk(site, monkeypatch):
     c = site()
     h = c.get("/healthz").json()
-    assert h["ok"] and {"free_bytes", "queue", "busy"} <= set(h)
+    assert h["ok"] and {"low_disk", "queue", "busy"} <= set(h) and h["low_disk"] is False
     monkeypatch.setattr(config, "DISK_RESERVE_GB", 10 ** 9)
-    assert c.get("/healthz").status_code == 503
+    r = c.get("/healthz")
+    assert r.status_code == 503 and r.json()["low_disk"] is True
 
 
 # ---------------------------------------------------------------------- gzip-packed upload pieces

@@ -10,7 +10,7 @@ The same program runs in two ways:
 | | Desktop app (each person's computer) | Office website (one server) |
 |---|---|---|
 | How people get it | "Get the app" on the office website | open the site in any browser, phones included |
-| The file | read where it is: not copied, uploaded or changed | uploaded (any size, resumable) to the server |
+| The file | read where it is: not copied, uploaded or changed | uploaded (resumable) to the server; size limited by its disk |
 | Speed for very large files | fastest, no upload | limited by the network |
 | Internet needed | no | no (office network only) |
 
@@ -47,8 +47,9 @@ computer's own names, `localhost`, anything typed as an IP address, and the name
 (comma-separated; `*.example.com` allows subdomains, `*` turns the check off). If people use another name
 (a DNS alias, or the public name of your reverse proxy), add it there. Refused names are logged.
 
-`GET /healthz` answers `{"ok": true, ...}` with free space, files open, `busy` (uploading or being read) and
-`queue`. In server mode it answers 503 when free space falls below `PSTV_DISK_RESERVE_GB`.
+`GET /healthz` answers `{"ok": true, ...}` with files open, `busy` (uploading or being read), `queue` and
+`low_disk`. In server mode it answers 503 when free space falls below `PSTV_DISK_RESERVE_GB`. The website never
+shows how much space the server has (not on the page, in `/api/config` or in `/healthz`); check that on the server.
 
 ### Behind a reverse proxy (HTTPS)
 
@@ -98,6 +99,10 @@ never uploads anything.
    `PSTV_ALLOWED_HOSTS` for a custom domain, `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=15`.
 3. Add a **Volume** mounted at `/data`. Uploads and what is read from them live there while in use; size it at
    about 2.2 times the largest file. (The image gives the folder to its own user; no `RAILWAY_RUN_UID` needed.)
+   The biggest file the site takes is (volume size - 2 GB kept free) / 2.2. On the Hobby plan the volume is at
+   most 5 GB, so that is about 1.3 GB; with `PSTV_DISK_RESERVE_GB=0.5` about 2 GB. For bigger files use a Pro
+   volume, or the desktop app (no size limit, nothing uploaded). The site does not show these numbers: a file
+   that can never fit is refused at once, with a pointer to the desktop app.
 4. In **Settings**: under Networking, "Generate Domain"; under Deploy, set the healthcheck path to `/healthz`
    and the restart policy to "On failure".
 
@@ -178,6 +183,7 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_MAX_PARALLEL_JOBS` | 2 | files read at the same time; others wait their turn |
 | `PSTV_MAX_SESSIONS_PER_BROWSER` | 5 | files one browser can have open |
 | `PSTV_MAX_UPLOADS_PER_IP` | 10 | unfinished uploads from one address at the same time |
+| `PSTV_UPLOAD_PROBES_PER_IP` | 20 | uploads refused for space or cancelled before any data, per address per 15 minutes (stops scripts from measuring the server's space) |
 | `PSTV_WORKER_MEMORY_GB` | 6 | memory limit for reading one file (Linux only; Mac and Windows have no such limit) |
 | `PSTV_READ_MINUTES_MIN` | 60 | reading a file (or preparing a download) is stopped after this long, or... |
 | `PSTV_READ_MINUTES_PER_GB` | 10 | ...this many minutes per GB of file, whichever is longer |

@@ -407,8 +407,11 @@
           continue;
         }
         if (f.size === 0) { problems.push(`“${f.name}” is empty, so there is nothing to read.`); continue; }
-        const max = App.cfg.max_file_bytes;
-        if (max && f.size > max) { problems.push(`“${f.name}” is larger than the ${size(max)} limit for this page. The desktop app has no limit.`); continue; }
+        const max = Home.uploadLimit();
+        if (max && f.size > max) {
+          problems.push([`“${f.name}” is larger than the ${size(max)} limit set for this website. `, Home.appHint()]);
+          continue;
+        }
         last = { key: ++this.seq, file: f, sid: null, state: "waiting", sent: 0, error: "", rate: 0, announced: -1 };
         this.list.push(last);
       }
@@ -461,6 +464,13 @@
           let r = await create();
           if (r.status === 401) r = await create(); // the server just replaced an old browser cookie
           const d = await r.json().catch(() => ({}));
+          if ((r.status === 413 && d.code === "too_big") || (r.status === 507 && d.code === "no_room")) {
+            // Refused before anything was sent: say why next to the other file messages, with the way out.
+            this.list = this.list.filter((x) => x !== u);
+            u.state = "refused";
+            Home.addProblem([`“${f.name}”: ${d.error} `, !App.cfg.local_files && Home.hasApp() ? Home.appButton("Get the app") : null]);
+            return;
+          }
           if (!r.ok) throw new Error(d.error || `The upload could not start (error ${r.status}).`);
           sid = d.id;
           Resume.set(f, sid);
@@ -577,7 +587,9 @@
       icon("inbox", "hero"),
       h("div", { class: "big" }, App.cfg.local_files ? "Open an Outlook file from this computer"
         : window.matchMedia("(pointer: coarse)").matches ? "Choose your Outlook file" : "Drag your Outlook file here"),
-      h("div", { class: "muted" }, "Any .pst or .ost file, of any size. Password-protected files open too."),
+      h("div", { class: "muted" }, App.cfg.local_files ? "Any .pst or .ost file, of any size. Password-protected files open too."
+        : Home.uploadLimit() ? `Any .pst or .ost file up to ${size(Home.uploadLimit())}. Password-protected files open too.`
+        : "Any .pst or .ost file. Password-protected files open too."),
       h("button", { class: "btn primary", type: "button", tabindex: "-1" }, icon(App.cfg.local_files ? "folder" : "upload"), "Choose file…"),
       input);
 
@@ -596,18 +608,15 @@
       } else if (cfg.draining) {
         note = h("p", { class: "drop-error" }, "This viewer is being updated, so it cannot open new files for a few minutes. Files that are already open keep working. Please try again shortly.");
       } else {
-        // Say plainly where the file goes: on the website it is uploaded; only the app keeps it on the computer.
-        const hasApp = (cfg.downloads || []).length > 0;
+        // Say plainly where the file goes: on the website it is uploaded; the app keeps it on the computer and has no
+        // size limit. How much space the server has is never shown (the site is public).
         note = h("p", { class: "drop-note" },
           "Your file is uploaded to this server to be read. ",
-          hasApp ? ["To read it on your own computer without uploading it, ",
-            h("button", { class: "linkish", type: "button", onclick: () => {
-              const el = document.getElementById("get-app");
-              if (el) { el.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" }); (el.querySelector(".app-row.mine a.btn") || el.querySelector("a.btn"))?.focus({ preventScroll: true }); }
-            } }, "get the app"), ". "] : null,
-          cfg.max_now_bytes
-            ? `This server can take a file of up to about ${size(cfg.max_now_bytes)} right now.`
-            : "The server is low on free space right now. Ask IT if your file does not upload.");
+          this.hasApp()
+            ? ["For very large files, or to keep your file on your own computer, ", this.appButton("get the app"),
+              ": it opens files of any size without uploading them. "]
+            : "For very large files, ask IT for the PST Viewer desktop app. ",
+          cfg.has_room === false ? "The server is busy right now, so new files may have to wait. Please try again later." : null);
       }
       this.listEl = h("div", { class: "files" });
       this.importEl = h("div");
@@ -656,8 +665,34 @@
       };
       this.refresh();
     },
+    /** A size limit IT has set for the website (0 = none). The server's own space is never shown. */
+    uploadLimit() { return App.cfg.local_files ? 0 : App.cfg.max_file_bytes || 0; },
+    hasApp() { return (App.cfg.downloads || []).length > 0; },
+    /** A link-style button that jumps to "Get the app" and puts focus on this computer's download. */
+    appButton(label) {
+      return h("button", { class: "linkish", type: "button", onclick: () => {
+        const el = document.getElementById("get-app");
+        if (!el) return;
+        el.scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
+        (el.querySelector(".app-row.mine a.btn") || el.querySelector("a.btn"))?.focus({ preventScroll: true });
+      } }, label);
+    },
+    appHint() {
+      return this.hasApp()
+        ? ["Use the desktop app instead: it opens files of any size on your own computer, without uploading them. ", this.appButton("Get the app")]
+        : "Ask IT for the PST Viewer desktop app: it opens files of any size on your own computer, without uploading them.";
+    },
+    /** Add one more message under the drop box, keeping the ones already there. */
+    addProblem(m) {
+      if (!this.errEl) { this.showProblems([m]); return; }
+      this.errEl.append(h("p", null, m));
+    },
     showProblems(list) {
-      if (!this.errEl) { for (const m of list) toast(m, "error"); return; }
+      if (!this.errEl) {
+        const text = (m) => (Array.isArray(m) ? m.map(text).join("") : m instanceof Node ? m.textContent : m == null ? "" : String(m));
+        for (const m of list) toast(text(m), "error");
+        return;
+      }
       this.errEl.replaceChildren(...list.map((m) => h("p", null, m)));
     },
     announce(text) { if (this.liveEl) this.liveEl.textContent = text; },
@@ -720,7 +755,7 @@
       const steps = (title, ...items) => h("div", { class: "how" }, h("h3", null, title), h("ol", null, items.map((t) => h("li", null, t))));
       return h("section", { class: "get-app", id: "get-app", "aria-labelledby": "get-app-title" },
         h("h2", { class: "section-title gap", id: "get-app-title" }, "Get the app"),
-        h("p", { class: "muted app-lead" }, "Install the viewer on your computer for the fastest results. It opens the file where it already is, so nothing is uploaded and there is no waiting. It works without the internet, and it looks and works the same as this page."),
+        h("p", { class: "muted app-lead" }, "Install the viewer on your computer for the fastest results. It opens the file where it already is, so nothing is uploaded, there is no waiting and there is no size limit. It works without the internet, and it looks and works the same as this page."),
         list,
         h("details", { class: "tech app-help" }, h("summary", null, "How to start it after downloading"),
           h("div", { class: "how-grid" },

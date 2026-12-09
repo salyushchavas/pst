@@ -349,7 +349,7 @@ def _status(s: Session, full: bool = False) -> dict:
 
 @app.exception_handler(SessionError)
 async def _session_error(_request: Request, exc: SessionError):
-    return _err(str(exc), exc.status)
+    return _err(str(exc), exc.status, code=exc.code or None)
 
 
 @app.exception_handler(search.SearchError)
@@ -444,7 +444,8 @@ async def start_link(request: Request, t: str = ""):
 
 @app.get("/healthz")
 async def healthz():
-    """For monitoring. Answers 503 (server mode) when free disk space is below PSTV_DISK_RESERVE_GB."""
+    """For monitoring. Answers 503 (server mode) when free disk space is below PSTV_DISK_RESERVE_GB. It is public, so
+    it says whether disk space is low but not how much the server has."""
     free = manager.free_bytes()
     reserve = int(config.DISK_RESERVE_GB * config.GB)
     with manager.lock:
@@ -454,7 +455,7 @@ async def healthz():
     body = {"ok": ok, "app": "pst-viewer", "version": __version__, "instance": config.INSTANCE_ID,
             "mode": config.MODE, "draining": manager.draining(), "files_open": len(states),
             "busy": sum(1 for st in states if st in ("uploading", "queued", "processing")), "queue": queue,
-            "free_bytes": free, "reserve_bytes": reserve}
+            "low_disk": free < reserve}
     if free < reserve:
         body["problem"] = "Free disk space is below PSTV_DISK_RESERVE_GB."
     return JSONResponse(body, status_code=200 if ok else 503, headers={"Cache-Control": "no-store"})
@@ -487,7 +488,6 @@ async def get_config(request: Request):
         "exit_minutes": config.EXIT_WHEN_IDLE_MINUTES if config.MODE == "local" else 0,
         "max_hours": config.MAX_HOURS,
         "max_file_bytes": config.max_file_bytes(),
-        "free_bytes": max(0, manager.free_bytes() - int(config.DISK_RESERVE_GB * config.GB)),
         "chunk_bytes": config.CHUNK_MB * config.MB,
         "access_required": bool(config.ACCESS_CODE),
         "access_ok": _access_ok(request),
@@ -495,7 +495,8 @@ async def get_config(request: Request):
         "mode": config.MODE,
         "local_files": config.LOCAL_FILES,
         "import_enabled": config.IMPORT_DIR is not None and _access_ok(request),
-        "max_now_bytes": _max_now(),
+        # Whether a file can be taken right now; never how much space there is (the site is public).
+        "has_room": manager.capacity_for(1)[0],
         "draining": manager.draining(),
         "upload_gzip": True,
         "downloads": _downloads() if config.MODE == "server" else [],
@@ -635,6 +636,31 @@ def _prune_fails(now: float) -> None:
             del _fails_by_ip[k]
 
 
+# Uploads refused for space, or cancelled before any data was sent, are limited per address. Trying many sizes
+# that way would otherwise show how much space the server has; people choosing files never come near the limit.
+_probes_by_ip: dict[str, deque] = {}
+
+
+def _probes_over(key: str) -> bool:
+    q = _probes_by_ip.get(key)
+    if not q:
+        return False
+    cutoff = time.time() - config.ACCESS_WINDOW_SECONDS
+    while q and q[0] < cutoff:
+        q.popleft()
+    if not q:
+        del _probes_by_ip[key]
+        return False
+    return len(q) >= config.UPLOAD_PROBES_PER_IP
+
+
+def _note_probe(key: str) -> None:
+    if key not in _probes_by_ip and len(_probes_by_ip) >= _MAX_TRACKED:
+        for k in sorted(_probes_by_ip, key=lambda k: _probes_by_ip[k][-1] if _probes_by_ip[k] else 0)[:_MAX_TRACKED // 2]:
+            del _probes_by_ip[k]
+    _probes_by_ip.setdefault(key, deque()).append(time.time())
+
+
 def _code_matches(code: str) -> bool:
     want = hashlib.sha256(config.ACCESS_CODE.encode()).digest()
     return hmac.compare_digest(hashlib.sha256(code.encode()).digest(), want)
@@ -707,7 +733,15 @@ async def tus_create(request: Request):
     filename = (meta.get("filename") or "mailbox.pst").replace("\\", "/").rsplit("/", 1)[-1].strip()
     if not filename.lower().endswith((".pst", ".ost")):
         return _err("Please choose an Outlook data file ending in .pst or .ost.", 415)
-    s = manager.create(owner, filename, length, client=_client_key(request))
+    key = _client_key(request)
+    if _probes_over(key):
+        return _err("Too many tries. Please wait a few minutes and try again.", 429, code="too_many_tries")
+    try:
+        s = manager.create(owner, filename, length, client=key)
+    except SessionError as e:
+        if e.status in (413, 507):
+            _note_probe(key)
+        raise
     return JSONResponse({"id": s.id}, status_code=201, headers=_tus_headers(
         {"Location": f"/api/uploads/{s.id}", "Upload-Offset": "0"}))
 
@@ -875,6 +909,8 @@ async def tus_patch(request: Request, sid: str):
 @app.delete("/api/uploads/{sid}")
 async def tus_delete(request: Request, sid: str):
     s = _session(request, sid)
+    if s.state == "uploading" and s.offset == 0:
+        _note_probe(_client_key(request))   # started and cancelled before sending anything
     await run_in_threadpool(manager.delete, s)
     return Response(status_code=204, headers=_tus_headers())
 
