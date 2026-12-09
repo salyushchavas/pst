@@ -44,7 +44,10 @@ NO_DEPS = ["RTFDE==0.1.2.2", "oletools==0.60.2"]
 
 
 def app_version() -> str:
-    text = (ROOT / "pstviewer" / "__init__.py").read_text(encoding="utf-8")
+    try:
+        text = (ROOT / "pstviewer" / "__init__.py").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "0"   # --prepare in the Docker build runs before the viewer's code is copied in
     for line in text.splitlines():
         if line.startswith("__version__"):
             return line.split("=", 1)[1].strip().strip("\"'")
@@ -233,12 +236,13 @@ def verify(path: Path, sums_url: str, cache: Path) -> None:
         sys.exit(f"Checksum mismatch for {path.name}; the download was deleted, run the build again.")
 
 
-def build_runtime(name: str, assets, cache: Path, stage: Path) -> Path:
+def prepare_runtime(name: str, assets, cache: Path, dest: Path) -> Path:
+    """Python and the libraries for one system, without the viewer: the slow part of a build, and the same until
+    the pinned versions in this file change (so the Docker build keeps it between builds)."""
     triple, uv_platform, _py, site = RUNTIMES[name]
     url, sums = assets[triple]
     archive = fetch(url, cache / url.rsplit("/", 1)[-1])
     verify(archive, sums, cache)
-    dest = stage / name
     log(f"  {name}: unpacking Python")
     def keep(member, path):
         # the terminal database is not needed, and its file names clash on case-insensitive disks (Mac, Windows)
@@ -260,10 +264,26 @@ def build_runtime(name: str, assets, cache: Path, stage: Path) -> Path:
     for p in list((dest / site).glob("pip")) + list((dest / site).glob("pip-*.dist-info")) \
             + list(dest.glob("python/bin/pip*")) + list(dest.glob("python/Scripts/pip*")):
         shutil.rmtree(p, ignore_errors=True) if p.is_dir() and not p.is_symlink() else p.unlink(missing_ok=True)
-    shutil.copytree(ROOT / "pstviewer", dest / site / "pstviewer", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    _compile(dest / site)
+    return dest
+
+
+def _compile(folder: Path) -> None:
     # compile once so the first start is quick; "unchecked" because unzipping changes file times
     subprocess.run([sys.executable, "-W", "ignore", "-m", "compileall", "-q", "-j", "0", "--invalidation-mode", "unchecked-hash",
-                    str(dest / site)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    str(folder)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def build_runtime(name: str, assets, cache: Path, stage: Path, prepared: Path | None = None) -> Path:
+    """One system's runtime with the viewer in it: from a --prepare folder when given (quick), else from scratch."""
+    dest = stage / name
+    if prepared is not None:
+        shutil.copytree(prepared / name, dest, symlinks=True)
+    else:
+        prepare_runtime(name, assets, cache, dest)
+    site = RUNTIMES[name][3]
+    shutil.copytree(ROOT / "pstviewer", dest / site / "pstviewer", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    _compile(dest / site / "pstviewer")
     return dest
 
 
@@ -319,7 +339,7 @@ def _anonymous(info: tarfile.TarInfo) -> tarfile.TarInfo:
 
 
 def write_zip(out: Path, folder: Path, top: str) -> None:
-    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for p in sorted(folder.rglob("*")):
             arc = f"{top}/{p.relative_to(folder).as_posix()}"
             if p.is_symlink():
@@ -333,14 +353,14 @@ def write_zip(out: Path, folder: Path, top: str) -> None:
                 z.write(p, arc)
 
 
-def build(target: str, assets, cache: Path, out_dir: Path) -> Path:
+def build(target: str, assets, cache: Path, out_dir: Path, prepared: Path | None = None) -> Path:
     filename, top, runtimes = BUNDLES[target]
     log(f"{filename}")
     with tempfile.TemporaryDirectory(prefix="pstv-build-") as tmp:
         folder = Path(tmp) / "bundle"
         (folder / "runtime").mkdir(parents=True)
         for name in runtimes:
-            build_runtime(name, assets, cache, folder / "runtime")
+            build_runtime(name, assets, cache, folder / "runtime", prepared)
         starter = {"windows": ("Start PST Viewer.bat", START_BAT.replace("\n", "\r\n")),
                    "mac": ("Start PST Viewer.command", START_MAC),
                    "linux": ("start-pst-viewer.sh", START_LINUX)}[target]
@@ -353,7 +373,7 @@ def build(target: str, assets, cache: Path, out_dir: Path) -> Path:
         out = out_dir / filename
         tmp_out = out.with_name(out.name + ".part")
         if filename.endswith(".tar.gz"):
-            with tarfile.open(tmp_out, "w:gz", compresslevel=9) as t:
+            with tarfile.open(tmp_out, "w:gz", compresslevel=6) as t:
                 t.add(folder, arcname=top, filter=_anonymous)
         else:
             write_zip(tmp_out, folder, top)
@@ -367,16 +387,38 @@ def main() -> None:
     ap.add_argument("systems", nargs="*", metavar="SYSTEM", help="windows, mac and/or linux (default: all)")
     ap.add_argument("--out", type=Path, default=Path(os.environ.get("PSTV_DOWNLOADS_DIR") or ROOT / "dist" / "downloads"))
     ap.add_argument("--cache", type=Path, default=ROOT / "dist" / "build-cache")
+    ap.add_argument("--prepare", type=Path, metavar="DIR",
+                    help="only put Python and the libraries for each system in DIR (the slow part), then stop")
+    ap.add_argument("--prepared", type=Path, metavar="DIR",
+                    help="use the folder made by --prepare: add the viewer and pack the downloads (quick)")
     args = ap.parse_args()
     unknown = [x for x in args.systems if x not in BUNDLES]
     if unknown:
         ap.error(f"unknown system {unknown[0]!r}: choose from {', '.join(BUNDLES)}")
-    if not shutil.which("uv"):
-        sys.exit("This needs `uv` on the PATH: https://docs.astral.sh/uv/getting-started/installation/")
+    if args.prepare and args.prepared:
+        ap.error("use --prepare or --prepared, not both")
+    targets = args.systems or list(BUNDLES)
+    if args.prepare:
+        if not shutil.which("uv"):
+            sys.exit("This needs `uv` on the PATH: https://docs.astral.sh/uv/getting-started/installation/")
+        args.cache.mkdir(parents=True, exist_ok=True)
+        assets = python_assets(args.cache)
+        for name in sorted({n for t in targets for n in BUNDLES[t][2]}):
+            prepare_runtime(name, assets, args.cache, args.prepare / name)
+        log(f"\nPrepared the runtimes in {args.prepare}")
+        return
     args.out.mkdir(parents=True, exist_ok=True)
-    args.cache.mkdir(parents=True, exist_ok=True)
-    assets = python_assets(args.cache)
-    built = [build(t, assets, args.cache, args.out) for t in (args.systems or list(BUNDLES))]
+    if args.prepared:
+        assets = None
+        missing = sorted({n for t in targets for n in BUNDLES[t][2]} - {p.name for p in args.prepared.glob("*") if p.is_dir()})
+        if missing:
+            sys.exit(f"{args.prepared} has no {', '.join(missing)}: run with --prepare {args.prepared} first.")
+    else:
+        if not shutil.which("uv"):
+            sys.exit("This needs `uv` on the PATH: https://docs.astral.sh/uv/getting-started/installation/")
+        args.cache.mkdir(parents=True, exist_ok=True)
+        assets = python_assets(args.cache)
+    built = [build(t, assets, args.cache, args.out, args.prepared) for t in targets]
     # Downloads from an earlier version (or from before names carried the version) would still be offered.
     current = {name for name, _, _ in BUNDLES.values()}
     for p in args.out.glob("PST-Viewer-*"):

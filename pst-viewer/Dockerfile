@@ -2,18 +2,23 @@
 # Also runs as is on Railway and similar hosts (see README, "Deploy on Railway").
 
 # Stage 1: the desktop app downloads (Windows, Mac and Linux) that the website offers on its home page.
-# This takes a few minutes and needs internet access. To leave them out: docker build --build-arg DOWNLOADS=0 .
+# Needs internet access. To leave them out: docker build --build-arg DOWNLOADS=0 .
+# The steps are ordered so a code change rebuilds only what it must: the slow step (Python and the libraries for
+# each system, a few minutes) depends only on packaging/ and is reused from the build cache until that changes.
 FROM python:3.12-slim AS downloads
 ARG DOWNLOADS=1
 ARG UV_VERSION=0.11.24
 WORKDIR /src
-COPY pstviewer ./pstviewer
 COPY packaging ./packaging
-RUN mkdir -p /out \
+RUN mkdir -p /out /prepared \
  && if [ "$DOWNLOADS" = "1" ]; then \
       pip install --no-cache-dir "uv==${UV_VERSION}" \
-      && python packaging/build_bundles.py --out /out --cache /tmp/pstv-build-cache; \
+      && python packaging/build_bundles.py --prepare /prepared --cache /tmp/pstv-build-cache \
+      && rm -rf /tmp/pstv-build-cache /root/.cache; \
     fi
+# The quick step: add the viewer's code and pack the downloads.
+COPY pstviewer ./pstviewer
+RUN if [ "$DOWNLOADS" = "1" ]; then python packaging/build_bundles.py --prepared /prepared --out /out; fi
 
 # Stage 2: the website.
 FROM python:3.12-slim
@@ -29,13 +34,18 @@ RUN groupadd --system --gid 10001 pstv \
  && useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin pstv \
  && command -v setpriv
 WORKDIR /app
-COPY pyproject.toml README.md ./
-COPY pstviewer ./pstviewer
-COPY deploy/docker-entrypoint.sh /usr/local/bin/pstv-entrypoint
-RUN pip install --no-cache-dir . \
- && chmod 755 /usr/local/bin/pstv-entrypoint \
+# The libraries first, from pyproject.toml alone, so a code change reuses this step from the build cache.
+COPY pyproject.toml ./
+RUN python -c "import tomllib; print('\\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" > /tmp/requirements.txt \
+ && pip install --no-cache-dir -r /tmp/requirements.txt \
+ && rm /tmp/requirements.txt \
  && mkdir -p /data/work \
  && chown pstv:pstv /data/work && chmod 700 /data/work
+COPY deploy/docker-entrypoint.sh /usr/local/bin/pstv-entrypoint
+COPY README.md ./
+COPY pstviewer ./pstviewer
+RUN pip install --no-cache-dir --no-deps . \
+ && chmod 755 /usr/local/bin/pstv-entrypoint
 COPY --from=downloads /out /opt/pst-viewer/downloads
 
 # The entrypoint starts as root only to prepare the work folder on a mounted volume, then runs as pstv (10001).
