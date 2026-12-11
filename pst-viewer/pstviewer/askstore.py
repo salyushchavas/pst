@@ -294,6 +294,7 @@ class JobLimits:
     max_units: int
     person_max_units: int
     wave: int
+    owner_set: frozenset = frozenset()     # which of tpm, rpd, tpd the site's owner set (caps; see ratelimit)
 
     # config attribute -> (field, spec default). Read with getattr so a missing setting falls back safely.
     _CONFIG = {
@@ -320,6 +321,7 @@ class JobLimits:
                 values[name] = int(getattr(config, attr, default))
             except (TypeError, ValueError):
                 values[name] = default
+        values["owner_set"] = frozenset(getattr(config, "GROQ_LIMITS_SET", frozenset()))
         return cls(**values)
 
 
@@ -846,6 +848,14 @@ class AskStore:
                    VALUES(?,?,?,?,?,?,?,?,?,?)""",
                 (purpose, model, n("prompt"), n("completion"), n("reasoning"), n("cached"), int(ms or 0), status,
                  int(round_ or 0), _now_iso()))
+
+    def call_seconds(self, purpose: str, *, least: int = 3) -> float | None:
+        """Mean seconds of this ask's answered AI calls for `purpose`, or None with fewer than `least`."""
+        r = self.conn.execute("SELECT COUNT(*) n, AVG(ms) ms FROM usage WHERE purpose=? AND status='ok' AND ms>0",
+                              (purpose,)).fetchone()
+        if r is None or int(r["n"] or 0) < least or r["ms"] is None:
+            return None
+        return float(r["ms"]) / 1000.0
 
     def usage_totals(self) -> dict:
         frag, arg = _in_list(list(_SPENT_STATUSES))

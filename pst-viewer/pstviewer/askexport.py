@@ -247,7 +247,7 @@ def _status(store: AskStore) -> str:
         m = re.match(r"Read [\d,]+ of [\d,]+ matching conversations?\. (.+)", label, re.S)
         why = m.group(1).strip() if m else label
     elif state == "paused":
-        why = "paused: the free AI allowance is used up for now"
+        why = _paused_why(st)
     elif state == "failed":
         why = "stopped by an error"
     elif state in ("queued_index", "queued", "planning", "searching", "reading"):
@@ -259,6 +259,21 @@ def _status(store: AskStore) -> str:
         why = f"{p['failed']} could not be read"
     return (f"Partial: {int(p['read'] or 0):,} of {askjob.count(p['total'], 'matching conversation')} read "
             f"({why or 'not finished'})")
+
+
+def _paused_why(st: dict) -> str:
+    """Why a paused ask waits, in the panel's words (askjob.pause stores why and, for the day's limit, cause)."""
+    if st.get("why") == "busy":
+        return "paused: the AI service is busy"
+    return {"cap": "paused: this site's daily limit on AI use is reached",
+            "service": "paused: the AI service's daily limit is used up for now"}.get(
+        str(st.get("cause") or ""), "paused: the free AI allowance is used up for now")
+
+
+def _plan_words(st: dict) -> str:
+    """", paid plan" / ", free plan" as the ask last knew it; nothing when it never asked the AI service."""
+    plan = st.get("plan")
+    return f", {plan} plan" if plan in ("free", "paid") else ""
 
 
 def _how_sheet(store: AskStore, v: int, counts: dict, *, tz_offset_min: int) -> list[list]:
@@ -296,7 +311,7 @@ def _how_sheet(store: AskStore, v: int, counts: dict, *, tz_offset_min: int) -> 
         tokens = usage.get("tokens")
         if tokens is None:
             tokens = sum(int(usage.get(k) or 0) for k in ("prompt", "completion"))
-        out.append(["AI service", f"Groq, model {_model()}, free plan"])
+        out.append(["AI service", f"Groq, model {_model()}{_plan_words(_state(store))}"])
         out.append(["Rounds", str(store.get("round") or 1)])
         out.append(["AI requests used", str(usage.get("requests") or 0)])
         out.append(["Tokens used", str(tokens or 0)])

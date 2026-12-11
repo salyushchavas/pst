@@ -1344,12 +1344,12 @@ def _ai_ready() -> None:
 
 
 def _allowance() -> dict:
-    """What is left of the free AI allowance (counts only), for the panel."""
-    empty = {"requests_left": None, "tokens_left": None, "resume_at": None}
+    """What is left of the AI allowance (counts only) and the plan ("free" or "paid"), for the panel."""
+    empty = {"requests_left": None, "tokens_left": None, "resume_at": None, "plan": "free"}
     try:
         ledger = ratelimit.Ledger(manager.ledger_path(), config.GROQ_MODEL)
         limiter = ratelimit.Limiter(ledger, tpm=config.GROQ_TOKENS_PER_MINUTE, rpd=config.GROQ_REQUESTS_PER_DAY,
-                                    tpd=config.GROQ_TOKENS_PER_DAY)
+                                    tpd=config.GROQ_TOKENS_PER_DAY, owner_set=config.GROQ_LIMITS_SET)
         return {**empty, **limiter.allowance()}
     except Exception as exc:        # display only: never fail the panel for it
         log.debug("allowance not available (%s)", type(exc).__name__)
@@ -1615,7 +1615,7 @@ def get_ask(request: Request, sid: str, aid: str):
             "note": st.get("note"), "round": st.get("round") or 0, "resume_at": st.get("resume_at"),
             "expires_at": s.expires_at(),
             "progress": {k: st.get(k) for k in ("matched", "convs", "done", "total", "rows", "review", "outside",
-                                                "unread", "eta_s", "cap", "cap_hit")},
+                                                "unread", "eta_s", "cap", "cap_hit", "plan", "daily_cap")},
             "understood": a.get("understood") or [], "assumptions": list(plan.assumptions) if plan else [],
             "stages": a.stages(), "piles": a.piles(), "columns": a.get("columns") or [], "filters": filters,
             "current_v": v, "parent_v": version.get("parent"),

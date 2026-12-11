@@ -139,9 +139,29 @@ GROQ_BASE_URL = (os.environ.get("PSTV_GROQ_BASE_URL", "").strip() or "https://ap
 _ALLOW_LOOPBACK_HTTP = False
 
 # Groq free-tier limits. Daily limits refill continuously over a rolling 24 hours (there is no daily reset).
-GROQ_TOKENS_PER_MINUTE = max(1000, _int("PSTV_GROQ_TOKENS_PER_MINUTE", 8000))
-GROQ_REQUESTS_PER_DAY = max(2, _int("PSTV_GROQ_REQUESTS_PER_DAY", 1000))
-GROQ_TOKENS_PER_DAY = max(GROQ_TOKENS_PER_MINUTE, _int("PSTV_GROQ_TOKENS_PER_DAY", 200_000))
+# Used until Groq states its own limits in an answer (ratelimit.Limiter): a paid plan needs none of these. Set by
+# the site's owner, each is a cap: the lower of it and Groq's is used. GROQ_LIMITS_SET names the ones set.
+def _positive_set(name: str) -> bool:
+    """The env var holds a whole number of at least 1 (anything else is ignored, so it is not a cap)."""
+    raw = os.environ.get(name, "").strip()
+    try:
+        ok = int(raw) >= 1
+    except ValueError:
+        ok = False
+    if raw and not ok:
+        logging.getLogger("pstviewer.ask").warning("%s is not a whole number of at least 1; it is ignored", name)
+    return ok
+
+
+GROQ_LIMITS_SET = frozenset(name for env, name in (("PSTV_GROQ_TOKENS_PER_MINUTE", "tpm"),
+                                                   ("PSTV_GROQ_REQUESTS_PER_DAY", "rpd"),
+                                                   ("PSTV_GROQ_TOKENS_PER_DAY", "tpd"))
+                            if _positive_set(env))
+# An unreadable value (not a whole number of at least 1) is really ignored: the default applies, as logged.
+GROQ_TOKENS_PER_MINUTE = max(1000, _int("PSTV_GROQ_TOKENS_PER_MINUTE", 8000) if "tpm" in GROQ_LIMITS_SET else 8000)
+GROQ_REQUESTS_PER_DAY = max(2, _int("PSTV_GROQ_REQUESTS_PER_DAY", 1000) if "rpd" in GROQ_LIMITS_SET else 1000)
+GROQ_TOKENS_PER_DAY = max(GROQ_TOKENS_PER_MINUTE,
+                          _int("PSTV_GROQ_TOKENS_PER_DAY", 200_000) if "tpd" in GROQ_LIMITS_SET else 200_000)
 AI_MAX_REQUEST_TOKENS = _bounded(_int("PSTV_AI_MAX_REQUEST_TOKENS", 6500), 1000, GROQ_TOKENS_PER_MINUTE)
 AI_MAX_OUTPUT_TOKENS = _bounded(_int("PSTV_AI_MAX_OUTPUT_TOKENS", 2500), 256, AI_MAX_REQUEST_TOKENS - 500)
 AI_TIMEOUT_SECONDS = _bounded(_float("PSTV_AI_TIMEOUT_SECONDS", 60), 5.0, 600.0)

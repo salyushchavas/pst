@@ -61,8 +61,8 @@ from email headers and attachments only, with no AI.
   [groq.com](https://groq.com) and check that sending this data to it is allowed for the mailboxes you handle.
   This viewer makes no promise about what Groq retains.
 * Ask's results live with the open mailbox and are deleted with it (after 30 minutes with the tab closed, and
-  always after 12 hours). The only thing kept outside is a small file of request times and token counts, used to
-  stay inside the free allowance; it holds no email text.
+  always after 12 hours). The only thing kept outside is a small file of request times, token counts and the limits
+  Groq stated, used to stay inside the AI service's limits; it holds no email text.
 * The viewer's log never holds email text, subjects, names, addresses, questions, answers or the key.
 
 ### How long it takes (free plan)
@@ -82,6 +82,16 @@ deleted after 12 hours, a question that matches more than about 65 to 90 convers
 free plan: add dates or a client to narrow it, or download what was found. Each question reads at most 400
 conversations unless someone says "read more".
 
+### Groq's paid plan
+
+Nothing needs to be set: Groq states its limits in every answer, and Ask uses them from its first answer on. On
+the paid plan there is no daily token allowance and the per-minute limit is far higher, so conversations are read
+one batch after another without waiting, and the free-plan notes disappear from the page. Groq bills per token
+(see the model's page on console.groq.com for the price). Measured on test mailboxes, one conversation costs
+about 3,000 tokens (about 1,700 sent, 1,200 answered); a question that reads the most allowed, 400 conversations,
+is about 1.2 million tokens. To spend less, set `PSTV_GROQ_TOKENS_PER_DAY` as a daily cap: Ask then pauses there,
+as on the free plan.
+
 ### Honest limits
 
 * An email that plainly states something false is reported as written. Every row shows its source, so check
@@ -89,9 +99,9 @@ conversations unless someone says "read more".
 * The search finds conversations by skill words, attachment text, candidate names, emails and phone numbers. A
   placement written in unusual words, in a scanned PDF (no text), or in an old `.doc`, `.xls` or `.ppt` file can be
   missed. Set-aside emails (hotlists, mass emails) are shown only as counts.
-* Only the free Groq plan and one key are used. Groq applies its limits per organisation; using extra keys or
-  accounts to get around them is the kind of use AI services forbid, so check Groq's terms before considering it.
-  More capacity later means Groq's paid plan (raise the `PSTV_GROQ_*` limits) or another AI service.
+* One Groq key is used, on the free or the paid plan. Groq applies its limits per organisation; using extra keys
+  or accounts to get around them is the kind of use AI services forbid, so check Groq's terms before considering
+  it. More capacity means Groq's paid plan (nothing to set; see above) or another AI service.
 
 ### Switching Ask on (IT)
 
@@ -282,9 +292,9 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_AI_PROVIDER` | groq | the AI service; only `groq` works in this version (anything else switches Ask off) |
 | `PSTV_GROQ_MODEL` | openai/gpt-oss-120b | the Groq model (`openai/gpt-oss-20b` also works; Qwen models are not supported) |
 | `PSTV_GROQ_BASE_URL` | https://api.groq.com/openai/v1 | Groq's address; must start with `https://` or Ask stays off |
-| `PSTV_GROQ_TOKENS_PER_MINUTE` | 8000 | Groq's per-minute token limit for your plan (at least 1000) |
-| `PSTV_GROQ_REQUESTS_PER_DAY` | 1000 | Groq's daily request limit (counted over a rolling 24 hours) |
-| `PSTV_GROQ_TOKENS_PER_DAY` | 200000 | Groq's daily token limit (counted over a rolling 24 hours) |
+| `PSTV_GROQ_TOKENS_PER_MINUTE` | 8000 | per-minute token limit used until Groq states its own (in its first answer); if set, Ask never uses more than this |
+| `PSTV_GROQ_REQUESTS_PER_DAY` | 1000 | daily request limit used until Groq states its own (rolling 24 hours); if set, a cap like the one above |
+| `PSTV_GROQ_TOKENS_PER_DAY` | 200000 | daily token limit (rolling 24 hours). Groq states none: this one applies on the free plan, and on the paid plan only if you set it (a spending cap) |
 | `PSTV_AI_MAX_REQUEST_TOKENS` | 6500 | largest single AI request (text sent plus the longest answer allowed); at most the per-minute limit |
 | `PSTV_AI_MAX_OUTPUT_TOKENS` | 2500 | longest answer allowed when reading emails |
 | `PSTV_AI_TIMEOUT_SECONDS` | 60 | how long to wait for one AI answer |

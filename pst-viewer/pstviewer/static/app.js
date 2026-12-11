@@ -2355,6 +2355,29 @@
     "so 70 conversations take about 45 minutes, and roughly 65 to 90 conversations can be read per day. " +
     "When the free allowance runs out, Ask pauses and continues by itself; what was found so far stays visible and can be downloaded. " +
     "Adding dates or a client name to a question makes it faster.";
+  // Groq's paid plan (the server learns it from Groq's answers): no daily allowance, far higher per-minute limits.
+  const ASK_LEARN_PAID = "Finding the matching emails, sorting, hiding, filtering, Undo and the people list happen on this server, without the AI. " +
+    "Your question, typed changes the program cannot do by itself (sent with up to 5 rows of the table), new columns, " +
+    "and reading the matching conversations use the AI service. This site uses its paid plan: there is no daily allowance, " +
+    "and conversations are read one batch after another without waiting. " +
+    "Adding dates or a client name to a question makes it faster.";
+  // The paid plan with a daily limit that whoever runs this site set (PSTV_GROQ_TOKENS_PER_DAY).
+  const ASK_LEARN_PAID_CAP = "Finding the matching emails, sorting, hiding, filtering, Undo and the people list happen on this server, without the AI. " +
+    "Your question, typed changes the program cannot do by itself (sent with up to 5 rows of the table), new columns, " +
+    "and reading the matching conversations use the AI service. This site uses its paid plan, with a daily limit on AI use " +
+    "set by whoever runs it. When that limit is reached, Ask pauses and continues by itself; what was found so far stays " +
+    "visible and can be downloaded. Adding dates or a client name to a question makes it faster.";
+  /** The plan as a running question last saw it (its state), else as the server's panel status says now: a
+   *  finished question's plan may be from before the site's plan changed. */
+  const askPlan = (st, x) => {
+    const a = (x && x.allowance) || {};
+    const own = !!(st && st.plan && !ASK_FINAL.has(st.state));
+    const paid = (own ? st.plan : a.plan) === "paid";
+    return { paid, cap: paid && !!(own ? st.daily_cap : a.daily_cap) };
+  };
+  const askLearnText = (plan) => (plan.paid ? (plan.cap ? ASK_LEARN_PAID_CAP : ASK_LEARN_PAID) : ASK_LEARN);
+  /** Sets a node's text only when it changes, so a refresh does not clear someone's selection in it. */
+  const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
   const askSr = (text) => h("span", { class: "sr-only" }, text);
 
   const Ask = {
@@ -3097,6 +3120,7 @@
       el.access.hidden = !locked;
       el.broken.hidden = !(usable && x.ai_broken);
       el.broken.textContent = x.ai_broken || "";
+      setText(el.learn, askLearnText(askPlan(this.st, x)));
       const ix = x.index || {};
       const ixFailed = ix.state === "failed";      // the server says failed only after its second try
       el.reqForm.hidden = !usable || !!x.ai_broken || ixFailed;
@@ -3183,7 +3207,9 @@
       const ahead = state === "queued" ? (st.ahead || 0) : 0;
       el.ahead.textContent = ahead ? `Waiting: ${plural(ahead, "question")} ahead of yours.` : "";
       el.ahead.hidden = !ahead || /ahead of yours/.test(text);
-      el.freePlan.hidden = final || !((st.convs || 0) > ASK_FREE_PLAN_CONVS);
+      const plan = askPlan(st, this.status);
+      setText(el.learn, askLearnText(plan));
+      el.freePlan.hidden = final || plan.paid || !((st.convs || 0) > ASK_FREE_PLAN_CONVS);
       const hadFocus = document.activeElement === el.stop || document.activeElement === el.cont;
       el.stop.hidden = final || d.kind === "directory";
       el.stop.disabled = this.stopping;

@@ -541,10 +541,13 @@ class ThreadProc:
 
 
 def fast_limits(**overrides):
-    """JobLimits with the spec defaults except allowances so large that the limiter never waits."""
+    """JobLimits with the spec defaults except allowances so large that the limiter never waits. The daily token
+    limit counts as set by the site's owner, so a test's small one still pauses whatever the fake service states;
+    the others are plain settings, so the job stays on the free plan unless the fake service states more."""
     from pstviewer.askstore import JobLimits
     base = JobLimits.from_config()
-    return dataclasses.replace(base, **{"tpm": 10_000_000, "rpd": 10_000_000, "tpd": 10_000_000_000, **overrides})
+    return dataclasses.replace(base, **{"tpm": 10_000_000, "rpd": 10_000_000, "tpd": 10_000_000_000,
+                                        "owner_set": frozenset({"tpd"}), **overrides})
 
 
 def thread_ask_launcher(provider, *, limits=None, clock: Callable[[], float] | None = None, today=None):

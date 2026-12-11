@@ -39,6 +39,10 @@ LABEL_SEARCHING = "Searching…"
 LABEL_YIELD = "Taking turns: another question is being read. Yours continues in a few minutes."
 LABEL_PAUSED_QUOTA = ("Paused: the free AI allowance is used up for now. Continues by itself at {time} (in {d}). "
                       "Keep this tab open; results so far are below.")
+LABEL_PAUSED_LIMIT = ("Paused: the AI service's daily limit is used up for now. Continues by itself at {time} (in {d}). "
+                      "Keep this tab open; results so far are below.")
+LABEL_PAUSED_CAP = ("Paused: this site's daily limit on AI use is reached. Continues by itself at {time} (in {d}). "
+                    "Keep this tab open; results so far are below.")
 LABEL_PAUSED_BUSY = "The AI service is busy; trying again at {time}."
 LABEL_AUTH = "Ask is switched off: the AI service refused this site's key. Tell whoever runs this site."
 LABEL_TLS = "Ask cannot check the AI service's certificate from this computer. Tell whoever runs this site."
@@ -49,11 +53,14 @@ LABEL_UNSUPPORTED = ("Not answered: Ask answers only from the emails in this mai
 WHY_STOPPED = "Stopped by you."
 WHY_DEADLINE = "This mailbox session is ending."
 WHY_QUOTA = "The free AI allowance will not return before this file is deleted."
+WHY_LIMIT = "The AI service's daily limit will not allow more before this file is deleted."
+WHY_CAP = "This site's daily limit on AI use will not allow more before this file is deleted."
 WAIT_MINUTE = "Waiting {s} s for the per-minute limit"
 WAIT_BUSY = "The AI service is busy; trying again in {s} s"
 FREE_PLAN = " (free plan: about 1 to 2 conversations a minute)"
 LABEL_NO_INDEX = "Could not prepare this mailbox for questions: its search data is missing."
 MAY_PAUSE = " · may pause when the free allowance runs out"
+MAY_PAUSE_CAP = " · may pause at this site's daily limit on AI use"
 
 # Sizes for the time estimate, measured in live gpt-oss-120b asks (2026-12-11): the fixed part of an EXTRACT
 # request (system, schema, job) and the reasoning of each call, in tokens; the answer per email is
@@ -62,6 +69,10 @@ CALL_OVERHEAD = 1250
 CALL_REASONING = 330
 TYPICAL_UNIT = 900
 TYPICAL_EMAILS = 4
+# Seconds one reading call takes, for the time estimate until this ask has its own (measured live on
+# gpt-oss-120b, 2026-12-11: median 2.7 s, 90% within 4 s). Calls go one after another, so on a paid plan, where
+# the per-minute tokens no longer set the pace, this does.
+CALL_SECONDS = 4.0
 REFUSED_NOTE = "the AI service refused this request"
 SAFETY_MARGIN_S = 60
 
@@ -263,7 +274,7 @@ class _Job:
             self.requeue()
             return self.fail(e.code, e.label)
         except QuotaExhausted as e:
-            return self.pause("quota", e.resume_at)
+            return self.pause("quota", e.resume_at, source=getattr(e, "source", None))
         except ProviderUnavailable as e:
             return self.pause("busy", e.retry_at)
         except AuthFailed:
@@ -313,7 +324,7 @@ class _Job:
         self.ledger = Ledger(self.ledger_path, model)
         self.limiter = Limiter(self.ledger, tpm=self.limits.tpm, rpd=self.limits.rpd, tpd=self.limits.tpd,
                                clock=self.clock, sleep=getattr(self.clock, "sleep", time.sleep),
-                               probe_per_task=True)
+                               probe_per_task=True, owner_set=getattr(self.limits, "owner_set", ()))
         self.checkpoint()
 
     # ------------------------------------------------------------------ step 2: plan
@@ -645,7 +656,16 @@ class _Job:
         self.store.finish_task(task.task_id, "done")
 
     # ------------------------------------------------------------------ steps 7-10: endings
-    def pause(self, why: str, resume_at: float) -> int:
+    def quota_cause(self, source: str | None = None) -> str:
+        """Why the day's allowance stops an ask: "free" (the free plan's), "cap" (this site's own daily limit on
+        a paid plan: the limiter's ledger says so) or "service" (the AI service's daily limit on a paid plan)."""
+        if not self._paid():
+            return "free"
+        if source == "ledger" and self.limiter is not None and self.limiter.daily_cap:
+            return "cap"
+        return "service"
+
+    def pause(self, why: str, resume_at: float, source: str | None = None) -> int:
         if self.answered:
             # The service already answered this task (perhaps cut off): the attempt counts. The task stays
             # running; the next round's reset_running puts it back, or retires it after MAX_TASK_ATTEMPTS.
@@ -653,13 +673,18 @@ class _Job:
         self.requeue()
         resume_at = float(resume_at or 0) or (self.clock() + 600)
         if resume_at >= self.deadline - SAFETY_MARGIN_S:
-            self.partial(WHY_QUOTA if why == "quota" else WHY_DEADLINE)
+            cause = self.quota_cause(source)
+            self.partial({"free": WHY_QUOTA, "cap": WHY_CAP, "service": WHY_LIMIT}[cause] if why == "quota"
+                         else WHY_DEADLINE)
             return EXIT_DONE
         if why == "quota":
-            label = LABEL_PAUSED_QUOTA          # the panel fills {time} and {d} from resume_at, live
+            # the panel fills {time} and {d} from resume_at, live
+            cause = self.quota_cause(source)
+            label = {"free": LABEL_PAUSED_QUOTA, "cap": LABEL_PAUSED_CAP, "service": LABEL_PAUSED_LIMIT}[cause]
         else:
+            cause = None
             label = LABEL_PAUSED_BUSY
-        self.set_state("paused", label, why=why, resume_at=resume_at, note=None, **self.progress())
+        self.set_state("paused", label, why=why, cause=cause, resume_at=resume_at, note=None, **self.progress())
         self.store.event("paused", resume_at=resume_at, why=why, label=label)
         log.info("ask %s paused (%s) for %d s", self.tag, why, int(resume_at - self.clock()))
         return EXIT_PAUSED
@@ -712,7 +737,9 @@ class _Job:
                 "convs": rc["all"], "cap": int(self.store.get("cap", 0) or 0), "cap_hit": rc["over_cap"] > 0,
                 "done": cp["done"], "total": rc["queued"] + rc["unit"], "rows": int(counts.get("answer", 0) or 0),
                 "review": int(counts.get("review", 0) or 0), "outside": int(counts.get("outside", 0) or 0),
-                "unread": int(counts.get("unread", 0) or 0), "eta_s": self.eta()[0]}
+                "unread": int(counts.get("unread", 0) or 0), "eta_s": self.eta()[0],
+                "plan": self.limiter.plan() if self.limiter is not None else None,
+                "daily_cap": bool(self.limiter is not None and self.limiter.daily_cap)}
 
     def eta(self) -> tuple[int, bool]:
         """(seconds left, whether the tokens still to spend are more than the daily allowance left).
@@ -743,21 +770,32 @@ class _Job:
                             est_tokens=round(est), multi_candidate=False, cids=[], match="", title="", first_date="",
                             last_date="", text_sha="") for i in range(wave)]
             calls += self._calls(typical, rate, room) * (n // wave) + self._calls(typical[:n % wave], rate, room)
-        budget = MINUTE_SHARE * self.limits.tpm
+        # The limits in force: Groq's stated ones once it has answered (the limiter), else the settings.
+        budget = MINUTE_SHARE * (self.limiter.tpm if self.limiter is not None else self.limits.tpm)
         minutes, used = 1, 0
         for prompt, spent in calls:
             if used and used + prompt + room > budget:      # this call waits for the next minute
                 minutes, used = minutes + 1, 0
             used += spent
-        seconds = minutes * 60
+        # Calls go one after another: each takes its own time even when the minute's tokens allow more.
+        seconds = max(minutes * 60, math.ceil(len(calls) * self.call_seconds()))
         tokens = sum(spent for _, spent in calls)
         over = False
         if self.limiter is not None and tokens:
             try:
-                over = tokens > int(self.limiter.allowance().get("tokens_left") or 0)
+                left = self.limiter.allowance().get("tokens_left")
+                over = left is not None and tokens > int(left)       # None: no daily token limit
             except Exception:
                 over = False
         return seconds, over
+
+    def call_seconds(self) -> float:
+        """Seconds a reading call takes: this ask's own mean once it has a few, else CALL_SECONDS."""
+        try:
+            measured = self.store.call_seconds("extract")
+        except Exception:
+            measured = None
+        return measured if measured is not None else CALL_SECONDS
 
     def _calls(self, todo: list[Unit], rate: float, room: int) -> list[tuple[int, float]]:
         """(prompt tokens, tokens spent) of each call that reads `todo`: grouped as queue_extracts does, then
@@ -780,8 +818,13 @@ class _Job:
         seconds, over = self.eta()
         left = "less than a minute left" if seconds < 60 else f"about {_duration(seconds)} left"
         label = (f"Reading {_n(prog['done'])} of {_count(prog['total'], 'conversation')} · "
-                 f"{_count(prog['rows'], 'row')} so far · {left}{FREE_PLAN}")
-        return label + (MAY_PAUSE if over else "")
+                 f"{_count(prog['rows'], 'row')} so far · {left}{'' if self._paid() else FREE_PLAN}")
+        # On a paid plan only this site's own daily limit can stop an ask for the day (Groq states none).
+        return label + ((MAY_PAUSE_CAP if self._paid() else MAY_PAUSE) if over else "")
+
+    def _paid(self) -> bool:
+        """Groq's stated limits (or the owner's settings) are above the free plan's."""
+        return bool(self.limiter is not None and self.limiter.paid)
 
 
 # --------------------------------------------------------------------------------------------- plans
