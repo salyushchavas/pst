@@ -38,6 +38,7 @@ REQUIREMENTS = [
     "annotated-types==0.8.0", "annotated-doc==0.0.7", "typing-extensions==4.16.0", "typing-inspection==0.4.5",
     "idna==3.21", "uvicorn==0.56.0", "h11==0.16.0", "click==8.5.1", "httptools==0.9.0",
     "libpff-python==20261030", "nh3==0.3.8", "striprtf==0.0.35", "compressed-rtf==1.0.7", "lark==1.3.1",
+    "pypdf==7.3.1",
 ]
 # RTFDE only needs oletools' codepage table; their full dependency list drags in cryptography and other unused parts.
 NO_DEPS = ["RTFDE==0.1.2.2", "oletools==0.60.2"]

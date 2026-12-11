@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import quote
 
-from . import emlbuild, search
+from . import emlbuild, indexdb, search
 from .mapi import parse_iso
 
 _BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f]+')
@@ -137,8 +137,8 @@ def csv_cell(value) -> str:
     return "'" + s if s.startswith(_CSV_FORMULA_START) else s
 
 
-def _item_ids(db: sqlite3.Connection, params: dict) -> list[int]:
-    q = search.build(params)
+def _item_ids(db: sqlite3.Connection, params: dict, *, has_index: bool = False) -> list[int]:
+    q = search.build(params, has_index=has_index)
     where, args = search._where(q)
     return [r[0] for r in db.execute(f"SELECT i.id FROM items i WHERE {where} ORDER BY i.folder_id, i.date DESC", args)]
 
@@ -189,7 +189,8 @@ class Exporter:
     def run(self) -> dict:
         self.db = sqlite3.connect(f"file:{self.work_dir / 'mail.db'}?mode=ro", uri=True)
         self.db.row_factory = sqlite3.Row
-        ids = _item_ids(self.db, self.params)
+        attached = indexdb.attach(self.db, self.work_dir)
+        ids = _item_ids(self.db, self.params, has_index=attached)
         tmp = self.out_path.with_suffix(".part")
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True, compresslevel=6) as z:
             if self.fmt == "csv":

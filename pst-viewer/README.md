@@ -12,7 +12,7 @@ The same program runs in two ways:
 | How people get it | "Get the app" on the office website | open the site in any browser, phones included |
 | The file | read where it is: not copied, uploaded or changed | uploaded (resumable) to the server; size limited by its disk |
 | Speed for very large files | fastest, no upload | limited by the network |
-| Internet needed | no | no (office network only) |
+| Internet needed | no | no (office network only); only "Ask the mailbox" needs it, and only when IT switches it on |
 
 ## For staff
 
@@ -23,6 +23,89 @@ The same program runs in two ways:
 * **Phone or tablet:** use the website. Safari: Share, then "Add to Home Screen". Android Chrome: menu, then "Install app".
 * "Remove file" (website) erases the uploaded copy at once. "Close file" (desktop app) clears what the viewer read.
   Neither ever changes the Outlook file itself.
+* **Ask** (website, when IT has switched it on): type a question such as "Java placements in 2024 with client and
+  rate" and get a table you can check, change and download. See "Ask the mailbox" below.
+
+## Ask the mailbox
+
+Ask turns a question about an open mailbox into a table, for example "Java placements in 2024 with client and
+rate", "Every submission for Salesforce roles last year", "Everyone in this mailbox" or "What do we know about
+priya@example.com". It is off unless IT sets a Groq key (see "Switching Ask on" below).
+
+How it works:
+
+1. The first time someone opens Ask on a mailbox, the viewer prepares it (no AI): it reads the text of
+   attachments (PDF, Word, PowerPoint, Excel, CSV), tags skills, finds candidates and people, and sets aside
+   hotlists and mass emails. This can take a few minutes on a large mailbox.
+2. It searches first, without AI, and picks the matching conversations, best first.
+3. Only those conversations (and the attachments that matter to them) are sent to the AI service, a few at a
+   time, to read. Rows appear while it reads.
+4. The program checks every value the AI gives against the exact paragraph it came from. A value that cannot be
+   found there goes to "Needs review", never to the answer.
+
+Everything in the table shows where it came from: click a cell to see the email and the sentence, and "Open
+email" to read it. Changes such as "hide rate", "sort by start date", "only 2025" or "remove duplicates" happen at
+once, with no AI; "Undo" steps back. "Excel" and "CSV" download the table; a download made before reading has
+finished says "partial" in its file name and on its "How this was made" sheet. "Everyone in this mailbox" (the directory) is built
+from email headers and attachments only, with no AI.
+
+### What is sent, and to whom
+
+* Ask sends the text of the matching emails and attachments to [Groq](https://groq.com), an outside AI service,
+  over HTTPS, so it can read them. Nothing is sent until someone asks a question, and only the conversations the
+  search picked are sent, never the whole mailbox.
+* Before anything is sent, ID numbers are hidden for good: SSNs, dates of birth, passport, driver licence, visa,
+  I-94 and alien numbers, and bank and card numbers. Names, emails, phone numbers, rates and other dates are sent,
+  because they are what the answers are made of.
+* Groq's own policies decide what Groq keeps and for how long: read Groq's privacy policy and terms on
+  [groq.com](https://groq.com) and check that sending this data to it is allowed for the mailboxes you handle.
+  This viewer makes no promise about what Groq retains.
+* Ask's results live with the open mailbox and are deleted with it (after 30 minutes with the tab closed, and
+  always after 12 hours). The only thing kept outside is a small file of request times and token counts, used to
+  stay inside the free allowance; it holds no email text.
+* The viewer's log never holds email text, subjects, names, addresses, questions, answers or the key.
+
+### How long it takes (free plan)
+
+Groq's free plan allows about 8,000 tokens a minute and about 200,000 a day, refilled over a rolling 24 hours.
+Measured live on a test mailbox (gpt-oss-120b): 24 matching conversations took about 15 minutes and about
+70,000 tokens, so:
+
+* 70 matching conversations take about 45 minutes;
+* roughly 65 to 90 conversations can be read per day on the free plan. This figure is an estimate: it depends on
+  how long the AI's answers are, which varies with the mailbox.
+
+When the allowance runs out, Ask pauses, shows when it will continue, and continues by itself while the tab stays
+open. Results so far stay on screen and can be downloaded. Only one question is read at a time on the whole
+server; others wait their turn, and a long question takes turns with them every 5 minutes. Because a mailbox is
+deleted after 12 hours, a question that matches more than about 65 to 90 conversations may not finish on the
+free plan: add dates or a client to narrow it, or download what was found. Each question reads at most 400
+conversations unless someone says "read more".
+
+### Honest limits
+
+* An email that plainly states something false is reported as written. Every row shows its source, so check
+  anything important.
+* The search finds conversations by skill words, attachment text, candidate names, emails and phone numbers. A
+  placement written in unusual words, in a scanned PDF (no text), or in an old `.doc`, `.xls` or `.ppt` file can be
+  missed. Set-aside emails (hotlists, mass emails) are shown only as counts.
+* Only the free Groq plan and one key are used. Groq applies its limits per organisation; using extra keys or
+  accounts to get around them is the kind of use AI services forbid, so check Groq's terms before considering it.
+  More capacity later means Groq's paid plan (raise the `PSTV_GROQ_*` limits) or another AI service.
+
+### Switching Ask on (IT)
+
+1. Create a key at [console.groq.com](https://console.groq.com) and set it as `GROQ_API_KEY` on the server (for
+   example in Railway's **Variables**, or `environment:` in `compose.yaml`). The viewer reads it once at start and
+   removes it from its environment, so no other process it starts can see it.
+2. On any site reachable from the internet, also set `PSTV_ASK_CODE` (8 or more characters). It unlocks Ask alone,
+   once per browser session, on top of `PSTV_ACCESS_CODE`. The free allowance is shared by everyone using the
+   server, so do not leave Ask open to the public.
+3. Restart. The Ask button appears in the viewer, and the panel says plainly that email text is sent to Groq.
+
+If Groq refuses the key, or the server cannot check Groq's certificate, Ask switches itself off and says so in
+the panel until the key (or the certificate store) is fixed and the viewer restarted. The desktop app has no Ask
+unless a key is set on that computer.
 
 ## For IT
 
@@ -194,6 +277,35 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_IMPORT_DIR` | none | a folder IT can drop huge files into; they open on the site without an upload |
 | `PSTV_DOWNLOADS_DIR` | `dist/downloads` | desktop app downloads offered on the site |
 | `PSTV_LOG_FILE` | none | also write the log to this file (session id prefixes, states and exit codes; never file names) |
+| `GROQ_API_KEY` | none | switches "Ask the mailbox" on; the one Groq key (read at start, then removed from the environment) |
+| `PSTV_ASK_CODE` | none | if set, people must type this code once per browser session to use Ask (recommended on public sites) |
+| `PSTV_AI_PROVIDER` | groq | the AI service; only `groq` works in this version (anything else switches Ask off) |
+| `PSTV_GROQ_MODEL` | openai/gpt-oss-120b | the Groq model (`openai/gpt-oss-20b` also works; Qwen models are not supported) |
+| `PSTV_GROQ_BASE_URL` | https://api.groq.com/openai/v1 | Groq's address; must start with `https://` or Ask stays off |
+| `PSTV_GROQ_TOKENS_PER_MINUTE` | 8000 | Groq's per-minute token limit for your plan (at least 1000) |
+| `PSTV_GROQ_REQUESTS_PER_DAY` | 1000 | Groq's daily request limit (counted over a rolling 24 hours) |
+| `PSTV_GROQ_TOKENS_PER_DAY` | 200000 | Groq's daily token limit (counted over a rolling 24 hours) |
+| `PSTV_AI_MAX_REQUEST_TOKENS` | 6500 | largest single AI request (text sent plus the longest answer allowed); at most the per-minute limit |
+| `PSTV_AI_MAX_OUTPUT_TOKENS` | 2500 | longest answer allowed when reading emails |
+| `PSTV_AI_TIMEOUT_SECONDS` | 60 | how long to wait for one AI answer |
+| `PSTV_ASK_MAX_UNITS` | 400 | most conversations one question reads ("read more" raises it) |
+| `PSTV_ASK_PERSON_MAX_UNITS` | 40 | the same, for questions about one person |
+| `PSTV_ASK_WAVE` | 30 | conversations prepared for reading at a time |
+| `PSTV_ASK_UNITS_PER_CALL` | 3 | conversations (or parts) per AI request (1 to 5) |
+| `PSTV_ASK_DATA_TOKENS` | 2600 | email text per AI request |
+| `PSTV_ASK_UNIT_TOKENS` | 1300 | longer conversations are cut into parts of this size |
+| `PSTV_ASK_RESUME_TOKENS` | 700 | longest resume sent in full |
+| `PSTV_ASK_MAX_ASKS_PER_SESSION` | 20 | questions kept per open mailbox |
+| `PSTV_ASK_MIN_MINUTES` | 5 | no new question this close to a mailbox's 12-hour deletion |
+| `PSTV_AI_QUEUE_MAX` | 10 | questions that can wait for the AI at once |
+| `PSTV_AI_SLICE_SECONDS` | 300 | when others are waiting, a question takes turns after this long |
+| `PSTV_AI_CONCURRENCY` | 1 | questions read at once on the server; only 1 is supported |
+| `PSTV_PREINDEX_PARALLEL` | 1 | mailboxes prepared for Ask at the same time (never ahead of a file being read) |
+| `PSTV_PREINDEX_WORKERS` | 0 | processes that read attachment text while preparing (0 = 2, or 1 on a one-CPU server) |
+| `PSTV_DOC_SECONDS` | 20 | time allowed to read one attachment |
+| `PSTV_DOC_MEMORY_GB` | 1 | memory limit for reading one attachment (Linux only) |
+| `PSTV_PREINDEX_PDF_PAGES` | 6 | pages first read from each PDF (up to 60 for a PDF that is not a resume) |
+| `PSTV_ASK_DEBUG` | 0 | 1 shows error details from Ask in the console (desktop app only; never on a server) |
 
 ### The desktop app and other programs on the same computer
 
@@ -232,3 +344,6 @@ Windows or macOS knows. To skip it for staff:
 ```sh
 .venv/bin/pip install -e ".[test]" && .venv/bin/python -m pytest -q
 ```
+
+Tests use made-up mailboxes only, and none of them can reach Groq. One live check (`-m live`) sends three tiny
+requests to Groq and runs only when `GROQ_API_KEY` is set.

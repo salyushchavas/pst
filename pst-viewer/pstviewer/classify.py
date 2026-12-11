@@ -192,8 +192,22 @@ def smart_tags(*, message_class: str, item_type: str, sender_email: str, headers
 
 
 PUBLIC_MAIL_DOMAINS = {
-    "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.in", "yahoo.co.uk", "hotmail.com",
-    "outlook.com", "live.com", "msn.com", "aol.com", "icloud.com", "me.com", "mac.com",
-    "rediffmail.com", "proton.me", "protonmail.com", "gmx.com", "gmx.de", "mail.com", "zoho.com",
-    "yandex.com", "yandex.ru", "qq.com", "163.com",
+    "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.in", "yahoo.co.uk", "yahoo.in", "yahoo.ca",
+    "yahoo.com.au", "ymail.com", "rocketmail.com", "hotmail.com", "hotmail.co.in", "hotmail.co.uk", "hotmail.ca",
+    "outlook.com", "outlook.in", "live.com", "live.in", "live.co.uk", "live.ca", "msn.com", "aol.com", "aim.com",
+    "icloud.com", "me.com", "mac.com", "rediffmail.com", "proton.me", "protonmail.com", "protonmail.ch", "pm.me",
+    "gmx.com", "gmx.net", "gmx.de", "web.de", "mail.com", "zoho.com", "zohomail.com", "zohomail.in",
+    "fastmail.com", "hey.com", "comcast.net", "verizon.net", "att.net", "sbcglobal.net", "yandex.com",
+    "yandex.ru", "qq.com", "163.com",
 }
+# The big free-mail names under any country ending (gmail.de, yahoo.co.jp, hotmail.com.br, outlook.fr).
+# Country endings only (yahoo.co.jp, hotmail.fr), never other two-letter endings (live.io, outlook.ai, msn.tv).
+_COUNTRY = ("uk|in|ca|au|nz|ie|de|fr|it|es|pt|nl|be|ch|at|se|no|dk|fi|pl|cz|hu|ro|gr|tr|ru|ua|il|ae|sa|eg|za|ng|ke|"
+            "br|mx|ar|cl|pe|co|ve|jp|kr|cn|hk|tw|sg|my|ph|id|th|vn|pk|bd|lk|np")
+_PUBLIC_MAIL_ANY_COUNTRY = re.compile(r"(?:gmail|yahoo|hotmail|outlook|live|msn)\.(?:com|(?:com?\.)?(?:" + _COUNTRY + "))")
+
+
+def is_public_domain(domain: str | None) -> bool:
+    """A free mail domain anyone can sign up on: no company, so its users are not one firm's staff."""
+    d = (domain or "").strip().lower().rstrip(".")
+    return d in PUBLIC_MAIL_DOMAINS or bool(_PUBLIC_MAIL_ANY_COUNTRY.fullmatch(d))

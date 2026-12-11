@@ -1,0 +1,185 @@
+"""Requests, results and errors shared by everything that talks to the AI service.
+
+Every error message is plain English that can be shown to staff. None of them ever holds mailbox text,
+model output, HTTP headers or the key.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+__all__ = [
+    "ChatRequest", "Usage", "RateHeaders", "ChatResult",
+    "AIError", "QuotaExhausted", "RequestTooLarge", "OutputTruncated", "BadOutput", "AuthFailed", "TlsFailed",
+    "ProviderUnavailable", "Refused", "UnsupportedParam", "Stopped", "RateLimited",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ChatRequest:
+    purpose: str                # plan|extract|refine|smoke
+    system: str
+    user: str
+    schema_name: str            # ^[a-z_]{1,40}$
+    schema: dict                # strict JSON schema
+    max_output_tokens: int
+    effort: str = "low"         # low|medium|high
+    est_input_tokens: int = 0   # llm.estimate_tokens(system + user + json(schema)); llm.call also checks it
+
+
+@dataclass(slots=True)
+class Usage:
+    prompt: int = 0
+    completion: int = 0         # includes hidden reasoning tokens
+    reasoning: int = 0
+    cached: int = 0
+    total: int = 0
+
+    @property
+    def counted(self) -> int:
+        """Tokens that count toward the service's limits (cached prompt tokens do not)."""
+        return max(0, self.prompt - self.cached) + self.completion
+
+
+@dataclass(slots=True)
+class RateHeaders:
+    """The x-ratelimit-* response headers, as numbers. None when a header was absent."""
+    limit_requests: int | None = None        # per DAY
+    remaining_requests: int | None = None
+    reset_requests_s: float | None = None
+    limit_tokens: int | None = None          # per MINUTE
+    remaining_tokens: int | None = None
+    reset_tokens_s: float | None = None
+    retry_after_s: float | None = None
+    at: float = 0.0                          # when they were received (epoch seconds)
+
+    def present(self) -> list[str]:
+        """Names of the values that were sent (for the live smoke test)."""
+        return [k for k in ("limit_requests", "remaining_requests", "reset_requests_s", "limit_tokens",
+                            "remaining_tokens", "reset_tokens_s", "retry_after_s") if getattr(self, k) is not None]
+
+
+@dataclass(slots=True)
+class ChatResult:
+    data: dict
+    usage: Usage = field(default_factory=Usage)
+    model: str = ""
+    request_id: str = ""
+    finish_reason: str = "stop"
+    headers: RateHeaders = field(default_factory=RateHeaders)
+    ms: int = 0
+
+
+class AIError(Exception):
+    """Base of every AI failure. `code` is a short machine code; str(e) is a plain sentence."""
+    code = "ai_error"
+    default_message = "The AI service could not answer."
+    http_status: int | None = None     # set by GroqProvider for HTTP errors
+    error_code: str = ""               # the service's short error code or type (never its message)
+
+    def __init__(self, message: str = ""):
+        super().__init__(message or self.default_message)
+
+    @property
+    def message(self) -> str:
+        return str(self)
+
+
+class QuotaExhausted(AIError):
+    """The free allowance is used up for now; the ask pauses until resume_at (epoch seconds)."""
+    code = "quota"
+    default_message = "The free AI allowance is used up for now."
+
+    def __init__(self, message: str = "", *, resume_at: float = 0.0, source: str = "groq"):
+        super().__init__(message)
+        self.resume_at = float(resume_at)
+        self.source = source        # groq|ledger|headers
+
+
+class RequestTooLarge(AIError):
+    """Too large for the service. `output_limit` is the most output tokens a request may ask for, when the service
+    said so (Groq's free tier caps some models' output per minute: "Request too large ... (OTPM): Limit 1000")."""
+    code = "too_large"
+    default_message = "This request is too large for the AI service."
+
+    def __init__(self, message: str = "", *, output_limit: int | None = None):
+        super().__init__(message)
+        self.output_limit = output_limit
+
+
+class OutputTruncated(AIError):
+    """The answer was cut off (finish_reason "length"). `usage` says what it cost, when known."""
+    code = "truncated"
+    default_message = "The AI service's answer was cut off."
+
+    def __init__(self, message: str = "", *, usage: Usage | None = None):
+        super().__init__(message)
+        self.usage = usage
+
+
+class BadOutput(AIError):
+    """The answer did not match the schema or could not be read. `usage` says what it cost, when known.
+    `draft` is the answer the service refused for not matching the schema's strict form, when it sent it back
+    (a JSON object, in memory only: never stored or logged); only PLAN and REFINE read it, through their own checks."""
+    code = "bad_output"
+    default_message = "The AI service's answer could not be read."
+
+    def __init__(self, message: str = "", *, usage: Usage | None = None, draft: dict | None = None):
+        super().__init__(message)
+        self.usage = usage
+        self.draft = draft
+
+
+class AuthFailed(AIError):
+    code = "auth"
+    default_message = "The AI service refused this site's key."
+
+
+class TlsFailed(AIError):
+    code = "tls"
+    default_message = "This computer cannot check the AI service's certificate."
+
+
+class ProviderUnavailable(AIError):
+    """The service is down or busy (5xx, 498, network errors, timeouts); try again at retry_at."""
+    code = "unavailable"
+    default_message = "The AI service is busy or cannot be reached."
+
+    reason = ""                        # an exception type name or "HTTP 503", for logs
+
+    def __init__(self, message: str = "", *, retry_at: float = 0.0):
+        super().__init__(message)
+        self.retry_at = float(retry_at)
+
+
+class Refused(AIError):
+    """Any other 400/422: a request we built that the service would not take."""
+    code = "refused"
+    default_message = "The AI service refused this request."
+
+
+class UnsupportedParam(Refused):
+    """A 400 that names one request parameter the model does not take (for example include_reasoning).
+    llm.call drops that parameter for this process and sends the request again at once."""
+
+    def __init__(self, message: str = "", *, param: str = ""):
+        super().__init__(message)
+        self.param = param
+
+
+class Stopped(AIError):
+    code = "stopped"
+    default_message = "Stopped while waiting for the AI service."
+
+
+class RateLimited(AIError):
+    """A 429. Raised by Provider.chat; llm.call either waits (minute limit) or turns it into QuotaExhausted."""
+    code = "rate_limited"
+    default_message = "The AI service's rate limit was reached."
+
+    def __init__(self, message: str = "", *, headers: RateHeaders | None = None, day_signal: bool = False,
+                 retry_s: float | None = None):
+        super().__init__(message)
+        self.headers = headers if headers is not None else RateHeaders()
+        self.day_signal = day_signal
+        self.retry_s = retry_s

@@ -11,24 +11,29 @@ import json
 import logging
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import zipfile
 import zlib
 from collections import deque
+from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from . import __version__, config, emlbuild, export, picker, search, store, triage, workfolder
-from .sessions import NOT_PST, Session, SessionError, manager
+from . import (__version__, askexport, askplan, askstore, config, emlbuild, export, indexdb, picker, ratelimit,
+               refine, search, store, table, textutil, triage, workfolder)
+from .sessions import (ASK_GONE, BROKEN_LABELS, NOT_PST, Session, SessionError, index_failed_label, index_label,
+                       index_stage_words, manager)
 from .worker import read_json
 
 log = logging.getLogger("pstviewer.web")
@@ -316,6 +321,7 @@ def _db(s: Session):
         raise SessionError("This file is not ready to view yet.", 409)
     conn = store.connect(s.db_path, readonly=True)
     try:
+        indexdb.attach(conn, s.dir)       # skill: and in:attachments search, once Ask has prepared this file
         yield conn
     finally:
         conn.close()
@@ -500,6 +506,7 @@ async def get_config(request: Request):
         "draining": manager.draining(),
         "upload_gzip": True,
         "downloads": _downloads() if config.MODE == "server" else [],
+        "ask": config.ask_info(),
     }
 
 
@@ -612,28 +619,62 @@ async def open_import(request: Request):
 # ---------------------------------------------------------------------- access code
 # Wrong codes are limited per address and for the whole site, inside a sliding 15-minute window. Only
 # wrong codes count, and an address that is already blocked does not use up the site-wide allowance.
-_fails_by_ip: dict[str, deque] = {}
-_fails_all: deque = deque()
-_prune_state = {"last": 0.0}
 _MAX_TRACKED = 10_000
 
 
+class _FailLimit:
+    """Wrong codes of one kind. The site code and the Ask code each have their own, so guessing one can never
+    lock anyone out of the other."""
+
+    def __init__(self) -> None:
+        self.by_ip: dict[str, deque] = {}
+        self.all: deque = deque()
+        self.state = {"last": 0.0}
+
+    def prune(self, now: float) -> None:
+        cutoff = now - config.ACCESS_WINDOW_SECONDS
+        while self.all and self.all[0] < cutoff:
+            self.all.popleft()
+        if now - self.state["last"] < 30 and len(self.by_ip) < _MAX_TRACKED:
+            return
+        self.state["last"] = now
+        for k in list(self.by_ip):
+            q = self.by_ip[k]
+            while q and q[0] < cutoff:
+                q.popleft()
+            if not q:
+                del self.by_ip[k]
+        if len(self.by_ip) >= _MAX_TRACKED:     # many addresses at once: forget the oldest
+            for k in sorted(self.by_ip, key=lambda k: self.by_ip[k][-1])[:len(self.by_ip) - _MAX_TRACKED // 2]:
+                del self.by_ip[k]
+
+    def refusal(self, key: str, now: float) -> JSONResponse | None:
+        """The answer to give instead of checking the code, when there were too many wrong ones."""
+        self.prune(now)
+        mine = self.by_ip.get(key)
+        if mine is not None and len(mine) >= config.ACCESS_TRIES_PER_IP:
+            wait = int(mine[0] + config.ACCESS_WINDOW_SECONDS - now) + 1
+            return _err(f"Too many wrong codes. Please wait {max(1, round(wait / 60))} minutes and try again.", 429,
+                        headers={"Retry-After": str(wait)}, code="too_many_tries")
+        if len(self.all) >= config.ACCESS_TRIES_TOTAL:
+            wait = int(self.all[0] + config.ACCESS_WINDOW_SECONDS - now) + 1
+            return _err("Too many wrong codes have been tried on this site recently. Please wait a few minutes and "
+                        "try again.", 429, headers={"Retry-After": str(wait)}, code="too_many_tries")
+        return None
+
+    def note(self, key: str, now: float) -> None:
+        self.by_ip.setdefault(key, deque()).append(now)
+        self.all.append(now)
+
+
+_site_fails = _FailLimit()
+_fails_by_ip, _fails_all, _prune_state = _site_fails.by_ip, _site_fails.all, _site_fails.state
+_ask_fails = _FailLimit()
+_ask_fails_by_ip, _ask_fails_all = _ask_fails.by_ip, _ask_fails.all
+
+
 def _prune_fails(now: float) -> None:
-    cutoff = now - config.ACCESS_WINDOW_SECONDS
-    while _fails_all and _fails_all[0] < cutoff:
-        _fails_all.popleft()
-    if now - _prune_state["last"] < 30 and len(_fails_by_ip) < _MAX_TRACKED:
-        return
-    _prune_state["last"] = now
-    for k in list(_fails_by_ip):
-        q = _fails_by_ip[k]
-        while q and q[0] < cutoff:
-            q.popleft()
-        if not q:
-            del _fails_by_ip[k]
-    if len(_fails_by_ip) >= _MAX_TRACKED:     # many addresses at once: forget the oldest
-        for k in sorted(_fails_by_ip, key=lambda k: _fails_by_ip[k][-1])[:len(_fails_by_ip) - _MAX_TRACKED // 2]:
-            del _fails_by_ip[k]
+    _site_fails.prune(now)
 
 
 # Uploads refused for space, or cancelled before any data was sent, are limited per address. Trying many sizes
@@ -671,20 +712,12 @@ async def post_access(request: Request):
     code = str((await _json(request)).get("code", ""))[:512]
     # No await between here and recording a failure, so parallel requests cannot slip past the limits.
     now = time.time()
-    _prune_fails(now)
     key = _client_key(request)
-    mine = _fails_by_ip.get(key)
-    if mine is not None and len(mine) >= config.ACCESS_TRIES_PER_IP:
-        wait = int(mine[0] + config.ACCESS_WINDOW_SECONDS - now) + 1
-        return _err(f"Too many wrong codes. Please wait {max(1, round(wait / 60))} minutes and try again.", 429,
-                    headers={"Retry-After": str(wait)}, code="too_many_tries")
-    if len(_fails_all) >= config.ACCESS_TRIES_TOTAL:
-        wait = int(_fails_all[0] + config.ACCESS_WINDOW_SECONDS - now) + 1
-        return _err("Too many wrong codes have been tried on this site recently. Please wait a few minutes and "
-                    "try again.", 429, headers={"Retry-After": str(wait)}, code="too_many_tries")
+    refused = _site_fails.refusal(key, now)
+    if refused is not None:
+        return refused
     if not config.ACCESS_CODE or not _code_matches(code):
-        _fails_by_ip.setdefault(key, deque()).append(now)
-        _fails_all.append(now)
+        _site_fails.note(key, now)
         return _err("That access code is not correct.", 403)
     resp = JSONResponse({"ok": True})
     _set_cookie(resp, request, ACCESS_COOKIE, _new_access_token(), max_age=config.ACCESS_HOURS * 3600)
@@ -1215,3 +1248,541 @@ def export_download(request: Request, sid: str, eid: str):
     stem = export.safe_name(s.filename.rsplit(".", 1)[0], 80)
     return FileResponse(path, media_type="application/zip",
                         headers={"Content-Disposition": _disposition("attachment", f"{stem}-{label}.zip")})
+
+
+# ---------------------------------------------------------------------- Ask the mailbox
+# The web process never calls the AI and never writes an ask's state.json or events: it reads asks through
+# AskStore and table, writes only versions (table.apply_local / undo) and tasks, and leaves the rest to the Manager.
+ASK_COOKIE = "pstv_ask"
+ASK_OFF = "Ask is not available on this server."
+ASK_TABS = ("answer", "review", "outside", "unread")
+NOT_READY = "Please wait until the first results appear, then try again."
+NO_AI_HERE = ("This list is built from the mailbox without AI, so it cannot read more emails or add new kinds of "
+              "information. Ask a new question for that.")
+NOT_UNDERSTOOD = ("I did not understand that change. Try for example: hide Phone, sort by Last seen, or only rows "
+                  "where Company contains acme.")
+MAX_DOWNLOAD_ROWS = 50_000
+_ask_locks = [threading.Lock() for _ in range(64)]
+
+
+def _new_ask_token() -> str:
+    n = secrets.token_urlsafe(18)
+    return f"{n}.{_sign('ask', n)}"
+
+
+def _ask_unlocked(request: Request) -> bool:
+    if not config.ASK_CODE:
+        return True
+    n, _, mac = _get_cookie(request, ASK_COOKIE).partition(".")
+    return bool(n) and hmac.compare_digest(mac, _sign("ask", n))
+
+
+def _ask_code_matches(code: str) -> bool:
+    want = hashlib.sha256(config.ASK_CODE.encode()).digest()
+    return hmac.compare_digest(hashlib.sha256(code.encode()).digest(), want)
+
+
+def _ask_gate(request: Request, *, code: bool = True) -> None:
+    if not config.ask_enabled():
+        raise SessionError(ASK_OFF, 404, "ask_off")
+    if code and not _ask_unlocked(request):
+        raise SessionError("Enter the code for Ask first. Ask whoever runs this site if you do not have it.", 403,
+                           "ask_code")
+
+
+def _ask_session(request: Request, sid: str) -> Session:
+    _ask_gate(request)
+    return _session(request, sid)
+
+
+def _ask_lock(aid: str) -> threading.Lock:
+    """Changes to one ask's versions happen one at a time in this process."""
+    return _ask_locks[int(hashlib.sha256(aid.encode()).hexdigest()[:4], 16) % len(_ask_locks)]
+
+
+@contextmanager
+def _ask_store(sid: str, aid: str):
+    try:
+        st = askstore.AskStore(manager.ask_dir(sid, aid))
+    except (OSError, sqlite3.Error):
+        raise SessionError(ASK_GONE, 404, "ask_gone") from None
+    try:
+        yield st
+    finally:
+        st.close()
+
+
+def _jsonable(value):
+    return asdict(value) if is_dataclass(value) and not isinstance(value, type) else value
+
+
+def _int_arg(body: dict, key: str) -> int:
+    value = body.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SessionError("This request is missing the answer version. Reload the page and try again.", 400,
+                           "bad_request")
+    return value
+
+
+def _plan_of(st: askstore.AskStore):
+    """The ask's plan. A directory built straight from the index may have none stored: its rules plan is the
+    no-AI directory route of its request."""
+    plan = st.plan()
+    if plan is None and st.get("kind") == "directory":
+        plan = askplan.quick_route(st.get("request") or "") or askplan.quick_route("Everyone in this mailbox")
+    return plan
+
+
+def _no_ai(st: askstore.AskStore, plan) -> bool:
+    """A directory is built without AI: it takes table changes only."""
+    return st.get("kind") == "directory" or (plan is not None and plan.route == "directory")
+
+
+def _ai_ready() -> None:
+    if manager.ai_broken:
+        raise SessionError(BROKEN_LABELS[manager.ai_broken], 503, "ai_broken")
+
+
+def _allowance() -> dict:
+    """What is left of the free AI allowance (counts only), for the panel."""
+    empty = {"requests_left": None, "tokens_left": None, "resume_at": None}
+    try:
+        ledger = ratelimit.Ledger(manager.ledger_path(), config.GROQ_MODEL)
+        limiter = ratelimit.Limiter(ledger, tpm=config.GROQ_TOKENS_PER_MINUTE, rpd=config.GROQ_REQUESTS_PER_DAY,
+                                    tpd=config.GROQ_TOKENS_PER_DAY)
+        return {**empty, **limiter.allowance()}
+    except Exception as exc:        # display only: never fail the panel for it
+        log.debug("allowance not available (%s)", type(exc).__name__)
+        return empty
+
+
+def _index_view(s: Session, status: dict) -> dict:
+    state = status.get("state") or "missing"
+    if state == "failed" and s.index_attempts < 2:
+        state = "building"          # it is tried once more
+    elif state == "missing" and s.index_wanted and s.index_attempts < 2:
+        state = "building"          # asked for: it starts as soon as there is room, and the panel keeps watching
+    if state == "failed":
+        label = index_failed_label(status.get("error") or "internal")
+    elif state == "ready":
+        label = "Ready."
+    else:
+        label = index_label({**status, "state": "building"})
+    return {"state": state, "stage": index_stage_words(status.get("stage")) if state == "building" else "",
+            "done": int(status.get("done") or 0), "total": int(status.get("total") or 0), "label": label}
+
+
+class _Sources:
+    """Turns cell references ({"fact_id"} or {"item_id"}) into display objects with table.sources, each once per
+    page, since many cells cite the same email."""
+
+    def __init__(self, st: askstore.AskStore) -> None:
+        self.st = st
+        self.cache: dict[tuple, dict | None] = {}
+
+    def one(self, ref: dict) -> dict | None:
+        if ref.get("fact_id") is not None:
+            key: tuple = ("f", ref["fact_id"])
+        else:
+            key = ("e",) if ref.get("edited") else ("i", ref.get("item_id"))
+        if key not in self.cache:
+            got = table.sources(self.st, [ref], limit=1)
+            self.cache[key] = got[0] if got else None
+        return self.cache[key]
+
+    def many(self, refs: list) -> list[dict]:
+        return [x for x in (self.one(r) for r in refs if isinstance(r, dict)) if x]
+
+    def also(self, fact_ids: list) -> list[dict]:
+        out = []
+        for f in self.st.facts(ids=[int(i) for i in fact_ids[:5] if isinstance(i, int)]):
+            out.append({**(self.one({"fact_id": f.fact_id}) or {}), "value": f.value})
+        return out
+
+    def cell(self, c) -> dict:
+        if not isinstance(c, dict):
+            return {"v": "" if c is None else str(c), "flag": "ok", "src": [], "src_total": 0, "also_total": 0}
+        src, also = c.get("src") or [], c.get("also") or []
+        out = {"v": c.get("v"), "flag": c.get("flag") or "ok", "src": self.many(src[:5]), "src_total": len(src),
+               "also_total": len(also)}
+        if also:
+            out["also"] = self.also(also)
+        return out
+
+    def rows(self, rows: list[dict]) -> list[dict]:
+        out = []
+        for row in rows:
+            r = dict(row)
+            if isinstance(r.get("cells"), dict):
+                r["cells"] = {k: self.cell(c) for k, c in r["cells"].items()}
+            if isinstance(r.get("src"), list):
+                refs = r["src"]
+                r["src"], r["src_total"] = self.many(refs[:5]), len(refs)
+            out.append(r)
+        return out
+
+
+def _summary(st: askstore.AskStore) -> list[dict] | None:
+    """The person summary with each sentence's sources resolved for the source popover."""
+    raw = st.get("summary")
+    if not isinstance(raw, list):
+        return None
+    src = _Sources(st)
+    out = []
+    for line in raw:
+        if isinstance(line, dict) and line.get("text"):
+            refs = line.get("src") if isinstance(line.get("src"), list) else []
+            out.append({"text": str(line["text"]), "src": src.many(refs[:5]), "src_total": len(refs)})
+    return out
+
+
+def _has_table(st: askstore.AskStore) -> bool:
+    return st.plan() is not None or bool(st.get("columns"))
+
+
+def _columns(st: askstore.AskStore, v: int) -> list[dict]:
+    """The columns of one version (labels, hidden ones included), for checking and reading changes."""
+    if not _has_table(st):
+        raise SessionError(NOT_READY, 409, "not_ready")
+    return table.columns(st, v)
+
+
+STALE = ("This answer was changed in the meantime (perhaps in another tab). It has been refreshed; "
+         "please try again.")
+
+
+def _check_base(st: askstore.AskStore, base_v: int) -> int:
+    cur = st.current_v()
+    if base_v != cur:
+        raise SessionError(STALE, 409, "stale")
+    return cur
+
+
+FOLLOWUP_KINDS = ("refine", "ops", "replan", "read_more")
+MAX_PENDING_FOLLOWUPS = 5
+STILL_WORKING = "Still working on your last change. Wait for it to finish, then type the next one."
+
+
+def _can_queue(st: askstore.AskStore, sid: str, aid: str, *, refine_task: bool = False) -> None:
+    """Refusals checked before a task is added: the Manager's own rules (one active question per browser, a
+    bounded queue), then, while the ask's child is still busy with earlier changes, one typed change for the AI
+    at a time and a few follow-ups at most. Tasks left behind with no child to run them never block: the next
+    child runs them along with the new one."""
+    if not manager.check_enqueue(sid, aid):
+        return
+    if refine_task and (st.tasks(status="pending", kinds=("refine",)) or st.tasks(status="running", kinds=("refine",))):
+        raise SessionError(STILL_WORKING, 409, "busy")
+    if st.pending_count(FOLLOWUP_KINDS) >= MAX_PENDING_FOLLOWUPS:
+        raise SessionError(STILL_WORKING, 409, "busy")
+
+
+def _apply_ops(st: askstore.AskStore, base_v: int, ops: list, label: str | None = None, *,
+               queue_check: Callable[[], None] | None = None) -> tuple[dict, int]:
+    """Validate and apply table changes. Local ones make a new version at once; the AI part becomes tasks for the
+    ask's child (after `queue_check`, so a refused change changes nothing). Returns (response, number of tasks
+    added). The caller holds the ask's lock."""
+    cur = _check_base(st, base_v)
+    columns = _columns(st, cur)
+    plan = _plan_of(st)
+    try:
+        ops = table.validate_ops(ops, columns)
+        local, _ai = table.split_ops(ops)
+        tasks = refine.followup(ops, plan, st.get("searched") or {}) if plan is not None else []
+    except table.OpError as exc:
+        raise SessionError(str(exc), 400, "bad_op") from None
+    if tasks:
+        if _no_ai(st, plan):
+            raise SessionError(NO_AI_HERE, 400, "bad_op")
+        _ai_ready()
+        if queue_check is not None:
+            queue_check()
+    v, text = cur, label or table.describe(ops, columns)
+    if local:
+        try:
+            v = table.apply_local(st, cur, local, label=label, origin="user", expect_current=True)
+        except askstore.VersionConflict:
+            raise SessionError(STALE, 409, "stale") from None
+        except table.ChainFull as exc:
+            raise SessionError(str(exc), 409, "too_many_changes") from None
+        except table.OpError as exc:
+            raise SessionError(str(exc), 400, "bad_op") from None
+        text = (st.version(v) or {}).get("label") or text
+    for t in tasks:
+        st.add_task(t["kind"], [], [], t.get("payload") or {}, int(t.get("priority") or 0))
+    return {"v": v, "label": text, "queued": bool(tasks)}, len(tasks)
+
+
+def _note_counts(sid: str, aid: str, st: askstore.AskStore, v: int) -> None:
+    """After a change made here, the progress line and History count the rows of the table shown now."""
+    try:
+        manager.note_counts(sid, aid, table.counts(st, v))
+    except Exception as exc:        # the change itself is made; only the counts shown lag behind
+        log.info("ask counts not refreshed (%s)", type(exc).__name__)
+
+
+def _enqueue_after(sid: str, aid: str, result: dict) -> dict:
+    """Tasks were added: let the Manager run the ask's child for them (the client then resumes polling)."""
+    try:
+        manager.enqueue_ask(sid, aid)
+    except SessionError as exc:
+        result = {**result, "queued": False, "note": str(exc)}
+    return result
+
+
+@app.post("/api/ask-access")
+async def post_ask_access(request: Request):
+    if not config.ask_enabled():
+        return _err(ASK_OFF, 404, code="ask_off")
+    code = str((await _json(request)).get("code", ""))[:200]
+    # No await between here and recording a failure, so parallel requests cannot slip past the limits.
+    now = time.time()
+    key = _client_key(request)
+    if not config.ASK_CODE:
+        return {"ok": True}
+    refused = _ask_fails.refusal(key, now)
+    if refused is not None:
+        return refused
+    if not _ask_code_matches(code):
+        _ask_fails.note(key, now)
+        return _err("That code for Ask is not correct.", 403, code="ask_code")
+    resp = JSONResponse({"ok": True})
+    _set_cookie(resp, request, ASK_COOKIE, _new_ask_token(), samesite="strict")   # a session cookie (no Max-Age)
+    return resp
+
+
+@app.get("/api/sessions/{sid}/ask/status")
+def ask_status(request: Request, sid: str):
+    _ask_gate(request, code=False)
+    s = _session(request, sid)
+    unlocked = _ask_unlocked(request)
+    index = {"state": "missing", "stage": "", "done": 0, "total": 0, "label": ""}
+    asks: list[dict] = []
+    if unlocked:     # the pre-index (a heavy job) starts only for people who may use Ask
+        index = _index_view(s, manager.want_index(sid))
+        asks = manager.list_asks(sid)
+    ai = manager.ai_status()
+    return {"enabled": True, "unlocked": unlocked,
+            "ai_broken": BROKEN_LABELS.get(manager.ai_broken) if manager.ai_broken else None,
+            "index": index, "asks": asks, "ai": {"busy": ai["busy"], "queued": ai["queued"]},
+            "allowance": _allowance()}
+
+
+@app.post("/api/sessions/{sid}/asks")
+async def create_ask(request: Request, sid: str):
+    s = _ask_session(request, sid)
+    body = await _json(request)
+    text, kind = body.get("request"), body.get("kind") or "question"
+    if not isinstance(text, str) or not text.strip():
+        return _err("Please type a question.", 400)
+    if len(text) > 1000:
+        return _err("Please keep the question under 1,000 characters.", 400)
+    if kind not in ("question", "directory"):
+        return _err("Unknown kind of question.", 400)
+    tz = textutil.tz_minutes(body.get("tz")) if isinstance(body.get("tz"), int) else 0
+
+    def work() -> tuple[str, str]:
+        k = kind
+        if k == "question":
+            plan = askplan.quick_route(text)
+            if plan is not None and plan.route == "directory":
+                k = "directory"          # needs no AI: built at once instead of waiting for the AI service
+        manager.want_index(sid)
+        aid, state = manager.start_ask(sid, s.owner, text, k, tz_min=tz)
+        if k == "directory" and state == "searching":
+            state = manager.build_directory(sid, aid)
+        return aid, state
+
+    aid, state = await run_in_threadpool(work)
+    return JSONResponse({"id": aid, "state": state}, status_code=201)
+
+
+@app.get("/api/sessions/{sid}/asks/{aid}")
+def get_ask(request: Request, sid: str, aid: str):
+    s = _ask_session(request, sid)
+    st = manager.ask_state(sid, aid)
+    with _ask_store(sid, aid) as a:
+        plan = a.plan()
+        v = a.current_v()
+        version = a.version(v) or {}
+        usage = a.usage_totals() or {}
+        filters = None
+        if plan is not None and plan.route != "directory":
+            filters = _jsonable(table.effective_filters(a, v))
+        return {
+            "id": aid, "request": a.get("request") or "", "kind": a.get("kind") or "question",
+            "route": plan.route if plan else a.get("route"), "row_kind": plan.row_kind if plan else a.get("row_kind"),
+            "state": st.get("state") or "queued", "why": st.get("why"), "label": st.get("label") or "",
+            "note": st.get("note"), "round": st.get("round") or 0, "resume_at": st.get("resume_at"),
+            "expires_at": s.expires_at(),
+            "progress": {k: st.get(k) for k in ("matched", "convs", "done", "total", "rows", "review", "outside",
+                                                "unread", "eta_s", "cap", "cap_hit")},
+            "understood": a.get("understood") or [], "assumptions": list(plan.assumptions) if plan else [],
+            "stages": a.stages(), "piles": a.piles(), "columns": a.get("columns") or [], "filters": filters,
+            "current_v": v, "parent_v": version.get("parent"),
+            "undo_label": version.get("label") if v > 1 else None, "rows_rev": a.get("rows_rev") or 0,
+            "summary": _summary(a), "timeline": a.get("timeline"), "also_found": a.get("also_found"),
+            "partial": st.get("state") != "done", "stopped": bool(a.get("stopped")),
+            "empty_label": a.get("empty_label"),
+            "usage": {"requests": int(usage.get("requests") or 0), "tokens": int(usage.get("tokens") or 0)},
+            "queue": {"ahead": st.get("ahead") or 0},
+        }
+
+
+@app.get("/api/sessions/{sid}/asks/{aid}/events")
+def ask_events(request: Request, sid: str, aid: str, after: int = 0):
+    _ask_session(request, sid)
+    events, last = askstore.AskStore.events_after(manager.ask_dir(sid, aid), max(0, after), 200)
+    return {"events": events, "last": last, "state": manager.ask_state(sid, aid)}
+
+
+@app.get("/api/sessions/{sid}/asks/{aid}/table")
+def ask_table(request: Request, sid: str, aid: str, v: int = 0, tab: str = "answer", offset: int = 0,
+              limit: int = 100):
+    _ask_session(request, sid)
+    if tab not in ASK_TABS:
+        return _err("Unknown tab.", 400)
+    offset, limit = max(0, offset), max(1, min(200, limit))
+    with _ask_store(sid, aid) as a:
+        v = v or a.current_v()
+        if a.version(v) is None:
+            return _err("This version of the answer no longer exists.", 404)
+        rows_rev = a.get("rows_rev") or 0
+        if not _has_table(a):
+            return {"columns": [], "rows": [], "total": 0, "v": v, "rows_rev": rows_rev, "tab": tab, "filters": None,
+                    "counts": dict.fromkeys(ASK_TABS, 0), "note": None}
+        page = table.materialize(a, v, tab, offset=offset, limit=limit)
+        # The tab counts of this version (after the person's own changes); composed pages are cached, so cheap.
+        return {"columns": page.get("columns") or [], "rows": _Sources(a).rows(page.get("rows") or []),
+                "total": page.get("total") or 0, "v": v, "rows_rev": rows_rev, "tab": tab,
+                "filters": _jsonable(page.get("filters")), "counts": table.counts(a, v), "note": page.get("note")}
+
+
+@app.post("/api/sessions/{sid}/asks/{aid}/ops")
+async def ask_ops(request: Request, sid: str, aid: str):
+    _ask_session(request, sid)
+    body = await _json(request)
+    ops = body.get("ops")
+    if not isinstance(ops, list) or not ops or len(ops) > 20 or not all(isinstance(o, dict) for o in ops):
+        return _err("These changes cannot be applied (1 to 20 changes at a time).", 400, code="bad_op")
+    base_v = _int_arg(body, "base_v")
+
+    def work() -> dict:
+        with _ask_lock(aid), _ask_store(sid, aid) as a:
+            result, tasks = _apply_ops(a, base_v, ops, queue_check=lambda: _can_queue(a, sid, aid))
+            if not tasks:
+                _note_counts(sid, aid, a, result["v"])
+        return _enqueue_after(sid, aid, result) if tasks else result
+
+    return await run_in_threadpool(work)
+
+
+@app.post("/api/sessions/{sid}/asks/{aid}/refine")
+async def ask_refine(request: Request, sid: str, aid: str):
+    _ask_session(request, sid)
+    body = await _json(request)
+    text = body.get("text")
+    if not isinstance(text, str) or not text.strip() or len(text) > 500:
+        return _err("Please type a change of at most 500 characters.", 400)
+    text = text.strip()
+    base_v = _int_arg(body, "base_v")
+
+    def work() -> dict:
+        with _ask_lock(aid), _ask_store(sid, aid) as a:
+            cur = _check_base(a, base_v)
+            plan = _plan_of(a)
+            if plan is None:
+                raise SessionError(NOT_READY, 409, "not_ready")
+            # "include offers" adds to the filters of the version shown, not to the plan's first ones
+            filters = table.effective_filters(a, cur) if plan.route != "directory" else None
+            companies = table.company_names(a) if plan.route != "directory" else None
+            ops = refine.parse_local(text, _columns(a, cur), plan, filters=filters, companies=companies)
+            if ops is None:          # not a change the program understands by itself: one AI request
+                if _no_ai(a, plan):
+                    raise SessionError(NOT_UNDERSTOOD, 400, "not_understood")
+                _ai_ready()
+                _can_queue(a, sid, aid, refine_task=True)
+                task_id = a.add_task("refine", [], [], {"text": text, "base_v": cur}, -100)
+            elif not ops:
+                v = table.undo(a)
+                _note_counts(sid, aid, a, v)
+                return {"kind": "undo", "v": v}
+            else:
+                result, tasks = _apply_ops(a, cur, ops, queue_check=lambda: _can_queue(a, sid, aid))
+                if not tasks:
+                    _note_counts(sid, aid, a, result["v"])
+                result = {"kind": "local", **result}
+                return _enqueue_after(sid, aid, result) if tasks else result
+        try:
+            manager.enqueue_ask(sid, aid)
+        except SessionError:
+            # Refused after all (the queue filled meanwhile): the typed change is not kept for later.
+            with _ask_lock(aid), _ask_store(sid, aid) as a:
+                a.finish_task(task_id, "failed", "not queued")
+            raise
+        return {"kind": "queued", "reply": "Working on it…"}
+
+    return await run_in_threadpool(work)
+
+
+@app.post("/api/sessions/{sid}/asks/{aid}/undo")
+async def ask_undo(request: Request, sid: str, aid: str):
+    _ask_session(request, sid)
+    base_v = _int_arg(await _json(request), "base_v")
+
+    def work() -> dict:
+        with _ask_lock(aid), _ask_store(sid, aid) as a:
+            _check_base(a, base_v)
+            v = table.undo(a)
+            _note_counts(sid, aid, a, v)
+            return {"v": v}
+
+    return await run_in_threadpool(work)
+
+
+@app.post("/api/sessions/{sid}/asks/{aid}/stop")
+async def ask_stop(request: Request, sid: str, aid: str):
+    _ask_session(request, sid)
+    await _json(request)
+    return {"state": await run_in_threadpool(manager.stop_ask, sid, aid)}
+
+
+@app.post("/api/sessions/{sid}/asks/{aid}/continue")
+async def ask_continue(request: Request, sid: str, aid: str):
+    _ask_session(request, sid)
+    await _json(request)
+
+    return {"state": await run_in_threadpool(manager.continue_ask, sid, aid)}
+
+
+@app.get("/api/sessions/{sid}/asks/{aid}/download")
+def ask_download(request: Request, sid: str, aid: str, fmt: str = Query("xlsx", alias="format"), v: int = 0,
+                 tab: str = "answer", tz: int = 0):
+    _ask_session(request, sid)
+    if fmt not in ("xlsx", "csv") or tab not in ASK_TABS:
+        return _err("Unknown download format.", 400)
+    tz = max(-14 * 60, min(14 * 60, tz))
+    with _ask_store(sid, aid) as a:
+        v = v or a.current_v()
+        if a.version(v) is None:
+            return _err("This version of the answer no longer exists.", 404)
+        if not _has_table(a):
+            return _err(NOT_READY, 409, code="not_ready")
+        counts = table.counts(a, v)
+        if sum(int(counts.get(k) or 0) for k in ("answer", "review", "outside")) > MAX_DOWNLOAD_ROWS:
+            return _err(f"This answer has more than {MAX_DOWNLOAD_ROWS:,} rows, too many for one file. Narrow it "
+                        "first, for example to one year or one client.", 413, code="too_many_rows")
+        if fmt == "xlsx":
+            data = askexport.build_xlsx(a, v, tz_offset_min=tz)
+            ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        else:
+            data, ctype = askexport.build_csv(a, v, tab), "text/csv; charset=utf-8"
+        name = askexport.file_name(a, fmt, tz_offset_min=tz)
+    return Response(data, media_type=ctype, headers={"Content-Disposition": _disposition("attachment", name),
+                                                     "Cache-Control": "no-store"})
+
+
+@app.delete("/api/sessions/{sid}/asks/{aid}")
+async def delete_ask(request: Request, sid: str, aid: str):
+    _ask_session(request, sid)
+    await run_in_threadpool(manager.delete_ask, sid, aid)
+    return Response(status_code=204)

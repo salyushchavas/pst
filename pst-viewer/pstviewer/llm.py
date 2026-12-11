@@ -1,0 +1,574 @@
+"""The AI service: the Provider seam, the Groq client (plain urllib) and the retry policy.
+
+Only `call()` is used by the Ask pipeline. It runs in the ask child process, never in the web process.
+Nothing here logs or stores email text, prompts, model output, error message bodies or the key: only the
+purpose, HTTP status, error codes, token counts, durations and Groq request ids.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import logging
+import math
+import re
+import ssl
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping
+from datetime import date
+from typing import Protocol
+
+from . import __version__, config
+from .aitypes import *  # noqa: F401,F403  (re-exported for convenience)
+from .aitypes import (AIError, AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated,
+                      ProviderUnavailable, QuotaExhausted, RateHeaders, RateLimited, Refused, RequestTooLarge,
+                      Stopped, TlsFailed, UnsupportedParam, Usage)
+from .ratelimit import Limiter
+
+log = logging.getLogger("pstviewer.ask")
+
+MAX_BODY = 2 * 1024 * 1024          # largest answer read
+MAX_ERROR_BODY = 64 * 1024          # largest error answer read (in memory only, never kept)
+BACKOFF = (2, 5, 15, 30)            # seconds between tries when the service is busy or unreachable
+BUSY_PAUSE = 300                    # then the ask pauses this long
+MAX_RATE_TRIES = 5                  # per-minute 429s allowed for one call
+MAX_SLEEP = 120                     # longest single wait
+EFFORTS = ("low", "medium", "high")
+_SCHEMA_NAME = re.compile(r"^[a-z_]{1,40}$")
+_CODE = re.compile(r"^[a-z0-9_.\-]{1,60}$")
+_DAY_SIGNAL = re.compile(r"per\s+day|\bRPD\b|\bTPD\b", re.IGNORECASE)
+_TRY_AGAIN = re.compile(r"try\s+again\s+in\s+((?:\d+(?:\.\d+)?(?:ms|h|m|s))+)", re.IGNORECASE)
+_DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)")
+_UNIT_SECONDS = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
+
+
+class Provider(Protocol):
+    name: str
+    model: str
+
+    def chat(self, req: ChatRequest) -> ChatResult:
+        """Exactly ONE HTTP attempt; raises the aitypes errors."""
+        ...
+
+
+# ------------------------------------------------------------------ small parsers
+def estimate_tokens(text: str, chars_per_token: float = 3.2) -> int:
+    return _estimate_chars(len(text), chars_per_token)
+
+
+def _estimate_chars(chars: int, chars_per_token: float) -> int:
+    return math.ceil(chars / max(0.5, chars_per_token)) + 8
+
+
+def parse_duration(value) -> float | None:
+    """Seconds from "2m59.56s", "7.66s", "1h2m3s", "120ms" or a plain number; None when unreadable."""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        pos, seconds = 0, 0.0
+        for m in _DURATION_PART.finditer(text):
+            if m.start() != pos:
+                return None
+            seconds += float(m.group(1)) * _UNIT_SECONDS[m.group(2)]
+            pos = m.end()
+        if pos != len(text):
+            return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def _int_or_none(value) -> int | None:
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def parse_rate_headers(headers: Mapping[str, str] | None, at: float = 0.0) -> RateHeaders:
+    """RateHeaders from the x-ratelimit-* and retry-after response headers (any letter case)."""
+    h = {str(k).lower(): str(v) for k, v in (headers.items() if headers is not None else ())}
+    return RateHeaders(
+        limit_requests=_int_or_none(h.get("x-ratelimit-limit-requests")),
+        remaining_requests=_int_or_none(h.get("x-ratelimit-remaining-requests")),
+        reset_requests_s=parse_duration(h.get("x-ratelimit-reset-requests")),
+        limit_tokens=_int_or_none(h.get("x-ratelimit-limit-tokens")),
+        remaining_tokens=_int_or_none(h.get("x-ratelimit-remaining-tokens")),
+        reset_tokens_s=parse_duration(h.get("x-ratelimit-reset-tokens")),
+        retry_after_s=parse_duration(h.get("retry-after")),
+        at=at,
+    )
+
+
+def retry_seconds(headers: RateHeaders, message: str) -> float | None:
+    """The wait a 429 asks for: the number in "try again in 7m12.5s" (the more precise), else retry-after."""
+    from_text = _try_again(message)
+    return from_text if from_text is not None else headers.retry_after_s
+
+
+def _try_again(message: str) -> float | None:
+    m = _TRY_AGAIN.search(message or "")
+    return parse_duration(m.group(1)) if m else None
+
+
+def _usage(raw) -> Usage:
+    raw = raw if isinstance(raw, dict) else {}
+
+    def num(d, key) -> int:
+        value = d.get(key) if isinstance(d, dict) else None
+        return int(value) if isinstance(value, (int, float)) and value >= 0 else 0
+
+    usage = Usage(prompt=num(raw, "prompt_tokens"), completion=num(raw, "completion_tokens"),
+                  reasoning=num(raw.get("completion_tokens_details"), "reasoning_tokens"),
+                  cached=num(raw.get("prompt_tokens_details"), "cached_tokens"), total=num(raw, "total_tokens"))
+    if not usage.total:
+        usage.total = usage.prompt + usage.completion
+    return usage
+
+
+def _check_request(req: ChatRequest) -> None:
+    if not _SCHEMA_NAME.match(req.schema_name or ""):
+        raise ValueError("schema_name must match ^[a-z_]{1,40}$")
+    if req.effort not in EFFORTS:
+        raise ValueError("effort must be low, medium or high")
+    if req.max_output_tokens <= 0:
+        raise ValueError("max_output_tokens must be positive")
+
+
+def _request_chars(req: ChatRequest) -> int:
+    return len(req.system) + len(req.user) + len(json.dumps(req.schema, separators=(",", ":")))
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """The system's certificate store, plus certifi's when it happens to be installed (it is not a dependency)."""
+    context = ssl.create_default_context()
+    try:
+        import certifi
+    except ImportError:
+        return context
+    try:
+        context.load_verify_locations(cafile=certifi.where())
+    except (OSError, ssl.SSLError):
+        pass
+    return context
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx is refused, never followed: the key must only ever go to the configured address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _urlopen(request: urllib.request.Request, *, timeout: float, context: ssl.SSLContext):
+    """urllib.request.urlopen without redirects (urllib would resend the Authorization header to the new host)."""
+    opener = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=context))
+    return opener.open(request, timeout=timeout)
+
+
+def _safe_code(value) -> str:
+    text = str(value or "").strip().lower()
+    return text if _CODE.match(text) else ""
+
+
+# ------------------------------------------------------------------ the Groq client
+class GroqProvider:
+    """Groq's OpenAI-compatible chat completions endpoint, through urllib. One HTTP attempt per chat()."""
+
+    name = "groq"
+
+    def __init__(self, api_key: str, model: str, base_url: str, timeout: float):
+        base_url = (base_url or "").rstrip("/")
+        if not config.ai_base_url_ok(base_url):
+            raise ValueError("The AI service address must start with https://.")
+        if not api_key:
+            raise ValueError("No key for the AI service.")
+        self.__key = api_key
+        self.model = model
+        self.base_url = base_url
+        self.timeout = float(timeout)
+        # Cleared for this process if the service ever says it does not take include_reasoning (llm.call).
+        self.send_include_reasoning = True
+        # The most output tokens one request may ask for, set for this process when the service says a request
+        # asked for more than the model's per-minute output allows (llm.call); None: no cap known.
+        self.output_cap: int | None = None
+        self._url = base_url + "/chat/completions"
+
+    def __repr__(self) -> str:
+        return f"GroqProvider(model={self.model!r})"
+
+    __str__ = __repr__
+
+    def body(self, req: ChatRequest) -> dict:
+        """The request body: exactly these keys (no tools, stream, reasoning_format, logprobs, n, seed, user)."""
+        body = {
+            "model": self.model,
+            "messages": [{"role": "system", "content": req.system}, {"role": "user", "content": req.user}],
+            "response_format": {"type": "json_schema",
+                                "json_schema": {"name": req.schema_name, "strict": True, "schema": req.schema}},
+            "temperature": 0,
+            "max_completion_tokens": max_output(self, req),
+            "reasoning_effort": req.effort,
+        }
+        if self.send_include_reasoning:
+            body["include_reasoning"] = False
+        return body
+
+    def chat(self, req: ChatRequest) -> ChatResult:
+        _check_request(req)
+        data = json.dumps(self.body(req), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        request = urllib.request.Request(self._url, data=data, method="POST", headers={
+            "Authorization": f"Bearer {self.__key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": f"pst-viewer/{__version__}",
+        })
+        started = time.monotonic()
+        # `from None` everywhere: urllib's exceptions hold the response headers and body, which must not travel.
+        try:
+            with _urlopen(request, timeout=self.timeout, context=_ssl_context()) as resp:
+                raw = resp.read(MAX_BODY + 1)
+                headers = parse_rate_headers(resp.headers, time.time())
+        except urllib.error.HTTPError as e:
+            raise self._http_error(e) from None
+        except urllib.error.URLError as e:
+            # Only a certificate that cannot be verified is permanent. Other TLS trouble (an EOF or reset during
+            # the handshake, an alert from a proxy) is a network blip and is retried like any other.
+            if isinstance(e.reason, ssl.SSLCertVerificationError):
+                raise TlsFailed() from None
+            raise _unavailable(type(e.reason).__name__ if e.reason is not None else "URLError") from None
+        except ssl.SSLCertVerificationError:
+            raise TlsFailed() from None
+        except (TimeoutError, http.client.HTTPException, OSError) as e:
+            raise _unavailable(type(e).__name__) from None
+        except ValueError:
+            raise Refused("The AI service address is not valid.") from None
+        return self._result(raw, headers, int((time.monotonic() - started) * 1000))
+
+    def _result(self, raw: bytes, headers: RateHeaders, ms: int) -> ChatResult:
+        if len(raw) > MAX_BODY:
+            raise BadOutput("The AI service's answer was too large.")
+        try:
+            payload = json.loads(raw)
+            choice = payload["choices"][0]
+            content = choice["message"]["content"]
+            finish = str(choice.get("finish_reason") or "")
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise BadOutput() from None
+        usage = _usage(payload.get("usage"))
+        if finish == "length":
+            raise OutputTruncated(usage=usage)
+        try:
+            data = json.loads(content)
+        except (TypeError, ValueError):
+            raise BadOutput(usage=usage) from None
+        if not isinstance(data, dict):
+            raise BadOutput(usage=usage)
+        groq = payload.get("x_groq") if isinstance(payload.get("x_groq"), dict) else {}
+        request_id = str(groq.get("id") or payload.get("id") or "")[:100]
+        return ChatResult(data=data, usage=usage, model=str(payload.get("model") or self.model)[:100],
+                          request_id=request_id, finish_reason=finish or "stop", headers=headers, ms=ms)
+
+    def _http_error(self, e: urllib.error.HTTPError) -> AIError:
+        """Map an HTTP error to 5.5. The error message is read in memory only, to find a day signal, a
+        "try again in" time or an include_reasoning complaint; it is never stored, logged or raised."""
+        status = e.code
+        code = etype = message = ""
+        draft = None
+        try:
+            body = json.loads(e.read(MAX_ERROR_BODY) or b"{}")
+            err = body.get("error") if isinstance(body, dict) else None
+            if isinstance(err, dict):
+                code, etype = _safe_code(err.get("code")), _safe_code(err.get("type"))
+                message = str(err.get("message") or "")
+                draft = _draft(err.get("failed_generation")) if code == "json_validate_failed" else None
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        finally:
+            e.close()
+        error = self._error_for(status, code, message, e.headers)
+        if isinstance(error, BadOutput):
+            error.draft = draft
+        error.http_status = status
+        error.error_code = code or etype
+        return error
+
+    def _error_for(self, status: int, code: str, message: str, raw_headers) -> AIError:
+        now = time.time()
+        if status == 429 and _TOO_LARGE.search(message):
+            # Waiting never helps a request larger than a per-minute limit: say how much output is allowed.
+            m = _OUTPUT_LIMIT.search(message)
+            return RequestTooLarge(output_limit=int(m.group(1)) if m else None)
+        if status == 429:
+            headers = parse_rate_headers(raw_headers, now)
+            retry = retry_seconds(headers, message)
+            day = (headers.remaining_requests == 0 or (retry is not None and retry > MAX_SLEEP)
+                   or bool(_DAY_SIGNAL.search(message)))
+            return RateLimited(headers=headers, day_signal=day, retry_s=retry)
+        if status in (401, 403):
+            return AuthFailed()
+        if status == 413:
+            return RequestTooLarge()
+        if status == 400:
+            if code == "json_validate_failed":
+                return BadOutput("The AI service's answer did not match the expected form.")
+            if code == "context_length_exceeded":
+                return RequestTooLarge()
+            if self.send_include_reasoning and "include_reasoning" in message:
+                return UnsupportedParam(param="include_reasoning")
+            return Refused()
+        if status == 498 or status >= 500:
+            return _unavailable(f"HTTP {status}")
+        if 300 <= status < 400:
+            return Refused("The AI service answered with a redirect, which is not followed.")
+        return Refused()
+
+
+_TOO_LARGE = re.compile(r"(?i)\brequest too large\b")
+_OUTPUT_LIMIT = re.compile(r"(?i)output tokens per minute\b[^:]*:\s*limit\s+(\d{2,7})")
+# A cap below this leaves too little room for any answer: the request fails as too large instead.
+MIN_OUTPUT_CAP = 512
+
+
+def _draft(raw) -> dict | None:
+    """The answer a json_validate_failed error carries (Groq's failed_generation), as a JSON object, else None."""
+    if not isinstance(raw, str) or len(raw) > MAX_ERROR_BODY:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _unavailable(reason: str) -> ProviderUnavailable:
+    error = ProviderUnavailable(retry_at=time.time() + BUSY_PAUSE)
+    error.reason = reason      # an exception type name or "HTTP 503": never text from the service
+    return error
+
+
+# ------------------------------------------------------------------ settings and the child's provider
+def provider_settings() -> dict | None:
+    """PARENT process only: what the ask child needs to reach the AI service, or None when Ask is off.
+    The key travels to the child only inside this dict (as a spawn argument, never on a command line)."""
+    if not config.ask_enabled():
+        return None
+    return {"provider": "groq", "key": config._GROQ_KEY, "model": config.GROQ_MODEL,
+            "base_url": config.GROQ_BASE_URL, "timeout": float(config.AI_TIMEOUT_SECONDS)}
+
+
+def make_provider(ai: dict) -> Provider:
+    """CHILD process: the provider described by provider_settings()."""
+    if (ai.get("provider") or "groq") != "groq":
+        raise ValueError("Only the Groq AI service is supported.")
+    return GroqProvider(ai["key"], ai["model"], ai["base_url"], float(ai.get("timeout") or 60))
+
+
+# ------------------------------------------------------------------ the one entry point of the pipeline
+def call(provider: Provider, limiter: Limiter, req: ChatRequest, *,
+         should_stop: Callable[[], bool], on_wait: Callable[[float, str], None]) -> ChatResult:
+    """Send one request within the limits, applying the retry matrix (spec 5.5).
+
+    Waits (with on_wait(seconds, "minute_limit" | "server_busy")) for the per-minute limit and for a busy
+    service; raises QuotaExhausted when the day's allowance is used up, ProviderUnavailable after the backoff,
+    Stopped when should_stop() turns true while waiting, and the other aitypes errors as they come."""
+    _check_request(req)
+    chars = _request_chars(req)
+    est_input = max(req.est_input_tokens, _estimate_chars(chars, limiter.ledger.chars_per_token()))
+    try:
+        return _call(provider, limiter, req, chars, est_input, should_stop, on_wait)
+    finally:
+        limiter.request_over()
+
+
+def max_output(provider: Provider, req: ChatRequest) -> int:
+    """The output tokens a request may really use: what it asks for, within the provider's learned cap."""
+    return min(int(req.max_output_tokens), getattr(provider, "output_cap", None) or int(req.max_output_tokens))
+
+
+def _call(provider: Provider, limiter: Limiter, req: ChatRequest, chars: int, est_input: int,
+          should_stop: Callable[[], bool], on_wait: Callable[[float, str], None]) -> ChatResult:
+    """llm.call's retry loop (llm.call ends the request's hold on the day's probe however this ends)."""
+    rate_tries = busy_tries = auth_tries = 0
+    while True:
+        est = est_input + max_output(provider, req)
+        wait = limiter.before(est)
+        if wait > 0:
+            _wait(limiter, wait, "minute_limit", should_stop, on_wait)
+            continue
+        started = time.monotonic()
+        try:
+            result = provider.chat(req)
+        except UnsupportedParam as e:
+            if e.param == "include_reasoning" and getattr(provider, "send_include_reasoning", False):
+                provider.send_include_reasoning = False      # for this process; same attempt, sent again at once
+                log.info("ai %s: include_reasoning not accepted, sending without it", _purpose(req))
+                continue
+            _log_failure(req, e)
+            raise
+        except RateLimited as e:
+            e.headers.at = limiter.clock()
+            rate_tries += 1
+            _log_failure(req, e)
+            delay = limiter.on_rate_limited(e)          # raises QuotaExhausted for a daily limit
+            if rate_tries >= MAX_RATE_TRIES:
+                raise QuotaExhausted(resume_at=limiter.clock() + max(delay, 60.0), source="groq") from None
+            _wait(limiter, delay, "minute_limit", should_stop, on_wait)
+            continue
+        except ProviderUnavailable as e:
+            _log_failure(req, e)
+            if busy_tries >= len(BACKOFF):
+                raise ProviderUnavailable(retry_at=limiter.clock() + BUSY_PAUSE) from None
+            _wait(limiter, BACKOFF[busy_tries], "server_busy", should_stop, on_wait)
+            busy_tries += 1
+            continue
+        except AuthFailed as e:
+            # A refused key switches Ask off for the whole site, so one stray 401/403 (a CDN or firewall hiccup)
+            # must not do it: the key is refused only when the service says so twice in a row.
+            _log_failure(req, e)
+            auth_tries += 1
+            if auth_tries >= 2:
+                raise
+            _wait(limiter, BACKOFF[0], "server_busy", should_stop, on_wait)
+            continue
+        except (OutputTruncated, BadOutput) as e:
+            # The service did the work, so its tokens count; without usage, count the estimate.
+            u = e.usage or Usage(prompt=est_input, completion=max_output(provider, req))
+            limiter.spent(prompt=u.prompt, cached=u.cached, completion=u.completion)
+            _log_failure(req, e)
+            raise
+        except RequestTooLarge as e:
+            _log_failure(req, e)
+            cap = getattr(provider, "output_cap", False)
+            if e.output_limit and cap is not False and e.output_limit >= MIN_OUTPUT_CAP and \
+                    (cap is None or e.output_limit < cap) and req.max_output_tokens > e.output_limit:
+                # The model may write at most this much a minute: every request of this process asks for no more
+                # (a long answer is then cut off and split by its caller, as any cut-off answer is).
+                provider.output_cap = e.output_limit
+                log.info("ai %s: output capped at %d tokens a request", _purpose(req), e.output_limit)
+                continue
+            raise
+        except AIError as e:
+            _log_failure(req, e)
+            raise
+        result.headers.at = limiter.clock()
+        if not result.ms:
+            result.ms = int((time.monotonic() - started) * 1000)
+        limiter.after(result, chars=chars)
+        log.info("ai %s ok: %d ms, prompt %d (cached %d), completion %d (reasoning %d), id %s",
+                 _purpose(req), result.ms, result.usage.prompt, result.usage.cached, result.usage.completion,
+                 result.usage.reasoning, result.request_id or "-")
+        return result
+
+
+def _wait(limiter: Limiter, seconds: float, why: str, should_stop: Callable[[], bool],
+          on_wait: Callable[[float, str], None]) -> None:
+    """Wait at most MAX_SLEEP seconds, checking should_stop() every second.
+
+    The wait also ends once the limiter's clock (the wall clock the limits are measured in) has passed its
+    end: a computer that slept, or a clock that jumped, has already waited, and the caller asks the limiter
+    again anyway."""
+    seconds = min(max(0.0, float(seconds)), MAX_SLEEP)
+    on_wait(seconds, why)
+    remaining = seconds
+    end = limiter.clock() + seconds
+    while remaining > 0 and limiter.clock() < end:
+        if should_stop():
+            raise Stopped()
+        step = min(1.0, remaining)
+        limiter.sleep(step)
+        remaining -= step
+    if should_stop():
+        raise Stopped()
+
+
+def _purpose(req: ChatRequest) -> str:
+    return req.purpose if req.purpose in ("plan", "extract", "refine", "smoke") else "other"
+
+
+# Expected on the free plan and handled by waiting, pausing or splitting: logged at INFO, not as warnings.
+_ROUTINE = frozenset({"rate_limited", "quota", "unavailable", "truncated", "bad_output", "too_large", "stopped"})
+
+
+def _log_failure(req: ChatRequest, e: AIError) -> None:
+    log.log(logging.INFO if e.code in _ROUTINE else logging.WARNING, "ai %s failed: %s%s%s", _purpose(req), e.code,
+            f" (HTTP {e.http_status})" if e.http_status else "", f" [{e.error_code}]" if e.error_code else "")
+
+
+# ------------------------------------------------------------------ live smoke test
+def smoke(provider: Provider) -> list[dict]:
+    """Live test only: one tiny request with each real schema (plan, extract, refine), so the service itself
+    checks every schema shape. Returns counts and statuses only, never content."""
+    return [_smoke_one(provider, req) for req in _smoke_requests()]
+
+
+def _smoke_requests() -> list[ChatRequest]:
+    from . import prompts      # imported here: the pipeline's llm.call does not need the prompt texts
+
+    def req(purpose, system, user, name, schema, max_out) -> ChatRequest:
+        est = estimate_tokens(system + user + json.dumps(schema, separators=(",", ":")))
+        return ChatRequest(purpose=purpose, system=system, user=user, schema_name=name, schema=schema,
+                           max_output_tokens=max_out, effort="low", est_input_tokens=est)
+
+    stats = {"n_items": 220, "date_from": "2023-01-02", "date_to": "2024-06-30",
+             "skills": [["Java", 40], ["Salesforce", 12]], "doc_types": [["submission", 30], ["start_confirmation", 6]]}
+    fields = ["candidate_name", "candidate_email", "technology", "event", "event_date", "end_client", "rate"]
+    job = {"row_kind": "candidate", "row": prompts.ROW_TEXT["candidate"], "person": None, "fields": fields,
+           "events": list(prompts.EVENTS), "notes": {}, "col_labels": {}}
+    unit = {"unit": "U1", "title": "RE: Submission - Nikhil Varmaan - Java", "several_candidates": False, "blocks": [
+        {"id": "E1.B0", "kind": "header", "text": "2024-03-05 10:12 | From: Tomas Reyler <tomas@vendor.test> | "
+                                                  "To: Recruiter <recruiter@acmetalent.test> | "
+                                                  "Subject: RE: Submission - Nikhil Varmaan - Java"},
+        {"id": "E1.B1", "kind": "text", "text": "Nikhil Varmaan (nikhil.varmaan@example.com) has joined Northwind "
+                                                "Bank as a Java developer today, 03/05/2024. Rate $68/hr C2C."}]}
+    columns = [{"key": "candidate_name", "label": "Candidate", "field": "candidate_name", "hidden": False},
+               {"key": "rate", "label": "Rate", "field": "rate", "hidden": False}]
+    rows = [{"id": 1, "cells": {"candidate_name": "Nikhil Varmaan", "rate": "$68/hr"}}]
+    filters = {"events": ["offer_accepted", "placed", "start"], "event_filter_required": True, "skills": ["java"],
+               "skill_meaning": "job", "date_from": "2024-01-01", "date_to": "2024-12-31", "date_meaning": "event",
+               "company": None}
+    return [
+        req("plan", prompts.PLAN_SYSTEM, prompts.plan_user("Java placements in 2024 with client and rate", stats,
+                                                           date(2024, 7, 1)), "plan", prompts.plan_schema(), 1500),
+        req("extract", prompts.extract_system(), prompts.extract_user(job, [unit]), "extract",
+            prompts.extract_schema(fields), 1200),
+        req("refine", prompts.REFINE_SYSTEM, prompts.refine_user("hide the rate column", columns, rows, filters),
+            "refine", prompts.refine_schema([c["key"] for c in columns]), 700),
+    ]
+
+
+def _smoke_one(provider: Provider, req: ChatRequest) -> dict:
+    started = time.monotonic()
+    status, error = 200, None
+    usage, headers = Usage(), RateHeaders()
+    for _ in range(3):
+        try:
+            result = provider.chat(req)
+            usage, headers = result.usage, result.headers
+            status, error = 200, None
+            break
+        except UnsupportedParam as e:
+            if e.param == "include_reasoning" and getattr(provider, "send_include_reasoning", False):
+                provider.send_include_reasoning = False
+                continue
+            status, error = getattr(e, "http_status", 0), e.code
+            break
+        except RateLimited as e:
+            status, error, headers = 429, e.code, e.headers
+            if e.day_signal or e.retry_s is None or e.retry_s > 60:
+                break
+            time.sleep(e.retry_s + 1)
+        except AIError as e:
+            status, error = getattr(e, "http_status", 0), e.code
+            if isinstance(e, (OutputTruncated, BadOutput)) and e.usage is not None:
+                usage = e.usage
+            break
+    return {"purpose": req.purpose, "status": status, "error": error,
+            "ms": int((time.monotonic() - started) * 1000), "prompt": usage.prompt,
+            "completion": usage.completion, "reasoning": usage.reasoning, "headers_seen": headers.present(),
+            "include_reasoning": bool(getattr(provider, "send_include_reasoning", False))}

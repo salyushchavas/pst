@@ -112,6 +112,10 @@
   const dDay = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
   const dDayLong = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
   function fmtDay(iso) { const d = parseDate(iso); return d ? dDay.format(d) : ""; }
+  /** Server text with ISO dates ("dates 2025-01-01 to 2025-12-31") in the app's usual date format. */
+  function plainDates(text) {
+    return String(text || "").replace(/\b(\d{4}-\d{2}-\d{2})\b/g, (iso) => fmtDay(`${iso}T00:00:00Z`) || iso);
+  }
   function fmtDayLong(iso) { const d = parseDate(iso); return d ? dDayLong.format(d) : ""; }
   /** All-day span: "Mon, 1 Jan 2012" or "Mon, 1 Jan 2012 – Wed, 3 Jan 2012" (Outlook stores the end as the next midnight). */
   function fmtDaySpan(startIso, endIso, long) {
@@ -1000,6 +1004,7 @@
     },
 
     close() {
+      Ask.detach();
       this.timers.forEach(clearInterval);
       this.timers = [];
       document.removeEventListener("keydown", this.onKey);
@@ -1117,6 +1122,8 @@
       // The name stays on the button even when its words are hidden, so screen readers always have it.
       const act = (ic, label, onclick, cls, hint, short) => h("button", { class: "btn" + (cls ? " " + cls : ""), type: "button", onclick, title: hint || label, "aria-label": label },
         icon(ic), h("span", { class: "lbl" }, label), h("span", { class: "lbl-short", "aria-hidden": "true" }, short || label));
+      el.askBtn = App.cfg.ask && App.cfg.ask.enabled
+        ? act("thread", "Ask", () => Ask.toggle(), "ask-toggle", "Ask a question about this mailbox") : null;
       const vbar = h("header", { class: "vbar" },
         h("a", { class: "vbar-home", href: "#/", title: "Back to your files", "aria-label": "Back to your files" },
           h("img", { src: "/static/icon.svg", alt: "", width: "26", height: "26" })),
@@ -1124,6 +1131,7 @@
         h("div", { class: "searchbox", role: "search" }, icon("search"), el.search,
           h("button", { class: "tips", type: "button", onclick: () => Help.open(), title: "How to search" }, "Tips")),
         h("div", { class: "vbar-actions" },
+          el.askBtn,
           act("chart", "Overview", () => Overview.open(), "", "What is in this file: counts, people, dates"),
           act("download", "Save a copy", () => Exports.open(), "", "Save these emails to your computer as web pages, Outlook email files or a spreadsheet", "Save"),
           act(Removal.icon(), Removal.button(), () => this.deleteNow(), Removal.local() ? "" : "danger", Removal.hint(), Removal.short()),
@@ -1163,6 +1171,7 @@
       if (savedW > 300) el.main.style.setProperty("--list-w", savedW + "px");
       this.setupSplitter();
       el.panes = h("div", { class: "panes" }, el.side, el.main);
+      if (el.askBtn) Ask.attach(this.sid, el.askBtn, el.panes);
       el.root = h("div", { class: "viewer" }, vbar, el.banner, el.panes);
       this.applyLayout();
       setView(el.root);
@@ -2305,6 +2314,1116 @@
     },
   };
 
+  // ================================================================ ask the mailbox
+  // Everything from the mailbox, the person or the AI is set as text through h(); never as HTML.
+  const ASK_RUNNING = new Set(["planning", "searching", "reading"]);
+  const ASK_WAITING = new Set(["queued_index", "queued", "paused"]);
+  const ASK_FINAL = new Set(["done", "partial", "failed"]);
+  const ASK_EXAMPLES = [
+    "Java placements in 2024 with client and rate",
+    "Everyone in this mailbox",
+    "Every submission for Salesforce roles last year",
+    "What do we know about priya@example.com",
+  ];
+  const ASK_TABS = [["answer", "Answer"], ["review", "Needs review"], ["outside", "Outside your filter"], ["unread", "Not read yet"]];
+  const ASK_PAGE = 100;
+  // Date columns hold a sortable ISO date ("norm"); they are shown like every other date in the viewer.
+  const ASK_DATE_FIELDS = new Set(["event_date", "start_date", "end_date", "first_seen", "last_seen"]);
+  const ASK_MAX_ROWS = 50000;        // the server refuses bigger downloads
+  const ASK_DOCK = "(min-width: 1300px)";
+  const ASK_STATE_WORDS = {
+    queued_index: "Preparing", queued: "Waiting", planning: "Understanding the question", searching: "Searching",
+    reading: "Reading", paused: "Paused", done: "Done", partial: "Partly answered", failed: "Not answered",
+  };
+  const ASK_MATCHES = [
+    ["contains", "contains"], ["equals", "is exactly"], ["not_contains", "does not contain"], ["empty", "is empty"],
+    ["not_empty", "is not empty"], ["before", "is before (date)"], ["after", "is after (date)"], ["gte", "is at least"], ["lte", "is at most"],
+  ];
+  const ASK_DIRECTIONS = { from: "From them", to: "To them", mention: "Mentions them" };
+  const ASK_DOC_TYPES = {
+    hotlist: "hotlist", requirement: "job opening", submission: "submission", rtr: "right to represent",
+    rate_confirmation: "rate confirmation", interview: "interview", offer: "offer", onboarding: "onboarding",
+    po_sow: "PO or SOW", start_confirmation: "start confirmation", timesheet_invoice: "timesheet or invoice", newsletter: "newsletter",
+  };
+  // Measured live (gpt-oss-120b, test mailbox): 24 conversations took about 15 minutes and 70,000 tokens, so the
+  // daily allowance (about 200,000 tokens) covers roughly 65 to 90 conversations (spec 7.5).
+  const ASK_FREE_PLAN_CONVS = 65;
+  const ASK_FREE_PLAN = "On the free plan about 65 to 90 conversations can be read before this file is deleted. Add dates or a client to narrow, or download what was found.";
+  const ASK_LEARN = "Finding the matching emails, sorting, hiding, filtering, Undo and the people list happen on this server, without the AI. " +
+    "Your question, typed changes the program cannot do by itself (sent with up to 5 rows of the table), new columns, " +
+    "and reading the matching conversations use the AI service. On its free plan it reads about 1 to 2 conversations a minute, " +
+    "so 70 conversations take about 45 minutes, and roughly 65 to 90 conversations can be read per day. " +
+    "When the free allowance runs out, Ask pauses and continues by itself; what was found so far stays visible and can be downloaded. " +
+    "Adding dates or a client name to a question makes it faster.";
+  const askSr = (text) => h("span", { class: "sr-only" }, text);
+
+  const Ask = {
+    sid: null, btn: null, host: null, el: null, isOpen: false, status: null, off: false, gen: 0,
+    aid: null, d: null, st: null, last: 0, tab: "answer", page: null, shown: 0, timer: null, errors: 0,
+    pending: 0, stopping: false, detailSig: "", pop: null, backBtn: null, scrollTop: 0, mql: null, wantFocus: false,
+
+    base() { return `/api/sessions/${this.sid}`; },
+    askUrl(aid = this.aid) { return `/api/sessions/${this.sid}/asks/${aid}`; },
+    docked() { return window.matchMedia(ASK_DOCK).matches; },
+
+    attach(sid, btn, host) {
+      this.detach();
+      this.sid = sid; this.btn = btn; this.host = host;
+      btn.setAttribute("aria-controls", "ask-panel");
+      btn.setAttribute("aria-expanded", "false");
+      this.mql = window.matchMedia(ASK_DOCK);
+      this.mql.addEventListener("change", this.onWidth);
+      document.addEventListener("pointerdown", this.onOutside, true);
+    },
+
+    detach() {
+      this.gen++;
+      this.stopPolling();
+      if (this.mql) { this.mql.removeEventListener("change", this.onWidth); this.mql = null; }
+      document.removeEventListener("pointerdown", this.onOutside, true);
+      if (this.el) this.el.panel.remove();
+      this.removeBack();
+      Object.assign(this, { sid: null, btn: null, host: null, el: null, isOpen: false, status: null, off: false, aid: null,
+        d: null, st: null, last: 0, page: null, pop: null, detailSig: "" });
+    },
+
+    onWidth: () => Ask.applyMode(),
+    onOutside: (e) => {
+      const p = Ask.pop;
+      if (p && !p.node.contains(e.target) && !(p.anchor && p.anchor.contains(e.target))) Ask.closePop(false);
+    },
+
+    toggle() { if (this.isOpen) this.close(true); else this.open(true); },
+
+    open(focus) {
+      if (!this.sid) return;
+      if (!this.el) this.build();
+      this.removeBack();
+      this.isOpen = true;
+      this.el.panel.hidden = false;
+      this.host.classList.add("ask-open");
+      this.btn.setAttribute("aria-expanded", "true");
+      this.applyMode();
+      // Until the first answer from the server only the close button is there: focus moves on once the form shows.
+      if (focus) this.wantFocus = !this.focusFirst();
+      this.refresh();
+    },
+
+    close(focusBtn) {
+      if (!this.isOpen) return;
+      this.closePop(false);
+      this.isOpen = false;
+      this.stopPolling();
+      this.el.panel.hidden = true;
+      this.host.classList.remove("ask-open");
+      this.btn.setAttribute("aria-expanded", "false");
+      this.applyMode();
+      if (focusBtn) this.btn.focus();
+    },
+
+    /** Docked beside the list from 1300 px wide; below that it covers the page, and what is behind cannot be reached meanwhile. */
+    applyMode() {
+      if (!this.el) return;
+      const overlay = this.isOpen && !this.docked();
+      this.el.panel.classList.toggle("ask-overlay", overlay);
+      const v = Viewer.el;
+      if (v.side) v.side.inert = overlay;
+      if (v.main) v.main.inert = overlay || (!!v.side && v.side.classList.contains("show"));
+    },
+
+    /** Focus the code field or the question box; false when neither is shown yet. */
+    focusFirst() {
+      const el = this.el;
+      const t = [el.code, el.req].find((x) => !x.closest("[hidden]"));
+      (t || el.close).focus({ preventScroll: true });
+      return !!t;
+    },
+
+    // ---------------------------------------------------------------- polling
+    stopPolling() { clearTimeout(this.timer); this.timer = null; },
+    schedule(ms) {
+      clearTimeout(this.timer);
+      this.timer = this.isOpen ? setTimeout(() => this.tick(), ms) : null;
+    },
+    /** How long until the next look: every second while reading, every 5 s while waiting, not at all when finished. */
+    delay() {
+      const s = this.st && this.st.state;
+      if (this.aid && (this.pending > 0 || !s || ASK_RUNNING.has(s))) return 1000;
+      if (this.aid && ASK_WAITING.has(s)) return 5000;
+      return this.indexBusy() ? 5000 : 0;
+    },
+    indexBusy() {
+      const x = this.status;
+      // "missing" too: the server is about to start preparing (it reports "building" once asked to)
+      return !!(x && x.unlocked && x.index && !["ready", "failed"].includes(x.index.state));
+    },
+    anyActive() {
+      if (this.aid && this.st && !ASK_FINAL.has(this.st.state)) return true;
+      // the shown question's own state is fresher than the list's
+      return ((this.status && this.status.asks) || []).some((a) => a.id !== this.aid && !ASK_FINAL.has(a.state));
+    },
+    guard(promise) {
+      return Promise.resolve(promise).catch((e) => { if (!this.handle(e)) toast(e.message, "error"); });
+    },
+
+    async tick() {
+      this.timer = null;
+      if (!this.isOpen) return;
+      const gen = this.gen;
+      try {
+        let more = false;
+        if (this.aid && (this.pending > 0 || !this.st || !ASK_FINAL.has(this.st.state))) more = await this.pollEvents(gen);
+        if (gen !== this.gen) return;
+        if (this.indexBusy()) await this.loadStatus();
+        if (gen !== this.gen) return;
+        this.errors = 0;
+        const ms = more ? 200 : this.delay();
+        if (ms) this.schedule(ms);
+      } catch (e) {
+        if (gen !== this.gen || this.handle(e)) return;
+        this.errors++;
+        if (this.errors === 1) toast(e.message, "error");
+        this.schedule(Math.min(30000, 5000 * this.errors));
+      }
+    },
+
+    /** New events since the last look; returns true when more are waiting. */
+    async pollEvents(gen) {
+      const r = await api(`${this.askUrl()}/events?after=${this.last}`);
+      if (gen !== this.gen) return false;
+      const was = this.st && this.st.state;
+      const events = r.events || [];
+      this.last = r.last;
+      let detail = false, rows = false;
+      for (const ev of events) {
+        if (["understood", "stage", "timeline", "units"].includes(ev.type)) detail = true;
+        else if (ev.type === "rows") rows = true;
+        else if (ev.type === "refined") {
+          detail = rows = true;
+          const done = ev.label ? `Done: ${ev.label}` : "";
+          this.say([done, ev.reply && ev.reply !== ev.label ? ev.reply : ""].filter(Boolean).join(" ") || "Done.");
+        } else if (["done", "partial", "error"].includes(ev.type)) detail = rows = true;
+      }
+      this.st = r.state || this.st;
+      const now = this.st && this.st.state;
+      // After a POST that queued the question, keep looking for a few seconds until the server shows it moving.
+      this.pending = ASK_FINAL.has(now) ? Math.max(0, this.pending - 1) : 0;
+      if (now !== was) detail = true;                       // the buttons and chips follow the state
+      if (ASK_FINAL.has(now)) this.stopping = false;
+      if (ASK_FINAL.has(now) && was && !ASK_FINAL.has(was)) { rows = true; this.guard(this.loadStatus()); }
+      this.renderProgress();
+      if (detail) await this.loadDetail(gen);
+      if (rows) await this.newRows(gen);
+      return events.length >= 200;
+    },
+
+    /** Rows changed: show them, unless the person is further down the table (then offer a refresh instead). */
+    async newRows(gen) {
+      if (this.shown > ASK_PAGE) { this.el.fresh.hidden = false; return; }
+      await this.loadTable(true, gen);
+    },
+
+    /** Errors any Ask call can get; true when handled here. */
+    handle(e) {
+      if (!this.el) return true;
+      if (e.code === "ask_off") { this.off = true; this.renderStatus(); return true; }
+      if (e.code === "ask_code") {
+        this.status = Object.assign({}, this.status, { unlocked: false, asks: [] });
+        this.clearCurrent();
+        this.renderStatus();
+        return true;
+      }
+      if (e.code === "ask_gone" && this.aid) {
+        toast(e.message, "error");
+        this.clearCurrent();
+        this.guard(this.loadStatus());
+        return true;
+      }
+      return false;
+    },
+
+    // ---------------------------------------------------------------- loading
+    async refresh() {
+      try { await this.loadStatus(); } catch (e) { if (!this.handle(e)) toast(e.message, "error"); return; }
+      if (!this.isOpen) return;
+      if (this.wantFocus) {
+        this.wantFocus = false;
+        if (document.activeElement === this.el.close) this.focusFirst();
+      }
+      const asks = (this.status && this.status.asks) || [];
+      if (this.aid && !asks.some((a) => a.id === this.aid)) this.clearCurrent();
+      if (!this.aid && asks.length) {
+        const pick = asks.find((a) => !ASK_FINAL.has(a.state)) || asks[0];
+        await this.show(pick.id);
+        return;
+      }
+      if (this.aid) this.schedule(0);
+      else if (this.delay()) this.schedule(this.delay());
+    },
+
+    async loadStatus() {
+      const x = await api(`${this.base()}/ask/status`);
+      if (!this.el) return;
+      this.status = x;
+      this.off = false;
+      this.renderStatus();
+    },
+
+    /** Make `aid` the question shown in the panel. */
+    async show(aid) {
+      const gen = ++this.gen;
+      this.closePop(false);
+      Object.assign(this, { aid, d: null, st: null, last: 0, tab: "answer", page: null, shown: 0, stopping: false,
+        pending: 0, detailSig: "", errors: 0 });
+      this.renderSkeleton();
+      try {
+        // Events from before are skipped: the answer loaded below already shows what they did.
+        for (;;) {
+          const r = await api(`${this.askUrl()}/events?after=${this.last}`);
+          if (gen !== this.gen) return;
+          this.last = r.last;
+          this.st = r.state;
+          if ((r.events || []).length < 200) break;
+        }
+        this.renderProgress();
+        await Promise.all([this.loadDetail(gen), this.loadTable(true, gen)]);
+      } catch (e) {
+        if (gen === this.gen && !this.handle(e)) toast(e.message, "error");
+      }
+      if (gen === this.gen && this.delay()) this.schedule(this.delay());
+    },
+
+    clearCurrent() {
+      this.gen++;
+      this.closePop(false);
+      Object.assign(this, { aid: null, d: null, st: null, last: 0, page: null, shown: 0, pending: 0, stopping: false, detailSig: "" });
+      if (!this.el) return;
+      this.el.cur.hidden = true;
+      this.el.keep.hidden = !this.anyActive();
+      this.renderHistory();
+    },
+
+    async loadDetail(gen = this.gen) {
+      const d = await api(this.askUrl());
+      if (gen !== this.gen) return;
+      this.d = d;
+      this.st = Object.assign({}, d.progress, { state: d.state, why: d.why, label: d.label, note: d.note,
+        resume_at: d.resume_at, ahead: (d.queue && d.queue.ahead) || 0 });
+      this.renderDetail();
+      this.renderProgress();
+    },
+
+    async loadTable(reset, gen = this.gen) {
+      if (!this.aid) return;
+      const tab = this.tab;
+      const offset = reset || !this.page ? 0 : this.page.rows.length;
+      const r = await api(`${this.askUrl()}/table?tab=${tab}&offset=${offset}&limit=${ASK_PAGE}`);
+      if (gen !== this.gen || tab !== this.tab) return;
+      if (offset === 0 || !this.page) this.page = r;
+      else Object.assign(this.page, { rows: this.page.rows.concat(r.rows || []), total: r.total, counts: r.counts, v: r.v });
+      this.shown = this.page.rows.length;
+      if (offset === 0) this.el.fresh.hidden = true;
+      this.renderTabs();
+      this.renderTable();
+      this.renderDownloads();
+    },
+
+    async reloadAll() {
+      const gen = this.gen;
+      await Promise.all([this.loadDetail(gen), this.loadTable(true, gen)]);
+    },
+
+    /** A POST said the question is queued again: look at it right away, and for a few seconds even if it still looks finished. */
+    wake() {
+      this.pending = 5;
+      this.renderProgress();
+      this.schedule(0);
+    },
+
+    // ---------------------------------------------------------------- actions
+    async submit(kind, text) {
+      const el = this.el;
+      const request = (text === undefined ? el.req.value : text).trim();
+      el.reqMsg.textContent = "";
+      if (!request) { el.reqMsg.textContent = "Please type a question first."; el.req.focus(); return; }
+      el.askBtn.disabled = true;
+      try {
+        // The time zone lets email dates show the day the user's calendar shows (an evening email is not tomorrow).
+        const r = await api(`${this.base()}/asks`, { method: "POST", body: { request, kind, tz: -new Date().getTimezoneOffset() } });
+        if (text === undefined) el.req.value = "";
+        this.status = Object.assign({}, this.status, {
+          asks: [{ id: r.id, request, kind, state: r.state, label: "", created: Date.now() / 1000, rows: 0 }]
+            .concat(((this.status && this.status.asks) || []).filter((a) => a.id !== r.id)) });
+        await this.show(r.id);
+        this.guard(this.loadStatus());
+        const heading = el.curQ;
+        if (heading && !el.cur.hidden) heading.focus({ preventScroll: false });
+      } catch (e) {
+        if (!this.handle(e)) el.reqMsg.textContent = e.message;
+      } finally {
+        el.askBtn.disabled = false;
+      }
+    },
+
+    async unlock() {
+      const el = this.el;
+      const code = el.code.value;
+      if (!code) { el.code.focus(); return; }
+      el.codeBtn.disabled = true;
+      el.codeMsg.textContent = "";
+      try {
+        await api("/api/ask-access", { method: "POST", body: { code } });
+        el.code.value = "";
+        await this.refresh();
+        this.focusFirst();
+      } catch (e) {
+        el.codeMsg.textContent = e.message;
+      } finally {
+        el.codeBtn.disabled = false;
+      }
+    },
+
+    async stop() {
+      const el = this.el;
+      this.stopping = true;
+      this.renderProgress();
+      try {
+        const r = await api(`${this.askUrl()}/stop`, { method: "POST", body: {} });
+        if (r.state !== "stopping") this.stopping = false;
+        this.schedule(0);
+      } catch (e) {
+        this.stopping = false;
+        this.renderProgress();
+        if (!this.handle(e)) toast(e.message, "error");
+      }
+      // Stop may now be hidden: keep the keyboard in the panel, not lost to the page
+      const next = [el.stop, el.cont].find((b) => !b.hidden);
+      (next || el.curQ).focus({ preventScroll: true });
+    },
+
+    async resume() {
+      try {
+        await api(`${this.askUrl()}/continue`, { method: "POST", body: {} });
+        this.wake();
+        await this.loadDetail();
+        this.el.stop.focus();
+      } catch (e) { if (!this.handle(e)) toast(e.message, "error"); }
+    },
+
+    baseV() { return this.page ? this.page.v : (this.d && this.d.current_v) || 1; },
+
+    /** Table changes from the menus: made at once, or queued when the AI has to read something. */
+    async ops(list) {
+      this.closePop(true);
+      try {
+        const r = await api(`${this.askUrl()}/ops`, { method: "POST", body: { base_v: this.baseV(), ops: list } });
+        this.say(r.label ? `Done: ${r.label}` : "Done.");
+        if (r.queued) this.wake();
+        await this.reloadAll();
+      } catch (e) { this.changeFailed(e); }
+    },
+
+    changeFailed(e) {
+      if (this.handle(e)) return;
+      this.say(e.message, true);
+      if (e.code === "stale") this.guard(this.reloadAll());
+    },
+
+    async refine() {
+      const el = this.el;
+      const text = el.refineIn.value.trim();
+      if (!text) { el.refineIn.focus(); return; }
+      el.refineBtn.disabled = true;
+      try {
+        const r = await api(`${this.askUrl()}/refine`, { method: "POST", body: { text, base_v: this.baseV() } });
+        el.refineIn.value = "";
+        if (r.kind === "queued") { this.say(r.reply || "Working on it…"); this.wake(); return; }
+        this.say(r.kind === "undo" ? "Undone." : r.label ? `Done: ${r.label}` : "Done.");
+        if (r.queued) this.wake();
+        await this.reloadAll();
+      } catch (e) {
+        this.changeFailed(e);
+      } finally {
+        el.refineBtn.disabled = false;
+      }
+    },
+
+    async undo() {
+      try {
+        await api(`${this.askUrl()}/undo`, { method: "POST", body: { base_v: this.baseV() } });
+        this.say("Undone.");
+        await this.reloadAll();
+        if (!this.el.undo.disabled) this.el.undo.focus(); else this.el.refineIn.focus();
+      } catch (e) { this.changeFailed(e); }
+    },
+
+    async remove(a) {
+      const ok = await confirmDialog({ title: "Delete this question?", text: `“${a.request}” and its answer will be deleted from this file. This cannot be undone.`,
+        okLabel: "Delete", danger: true });
+      if (!ok) return;
+      try { await api(this.askUrl(a.id), { method: "DELETE" }); } catch (e) { if (e.status !== 404 && !this.handle(e)) return toast(e.message, "error"); }
+      if (a.id === this.aid) this.clearCurrent();
+      toast("The question was deleted.");
+      await this.guard(this.loadStatus());
+      if (this.el) (this.el.histList.querySelector("button") || this.el.req).focus();
+    },
+
+    say(text, error) {
+      if (!this.el) return;
+      this.el.refineMsg.textContent = plainDates(text);
+      this.el.refineMsg.classList.toggle("ask-error", !!error);
+    },
+
+    fill(input, text) {
+      input.value = text;
+      input.focus();
+      input.scrollIntoView({ block: "nearest" });
+    },
+
+    pickTab(id) {
+      if (id === this.tab) return;
+      this.tab = id;
+      this.shown = 0;
+      this.closePop(false);
+      this.renderTabs();
+      this.guard(this.loadTable(true));
+    },
+
+    /** Open an email from a source. When the panel covers the page it steps aside, with a button to come back. */
+    openEmail(id) {
+      if (!id) return;
+      this.closePop(false);
+      if (!this.docked()) {
+        this.scrollTop = this.el.body.scrollTop;
+        this.close(false);
+        this.showBack();
+      }
+      Viewer.select(id);
+    },
+    showBack() {
+      this.removeBack();
+      this.backBtn = h("button", { class: "btn primary ask-back", type: "button", onclick: () => this.back() }, icon("back"), "Back to answer");
+      document.body.append(this.backBtn);
+    },
+    back() {
+      const anchor = this.lastAnchor;
+      this.open(false);
+      this.el.body.scrollTop = this.scrollTop;
+      (anchor && anchor.isConnected ? anchor : this.el.close).focus({ preventScroll: true });
+    },
+    removeBack() { if (this.backBtn) { this.backBtn.remove(); this.backBtn = null; } },
+
+    // ---------------------------------------------------------------- popover (sources, menus, small forms)
+    openPop(anchor, title, kids) {
+      this.closePop(false);
+      this.lastAnchor = anchor;
+      const close = h("button", { class: "btn ghost small icon-only", type: "button", "aria-label": "Close", title: "Close", onclick: () => this.closePop(true) }, icon("x"));
+      const body = h("div", { class: "ask-pop-body" }, kids);
+      const node = h("div", { class: "ask-pop", role: "dialog", "aria-labelledby": "ask-pop-title" },
+        h("div", { class: "ask-pop-head" }, h("h3", { id: "ask-pop-title" }, title), close), body);
+      this.pop = { node, anchor, body };
+      const host = this.el.body;
+      host.append(node);
+      const a = anchor.getBoundingClientRect(), b = host.getBoundingClientRect();
+      node.style.top = `${Math.max(0, a.bottom - b.top + host.scrollTop + 4)}px`;
+      node.scrollIntoView({ block: "nearest" });
+      this.focusPop();
+    },
+    setPop(kids) {
+      if (!this.pop) return;
+      this.pop.body.replaceChildren(...kids);
+      this.focusPop();
+    },
+    focusPop() {
+      const n = this.pop.node;
+      (n.querySelector(".ask-pop-body :is(input, select, button)") || n.querySelector("button")).focus({ preventScroll: true });
+    },
+    closePop(focus) {
+      if (!this.pop) return;
+      const { node, anchor } = this.pop;
+      this.pop = null;
+      const inside = node.contains(document.activeElement);
+      node.remove();
+      if (!focus && !inside) return;
+      // The table may have been drawn again while the pop-up was open: find the same control by its key.
+      const key = anchor && anchor.dataset && anchor.dataset.key;
+      const again = anchor && anchor.isConnected ? anchor
+        : key ? this.el.body.querySelector(`[data-key="${CSS.escape(key)}"]`) : null;
+      (again || this.el.curQ).focus({ preventScroll: true });
+    },
+    menuBtn(label, fn) { return h("button", { class: "btn ghost small", type: "button", onclick: fn }, label); },
+
+    sourcesPop(title, cell, anchor) {
+      const src = cell.src || [], also = cell.also || [];
+      const kids = src.map((s) => this.sourceNode(s, cell.v));
+      if (!src.length && cell.flag === "edited") kids.push(h("p", { class: "ask-check" }, "Edited by you"));
+      const moreSrc = (cell.src_total || 0) - src.length;
+      if (moreSrc > 0) kids.push(h("p", { class: "small muted" }, `…and ${plural(moreSrc, "more email")}.`));
+      if (also.length) {
+        kids.push(h("h4", { class: "ask-sub" }, "Also seen"));
+        for (const s of also) kids.push(this.sourceNode(s, s.value, true));
+        const moreAlso = (cell.also_total || 0) - also.length;
+        if (moreAlso > 0) kids.push(h("p", { class: "small muted" }, `…and ${plural(moreAlso, "more value")}.`));
+      }
+      this.openPop(anchor, title, kids);
+    },
+
+    sourceNode(s, value, also) {
+      if (s.origin === "edited") return h("div", { class: "ask-src" }, h("p", { class: "ask-check" }, s.check || "Edited by you"));
+      const meta = [fmtDate(s.date) || s.date, s.sender].filter(Boolean).join(" · ");
+      return h("div", { class: "ask-src" },
+        also && s.value ? h("p", { class: "ask-also" }, s.value) : null,
+        meta ? h("p", { class: "ask-src-meta" }, meta) : null,
+        s.subject ? h("p", { class: "ask-src-subj" }, s.subject) : null,
+        s.attachment ? h("p", { class: "small muted" }, `In the attachment ${s.attachment}`) : null,
+        s.quote ? h("blockquote", { class: "ask-quote" }, this.quoteNodes(s, value)) : null,
+        s.check ? h("p", { class: "ask-check" }, s.check) : null,
+        s.item_id ? h("button", { class: "btn small", type: "button", onclick: () => this.openEmail(s.item_id) }, icon("open"), "Open email") : null);
+    },
+
+    /** The quote as text nodes, with the value inside a <mark>. */
+    quoteNodes(s, value) {
+      const q = String(s.quote || "");
+      const v = String(value || "").trim();
+      let a = v ? q.toLowerCase().indexOf(v.toLowerCase()) : -1, b = a + v.length;
+      if (a < 0) {
+        a = s.q_start | 0; b = s.q_end | 0;
+        if (!(b > a && b <= q.length)) return [q];
+      }
+      return [q.slice(0, a), h("mark", null, q.slice(a, b)), q.slice(b)];
+    },
+
+    columnMenu(c, anchor) {
+      this.openPop(anchor, c.label, [h("div", { class: "ask-menu" },
+        this.menuBtn("Sort A to Z, oldest first", () => this.ops([{ op: "sort", column: c.key, order: "asc" }])),
+        this.menuBtn("Sort Z to A, newest first", () => this.ops([{ op: "sort", column: c.key, order: "desc" }])),
+        this.menuBtn("Hide this column", () => this.ops([{ op: "hide_column", column: c.key }])),
+        this.menuBtn("Rename…", () => this.renameForm(c)),
+        this.menuBtn("Filter…", () => this.filterForm(c)))]);
+    },
+
+    form(onsubmit, fields, okLabel) {
+      return h("form", { class: "ask-mini-form", onsubmit: (e) => { e.preventDefault(); onsubmit(); } }, fields,
+        h("div", { class: "ask-row" },
+          h("button", { class: "btn small primary", type: "submit" }, okLabel),
+          h("button", { class: "btn small", type: "button", onclick: () => this.closePop(true) }, "Cancel")));
+    },
+
+    renameForm(c) {
+      const input = h("input", { type: "text", value: c.label, maxlength: "60", "aria-label": "New name of the column" });
+      this.setPop([this.form(() => {
+        const label = input.value.trim();
+        if (label && label !== c.label) this.ops([{ op: "rename_column", column: c.key, label }]); else this.closePop(true);
+      }, h("label", { class: "ask-field" }, h("span", null, "New name"), input), "Rename")]);
+    },
+
+    filterForm(c) {
+      const match = h("select", { "aria-label": "Keep rows where the value" }, ASK_MATCHES.map(([v, t]) => h("option", { value: v }, t)));
+      const value = h("input", { type: "text", maxlength: "200", "aria-label": "Value" });
+      match.addEventListener("change", () => { value.hidden = match.value === "empty" || match.value === "not_empty"; });
+      this.setPop([this.form(() => {
+        const m = match.value, needs = m !== "empty" && m !== "not_empty";
+        if (needs && !value.value.trim()) { value.focus(); return; }
+        this.ops([{ op: "filter_rows", column: c.key, match: m, value: needs ? value.value.trim() : "" }]);
+      }, h("div", { class: "ask-field" }, h("span", null, `Keep rows where ${c.label}`), match, value), "Filter")]);
+    },
+
+    rowName(r, cols) {
+      for (const c of cols) {
+        const cell = (r.cells || {})[c.key];
+        if (cell && cell.v && cell.flag !== "missing" && cell.flag !== "pending") return String(cell.v);
+      }
+      return `Row ${r.id}`;
+    },
+
+    rowMenu(r, cols, anchor) {
+      const items = this.tab === "outside"
+        ? [this.menuBtn("Move to the answer", () => this.ops([{ op: "include_rows", rows: [r.id] }]))]
+        : [this.menuBtn("Not a match", () => this.ops([{ op: "exclude_rows", rows: [r.id] }]))];
+      items.push(
+        this.menuBtn("Edit value…", () => this.editForm(r, cols)),
+        this.menuBtn("Delete row", () => this.ops([{ op: "delete_rows", rows: [r.id] }])),
+        this.menuBtn("Merge with…", () => this.mergeForm(r, cols)));
+      this.openPop(anchor, this.rowName(r, cols), [h("div", { class: "ask-menu" }, items)]);
+    },
+
+    editForm(r, cols) {
+      const current = (key) => { const c = (r.cells || {})[key]; return c && c.flag !== "missing" && c.flag !== "pending" ? String(c.v || "") : ""; };
+      const col = h("select", { "aria-label": "Column" }, cols.map((c) => h("option", { value: c.key }, c.label)));
+      const value = h("input", { type: "text", maxlength: "500", "aria-label": "New value", value: cols.length ? current(cols[0].key) : "" });
+      col.addEventListener("change", () => { value.value = current(col.value); });
+      this.setPop([this.form(() => this.ops([{ op: "edit_cell", row: r.id, column: col.value, value: value.value.trim() }]),
+        h("div", { class: "ask-field" }, h("span", null, "Change"), col, h("span", null, "to"), value), "Save")]);
+    },
+
+    mergeForm(r, cols) {
+      const others = ((this.page && this.page.rows) || []).filter((x) => x.id !== r.id);
+      if (!others.length) { this.setPop([h("p", { class: "small muted" }, "There is no other row on this page to merge with.")]); return; }
+      const pick = h("select", { "aria-label": "Row to merge with" }, others.map((x) => h("option", { value: String(x.id) }, this.rowName(x, cols))));
+      this.setPop([this.form(() => this.ops([{ op: "merge_rows", rows: [r.id, parseInt(pick.value, 10)] }]),
+        h("div", { class: "ask-field" }, h("span", null, "Merge with"), pick,
+          h("span", { class: "small muted" }, "Both rows' sources are kept. Differing values are marked.")), "Merge")]);
+    },
+
+    // ---------------------------------------------------------------- building
+    build() {
+      const el = this.el = {};
+      const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
+      el.close = h("button", { class: "btn ghost icon-only", type: "button", "aria-label": "Close Ask", title: "Close", onclick: () => this.close(true) }, icon("x"));
+      el.learn = h("p", { class: "ask-learn small", id: "ask-learn", hidden: true }, ASK_LEARN);
+      el.learnBtn = h("button", { class: "linkish", type: "button", "aria-expanded": "false", "aria-controls": "ask-learn",
+        onclick: () => {
+          el.learn.hidden = !el.learn.hidden;
+          el.learnBtn.setAttribute("aria-expanded", el.learn.hidden ? "false" : "true");
+          el.learnBtn.textContent = el.learn.hidden ? "Learn more" : "Show less";
+        } }, "Learn more");
+      el.keep = h("p", { class: "notice info ask-keep", hidden: true }, icon("info"),
+        h("span", null, `Keep this tab open and the computer awake. If it is closed for ${App.cfg.idle_minutes} minutes, the file and this answer are deleted.`));
+      el.loading = h("p", { class: "small muted" }, "Loading…");
+      el.off = h("p", { class: "notice warn", hidden: true }, "Ask is not available on this server.");
+
+      el.code = h("input", { type: "password", autocomplete: "off", maxlength: "200", "aria-label": "Code for Ask" });
+      el.codeBtn = h("button", { class: "btn primary", type: "submit" }, "Unlock");
+      el.codeMsg = h("p", { class: "small ask-error", role: "alert" });
+      el.access = h("form", { class: "ask-section", hidden: true, onsubmit: (e) => { e.preventDefault(); this.unlock(); } },
+        h("p", { class: "small" }, "Ask needs a code on this site. Ask whoever runs the site for it."),
+        h("div", { class: "ask-row" }, el.code, el.codeBtn), el.codeMsg);
+
+      el.broken = h("p", { class: "notice warn", role: "status", hidden: true });
+      el.indexText = h("span");
+      el.indexBar = h("div");
+      el.indexProg = h("div", { class: "progress" }, el.indexBar);
+      el.index = h("div", { class: "ask-index", hidden: true }, h("p", { class: "small muted" }, el.indexText), el.indexProg);
+
+      el.req = h("textarea", { id: "ask-request", rows: "3", maxlength: "1000", "aria-describedby": "ask-req-hint",
+        placeholder: "For example: Java placements in 2024 with client and rate",
+        onkeydown: (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); this.submit("question"); } } });
+      el.askBtn = h("button", { class: "btn primary", type: "submit" }, "Ask");
+      el.reqMsg = h("p", { class: "small ask-error", role: "alert" });
+      el.reqForm = h("form", { class: "ask-section ask-form", hidden: true, onsubmit: (e) => { e.preventDefault(); this.submit("question"); } },
+        h("label", { class: "ask-label", for: "ask-request" }, "Your question about this mailbox"),
+        el.req,
+        h("div", { class: "ask-row ask-form-foot" }, h("span", { class: "small muted", id: "ask-req-hint" }, `${mac ? "⌘" : "Ctrl"} + Enter also asks`), el.askBtn),
+        el.reqMsg,
+        h("div", { class: "ask-examples", role: "group", "aria-label": "Example questions (fill the box)" },
+          ASK_EXAMPLES.map((t) => h("button", { class: "ask-chip", type: "button", onclick: () => this.fill(el.req, t) }, t))));
+      // Outside the question form: the directory needs no AI, so it stays usable when the AI service is off.
+      el.dirLink = h("p", { class: "small ask-dir-link", hidden: true },
+        h("button", { class: "linkish", type: "button", onclick: () => this.submit("directory", "Everyone in this mailbox") },
+          "Directory: Everyone in this mailbox"));
+
+      // the question being shown
+      el.curQ = h("h3", { class: "ask-q", tabindex: "-1" });
+      el.curKind = h("p", { class: "small muted ask-kind" });
+      el.line = h("p", { class: "ask-line", "aria-live": "polite" });
+      el.bar = h("div");
+      el.barWrap = h("div", { class: "progress" }, el.bar);
+      el.note = h("p", { class: "small muted ask-note", hidden: true });
+      el.ahead = h("p", { class: "small ask-ahead", hidden: true });
+      el.freePlan = h("p", { class: "notice warn", hidden: true }, icon("info"), h("span", null, ASK_FREE_PLAN));
+      el.stop = h("button", { class: "btn small", type: "button", hidden: true, onclick: () => this.stop() }, "Stop");
+      el.cont = h("button", { class: "btn small primary", type: "button", hidden: true, onclick: () => this.resume() }, "Continue");
+      const progress = h("div", { class: "ask-progress" }, el.line, el.barWrap, el.note, el.ahead, el.freePlan,
+        h("div", { class: "ask-row ask-actions" }, el.stop, el.cont));
+
+      el.facts = h("ul", { class: "ask-facts" });
+      el.searchedList = h("ul", { class: "ask-plain-list small" });
+      el.searched = h("details", { class: "ask-details" }, h("summary", null, "Searched"), el.searchedList);
+      el.assume = h("ul", { class: "ask-plain-list small" });
+      el.understood = h("section", { class: "ask-section", "aria-labelledby": "ask-understood-h", hidden: true },
+        h("h4", { class: "ask-sub", id: "ask-understood-h" }, "What I understood"), el.facts, el.assume, el.searched);
+
+      el.summary = h("ul", { class: "ask-summary" });
+      el.timeline = h("ol", { class: "ask-timeline" });
+      el.tlMore = h("button", { class: "linkish small", type: "button", hidden: true });
+      el.tlBox = h("details", { class: "ask-details", open: true }, h("summary", null, "Every email with this person"), el.timeline, el.tlMore);
+      el.person = h("section", { class: "ask-section", hidden: true, "aria-label": "About this person" }, el.summary, el.tlBox);
+
+      el.tabs = h("div", { class: "ask-tabs", role: "tablist", "aria-label": "Parts of the answer" });
+      el.empty = h("p", { class: "small muted ask-empty", hidden: true });
+      el.tableNote = h("p", { class: "small muted", hidden: true });
+      el.fresh = h("button", { class: "btn small ask-fresh", type: "button", hidden: true, onclick: () => { this.shown = 0; this.guard(this.loadTable(true)); } }, "New rows: refresh");
+      el.readNext = h("button", { class: "btn small", type: "button", hidden: true, onclick: () => this.ops([{ op: "read_more", n: 50 }]) }, "Read these next (50)");
+      el.tableWrap = h("div", { class: "ask-table-wrap", hidden: true });
+      el.more = h("button", { class: "btn small", type: "button", hidden: true, dataset: { key: "more" }, onclick: () => this.guard(this.loadTable(false)) }, "Show more");
+      el.hiddenCols = h("div", { class: "ask-hidden-cols small", hidden: true });
+      el.tabPanel = h("div", { class: "ask-tabpanel", role: "tabpanel", id: "ask-tabpanel" },
+        el.fresh, el.readNext, el.empty, el.tableNote, el.tableWrap, el.more, el.hiddenCols);
+
+      el.refineIn = h("input", { type: "text", maxlength: "500", "aria-label": "Change the answer",
+        placeholder: "For example: only 2025, hide rate, add visa column" });
+      el.refineBtn = h("button", { class: "btn", type: "submit" }, "Change");
+      el.refineMsg = h("p", { class: "small ask-msg", role: "status" });
+      el.undo = h("button", { class: "btn small", type: "button", disabled: true, onclick: () => this.undo() }, "Undo");
+      el.dlText = h("span", { class: "small ask-dl-text" });
+      el.xlsx = h("a", { class: "btn small", download: "" }, icon("download"), "Excel");
+      el.csv = h("a", { class: "btn small", download: "" }, icon("download"), "CSV");
+      el.dl = h("div", { class: "ask-row ask-dl", hidden: true }, el.dlText, el.xlsx, el.csv);
+      el.results = h("section", { class: "ask-section", "aria-label": "The answer", hidden: true },
+        el.tabs, el.tabPanel,
+        h("form", { class: "ask-section ask-refine", onsubmit: (e) => { e.preventDefault(); this.refine(); } },
+          h("div", { class: "ask-row" }, el.refineIn, el.refineBtn), el.refineMsg),
+        h("div", { class: "ask-row ask-wrap" }, el.undo), el.dl);
+
+      el.cur = h("section", { class: "ask-current", hidden: true, "aria-labelledby": "ask-cur-h" },
+        h("h3", { class: "sr-only", id: "ask-cur-h" }, "Current question"), el.curQ, el.curKind, progress, el.understood, el.person, el.results);
+
+      el.histList = h("ul", { class: "ask-hist-list" });
+      el.histSum = h("summary", null, "Your questions in this file");
+      el.history = h("details", { class: "ask-details ask-history", hidden: true }, el.histSum, el.histList);
+
+      el.body = h("div", { class: "ask-body" },
+        h("p", { class: "ask-privacy small muted" }, (App.cfg.ask && App.cfg.ask.privacy) || "", " ", el.learnBtn),
+        el.learn, el.keep, el.loading, el.off, el.access, el.broken, el.index, el.reqForm, el.dirLink, el.cur, el.history);
+      el.panel = h("aside", { class: "ask-panel", id: "ask-panel", role: "complementary", "aria-label": "Ask the mailbox", hidden: true,
+        onkeydown: (e) => {
+          if (e.key !== "Escape") return;
+          if (this.pop) { e.preventDefault(); this.closePop(true); }
+          else if (!this.docked()) { e.preventDefault(); this.close(true); }
+        } },
+        h("div", { class: "ask-head" }, h("h2", null, "Ask the mailbox"), el.close), el.body);
+      this.host.append(el.panel);
+    },
+
+    // ---------------------------------------------------------------- rendering
+    renderStatus() {
+      const el = this.el, x = this.status || {};
+      if (!el) return;
+      el.loading.hidden = !!this.status || this.off;
+      const needsCode = !!(App.cfg.ask && App.cfg.ask.needs_code);
+      const locked = !this.off && needsCode && x.unlocked === false;
+      const usable = !this.off && !!this.status && !locked;
+      el.off.hidden = !this.off;
+      el.access.hidden = !locked;
+      el.broken.hidden = !(usable && x.ai_broken);
+      el.broken.textContent = x.ai_broken || "";
+      const ix = x.index || {};
+      const ixFailed = ix.state === "failed";      // the server says failed only after its second try
+      el.reqForm.hidden = !usable || !!x.ai_broken || ixFailed;
+      el.dirLink.hidden = !usable || ixFailed;
+      const preparing = usable && !!ix.state && ix.state !== "ready" && ix.state !== "missing";
+      el.index.hidden = !preparing;
+      if (preparing) {
+        const failed = ix.state === "failed";
+        el.indexText.textContent = ix.label || (ix.total
+          ? `Preparing this mailbox for questions: ${ix.stage || "working"} (${num(ix.done)} of ${num(ix.total)})`
+          : "Preparing this mailbox for questions…");
+        el.index.classList.toggle("ask-failed", failed);
+        el.indexProg.hidden = failed;
+        el.indexProg.classList.toggle("indeterminate", !ix.total);
+        el.indexBar.style.width = ix.total ? `${Math.min(100, (ix.done / ix.total) * 100).toFixed(1)}%` : "";
+      }
+      if (this.off || locked) el.cur.hidden = true;
+      el.keep.hidden = !usable || !this.anyActive();
+      this.renderHistory();
+    },
+
+    renderHistory() {
+      const el = this.el;
+      const asks = (!this.off && this.status && this.status.asks) || [];
+      el.history.hidden = !asks.length;
+      el.histSum.textContent = `Your questions in this file (${asks.length})`;
+      keepFocus(el.histList, () => el.histList.replaceChildren(...asks.map((a) => {
+        const current = a.id === this.aid;
+        const words = [ASK_STATE_WORDS[a.state] || a.state, a.rows ? plural(a.rows, "row") : ""].filter(Boolean).join(" · ");
+        return h("li", { class: "ask-hist" + (current ? " current" : "") },
+          h("div", { class: "ask-hist-text" }, h("span", { class: "ask-hist-q", title: a.request }, a.request), h("span", { class: "small muted" }, words)),
+          h("button", { class: "btn small", type: "button", disabled: current, dataset: { key: `open-${a.id}` },
+            "aria-label": current ? "Shown above" : `Open: ${a.request}`, onclick: () => this.guard(this.show(a.id)) }, current ? "Shown" : "Open"),
+          h("button", { class: "btn small ghost icon-only danger", type: "button", title: "Delete", dataset: { key: `del-${a.id}` },
+            "aria-label": `Delete: ${a.request}`, onclick: () => this.remove(a) }, icon("trash")));
+      })), () => el.histList.querySelector("button:not([disabled])"));
+    },
+
+    renderSkeleton() {
+      const el = this.el;
+      const a = ((this.status && this.status.asks) || []).find((x) => x.id === this.aid);
+      el.cur.hidden = false;
+      el.curQ.textContent = a ? a.request : "";
+      el.curKind.hidden = true;
+      el.line.textContent = "Loading…";
+      el.barWrap.hidden = true;
+      for (const n of [el.note, el.ahead, el.freePlan, el.stop, el.cont, el.understood, el.person, el.results]) n.hidden = true;
+      el.refineMsg.textContent = "";
+      el.refineIn.value = "";
+      el.searched.open = false;
+      this.renderHistory();
+    },
+
+    /** Fill {time} and {d} in a paused label from resume_at, in this computer's time. */
+    fillTime(label) {
+      const at = this.st && this.st.resume_at;
+      if (!at) return label.replace(/\{time\}/g, "later").replace(/ ?\(in \{d\}\)/g, "");
+      const left = at - Date.now() / 1000;
+      if (left <= 0) {   // its time has come: it starts again as soon as the AI service is free
+        const ahead = (this.st && this.st.ahead) || (this.d && this.d.queue && this.d.queue.ahead) || 0;
+        const when = ahead > 0 ? " once the question ahead of it has finished" : " in a moment";
+        return label.replace(/ at \{time\}( \(in \{d\}\))?/g, when).replace(/\{time\}/g, clockTime(at));
+      }
+      return label.replace(/\{time\}/g, clockTime(at)).replace(/\{d\}/g, fmtDuration(left) || "a moment");
+    },
+
+    renderProgress() {
+      const el = this.el, st = this.st || {}, d = this.d || {};
+      if (!el || !this.aid) return;
+      const starting = this.pending > 0 && ASK_FINAL.has(st.state);
+      const state = starting ? "queued" : (st.state || "queued");
+      const final = ASK_FINAL.has(state);
+      const text = starting ? "Starting…" : this.fillTime(st.label || ASK_STATE_WORDS[state] || "");
+      if (el.line.textContent !== text) el.line.textContent = text;
+      // A question Ask does not answer is not an error: the state says so before the details have loaded.
+      const unsupported = d.route === "unsupported" || st.error === "unsupported";
+      el.line.classList.toggle("ask-error", state === "failed" && !unsupported);
+      el.note.textContent = st.note || "";
+      el.note.hidden = final || !st.note;
+      const known = state === "reading" && st.total > 0;
+      el.barWrap.hidden = final || state === "paused";
+      el.barWrap.classList.toggle("indeterminate", !known);
+      el.bar.style.width = known ? `${Math.min(100, (st.done / st.total) * 100).toFixed(1)}%` : "";
+      const ahead = state === "queued" ? (st.ahead || 0) : 0;
+      el.ahead.textContent = ahead ? `Waiting: ${plural(ahead, "question")} ahead of yours.` : "";
+      el.ahead.hidden = !ahead || /ahead of yours/.test(text);
+      el.freePlan.hidden = final || !((st.convs || 0) > ASK_FREE_PLAN_CONVS);
+      const hadFocus = document.activeElement === el.stop || document.activeElement === el.cont;
+      el.stop.hidden = final || d.kind === "directory";
+      el.stop.disabled = this.stopping;
+      el.stop.textContent = this.stopping ? "Stopping…" : "Stop";
+      el.cont.hidden = !(state === "partial" && d.stopped);
+      // The button that had the keyboard was hidden (the question stopped or finished): keep focus in the panel
+      if (hadFocus && (document.activeElement === document.body || document.activeElement.hidden)) {
+        ([el.cont, el.stop].find((b) => !b.hidden) || el.curQ).focus({ preventScroll: true });
+      }
+      el.keep.hidden = !this.anyActive();
+      this.renderDownloads();
+    },
+
+    renderDetail() {
+      const d = this.d, el = this.el;
+      el.cur.hidden = false;
+      el.curQ.textContent = d.request;
+      el.curKind.hidden = d.kind !== "directory";
+      el.curKind.textContent = "A list of everyone in this mailbox. It needs no AI.";
+      const pr = d.progress || {};
+      const nothing = d.state === "failed" && !(pr.rows || pr.review || pr.outside || pr.unread);
+      el.results.hidden = !d.route || d.route === "unsupported" || nothing;
+      el.refineIn.placeholder = d.kind === "directory" ? "For example: hide Phone, sort by Last seen"
+        : "For example: only 2025, hide rate, add visa column";
+      const sig = JSON.stringify([d.understood, d.stages, d.piles, d.assumptions, d.summary, d.timeline, d.undo_label, d.current_v]);
+      if (sig === this.detailSig) return;
+      this.detailSig = sig;
+      keepFocus(el.cur, () => {
+        this.renderUnderstood(d);
+        this.renderPerson(d);
+        el.undo.disabled = !d.undo_label;
+        el.undo.textContent = d.undo_label ? `Undo: ${plainDates(d.undo_label)}` : "Undo";
+      }, () => el.refineIn);
+    },
+
+    renderUnderstood(d) {
+      const el = this.el;
+      const chips = d.understood || [], stages = d.stages || [], piles = d.piles || [], assume = d.assumptions || [];
+      el.understood.hidden = !chips.length && !stages.length && !assume.length;
+      el.facts.replaceChildren(...chips.map((c, i) => h("li", { class: "ask-fact" },
+        h("span", null, h("b", null, `${c.k}: `), c.v),
+        c.say ? h("button", { class: "linkish small ask-say", type: "button", dataset: { key: `say-${i}` }, title: "Put this in the box below, to change the answer",
+          onclick: () => this.fill(el.refineIn, c.say) }, `Say: “${c.say}”`) : null,
+        c.ask ? h("button", { class: "linkish small ask-say", type: "button", dataset: { key: `ask-${i}` }, title: "Put this in the question box, to ask it as a new question",
+          onclick: () => this.fill(el.req, c.ask) }, `Ask: “${c.ask}”`) : null)));
+      el.assume.hidden = !assume.length;
+      el.assume.replaceChildren(...assume.map((a) => h("li", null, a)));
+      el.searched.hidden = !stages.length && !piles.length;
+      el.searchedList.replaceChildren(
+        ...stages.map((s) => h("li", null, `${num(s.count)} ${s.label}`)),
+        ...piles.map((p) => h("li", null, `Set aside: ${num(p.count)} ${p.label}`)));
+    },
+
+    renderPerson(d) {
+      const el = this.el;
+      const sum = d.summary || [], tl = d.timeline || [];
+      el.person.hidden = !sum.length && !tl.length;
+      el.summary.hidden = !sum.length;
+      el.summary.replaceChildren(...sum.map((line, i) => h("li", null, plainDates(line.text),
+        (line.src || []).map((s, j) => h("sup", null, h("button", { class: "linkish ask-ref", type: "button", dataset: { key: `ref-${i}-${j}` },
+          "aria-label": `Source ${j + 1} of this sentence`, onclick: (e) => this.openPop(e.currentTarget, `Source ${j + 1}`, [this.sourceNode(s, "")]) }, String(j + 1)))))));
+      el.tlBox.hidden = !tl.length;
+      el.tlBox.firstChild.textContent = `Every email with this person (${num(tl.length)})`;
+      const draw = (n) => {
+        el.timeline.replaceChildren(...tl.slice(0, n).map((t, i) => h("li", null,
+          h("button", { class: "ask-tl", type: "button", disabled: !t.item_id, dataset: { key: `tl-${i}` }, onclick: () => this.openEmail(t.item_id) },
+            h("span", { class: "ask-tl-date" }, fmtDate(t.date) || t.date || ""),
+            h("span", { class: "ask-tl-dir" }, ASK_DIRECTIONS[t.direction] || t.direction || ""),
+            h("span", { class: "ask-tl-subj" }, t.subject || "(no subject)"),
+            ASK_DOC_TYPES[t.doc_type] ? h("span", { class: "pill" }, ASK_DOC_TYPES[t.doc_type]) : null))));
+        el.tlMore.hidden = tl.length <= n;
+        el.tlMore.textContent = `Show all ${num(tl.length)}`;
+        el.tlMore.onclick = () => { draw(tl.length); const b = el.timeline.querySelector(`[data-key="tl-${n}"]`); if (b) b.focus(); };
+      };
+      draw(50);
+    },
+
+    renderTabs() {
+      const el = this.el;
+      const counts = (this.page && this.page.counts) || {};
+      const st = this.st || {};
+      const fallback = { answer: st.rows, review: st.review, outside: st.outside, unread: st.unread };
+      const ids = ASK_TABS.map(([id]) => id);
+      keepFocus(el.tabs, () => el.tabs.replaceChildren(...ASK_TABS.map(([id, label]) => {
+        const on = id === this.tab;
+        const n = counts[id] !== undefined ? counts[id] : fallback[id];
+        return h("button", { class: "ask-tab", type: "button", role: "tab", id: `ask-tab-${id}`, "aria-selected": on ? "true" : "false",
+          "aria-controls": "ask-tabpanel", tabindex: on ? "0" : "-1", dataset: { key: `tab-${id}` },
+          onclick: () => this.pickTab(id),
+          onkeydown: (e) => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+            e.preventDefault();
+            const i = ids.indexOf(id);
+            const next = e.key === "Home" ? 0 : e.key === "End" ? ids.length - 1 : (i + (e.key === "ArrowRight" ? 1 : -1) + ids.length) % ids.length;
+            this.pickTab(ids[next]);
+            const b = el.tabs.querySelector(`#ask-tab-${ids[next]}`);
+            if (b) b.focus();
+          } },
+          label, h("span", { class: "ask-count" }, `(${num(n || 0)})`));
+      })));
+      el.tabPanel.setAttribute("aria-labelledby", `ask-tab-${this.tab}`);
+    },
+
+    emptyText() {
+      const st = this.st || {};
+      const running = !ASK_FINAL.has(st.state);
+      switch (this.tab) {
+        case "review": return "Nothing needs review.";
+        case "outside": return "No rows were set aside by your filter.";
+        case "unread": return running ? "Conversations waiting to be read appear here." : "Every matching conversation has been read.";
+        default:
+          if (running) return "Nothing yet. Rows appear here as emails are read.";
+          if (this.d && this.d.empty_label) return this.d.empty_label;
+          return `No rows in the answer.${(this.page && this.page.counts && this.page.counts.outside) ? " Some rows are under “Outside your filter”." : ""}`;
+      }
+    },
+
+    renderTable() {
+      const el = this.el, p = this.page;
+      if (!p) return;
+      const rows = p.rows || [];
+      const cols = p.columns || [];
+      let table = null;
+      if (rows.length) {
+        if (this.tab === "review") table = this.reviewTable(rows, cols);
+        else if (this.tab === "unread") table = this.unreadTable(rows);
+        else table = this.rowTable(rows, cols.filter((c) => !c.hidden));
+      }
+      keepFocus(el.tabPanel, () => {
+        el.empty.hidden = rows.length > 0;
+        el.empty.textContent = this.emptyText();
+        el.tableNote.hidden = !p.note;
+        el.tableNote.textContent = p.note || "";
+        el.tableWrap.replaceChildren(...(table ? [table] : []));
+        el.tableWrap.hidden = !table;
+        const left = (p.total || 0) - rows.length;
+        el.more.hidden = left <= 0;
+        el.more.textContent = `Show more (${num(left)} more)`;
+        // "read more" reads conversations past the limit, or what a Stop left; not those that failed
+        const readable = !!(this.d && ((this.d.progress && this.d.progress.cap_hit) || this.d.stopped));
+        el.readNext.hidden = this.tab !== "unread" || !rows.length || !readable;
+        const hidden = this.tab === "answer" || this.tab === "outside" ? cols.filter((c) => c.hidden) : [];
+        el.hiddenCols.hidden = !hidden.length;
+        el.hiddenCols.replaceChildren(h("span", { class: "muted" }, "Hidden columns:"),
+          ...hidden.map((c) => h("button", { class: "ask-chip", type: "button", dataset: { key: `show-${c.key}` }, "aria-label": `Show the ${c.label} column`,
+            onclick: () => this.ops([{ op: "show_column", column: c.key }]) }, `+ ${c.label}`)));
+      }, () => (el.more.hidden ? null : el.more) || el.tabs.querySelector('[aria-selected="true"]'));
+    },
+
+    caption(rows) {
+      const label = (ASK_TABS.find(([id]) => id === this.tab) || [, ""])[1];
+      return h("caption", { class: "sr-only" }, `${label}: ${plural(rows.length, "row")} shown of ${num(this.page.total || 0)}`);
+    },
+
+    rowTable(rows, cols) {
+      const outside = this.tab === "outside";
+      const head = h("tr", null,
+        cols.map((c) => h("th", { scope: "col", class: "sortable" },
+          h("button", { class: "th-btn", type: "button", "aria-haspopup": "dialog", dataset: { key: `col-${c.key}` },
+            title: `${c.label}: sort, hide, rename or filter`, onclick: (e) => this.columnMenu(c, e.currentTarget) }, c.label))),
+        outside ? h("th", { scope: "col" }, "Why it is outside") : null,
+        h("th", { scope: "col", class: "ask-act" }, askSr("Actions")));
+      const body = rows.map((r) => h("tr", null,
+        cols.map((c) => h("td", null, this.cellNode(r, c))),
+        outside ? h("td", { class: "ask-why" }, h("span", { class: "ask-plain" }, r.reason || "")) : null,
+        h("td", { class: "ask-act" }, h("button", { class: "btn ghost small icon-only", type: "button", "aria-haspopup": "dialog",
+          dataset: { key: `row-${r.id}` }, title: "Not a match, edit, delete or merge", "aria-label": `Actions for ${this.rowName(r, cols)}`,
+          onclick: (e) => this.rowMenu(r, cols, e.currentTarget) }, "⋯"))));
+      return h("table", { class: "grid ask-grid" }, this.caption(rows), h("thead", null, head), h("tbody", null, body));
+    },
+
+    cellNode(r, c) {
+      const cell = (r.cells || {})[c.key] || { v: "", flag: "missing", src: [] };
+      const flag = cell.flag || "ok";
+      const v = cell.v === null || cell.v === undefined ? "" : String(cell.v);
+      const iso = ASK_DATE_FIELDS.has(c.field) && flag !== "edited" && /^\d{4}-\d{2}-\d{2}$/.test(String(cell.norm || "")) && v === cell.norm;
+      const kids = [h("span", { class: "ask-v" }, iso ? fmtDay(`${cell.norm}T00:00:00Z`) : v)];
+      if (flag === "changed") kids.push(h("span", { class: "ask-dot", title: "Changed between emails", "aria-hidden": "true" }), askSr(", changed between emails"));
+      else if (flag === "from_other") kids.push(h("span", { class: "ask-other", title: "From another email about this candidate", "aria-hidden": "true" }), askSr(", from another email about this candidate"));
+      else if (flag === "from_email") kids.push(h("span", { class: "ask-other", title: "The date the email was sent (the email states no date)", "aria-hidden": "true" }), askSr(", the date the email was sent"));
+      else if (flag === "start_date") kids.push(h("span", { class: "ask-other", title: "The start date (the email states no date for this event)", "aria-hidden": "true" }), askSr(", the start date"));
+      else if (flag === "edited") kids.push(h("span", { class: "ask-tag" }, "edited"));
+      else if (flag === "included") kids.push(h("span", { class: "ask-tag" }, "included by you"));
+      const dim = flag === "missing" || flag === "pending";
+      const has = (cell.src && cell.src.length) || (cell.also && cell.also.length) || flag === "edited";
+      if (!has) return h("span", { class: "ask-plain" + (dim ? " ask-dim" : ""), title: v.length > 24 ? v : null }, kids);
+      return h("button", { class: "cell ask-cell" + (dim ? " ask-dim" : ""), type: "button", "aria-haspopup": "dialog",
+        dataset: { key: `c-${r.id}-${c.key}` }, title: v.length > 24 ? v : "Where this comes from",
+        onclick: (e) => this.sourcesPop(`${c.label}: where it comes from`, cell, e.currentTarget) }, kids);
+    },
+
+    reviewTable(rows, cols) {
+      const label = (f) => { const c = cols.find((x) => x.field === f || x.key === f); return c ? c.label : String(f || "").replace(/_/g, " "); };
+      const head = h("tr", null, ["About", "Field", "Value", "Why"].map((t) => h("th", { scope: "col" }, t)));
+      const body = rows.map((r) => h("tr", null,
+        h("td", null, h("span", { class: "ask-plain", title: r.about || null }, r.about || "")),
+        h("td", null, h("span", { class: "ask-plain" }, label(r.field))),
+        h("td", null, (r.src && r.src.length)
+          ? h("button", { class: "cell ask-cell", type: "button", "aria-haspopup": "dialog", dataset: { key: `rv-${r.id}` }, title: "Where this comes from",
+            onclick: (e) => this.sourcesPop(`${label(r.field)}: where it comes from`, { v: r.value, src: r.src, src_total: r.src_total }, e.currentTarget) },
+          h("span", { class: "ask-v" }, r.value || ""))
+          : h("span", { class: "ask-plain" }, r.value || "")),
+        h("td", { class: "ask-why" }, h("span", { class: "ask-plain" }, r.why || ""))));
+      return h("table", { class: "grid ask-grid" }, this.caption(rows), h("thead", null, head), h("tbody", null, body));
+    },
+
+    unreadTable(rows) {
+      const head = h("tr", null, ["Conversation", "Dates", "Why"].map((t) => h("th", { scope: "col" }, t)));
+      const body = rows.map((r) => h("tr", null,
+        h("td", null, r.item_id
+          ? h("button", { class: "cell ask-cell", type: "button", dataset: { key: `u-${r.id}` }, title: "Open the first email", onclick: () => this.openEmail(r.item_id) },
+            h("span", { class: "ask-v" }, r.title || "(no subject)"))
+          : h("span", { class: "ask-plain" }, r.title || "(no subject)")),
+        h("td", null, h("span", { class: "ask-plain" }, [fmtDate(r.first_date), fmtDate(r.last_date)].filter(Boolean).filter((x, i, a) => a.indexOf(x) === i).join(" – "))),
+        h("td", { class: "ask-why" }, h("span", { class: "ask-plain" }, r.reason || ""))));
+      return h("table", { class: "grid ask-grid" }, this.caption(rows), h("thead", null, head), h("tbody", null, body));
+    },
+
+    renderDownloads() {
+      const el = this.el, d = this.d, p = this.page;
+      if (!el) return;
+      const ok = !!(d && d.route && p && p.columns && p.columns.length) && !el.results.hidden;
+      el.dl.hidden = !ok;
+      if (!ok) return;
+      const state = (this.st && this.st.state) || d.state;
+      const partial = state !== "done";
+      const c = p.counts || {};
+      const tooMany = (c.answer || 0) + (c.review || 0) + (c.outside || 0) > ASK_MAX_ROWS;
+      el.dlText.textContent = tooMany ? `More than ${num(ASK_MAX_ROWS)} rows: too many for one file. Narrow the answer first.`
+        : partial ? "Download what was found so far (partial):" : "Download:";
+      const tz = -new Date().getTimezoneOffset();
+      const url = (fmt) => `${this.askUrl()}/download?format=${fmt}&v=${p.v}&tab=answer&tz=${tz}`;
+      for (const [a, fmt, name] of [[el.xlsx, "xlsx", "Excel"], [el.csv, "csv", "CSV"]]) {
+        a.hidden = tooMany;
+        a.href = url(fmt);
+        a.setAttribute("aria-label", partial ? `Download what was found so far as ${name} (partial)` : `Download as ${name}`);
+      }
+    },
+  };
+
   // ================================================================ help
   const Help = {
     open() {
@@ -2324,6 +3443,12 @@
         ["type:calendar", "Only calendar items (also: email, contacts, tasks, notes)"],
         ["folder:inbox", "Only folders whose name contains this word"],
       ];
+      if (App.cfg.ask && App.cfg.ask.enabled) {
+        tips.push(
+          ["skill:java", "Emails about a skill (Java never matches JavaScript). Works once Ask has prepared this file"],
+          ["in:attachments resume", "Words inside attachments (PDF, Word, Excel). Works once Ask has prepared this file. "
+            + "For a folder called “attachments”, use folder:attachments"]);
+      }
       const table = h("table", null, tips.map(([c, d]) => h("tr", null, h("td", null, h("code", null, c)), h("td", null, d))));
       openDialog({
         title: "Help", wide: false,

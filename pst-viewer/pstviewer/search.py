@@ -7,6 +7,8 @@ import re
 import sqlite3
 from dataclasses import dataclass, field
 
+from . import indexdb, skills
+
 TYPE_GROUPS = {
     "mail": ("mail", "report", "post"),
     "calendar": ("appointment", "meeting"),
@@ -58,17 +60,50 @@ def _fts_term(text: str, phrase: bool) -> str | None:
     return quoted
 
 
-def parse_search(q: str, query: Query) -> None:
-    """Turn the search box text into an FTS5 MATCH expression plus SQL filters."""
-    positives: list[str] = []
-    negatives: list[str] = []
-    pending_or = False
+PREPARING = "Skill and attachment search are still being prepared for this mailbox."
+_ATTACHMENT_WORDS = ("attachments", "attachment")
+# Items with an attachment whose text (or file name) matches an FTS expression in the question index.
+_ATT_MATCH = ("SELECT a.item_id FROM attachments a WHERE a.blob IN (SELECT t.blob FROM ix.att_text t "
+              "WHERE t.rowid IN (SELECT rowid FROM ix.fts_att WHERE fts_att MATCH ?))")
+_ATT_ANY = ("SELECT a.item_id FROM attachments a WHERE a.blob IN (SELECT t.blob FROM ix.att_text t "
+            "WHERE t.status IN ('ok','truncated'))")
+
+
+def _skill_cond(family: str, neg: bool, attachments_only: bool, query: Query) -> None:
+    source = " AND source = 'attachment'" if attachments_only else ""
+    cond = f"i.id IN (SELECT item_id FROM ix.item_skills WHERE family = ?{source})"
+    query.where.append(f"NOT ({cond})" if neg else cond)
+    query.params.append(family)
+
+
+def parse_search(q: str, query: Query, *, has_index: bool = False) -> None:
+    """Turn the search box text into an FTS5 MATCH expression plus SQL filters.
+
+    With the question index attached (has_index): skill:<name> finds emails tagged with that skill;
+    in:attachments searches the plain words in attachment text; a plain C#, C++, .NET or Node.js is searched
+    as that skill (the plain index cannot see the symbols); and "java" no longer matches "javascript"."""
+    tokens = []
     for m in _TOKEN.finditer(q or ""):
         neg, fld, phrase, word = m.group(1), (m.group(2) or "").lower(), m.group(3), m.group(4)
-        value = phrase if phrase is not None else (word or "")
-        if not fld and not phrase and value == "OR":
-            pending_or = bool(positives)
+        tokens.append((neg, fld, phrase, phrase if phrase is not None else (word or "")))
+    is_or = [not fld and phrase is None and value == "OR" for _neg, fld, phrase, value in tokens]
+    att_mode = any(not neg and fld == "in" and value.lower() in _ATTACHMENT_WORDS
+                   for neg, fld, _phrase, value in tokens)
+    if att_mode and not has_index:
+        raise SearchError(PREPARING)
+
+    positives: list[str] = []
+    negatives: list[str] = []
+    att_positives: list[str] = []
+    att_negatives: list[str] = []
+    pending_or = False
+    last_list: list[str] | None = None
+    for k, (neg, fld, phrase, value) in enumerate(tokens):
+        if is_or[k]:
+            pending_or = last_list is not None    # an OR right after a positive term
             continue
+        # A skill is a SQL filter and cannot sit inside an FTS "a OR b", so OR'd words stay plain words.
+        in_or_group = (k > 0 and is_or[k - 1]) or (k + 1 < len(tokens) and is_or[k + 1])
         if fld in ("has",) and value.lower().startswith("attach"):
             query.where.append("i.att_count > 0" if not neg else "i.att_count = 0")
             continue
@@ -96,6 +131,17 @@ def parse_search(q: str, query: Query) -> None:
             query.where.append(f"i.item_type IN ({','.join('?' * len(types))})")
             query.params.extend(types)
             continue
+        if fld == "skill":
+            if not has_index:
+                raise SearchError(PREPARING)
+            skill = skills.resolve(value)
+            if skill is None:
+                shown = " ".join(value.split())[:40]
+                raise SearchError(f'No skill called "{shown}" (try a plain word search).')
+            _skill_cond(skill.family, bool(neg), False, query)
+            continue
+        if fld == "in" and not neg and value.lower() in _ATTACHMENT_WORDS:
+            continue    # attachment mode, handled below
         if fld in ("folder", "in"):
             query.where.append("i.folder_id IN (SELECT id FROM folders WHERE lower(name) LIKE ?)")
             query.params.append(f"%{value.lower()}%")
@@ -105,26 +151,46 @@ def parse_search(q: str, query: Query) -> None:
             query.where.append(f"EXISTS (SELECT 1 FROM json_each(i.{col}) WHERE lower(value) LIKE ?)")
             query.params.append(f"%{value.lower()}%")
             continue
-        term = _fts_term(value, phrase is not None)
+        if not fld and has_index and not in_or_group:
+            skill = skills.resolve(value)
+            if skill is not None and skills.has_symbol(skill.family):
+                _skill_cond(skill.family, bool(neg), att_mode, query)
+                continue
+        no_star = has_index and phrase is None and skills.prefix_clash(value)
+        term = _fts_term(value, phrase is not None or no_star)
         if term is None:
             continue
         col = FIELD_COLUMNS.get(fld)
         expr = f"{col} : {term}" if col else term
+        # In attachment mode the plain words search attachment text; field terms (from:, subject:) still
+        # search the email. An OR only joins two terms that search the same place.
+        target_pos, target_neg = (att_positives, att_negatives) if att_mode and not fld else (positives, negatives)
         if neg:
-            negatives.append(expr)
-        elif pending_or and positives:
-            positives[-1] = f"({positives[-1]} OR {expr})"
+            target_neg.append(expr)
+        elif pending_or and last_list is target_pos:
+            target_pos[-1] = f"({target_pos[-1]} OR {expr})"
             pending_or = False
         else:
-            positives.append(expr)
+            target_pos.append(expr)
+            pending_or = False
+            last_list = target_pos
     if positives:
         query.match = " AND ".join(positives)
     if negatives:
         query.exclude_match = " OR ".join(negatives)
+    if att_positives:
+        query.where.append(f"i.id IN ({_ATT_MATCH})")
+        query.params.append(" AND ".join(att_positives))
+    elif att_mode:
+        query.where.append(f"i.id IN ({_ATT_ANY})")
+    if att_negatives:
+        query.where.append(f"i.id NOT IN ({_ATT_MATCH})")
+        query.params.append(" OR ".join(att_negatives))
 
 
-def build(params: dict) -> Query:
-    """Build WHERE clauses from request parameters (all optional)."""
+def build(params: dict, *, has_index: bool = False) -> Query:
+    """Build WHERE clauses from request parameters (all optional). has_index: the question index is
+    attached to the connection as "ix" (indexdb.attach)."""
     query = Query()
     query.where.append("i.parent_item_id IS NULL" if not params.get("q") else "1=1")
 
@@ -179,7 +245,7 @@ def build(params: dict) -> Query:
         query.params.append(params["thread"])
 
     if params.get("q"):
-        parse_search(str(params["q"])[:500], query)
+        parse_search(str(params["q"])[:500], query, has_index=has_index)
     return query
 
 
@@ -205,7 +271,7 @@ class SearchError(ValueError):
 
 
 def list_items(db: sqlite3.Connection, params: dict, offset: int = 0, limit: int = 100) -> dict:
-    query = build(params)
+    query = build(params, has_index=indexdb.has_index(db))
     where, args = _where(query)
     sort = params.get("sort") or ("relevance" if query.match else "newest")
     limit = max(1, min(int(limit), 500))
@@ -248,7 +314,7 @@ def list_items(db: sqlite3.Connection, params: dict, offset: int = 0, limit: int
 
 
 def facets(db: sqlite3.Connection, params: dict) -> dict:
-    query = build(params)
+    query = build(params, has_index=indexdb.has_index(db))
     where, args = _where(query)
 
     def rows(sql, extra=()):

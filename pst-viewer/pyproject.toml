@@ -20,6 +20,7 @@ dependencies = [
     "compressed-rtf>=1.0.6,<2",
     "lark>=1.1,<2",
     "RTFDE>=0.1.2,<0.2",
+    "pypdf>=7.3,<8",
 ]
 
 [project.optional-dependencies]
@@ -39,3 +40,6 @@ pstviewer = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "live: calls the real Groq API; skipped unless GROQ_API_KEY is set, and run only by the lead engineer",
+]

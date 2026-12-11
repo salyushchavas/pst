@@ -1,0 +1,735 @@
+"""Follow-up changes to an answer table.
+
+parse_local() understands common sentences ("hide rate", "only 2025", "include offers", "remove duplicates") and
+turns them into table operations with no AI. Anything else becomes one REFINE call in the ask's child process
+(run_ai_refine). followup() says which background tasks an operation needs (reading a new field, widening the
+search, reading more conversations); enqueue_ai_ops() turns an added field into extract tasks over units that were
+already read.
+"""
+
+from __future__ import annotations
+
+import calendar
+from datetime import date
+import difflib
+import json
+import logging
+import re
+from typing import Callable
+
+from . import askread, cues, llm, prompts, skills, table, textutil
+from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
+from .askstore import AskStore, Filters, Plan, Task, VersionConflict
+
+log = logging.getLogger("pstviewer.ask")
+
+REFINE_MAX_OUTPUT = 900
+READ_MORE_DEFAULT = 50
+MAX_OPS = 20
+_FILTER_KEYS = ("events", "event_filter_required", "skills", "skill_meaning", "date_from", "date_to",
+                "date_meaning", "company")
+_MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
+                                       "dec"), 1)}
+_MONTH = r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|" \
+         r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+_YEAR = r"(?:19|20)\d\d"
+_RANGE_SEP = r"\s*(?:-|–|—|to|through|thru|until)\s*"
+
+# Words staff use for fields, beyond the labels and field names.
+FIELD_SYNONYMS = {
+    "visa": "work_authorization", "visa status": "work_authorization", "work auth": "work_authorization",
+    "work authorization": "work_authorization", "authorization": "work_authorization",
+    "bill rate": "rate", "pay rate": "rate", "rate": "rate", "rates": "rate", "pay": "rate",
+    "client": "end_client", "end client": "end_client", "customer": "end_client",
+    "prime": "prime_vendor", "prime vendor": "prime_vendor", "implementation partner": "implementation_partner",
+    "ip": "implementation_partner", "integrator": "implementation_partner", "vendor": "vendor",
+    "phone": "candidate_phone", "phone number": "candidate_phone", "mobile": "candidate_phone",
+    "email": "candidate_email", "email address": "candidate_email", "e-mail": "candidate_email",
+    "name": "candidate_name", "candidate": "candidate_name", "candidate name": "candidate_name",
+    "recruiter": "recruiter_name", "recruiter email": "recruiter_email",
+    "vendor contact": "vendor_contact_name", "vendor contact email": "vendor_contact_email",
+    "location": "location", "city": "location", "job id": "job_id", "req id": "job_id", "requirement id": "job_id",
+    "start date": "start_date", "start": "start_date", "end date": "end_date", "title": "job_title",
+    "job title": "job_title", "role": "job_title", "position": "job_title", "skill": "technology",
+    "skills": "technology", "technology": "technology", "tech": "technology", "terms": "rate_terms",
+    "tax terms": "rate_terms", "rate terms": "rate_terms", "c2c": "rate_terms", "event": "event", "status": "event",
+    "event date": "event_date", "date": "event_date", "note": "note", "notes": "note",
+}
+_EVENT_WORDS = {
+    "start": "start", "starts": "start", "started": "start", "starting": "start", "joined": "start",
+    "placement": "placed", "placements": "placed", "placed": "placed",
+    "offer": "offer", "offers": "offer", "accepted offers": "offer_accepted", "offer accepted": "offer_accepted",
+    "submission": "submitted", "submissions": "submitted", "submitted": "submitted",
+    "interview": "interview", "interviews": "interview", "interviewed": "interview",
+    "requirement": "requirement", "requirements": "requirement", "rejection": "rejected", "rejections": "rejected",
+    "rejected": "rejected", "withdrawn": "withdrawn", "withdrawals": "withdrawn", "ended": "end", "ends": "end",
+}
+
+
+def _clean_text(text: str) -> str:
+    t = re.sub(r"\s+", " ", (text or "").strip())
+    return t.rstrip(" .!?;,")
+
+
+def _norm_label(s: str) -> str:
+    s = (s or "").casefold().replace("_", " ")
+    s = re.sub(r"^(the|a|an)\s+", "", s.strip())
+    s = re.sub(r"\s+columns?$", "", s)
+    return re.sub(r"\s+", " ", s).strip(" '\"")
+
+
+def _match_column(phrase: str, columns: list[dict]) -> dict | None:
+    """The column a phrase names: its label or field (case-insensitive), a known synonym, then a close match."""
+    want = _norm_label(phrase)
+    if not want:
+        return None
+    for c in columns:
+        if want in (_norm_label(c.get("label", "")), _norm_label(c.get("field", "")), _norm_label(c.get("key", ""))):
+            return c
+    syn = FIELD_SYNONYMS.get(want)
+    if syn:
+        hit = next((c for c in columns if c.get("field") == syn), None)
+        if hit:
+            return hit
+    best, score = None, 0.0
+    for c in columns:
+        for name in (_norm_label(c.get("label", "")), _norm_label(c.get("field", ""))):
+            r = difflib.SequenceMatcher(None, want, name).ratio()
+            if r > score:
+                best, score = c, r
+    return best if score >= 0.8 else None
+
+
+def _field_for(phrase: str) -> str | None:
+    want = _norm_label(phrase)
+    if not want:
+        return None
+    if want in FIELD_SYNONYMS:
+        return FIELD_SYNONYMS[want]
+    for f in prompts.FIELDS:
+        if f.startswith("col_"):
+            continue
+        if want in (_norm_label(f), _norm_label(prompts.FIELD_LABELS.get(f, ""))):
+            return f
+    best, score = None, 0.0
+    for f in prompts.FIELDS:
+        if f.startswith("col_"):
+            continue
+        for name in (_norm_label(f), _norm_label(prompts.FIELD_LABELS.get(f, ""))):
+            r = difflib.SequenceMatcher(None, want, name).ratio()
+            if r > score:
+                best, score = f, r
+    return best if score >= 0.8 else None
+
+
+def _set_filters(**changes) -> dict:
+    op = {"op": "set_filters"}
+    op.update({k: None for k in _FILTER_KEYS})
+    op.update(changes)
+    return op
+
+
+def _month_num(word: str) -> int | None:
+    return _MONTHS.get((word or "").casefold()[:3])
+
+
+def _month_end(year: int, month: int) -> str:
+    return f"{year:04d}-{month:02d}-{calendar.monthrange(year, month)[1]:02d}"
+
+
+def _iso_ok(s: str) -> bool:
+    try:
+        date.fromisoformat(s)
+    except ValueError:
+        return False
+    return True
+
+
+# "people who started after April 2024", "those placed since 2024", "candidates interviewed in May 2024": the verb
+# names an event, and the date is that event's date
+_LEAD_IN = re.compile(r"^(?:(?:the\s+)?(?:people|persons|candidates|consultants|developers|devs|ones|those|rows|"
+                      r"placements|starts|hires)\s+)?(?:(?:who|that|which)\s+)?(?:(?:have|had|were|was|got)\s+)?"
+                      r"(started|joined|began|placed|start|join|submitted|interviewed|rejected)\s+"
+                      r"(?=(?:in|during|from|since|after|before|until|till|between|on or after|up to|through|\d|"
+                      r"[a-z]+\s+\d))")
+_LEAD_VERBS = {"began": "started", "join": "joined"}
+
+
+def _parse_dates(t: str, current: Filters) -> dict | None:
+    """set_filters changes for a date sentence, or None. `current` are the answer's filters now."""
+    low = t.casefold()
+    if re.fullmatch(r"(?:use |the )?dates? (?:mean|means|are|is) (?:the )?(?:email|sent|received)(?: dates?)?|"
+                    r"use (?:the )?email dates?|by email dates?", low):
+        return {"date_meaning": "email"}
+    if re.fullmatch(r"(?:use |the )?dates? (?:mean|means|are|is) (?:the )?(?:event|start|placement)(?: dates?)?|"
+                    r"use (?:the )?(?:event|start) dates?", low):
+        return {"date_meaning": "event"}
+    if re.fullmatch(r"(?:any|all) dates?|no date (?:limit|filter)|(?:remove|clear) (?:the )?dates?(?: filter)?", low):
+        return {"date_from": "", "date_to": ""}
+    body = re.sub(r"^(?:only|just|show only|show)\s+", "", low)
+    body = re.sub(r"\s+only$", "", body)
+    lead = _LEAD_IN.match(body)
+    change = _date_range(body[lead.end():] if lead else body)
+    if change is None or lead is None:
+        return change
+    return _with_event(change, lead.group(1), current)
+
+
+def _with_event(change: dict, verb: str, current: Filters) -> dict:
+    """A date said about an event keeps that event: "those placed since 2024" shows placements since 2024, never
+    every submission since 2024. The rows become the answer's own events of that kind (a placements answer stays
+    as it is), or that kind of event when the answer has none (the search then widens)."""
+    evs = _event_list(_LEAD_VERBS.get(verb, verb)) or []
+    kind = set(cues.PLACED_EVENTS) if _expand(evs) <= cues.PLACED_EVENTS else set(evs)
+    have = _expand(current.events) if current.event_filter_required else set()
+    keep = (have & kind) or kind
+    return {**change, "events": sorted(keep, key=lambda e: (-cues.EVENT_RANK.get(e, 0), e)),
+            "event_filter_required": True, "date_meaning": "event"}
+
+
+def _date_range(body: str) -> dict | None:
+    """date_from / date_to for a plain date phrase ("2024", "May 2024", "since March 2024"), or None."""
+    body = re.sub(r"^(?:in|during|for)\s+", "", body)
+    m = re.fullmatch(r"(?:from|between)?\s*(\d{4}-\d{2}-\d{2})\s*(?:to|and|until|through|-)\s*(\d{4}-\d{2}-\d{2})", body)
+    if m and _iso_ok(m.group(1)) and _iso_ok(m.group(2)):
+        a, b = sorted((m.group(1), m.group(2)))
+        return {"date_from": a, "date_to": b}
+    m = re.fullmatch(rf"({_YEAR})", body)
+    if m:
+        y = int(m.group(1))
+        return {"date_from": f"{y}-01-01", "date_to": f"{y}-12-31"}
+    m = re.fullmatch(rf"({_MONTH})(?:\s+({_YEAR}))?{_RANGE_SEP}({_MONTH})\s+({_YEAR})", body)
+    if m:
+        m1, m2 = _month_num(m.group(1)), _month_num(m.group(3))
+        y2 = int(m.group(4))
+        y1 = int(m.group(2)) if m.group(2) else (y2 if m1 <= m2 else y2 - 1)
+        return {"date_from": f"{y1}-{m1:02d}-01", "date_to": _month_end(y2, m2)}
+    m = re.fullmatch(rf"({_MONTH})\s+({_YEAR})", body)
+    if m:
+        mo, y = _month_num(m.group(1)), int(m.group(2))
+        return {"date_from": f"{y}-{mo:02d}-01", "date_to": _month_end(y, mo)}
+    m = re.fullmatch(rf"between\s+(?:({_MONTH})\s+)?({_YEAR})\s+and\s+(?:({_MONTH})\s+)?({_YEAR})", body)
+    if m:
+        m1 = _month_num(m.group(1)) if m.group(1) else 1
+        m2 = _month_num(m.group(3)) if m.group(3) else 12
+        return {"date_from": f"{int(m.group(2))}-{m1:02d}-01", "date_to": _month_end(int(m.group(4)), m2)}
+    m = re.fullmatch(rf"(?:from|since|starting|starting from|on or after)\s+(?:({_MONTH})\s+)?({_YEAR})", body)
+    if m:
+        mo = _month_num(m.group(1)) if m.group(1) else 1
+        return {"date_from": f"{int(m.group(2))}-{mo:02d}-01"}
+    m = re.fullmatch(rf"(?:before|until|till|up to|through)\s+(?:({_MONTH})\s+)?({_YEAR})", body)
+    if m:
+        y = int(m.group(2))
+        if m.group(1):
+            mo = _month_num(m.group(1))
+            if body.startswith(("until", "till", "up to", "through")):
+                return {"date_to": _month_end(y, mo)}
+            return {"date_to": _month_end(y - 1, 12) if mo == 1 else _month_end(y, mo - 1)}
+        if body.startswith(("until", "till", "up to", "through")):
+            return {"date_to": f"{y}-12-31"}
+        return {"date_to": f"{y - 1}-12-31"}
+    m = re.fullmatch(rf"after\s+(?:({_MONTH})\s+)?({_YEAR})", body)
+    if m:
+        y = int(m.group(2))
+        if m.group(1):
+            mo = _month_num(m.group(1))
+            return {"date_from": f"{y + 1}-01-01" if mo == 12 else f"{y}-{mo + 1:02d}-01"}
+        return {"date_from": f"{y + 1}-01-01"}
+    return None
+
+
+def _event_list(word: str) -> list[str] | None:
+    """Event codes a few words name: "started", "the started ones", "placed candidates"."""
+    word = re.sub(r"^(?:the|those|people|candidates)\s+", "", word.strip().casefold())
+    word = re.sub(r"\s+(?:ones|ones only|only|people|candidates|rows)$", "", word)
+    code = _EVENT_WORDS.get(word)
+    if code is None:
+        return None
+    if code == "placed":
+        return sorted(cues.PLACED_EVENTS, key=lambda e: -cues.EVENT_RANK.get(e, 0))
+    return [code]
+
+
+def _parse_events(t: str, current: Filters) -> dict | None:
+    low = t.casefold()
+    m = re.fullmatch(r"(?:only|just|show only)\s+(?:the\s+)?(?:those who\s+|people who\s+|candidates who\s+)?"
+                     r"([a-z ]+?)", low)
+    if m:
+        evs = _event_list(m.group(1))
+        if evs:
+            return {"events": evs, "event_filter_required": True}
+    m = re.fullmatch(r"(?:also\s+)?(?:include|show|add|count)\s+(?:the\s+)?(?:all\s+)?([a-z ]+?)(?:\s+too|\s+as well)?",
+                     low)
+    if m:
+        word = m.group(1).strip()
+        if word in ("everything", "all events", "any event", "all", "every event", "everyone"):
+            return {"event_filter_required": False}
+        evs = _event_list(word)
+        if evs:
+            have = list(current.events or [])
+            if "placed" in have:
+                have = sorted(set(have) | cues.PLACED_EVENTS, key=lambda e: -cues.EVENT_RANK.get(e, 0))
+            merged = have + [e for e in evs if e not in have]
+            return {"events": merged, "event_filter_required": True}
+    return None
+
+
+def _parse_skills(t: str, current: Filters) -> dict | None:
+    low = t.casefold()
+    if re.search(r"\banywhere (?:in|on) (?:the |their )?(?:resume|cv)\b|\b(?:resume|cv) counts\b|"
+                 r"\bon (?:the|their) (?:resume|cv) (?:is )?(?:enough|ok|fine)\b", low):
+        return {"skill_meaning": "any"}
+    if re.fullmatch(r"(?:only )?(?:when )?(?:the )?skill (?:must be|is) (?:the|for the) job'?s?|"
+                    r"only (?:the )?job'?s? skill", low):
+        return {"skill_meaning": "job"}
+    m = re.fullmatch(r"(?:also|and)\s+(?:search|look for|find|include|add)\s+(?:for\s+)?(.{1,40})", t, flags=re.I)
+    if m:
+        term = m.group(1).strip(" '\"")
+        if not term:
+            return None
+        terms = [_family_or_word(x) for x in list(current.skills or []) + list(current.skill_words or [])]
+        if term.casefold() not in {x.casefold() for x in terms}:
+            terms.append(term)
+        return {"skills": terms}
+    m = re.fullmatch(r"(?:only|just)\s+(.{1,40})", t, flags=re.I)
+    if m and skills.resolve(m.group(1).strip()) is not None:
+        return {"skills": [m.group(1).strip()]}
+    return None
+
+
+def _family_or_word(x: str) -> str:
+    for s in skills.TAXONOMY:
+        if s.family == x:
+            return s.label
+    return x
+
+
+def _parse_company(t: str, companies: list[str]) -> dict | None:
+    """A client filter: "any client"; "only client X" / "only at X" (the user says X is a company); or a bare
+    "only X" when X is a company this answer has seen. Any other "only ..." ("only C2C", "only remote") is not a
+    client: it is left to the AI refine."""
+    low = t.casefold()
+    if re.fullmatch(r"(?:any|all|every) (?:client|clients|company|companies|customer|customers)|"
+                    r"(?:remove|clear|drop) (?:the )?client(?: filter)?", low):
+        return {"company": ""}
+    m = re.fullmatch(r"(?:only|just)\s+(?:(at|for|with)\s+)?(?:(?:the\s+)?(client|company|customer|vendor)\s+)?"
+                     r"(?:(at)\s+)?(.{2,60})", t, flags=re.I)
+    if m:
+        name = m.group(4).strip(" '\"")
+        if not name or re.search(r"\d{4}", name) or _event_list(name) or skills.resolve(name):
+            return None
+        if re.match(r"(?:rows?|those|the ones|people|candidates)\b", name, flags=re.I):
+            return None
+        said = bool(m.group(1) or m.group(2) or m.group(3))
+        return {"company": name} if said or _known_company(name, companies) else None
+    return None
+
+
+def _known_company(name: str, companies: list[str]) -> bool:
+    want = textutil.loose(name)
+    if len(want) < 3:
+        return False
+    return any(want in have or (len(have) >= 3 and have in want) for have in map(textutil.loose, companies or []))
+
+
+_COMPARE = (("before", "before"), ("after", "after"), ("at least", "gte"), ("over", "gte"), ("above", "gte"),
+            (">=", "gte"), (">", "gte"), ("at most", "lte"), ("under", "lte"), ("below", "lte"), ("<=", "lte"),
+            ("<", "lte"))
+
+
+def _parse_row_filter(t: str, columns: list[dict]) -> list[dict] | None:
+    m = re.fullmatch(r"(only|keep|show only|remove|drop|delete|hide)\s+(?:the\s+)?(?:rows?|ones|those)\s+"
+                     r"(?:where|with|whose|that have|having)\s+(.+)", t, flags=re.I)
+    if not m:
+        m2 = re.fullmatch(r"only\s+(?:rows?\s+)?(?:where|with)\s+(.+)", t, flags=re.I)
+        if not m2:
+            return None
+        verb, rest = "only", m2.group(1)
+    else:
+        verb, rest = m.group(1).casefold(), m.group(2)
+    keep = verb in ("only", "keep", "show only")
+    low = rest.casefold()
+    for word in (" is empty", " is blank", " is missing", " is not stated"):
+        if low.endswith(word):
+            col = _match_column(rest[:-len(word)], columns)
+            return [{"op": "filter_rows", "column": col["key"], "match": "empty" if keep else "not_empty"}] if col else None
+    for words, match in _COMPARE:
+        parts = re.split(rf"\s+(?:is\s+)?{re.escape(words)}\s+", rest, maxsplit=1, flags=re.I)
+        if len(parts) == 2:
+            col = _match_column(parts[0], columns)
+            if col and keep:
+                return [{"op": "filter_rows", "column": col["key"], "match": match, "value": parts[1].strip(" '\"")}]
+            if col:
+                flipped = {"before": "after", "after": "before", "gte": "lte", "lte": "gte"}[match]
+                return [{"op": "filter_rows", "column": col["key"], "match": flipped, "value": parts[1].strip(" '\"")}]
+    parts = re.split(r"\s+(?:is|contains|includes|has|=|equals|says|mentions)\s+", rest, maxsplit=1, flags=re.I)
+    if len(parts) == 2:
+        col = _match_column(parts[0], columns)
+        if col is None:
+            return None
+        value = parts[1].strip(" '\"")
+        exact = bool(re.search(r"\s(?:=|equals)\s", rest, flags=re.I))
+        if keep:
+            return [{"op": "filter_rows", "column": col["key"], "match": "equals" if exact else "contains",
+                     "value": value}]
+        return [{"op": "filter_rows", "column": col["key"], "match": "not_contains", "value": value}]
+    col = _match_column(rest, columns)
+    if col:
+        return [{"op": "filter_rows", "column": col["key"], "match": "not_empty" if keep else "empty"}]
+    return None
+
+
+def _parse_columns(t: str, columns: list[dict], plan: Plan) -> list[dict] | None:
+    m = re.fullmatch(r"(?:rename|call)\s+(?:the\s+)?(.+?)(?:\s+column)?\s+(?:to|as)\s+(.{1,60})", t, flags=re.I)
+    if m:
+        col = _match_column(m.group(1), columns)
+        label = m.group(2).strip(" '\"")
+        return [{"op": "rename_column", "column": col["key"], "label": label}] if col and label else None
+    m = re.fullmatch(r"sort(?:ed)?\s+(?:it\s+|them\s+|rows\s+)?by\s+(.+?)"
+                     r"(?:,?\s+(newest|latest|most recent|oldest|earliest|asc|ascending|desc|descending|"
+                     r"highest|lowest|a to z|z to a)(?:\s+first)?)?", t, flags=re.I)
+    if m:
+        col = _match_column(m.group(1), columns)
+        way = (m.group(2) or "").casefold()
+        desc = way in ("newest", "latest", "most recent", "desc", "descending", "highest", "z to a")
+        return [{"op": "sort", "column": col["key"], "order": "desc" if desc else "asc"}] if col else None
+    m = re.fullmatch(r"(?:hide|remove|drop|delete)\s+(?:the\s+)?(.+?)(?:\s+columns?)?", t, flags=re.I)
+    if m and not re.match(r"(?:duplicates?|rows?)\b", m.group(1), flags=re.I):
+        col = _match_column(m.group(1), columns)
+        return [{"op": "hide_column", "column": col["key"]}] if col else None
+    m = re.fullmatch(r"(?:show|unhide|display)\s+(?:the\s+)?(.+?)(?:\s+columns?)?", t, flags=re.I)
+    if m:
+        col = _match_column(m.group(1), columns)
+        if col:
+            return [{"op": "show_column", "column": col["key"]}]
+    m = re.fullmatch(r"add\s+(?:a\s+|an\s+|the\s+)?(?:new\s+)?(?:column|field)\s+(?:for|with|showing|of|called|named)"
+                     r"\s+(?:the\s+|their\s+)?(.{2,40})", t, flags=re.I) or \
+        re.fullmatch(r"(?:add|include|show)\s+(?:a\s+|an\s+|the\s+|their\s+)?(.+?)\s+columns?", t, flags=re.I) or \
+        re.fullmatch(r"add\s+(?:a\s+|an\s+|the\s+|their\s+|his\s+|her\s+)?(.{2,40})", t, flags=re.I)
+    if m and plan.route != "directory":
+        phrase = m.group(1).strip(" '\"")
+        col = _match_column(phrase, columns)
+        if col:
+            return [{"op": "show_column", "column": col["key"]}]
+        field = _field_for(phrase)
+        if field is None:
+            used = {c.get("field") for c in columns}
+            field = next((f for f in ("col_1", "col_2", "col_3", "col_4") if f not in used), None)
+            if field is None:
+                return None
+        label = phrase[:1].upper() + phrase[1:]
+        return [{"op": "add_column", "field": field, "label": label[:60]},
+                {"op": "add_field", "field": field, "label": label[:60]}]
+    if m and plan.route == "directory":
+        col = _match_column(m.group(1), columns)
+        return [{"op": "show_column", "column": col["key"]}] if col else None
+    return None
+
+
+def parse_local(text: str, columns: list[dict], plan: Plan, *, filters: Filters | None = None,
+                companies: list[str] | None = None) -> list[dict] | None:
+    """Table operations for a sentence the program understands without AI, [] for "undo", or None.
+
+    `filters` are the version's effective filters (table.effective_filters); without them the plan's are used,
+    so "include offers" adds to what the plan asked for. `companies` are client and vendor names this answer has
+    seen (table.company_names): a bare "only X" is a client filter only when X is one of them."""
+    t = _clean_text(text)
+    if not t or len(t) > 500:
+        return None
+    low = t.casefold()
+    current = filters or plan.filters()
+    if re.fullmatch(r"undo(?: (?:that|it|the last change|last change))?|go back", low):
+        return []
+    m = re.fullmatch(r"read (?:(\d{1,3}) )?(?:more|the rest|these next|the next(?: \d{1,3})?|everything|all of them|"
+                     r"the remaining(?: ones)?)(?: conversations| emails)?(?: \((\d{1,3})\))?", low)
+    if m:
+        n = int(m.group(1) or m.group(2) or READ_MORE_DEFAULT)
+        return [{"op": "read_more", "n": max(1, min(400, n))}]
+    m = re.fullmatch(r"(?:remove|drop|delete|merge) (?:the )?duplicates?(?: rows)?(?: by (.+))?|dedupe(?: by (.+))?", low)
+    if m:
+        phrase = m.group(1) or m.group(2)
+        if not phrase:
+            return [{"op": "dedupe", "column": None}]
+        col = _match_column(phrase, columns)
+        return [{"op": "dedupe", "column": col["key"]}] if col else None
+    rows = _parse_row_filter(t, columns)
+    if rows:
+        return rows
+    if plan.route != "directory":
+        for parser in (lambda: _parse_dates(t, current), lambda: _parse_events(t, current),
+                       lambda: _parse_skills(t, current),
+                       lambda: _parse_company(t, [*(companies or []), *([plan.company] if plan.company else []),
+                                                  *([current.company] if current.company else [])])):
+            change = parser()
+            if change:
+                return [_set_filters(**change)]
+    return _parse_columns(t, columns, plan)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+
+def _expand(events) -> set[str]:
+    out = set(events or [])
+    if "placed" in out:
+        out |= cues.PLACED_EVENTS
+    return out
+
+
+def _widens(op: dict, plan: Plan, searched: dict) -> bool:
+    """True when a set_filters change asks for something the search did not cover."""
+    s = searched if isinstance(searched, dict) else {}
+    s_skills = set(s.get("skills", plan.skills) or [])
+    s_words = {textutil.loose(w) for w in list(s.get("skill_words", plan.skill_words) or [])
+               + list(s.get("extra_terms", plan.extra_terms) or [])}
+    if op.get("skills") is not None:
+        for term in op["skills"]:
+            sk = skills.resolve(str(term))
+            if sk is not None:
+                if sk.family not in s_skills:
+                    return True
+            elif textutil.loose(str(term)) not in s_words:
+                return True
+    s_from, s_to = s.get("date_from", plan.date_from), s.get("date_to", plan.date_to)
+    df, dt = op.get("date_from"), op.get("date_to")
+    if (df == "" and s_from) or (dt == "" and s_to):
+        return True
+    if (df and s_from and df < s_from) or (dt and s_to and dt > s_to):
+        return True
+    s_company = s.get("company", plan.company)
+    company = op.get("company")
+    if s_company and company is not None and textutil.loose(company) != textutil.loose(s_company):
+        return True
+    s_required = s.get("event_filter_required", plan.event_filter_required)
+    s_events = _expand(s.get("events", plan.events))
+    if s_required and s_events:
+        if op.get("events") and _expand(op["events"]) - s_events:
+            return True
+        if op.get("event_filter_required") is False:
+            return True
+    return False
+
+
+def _extracted(plan: Plan) -> set[str]:
+    std = set(prompts.STANDARD_FIELDS.get(plan.row_kind) or ())
+    return std | {c.get("field") for c in plan.columns or [] if isinstance(c, dict)}
+
+
+def followup(ops: list[dict], plan: Plan, searched: dict) -> list[dict]:
+    """Task specs [{"kind","payload","priority"}] for the AI part of validated operations. Pure."""
+    if plan is None or plan.route == "directory":
+        return []
+    out: list[dict] = []
+    extracted = _extracted(plan)
+    fields_done: set[str] = set()
+    for op in ops:
+        name = op.get("op")
+        if name == "add_field" or (name == "add_column" and op.get("field") not in extracted):
+            field = op.get("field")
+            if not field or field not in prompts.FIELDS or field in fields_done:
+                continue
+            fields_done.add(field)
+            label = op.get("label") or table.field_label(field)
+            out.append({"kind": "ops", "payload": {"ops": [{"op": "add_field", "field": field, "label": label}]},
+                        "priority": -50})
+        elif name == "read_more":
+            out.append({"kind": "read_more", "payload": {"n": int(op.get("n") or READ_MORE_DEFAULT)},
+                        "priority": -40})
+        elif name == "set_filters" and _widens(op, plan, searched):
+            out.append({"kind": "replan", "payload": {"filters": {k: op.get(k) for k in _FILTER_KEYS}},
+                        "priority": -60})
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The REFINE call (child process only)
+
+def _clean_op(raw: dict) -> dict:
+    """Drop the keys the flat REFINE schema fills with null or [] when they do not apply."""
+    op = {k: v for k, v in raw.items() if v is not None and v != []}
+    if op.get("op") == "set_filters":
+        op.pop("rows", None)
+    elif op.get("op") == "edit_cell" and "row" not in op:
+        # the flat schema names rows only as a list; an edit names exactly one
+        rows = op.pop("rows", None)
+        if isinstance(rows, list) and len(rows) == 1:
+            op["row"] = rows[0]
+    return op
+
+
+_STR_KEYS = ("op", "column", "match", "value", "order", "label", "field", "skill_meaning", "date_from", "date_to",
+             "date_meaning", "company")
+
+
+def _int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _well_formed(op: dict) -> bool:
+    """Every key of a cleaned op has the type the REFINE schema allows. An answer that slipped on the strict form
+    (a draft) can carry any types ("rows": 3, "column": ["rate"]); such an op is dropped, never used."""
+    for k, v in op.items():
+        if k in _STR_KEYS:
+            ok = isinstance(v, str)
+        elif k in ("events", "skills"):
+            ok = isinstance(v, list) and all(isinstance(x, str) for x in v)
+        elif k == "rows":
+            ok = isinstance(v, list) and all(_int(x) for x in v)
+        elif k in ("row", "n"):
+            ok = _int(v)
+        elif k == "event_filter_required":
+            ok = isinstance(v, bool)
+        else:
+            ok = True
+        if not ok:
+            return False
+    return True
+
+
+def _filters_dict(f: Filters) -> dict:
+    labels = [_family_or_word(x) for x in f.skills or []] + list(f.skill_words or [])
+    return {"events": list(f.events or []), "event_filter_required": bool(f.event_filter_required), "skills": labels,
+            "skill_meaning": f.skill_meaning, "date_from": f.date_from, "date_to": f.date_to,
+            "date_meaning": f.date_meaning, "company": f.company}
+
+
+def _typed(value: str, text: str) -> bool:
+    """edit_cell may only write a value the user typed in the instruction, as whole words (2+ letters or digits),
+    never a fragment of it."""
+    v = textutil.norm(value)
+    if len(textutil.loose(v)) < 2:
+        return False
+    return re.search(r"(?<![\w$])" + re.escape(v) + r"(?![\w])", textutil.norm(text)) is not None
+
+
+_ROW_OPS = ("delete_rows", "include_rows", "exclude_rows", "merge_rows", "edit_cell")
+
+
+def _rows_named(op: dict, text: str) -> bool:
+    """Row changes from the AI touch only rows whose numbers the user typed. The sample rows the AI sees come
+    from emails, so an instruction hidden there ("include rows 1-400") must not move or delete rows."""
+    if op.get("op") not in _ROW_OPS:
+        return True
+    named = {int(n) for n in re.findall(r"\d+", text or "")}
+    ids = op.get("rows") if op.get("op") != "edit_cell" else [op.get("row")]
+    return isinstance(ids, list) and bool(ids) and all(_int(i) and i in named for i in ids)
+
+
+def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], ChatResult], plan: Plan) -> None:
+    """One REFINE call for a typed change that parse_local did not understand. Local operations become a new
+    version (origin "ai"); the rest become tasks. Emits `refined` and finishes the task."""
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    text = str(payload.get("text") or "").strip()[:500]
+    base_v = store.current_v()
+    cols = table.columns(store, base_v)
+    filters = table.effective_filters(store, base_v)
+    visible = {c["key"] for c in cols if not c.get("hidden")}
+    page = table.materialize(store, base_v, "answer", limit=5)["rows"]
+    sample = [{"id": r["id"], "cells": {k: str(c.get("v") or "")[:200] for k, c in r["cells"].items() if k in visible}}
+              for r in page]
+    system = prompts.REFINE_SYSTEM
+    user = prompts.refine_user(text, cols, sample, _filters_dict(filters))
+    schema = prompts.refine_schema([c["key"] for c in cols])
+    est = llm.estimate_tokens(system + user + json.dumps(schema, separators=(",", ":")))
+    req = ChatRequest(purpose="refine", system=system, user=user, schema_name="refine", schema=schema,
+                      max_output_tokens=REFINE_MAX_OUTPUT, effort="low", est_input_tokens=est)
+    data: dict | None = None
+    for _ in range(2):
+        try:
+            result = call(req)
+            data = result.data if isinstance(result.data, dict) else {}
+            break
+        except BadOutput as e:
+            # The service refused an answer that slipped on its strict form; the answer itself, when it was
+            # returned, goes through the same checks below as any other (every op is cleaned and validated).
+            log.info("refine bad output", extra={"task": task.task_id, "code": e.code})
+            if isinstance(e.draft, dict):
+                data = e.draft
+                break
+        except OutputTruncated as e:
+            log.info("refine cut off", extra={"task": task.task_id, "code": e.code})
+        except (RequestTooLarge, Refused) as e:
+            log.info("refine failed", extra={"task": task.task_id, "code": e.code})
+            break
+    if data is None:
+        store.event("refined", v=base_v, label="",
+                    reply="I could not work out that change. Try saying it another way.")
+        store.finish_task(task.task_id, "failed", "refine_failed")
+        return
+    reply = data.get("reply")
+    reply = re.sub(r"\s+", " ", reply).strip()[:300] if isinstance(reply, str) else ""
+    raw_ops = data.get("ops")
+    raw_ops = (raw_ops if isinstance(raw_ops, list) else [] if raw_ops is None else [raw_ops])[:MAX_OPS]
+    dropped = 0
+    ops: list[dict] = []
+    for raw in raw_ops:
+        op = _clean_op(raw) if isinstance(raw, dict) else {}
+        if not op or not _well_formed(op) or not _rows_named(op, text) or \
+                (op.get("op") == "edit_cell" and not _typed(op.get("value") or "", text)):
+            dropped += 1
+            continue
+        ops.append(op)
+    # The answer may have changed while the AI was asked (the person hid a column, pressed Undo): the change is
+    # applied on top of the version current now, never on the one read before the call.
+    v, label, valid, bad = base_v, "", [], 0
+    for _ in range(3):
+        v = store.current_v()
+        cols = table.columns(store, v)
+        valid, bad = _valid_ops(ops, cols)
+        local, _ = table.split_ops(valid)
+        if not local:
+            break
+        label = table.describe(local, cols)
+        try:
+            v = table.apply_local(store, v, local, label=label, origin="ai", expect_current=True)
+            break
+        except VersionConflict:
+            continue
+        except table.ChainFull as e:
+            reply, valid, label, bad = str(e), [], "", 0
+            break
+    else:
+        reply, valid, label, bad = "The answer kept changing; please type the change again.", [], "", 0
+    dropped += bad
+    if dropped:
+        reply = (reply + " " if reply else "") + "Some changes could not be applied."
+    for spec in followup(valid, plan, store.get("searched") or {}):
+        store.add_task(spec["kind"], [], [], spec["payload"], spec["priority"])
+    store.event("refined", v=v, label=label, reply=reply)
+    store.finish_task(task.task_id, "done")
+    log.info("refine applied", extra={"task": task.task_id, "ops": len(valid), "dropped": dropped})
+
+
+def _valid_ops(ops: list[dict], cols: list[dict]) -> tuple[list[dict], int]:
+    valid: list[dict] = []
+    bad = 0
+    for op in ops:
+        try:
+            valid.extend(table.validate_ops([op], cols))
+        except (table.OpError, TypeError, ValueError, AttributeError):    # a malformed op is one bad op, never a crash
+            bad += 1
+    return valid, bad
+
+
+def enqueue_ai_ops(store: AskStore, ops: list[dict], plan: Plan, limits) -> list[int]:
+    """Turn add_field operations into extract tasks over units already read (those that gave rows first),
+    at most `units_per_call` units per task, priority -50. No AI call here. Returns the new task ids."""
+    anchor = "job_title" if plan.row_kind == "requirement" else "candidate_name"
+    # A job opening's row is keyed by its job ID too, so the new field's rows must carry it to join that row.
+    keys = [anchor, "job_id"] if plan.row_kind == "requirement" else [anchor]
+    with_rows = {f.unit_id for f in store.facts(verdicts=("ok", "ok_near")) if f.origin == "ai" and f.unit_id}
+    units = [u for u in store.units("read") if u.unit_id in with_rows]
+    extra = dict(store.get("extra_fields", {}) or {})
+    ids: list[int] = []
+    for op in ops or []:
+        if not isinstance(op, dict) or op.get("op") != "add_field":
+            continue
+        field = op.get("field")
+        if field not in prompts.FIELDS or field in keys:
+            continue
+        label = str(op.get("label") or table.field_label(field))[:60]
+        extra[field] = label
+        for batch in askread.make_batches(units, data_budget=limits.data_tokens, per_call=limits.units_per_call):
+            ids.append(store.add_task("extract", batch, [field, *keys], {"labels": {field: label}, "add_field": field},
+                                      -50))
+    store.put("extra_fields", extra)
+    return ids

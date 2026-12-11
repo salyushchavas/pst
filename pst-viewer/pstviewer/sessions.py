@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -9,17 +10,21 @@ import multiprocessing
 import re
 import secrets
 import shutil
+import signal
+import sqlite3
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable, Protocol
 
-from . import config, workfolder
+from . import askjob, askstore, config, indexdb, llm, preindex, textutil, worker, workfolder
 from .worker import DISK_FULL, export_main, ingest_main, read_json, write_json
 
 log = logging.getLogger("pstviewer.sessions")
 _ID = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
+ASK_ID = re.compile(r"^[A-Za-z0-9_-]{16}$")
 _ctx = multiprocessing.get_context("spawn")
 
 # One message for every reason a typed or chosen location cannot be opened, so the answer never tells
@@ -50,6 +55,153 @@ def size_text(n: float) -> str:
     return f"{n / config.GB:.1f} GB" if n >= config.GB else f"{max(1, round(n / config.MB))} MB"
 
 
+# ---------------------------------------------------------------------- Ask: types and wording
+class ProcLike(Protocol):
+    """A child the Manager starts and watches: multiprocessing.Process, or a thread stand-in in tests."""
+    pid: int | None
+    exitcode: int | None
+
+    def start(self) -> None: ...
+    def is_alive(self) -> bool: ...
+    def join(self, timeout: float | None = None) -> None: ...
+    def terminate(self) -> None: ...
+    def kill(self) -> None: ...
+
+
+@dataclass
+class AskLaunch:
+    ask_dir: Path
+    session_dir: Path
+    ledger: Path
+    deadline: float
+    ai: dict = field(repr=False)      # holds the API key: never shown, logged or written anywhere
+    debug: bool = False
+
+
+@dataclass
+class AiEntry:
+    sid: str
+    aid: str
+    owner: str
+    not_before: float = 0.0
+    rerun: bool = False               # new tasks arrived while its child was running: run it again afterwards
+    yielded: bool = False             # yield.flag already touched in this round
+    resume: bool = False              # Continue was pressed while its stopped child was still exiting
+
+
+@dataclass
+class AskInfo:
+    """What the Manager keeps in memory about one ask (the rest lives in the ask's folder)."""
+    kind: str                         # question | directory
+    request: str
+    created: float
+    waiting_index: bool = False       # in state queued_index: released when the pre-index is ready
+
+
+EXIT_YIELD = askjob.EXIT_YIELD
+ACTIVE_STATES = frozenset({"queued_index", "queued", "planning", "searching", "reading", "paused"})
+FINAL_STATES = frozenset({"done", "partial", "failed"})
+RERUN_TASKS = ("refine", "ops", "replan", "read_more", "extract")
+MAX_REQUEST_CHARS = 1000
+
+LABEL_AUTH = "Ask is switched off: the AI service refused this site's key. Tell whoever runs this site."
+LABEL_TLS = "Ask cannot check the AI service's certificate from this computer. Tell whoever runs this site."
+LABEL_INTERNAL = "Something went wrong while answering. Your partial results are kept."
+BROKEN_LABELS = {"auth": LABEL_AUTH, "tls": LABEL_TLS}
+LABEL_DIRECTORY = "Listing everyone in this mailbox…"
+WHY_STOPPED = "Stopped by you."
+WHY_ENDING = "This mailbox session is ending."
+ONE_ACTIVE_ASK = ("You already have a question being answered, perhaps in another file you have open. Stop it "
+                  "there, or wait for it to finish.")
+QUEUE_FULL = "Too many questions are waiting for the AI service right now. Please try again in a few minutes."
+ASK_GONE = "This question is no longer available. It may have been deleted."
+
+def index_stage_words(stage: object) -> str:
+    """A pre-index stage (preindex.build's progress names) in words for the Ask panel."""
+    return preindex.STAGE_LABELS.get(str(stage or ""), "getting ready")
+
+
+def index_label(status: dict) -> str:
+    total = int(status.get("total") or 0)
+    if status.get("state") == "building" and total:
+        done = min(int(status.get("done") or 0), total)
+        return (f"Preparing this mailbox for questions: {index_stage_words(status.get('stage'))} "
+                f"({done:,} of {total:,})…")
+    return "Preparing this mailbox for questions…"
+
+
+PREINDEX_KILL_AFTER_S = 15          # a pre-index told to stop that is still running this much later is killed
+
+
+# index/status.json keeps a short code; staff see these words (spec 7.3 showed the code itself).
+INDEX_FAILED_WHY = {
+    "memory": "the server ran out of memory. Tell whoever runs this site",
+    "disk": "the server's disk is full. Tell whoever runs this site",
+    "docs": "reading the attachments went wrong",
+    "time limit": "it took too long",
+    "no progress": "it stopped making progress",
+}
+
+
+def index_failed_label(code: str) -> str:
+    why = INDEX_FAILED_WHY.get(code or "", "something went wrong")
+    return f"Could not prepare this mailbox for questions: {why}. Searching and reading the emails still work."
+
+
+def queued_label(ahead: int) -> str:
+    if ahead <= 0:
+        return "Starting…"
+    return f"Waiting for the AI service: {ahead} question{'' if ahead == 1 else 's'} ahead of yours."
+
+
+def partial_label(state: dict, why: str) -> str:
+    total = int(state.get("total") or 0)
+    if not total:
+        return why
+    return f"Read {int(state.get('done') or 0):,} of {total:,} matching conversation{'' if total == 1 else 's'}. {why}"
+
+
+def _tag(aid: str) -> str:
+    """How an ask id appears in logs."""
+    return hashlib.sha256(aid.encode()).hexdigest()[:8]
+
+
+def _debug() -> bool:
+    """Tracebacks in the Ask children: decided here, never by the children themselves."""
+    return config.MODE == "local" and bool(config.ASK_DEBUG)
+
+
+def _preindex_opts() -> dict:
+    """preindex.PreindexOptions fields, decided by the server."""
+    return {"workers": config.PREINDEX_WORKERS or min(2, os.cpu_count() or 1),
+            "doc_seconds": float(config.DOC_SECONDS), "doc_memory_gb": float(config.DOC_MEMORY_GB),
+            "pdf_pages": int(config.PREINDEX_PDF_PAGES)}
+
+
+def _launch_ask(job: AskLaunch) -> ProcLike:
+    return _ctx.Process(target=worker.ask_main,
+                        args=(str(job.ask_dir), str(job.session_dir), str(job.ledger), job.deadline, job.ai, job.debug),
+                        name=f"pstv-ask-{_tag(job.ask_dir.name)}", daemon=True)
+
+
+def _launch_preindex(session_dir: Path, opts: dict, debug: bool) -> ProcLike:
+    return _ctx.Process(target=worker.preindex_main, args=(str(session_dir), opts, debug),
+                        name=f"pstv-index-{session_dir.name[:6]}", daemon=True)
+
+
+def _stop_proc(p, wait: float) -> bool:
+    """Stop a child: SIGTERM, then SIGKILL after `wait` seconds. True when it had to be killed."""
+    if p is None or not p.is_alive():
+        return False
+    p.terminate()
+    p.join(wait)
+    if not p.is_alive():
+        return False
+    p.kill()
+    p.join(1)
+    return True
+
+
 @dataclass
 class Session:
     id: str
@@ -74,6 +226,21 @@ class Session:
     # Set when the original file is read where it is (local mode or the IT import folder).
     # Such a file belongs to the user: it is never written to, moved or deleted.
     original: Path | None = None
+    # Ask: the pre-index (built the first time someone opens Ask) and the questions about this file.
+    preindex: ProcLike | None = None
+    index_wanted: bool = False
+    index_attempts: int = 0
+    index_ready: bool = False
+    index_started: float = 0.0
+    index_reset: bool = False         # stopped to make room for a reader: built again from scratch later
+    index_sig: tuple | None = None    # the pre-index's last progress, and when it changed (the stall watch)
+    index_progress_at: float = 0.0
+    index_stopping: float = 0.0       # when it was told to stop (killed if it has not ended a while later)
+    index_why: str = ""               # why the watch stopped it: kept in status.json as the failure's code
+    ask_proc: ProcLike | None = None  # the AI child, when it is answering one of this file's questions
+    ask_running: str | None = None
+    ask_started: float = 0.0
+    asks: dict[str, AskInfo] = field(default_factory=dict)
 
     @property
     def in_place(self) -> bool:
@@ -120,6 +287,12 @@ class Manager:
         self.run: workfolder.Run | None = None
         self.app_dir: Path | None = None
         self._last_watch = 0.0
+        # Ask. One AI child at a time on the whole server; the queue and the running entry change under self.lock.
+        self.ai_queue: list[AiEntry] = []
+        self.ai_broken: str | None = None        # "auth" | "tls" once the AI service refused us; cleared by a restart
+        self.ask_launcher: Callable[[AskLaunch], ProcLike] = _launch_ask
+        self.preindex_launcher: Callable[[Path, dict, bool], ProcLike] = _launch_preindex
+        self._ai_entry: AiEntry | None = None    # the entry whose child is running
 
     # ------------------------------------------------------------------ lifecycle
     @property
@@ -141,6 +314,7 @@ class Manager:
                 flag.unlink(missing_ok=True)   # a fresh start takes new files again
             except OSError:
                 pass
+        self.ai_broken = None
         self._stop.clear()
         self._threads = []
         for target, name in ((self._scheduler, "pstv-scheduler"), (self._janitor, "pstv-janitor")):
@@ -155,6 +329,8 @@ class Manager:
             sessions = list(self.sessions.values())
             self.sessions.clear()
             self.queue.clear()
+            self.ai_queue.clear()
+            self._ai_entry = None
         for s in sessions:
             self._kill(s, wait)
         if self.run is not None:
@@ -219,6 +395,8 @@ class Manager:
             elif s.state in ("queued", "processing"):
                 used = 0 if s.in_place else s.offset
                 total += max(0, int(s.length * s.space_factor) - used)
+            if s.index_wanted and not s.index_ready and s.state == "ready":
+                total += int(0.1 * s.length)     # attachment text kept by the Ask pre-index
         return total
 
     def available_bytes(self) -> int:
@@ -411,12 +589,15 @@ class Manager:
     def _kill(self, s: Session, wait: float = 5) -> None:
         procs = [s.proc] + [e.get("proc") for e in s.exports.values()]
         for p in procs:
-            if p is not None and p.is_alive():
-                p.terminate()
-                p.join(wait)
-                if p.is_alive():
-                    p.kill()
-                    p.join(1)
+            _stop_proc(p, wait)
+        if _stop_proc(s.preindex, wait):
+            # Its SIGTERM handler did not get to close the document readers: stop their process groups here.
+            self._kill_docworkers(s)
+        _stop_proc(s.ask_proc, wait)
+        with self.lock:
+            self.ai_queue[:] = [e for e in self.ai_queue if e.sid != s.id]
+            if self._ai_entry is not None and self._ai_entry.sid == s.id:
+                self._ai_entry = None
 
     # ------------------------------------------------------------------ jobs
     def _running(self) -> int:
@@ -524,6 +705,13 @@ class Manager:
                             log.info("session %s export ended exit code %s", s.id[:6], p.exitcode)
                     elif watch:
                         self._watch_export(s, eid, e, now)
+                if s.preindex is not None and not s.preindex.is_alive():
+                    self._index_finished(s)
+                elif s.preindex is not None and watch:
+                    self._watch_preindex(s, now)
+                if s.ask_proc is not None and not s.ask_proc.is_alive():
+                    self._ask_finished(s)
+            self._make_room_for_readers()
             while self.queue and self._running() < config.MAX_PARALLEL_JOBS:
                 sid = self.queue.popleft()
                 s = self.sessions.get(sid)
@@ -538,6 +726,11 @@ class Manager:
                 p.start()
                 s.proc = p
                 log.info("session %s reading started", sid[:6])
+            self._start_preindex(now)
+            if watch:
+                self._release_ready_indexes()
+            self._start_ask(now)
+            self._take_turns(now)
 
     def start_export(self, s: Session, fmt: str, params: dict) -> str:
         if s.state not in ("ready",):
@@ -558,6 +751,702 @@ class Manager:
             p.start()
             log.info("session %s export started format=%s", s.id[:6], fmt)
             return eid
+
+    # ------------------------------------------------------------------ Ask: public methods
+    # Holder rule (spec 3.4): the Manager writes an ask's state.json and events only while no AI child and no
+    # directory build holds that ask, and only under self.lock.
+    def want_index(self, sid: str) -> dict:
+        """Ask was opened on this file: build its pre-index when there is room (see _start_preindex)."""
+        s = self._ask_session(sid)
+        if config.ask_enabled():
+            with self.lock:
+                s.index_wanted = True
+        return indexdb.status(s.dir)
+
+    def start_ask(self, sid: str, owner: str, request: str, kind: str = "question", *,
+                  tz_min: int = 0) -> tuple[str, str]:
+        """Create an ask and start it with no other call. Returns (aid, state). A directory ask returned in state
+        "searching" is built by the caller with build_directory (the index is ready). `tz_min` is the user's time
+        zone (minutes east of UTC): email dates in the answer are days of that zone."""
+        if kind not in ("question", "directory"):
+            raise SessionError("Unknown kind of question.", 400)
+        request = (request or "").strip()
+        if not request or len(request) > MAX_REQUEST_CHARS:
+            raise SessionError(f"Please type a question of at most {MAX_REQUEST_CHARS:,} characters.", 400)
+        s = self._ask_session(sid)
+        if s.state != "ready":
+            raise SessionError("Please wait until the file has been read completely.", 409)
+        with self.lock:
+            now = time.time()
+            self._check_new_ask(s, owner, kind, now)
+            aid = secrets.token_urlsafe(12)
+            ask_dir = s.dir / "asks" / aid
+            try:
+                ask_dir.parent.mkdir(mode=0o700, exist_ok=True)
+                ask_dir.mkdir(mode=0o700)
+                self._create_store(ask_dir, request, kind, now, tz_min)
+            except (OSError, sqlite3.Error) as exc:
+                shutil.rmtree(ask_dir, ignore_errors=True)
+                log.warning("session %s ask not created (%s)", s.id[:6], type(exc).__name__)
+                raise SessionError("The question could not be started. The server may be out of disk space.",
+                                   507) from None
+            s.asks[aid] = AskInfo(kind=kind, request=request, created=now)
+            s.index_wanted = True
+            if not self._index_ready(s):
+                state = self._wait_index(s, aid)
+            elif kind == "directory":
+                self._set_state(ask_dir, "searching", LABEL_DIRECTORY)
+                state = "searching"
+            else:
+                self._enqueue(s, aid)
+                state = "queued"
+        log.info("session %s ask %s created (%s)", s.id[:6], _tag(aid), kind)
+        return aid, state
+
+    def build_directory(self, sid: str, aid: str) -> str:
+        """Build a directory ask now, with no AI. The calling thread is the ask's holder until it returns."""
+        s = self._ask_session(sid)
+        with self.lock:
+            ask_dir = self._check_aid(s, aid)
+        try:
+            askjob.run_directory(ask_dir, s.dir)
+        except Exception as exc:
+            log.warning("ask %s directory failed (%s)", _tag(aid), type(exc).__name__)
+            if ask_dir.is_dir():
+                self._fail(ask_dir, "internal", LABEL_INTERNAL)
+        return askstore.AskStore.read_state(ask_dir).get("state") or "failed"
+
+    def enqueue_ask(self, sid: str, aid: str, not_before: float = 0.0) -> None:
+        """New work was added to an ask (a refine or follow-up task): run its child for it."""
+        s = self._ask_session(sid)
+        with self.lock:
+            self._check_aid(s, aid)
+            self._check_enqueue(s, aid)
+            self._enqueue(s, aid, not_before)
+
+    def note_counts(self, sid: str, aid: str, counts: dict) -> None:
+        """A change made here (a deleted row, a filter, Undo) changed the table: the progress line and History
+        show its current row counts. Only for a finished ask that no child holds (a child writes its own)."""
+        s = self._ask_session(sid)
+        with self.lock:
+            ask_dir = self._check_aid(s, aid)
+            running = s.ask_running == aid and not self._only_exiting(s, aid)
+            if running or any(e.aid == aid for e in self.ai_queue):
+                return
+            st = askstore.AskStore.read_state(ask_dir)
+            if st.get("state") not in ("done", "partial"):
+                return
+            rows, review = int(counts.get("answer") or 0), int(counts.get("review") or 0)
+            fields: dict = {"rows": rows, "review": review, "outside": int(counts.get("outside") or 0)}
+            if st.get("state") == "done" and str(st.get("label") or "").startswith("Done: read "):
+                fields["label"] = askjob.done_label(int(st.get("convs") or 0), rows, review)
+            askstore.AskStore.write_state(ask_dir, **fields)
+
+    def check_enqueue(self, sid: str, aid: str) -> bool:
+        """Raise the refusal enqueue_ask would give, without queueing: app.py asks this before it adds a task,
+        so a refused change leaves no task behind. True when the ask already has a child running or queued."""
+        s = self._ask_session(sid)
+        with self.lock:
+            self._check_aid(s, aid)
+            return self._check_enqueue(s, aid)
+
+    def _check_enqueue(self, s: Session, aid: str) -> bool:
+        """A finished ask taking new AI work obeys the same rules as a new question: one active question per
+        browser and a bounded queue. An ask already running or queued just takes the work along (True)."""
+        if self.ai_broken:
+            raise SessionError(BROKEN_LABELS[self.ai_broken], 503, "ai_broken")
+        info = s.asks.get(aid)
+        if s.ask_running == aid or any(e.aid == aid for e in self.ai_queue) or (info and info.waiting_index):
+            return True
+        if self._owner_busy(s.owner, except_aid=aid):
+            raise SessionError(ONE_ACTIVE_ASK, 409, "busy")
+        if len(self.ai_queue) >= config.AI_QUEUE_MAX:
+            raise SessionError(QUEUE_FULL, 429, "queue_full")
+        return False
+
+    def stop_ask(self, sid: str, aid: str) -> str:
+        """"stopping" when a child is reading (it finishes its batch first), else "partial" at once."""
+        s = self._ask_session(sid)
+        with self.lock:
+            ask_dir = self._check_aid(s, aid)
+            if s.ask_running == aid and s.ask_proc is not None:
+                try:
+                    (ask_dir / "stop.flag").touch()
+                except OSError:
+                    pass
+                return "stopping"
+            info = s.asks[aid]
+            current = askstore.AskStore.read_state(ask_dir)
+            if info.kind == "directory" or current.get("state") in FINAL_STATES:
+                return current.get("state") or "partial"
+            # Hold first: if ask.db cannot be written the ask stays queued, rather than leaving the queue while
+            # its state still says it is waiting.
+            self._hold(ask_dir)
+            self._set_state(ask_dir, "partial", partial_label(current, WHY_STOPPED), kind="partial")
+            self._drop_entry(aid)
+            info.waiting_index = False
+        log.info("ask %s stopped while waiting", _tag(aid))
+        return "partial"
+
+    def continue_ask(self, sid: str, aid: str) -> str:
+        """Undo a Stop: release the held reading tasks and queue the ask again. Returns the new state."""
+        s = self._ask_session(sid)
+        with self.lock:
+            ask_dir = self._check_aid(s, aid)
+            if self.ai_broken:
+                raise SessionError(BROKEN_LABELS[self.ai_broken], 503, "ai_broken")
+            st = askstore.AskStore(ask_dir)
+            try:
+                if not st.get("stopped"):
+                    raise SessionError("Only a question you stopped can be continued.", 409, "not_stopped")
+                self._check_time_left(s, time.time())
+                if self._owner_busy(s.owner, except_aid=aid):
+                    raise SessionError(ONE_ACTIVE_ASK, 409, "busy")
+                st.put("stopped", False)
+                st.release_held()
+            finally:
+                st.close()
+            # A child still finishing its last batch must not stop after all.
+            (ask_dir / "stop.flag").unlink(missing_ok=True)
+            if s.ask_running == aid and self._ai_entry is not None and self._ai_entry.aid == aid:
+                self._ai_entry.resume = True      # its child already ended (or ends) partial: run it once more
+                state = "queued"
+            else:
+                self._enqueue(s, aid)
+                state = askstore.AskStore.read_state(ask_dir).get("state") or "queued"
+        log.info("ask %s continued", _tag(aid))
+        return state
+
+    def delete_ask(self, sid: str, aid: str) -> None:
+        s = self._ask_session(sid)
+        with self.lock:
+            ask_dir = self._check_aid(s, aid)
+            self._drop_entry(aid)
+            s.asks.pop(aid, None)
+            proc = s.ask_proc if s.ask_running == aid else None
+        if proc is not None:
+            _stop_proc(proc, 5)
+            with self.lock:
+                if s.ask_running == aid:
+                    s.ask_proc, s.ask_running, s.ask_started = None, None, 0.0
+                    if self._ai_entry is not None and self._ai_entry.aid == aid:
+                        self._ai_entry = None
+        shutil.rmtree(ask_dir, ignore_errors=True)
+        log.info("ask %s deleted", _tag(aid))
+
+    def ask_dir(self, sid: str, aid: str) -> Path:
+        s = self._ask_session(sid)
+        with self.lock:
+            return self._check_aid(s, aid)
+
+    def ask_state(self, sid: str, aid: str) -> dict:
+        """state.json as the panel needs it: waiting labels reflect the queue and the pre-index right now."""
+        s = self._ask_session(sid)
+        with self.lock:
+            ask_dir = self._check_aid(s, aid)
+            ahead = self._ahead(aid)
+        st = askstore.AskStore.read_state(ask_dir) or {"state": "queued", "label": queued_label(ahead)}
+        if st.get("state") == "queued_index":
+            st["label"] = index_label(indexdb.status(s.dir))
+        elif st.get("state") == "queued" and st.get("why") != "yield":
+            st["label"] = queued_label(ahead)
+        st["ahead"] = ahead
+        return st
+
+    def list_asks(self, sid: str) -> list[dict]:
+        s = self._ask_session(sid)
+        with self.lock:
+            items = sorted(s.asks.items(), key=lambda kv: kv[1].created, reverse=True)
+        out = []
+        for aid, info in items:
+            st = askstore.AskStore.read_state(s.dir / "asks" / aid)
+            out.append({"id": aid, "request": info.request, "kind": info.kind, "state": st.get("state") or "queued",
+                        "label": st.get("label") or "", "created": info.created, "rows": int(st.get("rows") or 0)})
+        return out
+
+    def ai_status(self, aid: str | None = None) -> dict:
+        with self.lock:
+            return {"busy": self._ai_entry is not None, "queued": len(self.ai_queue),
+                    "ahead": self._ahead(aid) if aid else 0}
+
+    # ------------------------------------------------------------------ Ask: helpers (callers hold self.lock)
+    def _ask_session(self, sid: str) -> Session:
+        if not sid or not _ID.match(sid):
+            raise SessionError("Not found.", 404)
+        with self.lock:
+            s = self.sessions.get(sid)
+        if s is None:
+            raise SessionError("This file is no longer available. It may have been deleted automatically.", 404)
+        return s
+
+    @staticmethod
+    def _check_aid(s: Session, aid: str) -> Path:
+        if not aid or not ASK_ID.match(aid) or aid not in s.asks:
+            raise SessionError(ASK_GONE, 404, "ask_gone")
+        return s.dir / "asks" / aid
+
+    @staticmethod
+    def _hard_end(s: Session) -> float:
+        return s.created + config.MAX_HOURS * 3600
+
+    def _deadline(self, s: Session) -> float:
+        """An AI child must be finished by then (the hard expiry minus 2 minutes)."""
+        return self._hard_end(s) - 120
+
+    def _check_time_left(self, s: Session, now: float) -> None:
+        if self._hard_end(s) - now < config.ASK_MIN_MINUTES * 60:
+            raise SessionError(f"This file is deleted automatically {config.MAX_HOURS} hours after it was opened, "
+                               "and too little time is left to answer a question. Open the file again to ask.",
+                               409, "too_late")
+
+    def _check_new_ask(self, s: Session, owner: str, kind: str, now: float) -> None:
+        """The refusals of a new ask (spec 4.5.1). A directory needs no AI, so the AI checks do not apply to it."""
+        if kind == "question" and self.ai_broken:
+            raise SessionError(BROKEN_LABELS[self.ai_broken], 503, "ai_broken")
+        self._check_time_left(s, now)
+        if kind == "question":
+            if self._owner_busy(owner):
+                raise SessionError(ONE_ACTIVE_ASK, 409, "busy")
+            if len(self.ai_queue) >= config.AI_QUEUE_MAX:
+                raise SessionError(QUEUE_FULL, 429, "queue_full")
+        if len(s.asks) >= config.ASK_MAX_ASKS_PER_SESSION:
+            raise SessionError(f"This file already has {config.ASK_MAX_ASKS_PER_SESSION} questions. Delete one you "
+                               "no longer need (under History), then ask again.", 409, "too_many")
+
+    def _owner_busy(self, owner: str, except_aid: str | None = None) -> bool:
+        """Does this browser already have a question waiting, paused or being answered, on any file?"""
+        queued = {e.aid for e in self.ai_queue}
+        for s in self.sessions.values():
+            if s.owner != owner:
+                continue
+            for aid, info in s.asks.items():
+                if info.kind != "question" or aid == except_aid:
+                    continue
+                if info.waiting_index or aid in queued:
+                    return True
+                if s.ask_running == aid and not self._only_exiting(s, aid):
+                    return True
+        return False
+
+    def _only_exiting(self, s: Session, aid: str) -> bool:
+        """Its child already wrote a final state and will not be run again (it is collected on the next tick)."""
+        ask_dir = s.dir / "asks" / aid
+        if askstore.AskStore.read_state(ask_dir).get("state") not in FINAL_STATES:
+            return False
+        e = self._ai_entry
+        if e is None or e.aid != aid or (ask_dir / "stop.flag").exists():     # a late Stop: no rerun (_ask_finished)
+            return True
+        return not (e.resume or (e.rerun and self._pending(ask_dir) > 0))
+
+    @staticmethod
+    def _create_store(ask_dir: Path, request: str, kind: str, now: float, tz_min: int = 0) -> None:
+        st = askstore.AskStore(ask_dir, create=True)
+        try:
+            st.put("request", request)
+            st.put("kind", kind)
+            st.put("created", now)
+            if tz_min:
+                st.put("tz_min", textutil.tz_minutes(tz_min))
+            if not st.versions():
+                st.add_version(0, "First answer", [], "start")
+        finally:
+            st.close()
+
+    def _index_ready(self, s: Session) -> bool:
+        if s.preindex is not None and not s.preindex.is_alive():
+            self._index_finished(s)        # it ended since the last tick: collect it now rather than make asks wait
+        if not s.index_ready and s.preindex is None and indexdb.ready(s.dir):
+            s.index_ready = True
+        return s.index_ready
+
+    def _wait_index(self, s: Session, aid: str) -> str:
+        """Park an ask until the pre-index is ready; fail it at once when the pre-index failed for good."""
+        ask_dir = s.dir / "asks" / aid
+        if s.index_attempts >= 2:
+            self._fail(ask_dir, "index", index_failed_label(indexdb.status(s.dir).get("error") or "internal"))
+            return "failed"
+        s.asks[aid].waiting_index = True
+        self._set_state(ask_dir, "queued_index", index_label(indexdb.status(s.dir)))
+        return "queued_index"
+
+    def _enqueue(self, s: Session, aid: str, not_before: float = 0.0, *, write: bool = True) -> None:
+        """Queue an ask for the AI child (at the back), once. write=False keeps the state its child left
+        (paused or taking turns)."""
+        info = s.asks.get(aid)
+        if info is None:
+            return
+        ask_dir = s.dir / "asks" / aid
+        if self.ai_broken:
+            self._fail(ask_dir, self.ai_broken, BROKEN_LABELS[self.ai_broken])
+            return
+        if s.ask_running == aid:
+            # Its child is running: it picks new tasks up as it goes, and runs once more if it ends first.
+            if self._ai_entry is not None and self._ai_entry.aid == aid:
+                self._ai_entry.rerun = True
+            return
+        if any(e.aid == aid for e in self.ai_queue):
+            return
+        if not self._index_ready(s):
+            if not info.waiting_index:
+                self._wait_index(s, aid)
+            return
+        self.ai_queue.append(AiEntry(sid=s.id, aid=aid, owner=s.owner, not_before=not_before))
+        if write:
+            ahead = self._ahead(aid)
+            label = queued_label(ahead)
+            self._set_state(ask_dir, "queued", label, kind="queued", ahead=ahead)
+
+    def _drop_entry(self, aid: str) -> None:
+        self.ai_queue[:] = [e for e in self.ai_queue if e.aid != aid]
+
+    def _ahead(self, aid: str | None) -> int:
+        """How many questions will be read before this one: the running one, plus those queued before it that
+        could start now (a paused question waiting for its time does not hold anyone up)."""
+        if not aid:
+            return 0
+        now = time.time()
+        n = 1 if self._ai_entry is not None and self._ai_entry.aid != aid else 0
+        for e in self.ai_queue:
+            if e.aid == aid:
+                return n
+            if e.not_before <= now:
+                n += 1
+        return 0
+
+    @staticmethod
+    def _hold(ask_dir: Path) -> None:
+        """Stop by the user: no more reading until Continue (new refine tasks still run)."""
+        st = askstore.AskStore(ask_dir)
+        try:
+            st.put("stopped", True)
+            st.hold_pending(("extract",))
+        finally:
+            st.close()
+
+    @staticmethod
+    def _set_state(ask_dir: Path, state: str, label: str, *, kind: str = "state", error: str | None = None,
+                   resume_at: float | None = None, why: str | None = None, ahead: int | None = None) -> None:
+        """Write state.json and log one event for an ask the Manager holds. Never raises."""
+        try:
+            askstore.AskStore.write_state(ask_dir, state=state, label=label, why=why, error=error, note=None,
+                                          resume_at=resume_at)
+            st = askstore.AskStore(ask_dir)
+            try:
+                if kind == "queued":
+                    st.event("queued", ahead=ahead or 0, label=label)
+                elif kind == "partial":
+                    st.event("partial", label=label)
+                elif kind == "error":
+                    st.event("error", code=error, label=label)
+                else:
+                    st.event("state", state=state, label=label)
+            finally:
+                st.close()
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            log.warning("ask %s state not written (%s)", _tag(ask_dir.name), type(exc).__name__)
+
+    def _fail(self, ask_dir: Path, code: str, label: str) -> None:
+        self._set_state(ask_dir, "failed", label, kind="error", error=code)
+        log.info("ask %s failed (%s)", _tag(ask_dir.name), code)
+
+    def _pending(self, ask_dir: Path) -> int:
+        try:
+            st = askstore.AskStore(ask_dir)
+        except (OSError, sqlite3.Error):
+            return 0
+        try:
+            return st.pending_count(RERUN_TASKS)
+        finally:
+            st.close()
+
+    def ledger_path(self) -> Path:
+        return (self.app_dir or self.root.parent) / "ai-ledger.json"
+
+    # ------------------------------------------------------------------ Ask: the scheduler's part (under self.lock)
+    def _make_room_for_readers(self) -> None:
+        """A file waiting to be read outranks a pre-index: stop the newest pre-index when the slots are full.
+        It is built again from scratch later."""
+        if not any(sid in self.sessions and self.sessions[sid].state == "queued" for sid in self.queue):
+            return
+        building = [s for s in self.sessions.values() if s.preindex is not None and not s.index_reset]
+        if not building or self._running() + len(building) < config.MAX_PARALLEL_JOBS:
+            return
+        newest = max(building, key=lambda s: s.index_started)
+        newest.index_reset = True
+        newest.index_stopping = newest.index_stopping or time.time()
+        newest.preindex.terminate()
+        log.info("session %s pre-index stopped to make room for reading a file", newest.id[:6])
+
+    def _start_preindex(self, now: float) -> None:
+        if not config.ask_enabled():
+            return
+        if any(sid in self.sessions and self.sessions[sid].state == "queued" for sid in self.queue):
+            return      # never ahead of a file waiting to be read
+        building = sum(1 for s in self.sessions.values() if s.preindex is not None)
+        for s in sorted(self.sessions.values(), key=lambda x: x.created):
+            if building >= config.PREINDEX_PARALLEL or self._running() + building >= config.MAX_PARALLEL_JOBS:
+                return
+            if not s.index_wanted or s.state != "ready" or s.preindex is not None or self._index_ready(s):
+                continue
+            state = indexdb.status(s.dir).get("state")
+            # Two tries at most, whatever the status says: a child that died before writing it leaves "missing".
+            if state in ("missing", "failed") and s.index_attempts < 2:
+                if self._launch_preindex(s, now):
+                    building += 1
+
+    def _launch_preindex(self, s: Session, now: float) -> bool:
+        idx = indexdb.index_dir(s.dir)
+        for stale in ("index.db.part", "preindex.json"):
+            try:
+                (idx / stale).unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            p = self.preindex_launcher(s.dir, _preindex_opts(), _debug())
+            p.start()
+        except Exception as exc:
+            log.warning("session %s pre-index could not start (%s)", s.id[:6], type(exc).__name__)
+            idx.mkdir(mode=0o700, exist_ok=True)
+            write_json(idx / "status.json", {"state": "failed", "error": "internal", "finished": now}, attempts=10)
+            self._index_failed(s)
+            return False
+        s.preindex, s.index_started, s.index_reset = p, now, False
+        s.index_sig, s.index_progress_at, s.index_stopping, s.index_why = None, now, 0.0, ""
+        log.info("session %s pre-index started", s.id[:6])
+        return True
+
+    def _watch_preindex(self, s: Session, now: float) -> None:
+        """Stop a pre-index that takes far too long or stops making progress: it holds a job slot and its
+        questions wait for it. Its end is then collected as a failed try (_index_finished)."""
+        p = s.preindex
+        if s.index_stopping:
+            if now - s.index_stopping > PREINDEX_KILL_AFTER_S:
+                p.kill()            # it ignored the polite stop (a stuck document reader, for example)
+            return
+        why = ""
+        if now - s.index_started > config.job_seconds(s.length):
+            why = "time limit"
+        elif config.STALL_MINUTES > 0:
+            st = indexdb.status(s.dir)
+            sig = (st.get("stage"), st.get("done"), st.get("total"))
+            if sig != s.index_sig:
+                s.index_sig, s.index_progress_at = sig, now
+            elif now - s.index_progress_at > config.STALL_MINUTES * 60:
+                why = "no progress"
+        if why:
+            s.index_stopping, s.index_why = now, why
+            log.info("session %s pre-index stopped (%s)", s.id[:6], why)
+            p.terminate()
+
+    def _index_finished(self, s: Session) -> None:
+        p = s.preindex
+        p.join(0)
+        code = p.exitcode
+        s.preindex = None
+        why, s.index_why, s.index_stopping = s.index_why, "", 0.0
+        if code is not None and code < 0:
+            self._kill_docworkers(s)        # killed by a signal: its own cleanup did not run
+        if s.index_reset:
+            s.index_reset = False
+            self._forget_index(s)
+            return
+        if indexdb.ready(s.dir):
+            s.index_ready = True
+            log.info("session %s pre-index ready", s.id[:6])
+            self._release_waiters(s)
+            return
+        status = indexdb.status(s.dir)
+        if status.get("state") != "failed" or why:   # it ended without saying why, or the watch stopped it
+            try:
+                indexdb.index_dir(s.dir).mkdir(mode=0o700, exist_ok=True)   # it may have died before creating it
+            except OSError:
+                pass        # the session folder is gone; the attempts count still stops further tries
+            write_json(indexdb.index_dir(s.dir) / "status.json",
+                       {**status, "state": "failed", "error": why or "internal", "finished": time.time()},
+                       attempts=10)
+        self._index_failed(s)
+
+    def _index_failed(self, s: Session) -> None:
+        s.index_attempts += 1
+        code = indexdb.status(s.dir).get("error") or "internal"
+        log.info("session %s pre-index failed (%s), attempt %d", s.id[:6], code, s.index_attempts)
+        if s.index_attempts < 2:
+            return          # tried again on a later tick
+        label = index_failed_label(code)
+        for aid, info in s.asks.items():
+            if info.waiting_index:
+                info.waiting_index = False
+                self._fail(s.dir / "asks" / aid, "index", label)
+
+    @staticmethod
+    def _forget_index(s: Session) -> None:
+        """Back to "missing" (index_wanted stays), so the pre-index starts again from scratch later."""
+        idx = indexdb.index_dir(s.dir)
+        for name in ("status.json", "index.db.part", "preindex.json"):
+            try:
+                (idx / name).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _kill_docworkers(s: Session) -> None:
+        """Stop the document readers of a pre-index child that was killed before it could stop them. The file
+        only ever lists live process groups, so no unrelated process is signalled."""
+        if not hasattr(os, "killpg"):
+            return
+        own = os.getpgrp()
+        for pg in read_json(indexdb.index_dir(s.dir) / "preindex.json").get("pgids") or []:
+            try:
+                pg = int(pg)
+                if pg > 1 and pg != own:
+                    os.killpg(pg, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, ValueError, TypeError, OSError):
+                pass
+
+    def _release_ready_indexes(self) -> None:
+        """Asks waiting for an index that became ready without a child of ours (it was built earlier)."""
+        for s in self.sessions.values():
+            if s.preindex is None and any(i.waiting_index for i in s.asks.values()) and self._index_ready(s):
+                self._release_waiters(s)
+
+    def _release_waiters(self, s: Session) -> None:
+        for aid, info in list(s.asks.items()):
+            if not info.waiting_index:
+                continue
+            info.waiting_index = False
+            if info.kind == "directory":
+                self._set_state(s.dir / "asks" / aid, "searching", LABEL_DIRECTORY)
+                threading.Thread(target=self.build_directory, args=(s.id, aid), name="pstv-directory",
+                                 daemon=True).start()
+            else:
+                self._enqueue(s, aid)
+
+    def _ask_finished(self, s: Session) -> None:
+        """The AI child ended: decide what happens to its ask (spec 4.5.1 d, first matching row)."""
+        p = s.ask_proc
+        p.join(0)
+        code = p.exitcode
+        aid, entry = s.ask_running, self._ai_entry
+        s.ask_proc, s.ask_running, s.ask_started = None, None, 0.0
+        if entry is not None and entry.aid == aid:
+            self._ai_entry = None
+        if aid is None or aid not in s.asks:
+            return
+        ask_dir = s.dir / "asks" / aid
+        st = askstore.AskStore.read_state(ask_dir)
+        state, error = st.get("state"), st.get("error")
+        log.info("ask %s round ended (exit %s, %s)", _tag(aid), code, state)
+        stop_late = self._late_flags(ask_dir)
+        if state == "failed" and error in BROKEN_LABELS:
+            self._switch_off(error)
+        elif stop_late and state in FINAL_STATES:
+            pass            # the user's Stop came after the last check: the ask ended anyway; no rerun
+        elif stop_late and state in ("paused", "queued"):
+            self._hold(ask_dir)          # Stop pressed during its last batch: it waits for Continue, not the queue
+            self._set_state(ask_dir, "partial", partial_label(st, WHY_STOPPED), kind="partial")
+        elif state == "paused":
+            resume_at = float(st.get("resume_at") or 0) or time.time() + 60
+            self._enqueue(s, aid, resume_at, write=False)
+        elif code == EXIT_YIELD and state == "queued":
+            self._enqueue(s, aid, 0.0, write=False)
+        elif state in FINAL_STATES:
+            if entry is not None and (entry.resume or (entry.rerun and self._pending(ask_dir) > 0)):
+                self._enqueue(s, aid)
+        else:
+            self._fail(ask_dir, "internal", LABEL_INTERNAL)
+
+    @staticmethod
+    def _late_flags(ask_dir: Path) -> bool:
+        """Remove the flags a child ended without seeing, so they cannot cut short its next round. True when one
+        of them was a Stop."""
+        stop = False
+        for name in ("stop.flag", "yield.flag"):
+            try:
+                (ask_dir / name).unlink()
+                stop = stop or name == "stop.flag"
+            except FileNotFoundError:
+                pass
+            except OSError:
+                stop = stop or name == "stop.flag"
+        return stop
+
+    def _switch_off(self, code: str) -> None:
+        """The AI service refused this server (key or certificate): no question can be answered until a restart."""
+        self.ai_broken = code
+        label = BROKEN_LABELS[code]
+        log.warning("Ask is switched off until the server restarts (%s)", code)
+        for e in self.ai_queue:
+            s = self.sessions.get(e.sid)
+            if s is not None and e.aid in s.asks:
+                self._fail(s.dir / "asks" / e.aid, code, label)
+        self.ai_queue.clear()
+        for s in self.sessions.values():
+            for aid, info in s.asks.items():
+                if info.waiting_index and info.kind == "question":
+                    info.waiting_index = False
+                    self._fail(s.dir / "asks" / aid, code, label)
+
+    def _could_start(self, e: AiEntry, now: float) -> bool:
+        s = self.sessions.get(e.sid)
+        return (s is not None and e.aid in s.asks and s.state == "ready" and self._index_ready(s)
+                and e.not_before <= now)
+
+    def _start_ask(self, now: float) -> None:
+        if self._ai_entry is not None or self.ai_broken or not self.ai_queue or not config.ask_enabled():
+            return
+        for e in list(self.ai_queue):
+            s = self.sessions.get(e.sid)
+            if s is None or e.aid not in s.asks:
+                self.ai_queue.remove(e)
+                continue
+            if not self._could_start(e, now):
+                continue
+            self.ai_queue.remove(e)
+            ask_dir = s.dir / "asks" / e.aid
+            deadline = self._deadline(s)
+            if now >= deadline - 60:
+                current = askstore.AskStore.read_state(ask_dir)
+                self._set_state(ask_dir, "partial", partial_label(current, WHY_ENDING), kind="partial")
+                continue
+            if self._launch_ask(s, e, deadline, now):
+                return
+
+    def _launch_ask(self, s: Session, e: AiEntry, deadline: float, now: float) -> bool:
+        ask_dir = s.dir / "asks" / e.aid
+        ai = llm.provider_settings()
+        if ai is None:
+            self._fail(ask_dir, "internal", LABEL_INTERNAL)
+            return False
+        try:
+            p = self.ask_launcher(AskLaunch(ask_dir=ask_dir, session_dir=s.dir, ledger=self.ledger_path(),
+                                            deadline=deadline, ai=ai, debug=_debug()))
+            p.start()
+        except Exception as exc:
+            log.warning("ask %s could not start (%s)", _tag(e.aid), type(exc).__name__)
+            self._fail(ask_dir, "internal", LABEL_INTERNAL)
+            return False
+        e.rerun = e.yielded = e.resume = False
+        s.ask_proc, s.ask_running, s.ask_started = p, e.aid, now
+        self._ai_entry = e
+        log.info("ask %s round started", _tag(e.aid))
+        return True
+
+    def _take_turns(self, now: float) -> None:
+        """After a full slice, the running child yields to a waiting question (it continues later)."""
+        e = self._ai_entry
+        if e is None or e.yielded:
+            return
+        s = self.sessions.get(e.sid)
+        if s is None or s.ask_proc is None or now - s.ask_started < config.AI_SLICE_SECONDS:
+            return
+        if not any(x.aid != e.aid and self._could_start(x, now) for x in self.ai_queue):
+            return
+        try:
+            (s.dir / "asks" / e.aid / "yield.flag").touch()
+            e.yielded = True
+            log.info("ask %s asked to take turns", _tag(e.aid))
+        except OSError:
+            pass
 
     # ------------------------------------------------------------------ expiry
     def _janitor(self) -> None:

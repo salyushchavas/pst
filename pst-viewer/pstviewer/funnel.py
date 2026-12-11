@@ -1,0 +1,795 @@
+"""The search funnel (no AI): from a plan to a ranked list of conversations worth reading.
+
+Stages (spec 4.3.3): S1 match items, S2 set mass mail aside, S3 group into conversations (and the company
+filter), S4 dates per conversation, S5 event words, S6 the candidate step, S7 rank. Only eligible items are
+read (rows of ix.item_flags). Every FTS phrase goes through search._fts_term; symbol skills (C#, .NET) are
+found only through ix.item_skills. Nothing here stores or returns email text, except short masked quotes in
+Links (a subject line or one resume line).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+
+from . import skills
+from .askplan import events_phrase, what_text
+from .askstore import Link, Plan, Ranked
+from .cues import EVENT_DOC_TYPES, PLACED_EVENTS, PLACEMENT_TYPES
+from .emlbuild import full_text
+from .mask import Masker
+from .people import own_mentions
+from .search import _fts_term
+from .textutil import emails_in, loose, name_key, signature_lines, split_quoted, strip_subject_prefixes
+
+DOC_WEIGHT = {"start_confirmation": 6, "offer": 5, "po_sow": 5, "onboarding": 4, "rate_confirmation": 3,
+              "submission": 2, "rtr": 2, "interview": 2, "requirement": 1}
+DEFAULT_EVENTS = ("placed", "submitted", "interview")
+ITEM_FTS_COLUMNS = "{subject body_text att_names}"
+MAX_LINKS_PER_CANDIDATE = 3
+MAX_IDS = 50
+MAX_TITLE = 120
+QUOTE_CHARS = 200
+
+
+@dataclass(slots=True)
+class FunnelResult:
+    ranked: list[Ranked]          # EVERY matched conversation, in rank order (askjob applies the cap)
+    stages: list[dict]            # {"n","name","label","count"}
+    piles: list[dict]             # {"name","label","count","sample"}
+    links: list[Link]             # S6 candidate links; askjob turns them into code facts
+    matched: int                  # S1 item count
+    set_aside: int                # S2 count
+
+
+@dataclass(slots=True)
+class _Item:
+    item_id: int
+    conv: str
+    mass: bool
+    doc_type: str
+    cues: frozenset[str]
+    day: str                      # YYYY-MM-DD ("" when the item has no date)
+    subject: str = ""
+
+
+@dataclass(slots=True)
+class _Hit:
+    families: list[str] = field(default_factory=list)   # plan families found in the item
+    words: list[str] = field(default_factory=list)      # plan words found in the item
+    subject: bool = False
+    body_att: int = 0                                   # body or attachment hits
+    blobs: set[str] = field(default_factory=set)        # attachments that matched
+    in_message: list[str] = field(default_factory=list)  # families/words found in the subject or the email's
+    #                                                     own text (not only in an attachment)
+
+
+def _json(values) -> str:
+    return json.dumps(list(values))
+
+
+def _in(values) -> tuple[str, str]:
+    return "(SELECT value FROM json_each(?))", _json(values)
+
+
+def event_targets(events: list[str]) -> tuple[frozenset[str], frozenset[str]]:
+    """(event codes, doc types) an item must show for the plan's events. "placed" means offer accepted,
+    placed or started. With no events: placements, submissions and interviews."""
+    evs: set[str] = set()
+    for e in events or DEFAULT_EVENTS:
+        evs |= set(PLACED_EVENTS) if e == "placed" else {e}
+    docs: set[str] = set()
+    for e in evs:
+        docs |= set(EVENT_DOC_TYPES.get(e, ()))
+    if evs & set(PLACED_EVENTS):
+        docs |= set(PLACEMENT_TYPES)
+    return frozenset(evs), frozenset(docs)
+
+
+def _shows_event(it: _Item, evs: frozenset[str], docs: frozenset[str]) -> bool:
+    return it.doc_type in docs or bool(it.cues & evs)
+
+
+def _window(plan_from: str | None, plan_to: str | None, meaning: str) -> tuple[str, str] | None:
+    """The S4 window as ISO day strings, or None when the plan has no dates. Event dates are often written
+    in emails sent before or after the event, so the window is widened by 60 days before and 30 after."""
+    if not plan_from and not plan_to:
+        return None
+    lo, hi = "0000-00-00", "9999-99-99"
+    try:
+        if plan_from:
+            d = date.fromisoformat(plan_from)
+            lo = (d - timedelta(days=60) if meaning == "event" else d).isoformat()
+        if plan_to:
+            d = date.fromisoformat(plan_to)
+            hi = (d + timedelta(days=30) if meaning == "event" else d).isoformat()
+    except ValueError:
+        return None
+    return lo, hi
+
+
+# Events whose date is the day of their email or a few days from it (a submission, an interview set up a week or
+# two ahead, a rejection, an offer, a new requirement). Asked about alone, with dates, a conversation is read only
+# when an email that shows one of them was sent near the dates: 21 days before to 7 days after (others in the dates
+# that show the event go in the "event_not_near" pile). A placement keeps the wide window, since its start date is
+# often written weeks before it.
+NEAR_EVENTS = frozenset({"submitted", "interview", "rejected", "withdrawn", "offer", "requirement"})
+NEAR_BEFORE, NEAR_AFTER = 21, 7
+
+
+def _near_window(plan: Plan) -> tuple[str, str] | None:
+    """The window an email showing the asked event must fall in, for event-only date questions about NEAR_EVENTS
+    ("interviews in March 2024"), as ISO day strings; None otherwise."""
+    if not (plan.events and plan.event_filter_required and set(plan.events) <= NEAR_EVENTS) \
+            or plan.date_meaning != "event" or not (plan.date_from or plan.date_to):
+        return None
+    lo, hi = "0000-00-00", "9999-99-99"
+    try:
+        if plan.date_from:
+            lo = (date.fromisoformat(plan.date_from) - timedelta(days=NEAR_BEFORE)).isoformat()
+        if plan.date_to:
+            hi = (date.fromisoformat(plan.date_to) + timedelta(days=NEAR_AFTER)).isoformat()
+    except ValueError:
+        return None
+    return lo, hi
+
+
+class _Index:
+    """Read helpers over mail.db with the index attached as `ix`."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def fts_items(self, phrase: str, columns: str = ITEM_FTS_COLUMNS) -> set[int]:
+        term = _fts_term(phrase, phrase=True)
+        if term is None:
+            return set()
+        try:
+            rows = self.conn.execute("SELECT rowid FROM fts WHERE fts MATCH ?", (f"{columns} : {term}",))
+            return {r[0] for r in rows}
+        except sqlite3.OperationalError:
+            return set()
+
+    def fts_att(self, phrase: str) -> dict[int, set[str]]:
+        """item_id -> blobs, for attachments whose text or file name holds the phrase."""
+        term = _fts_term(phrase, phrase=True)
+        if term is None:
+            return {}
+        try:
+            rows = self.conn.execute(
+                """SELECT a.item_id, t.blob FROM ix.att_text t JOIN attachments a ON a.blob = t.blob
+                   WHERE t.rowid IN (SELECT rowid FROM ix.fts_att WHERE fts_att MATCH ?)""", (term,))
+            out: dict[int, set[str]] = {}
+            for item_id, blob in rows:
+                out.setdefault(item_id, set()).add(blob)
+            return out
+        except sqlite3.OperationalError:
+            return {}
+
+    def items(self, ids) -> dict[int, _Item]:
+        frag, arg = _in(ids)
+        rows = self.conn.execute(
+            f"""SELECT f.item_id, f.conv, f.mass, f.doc_type, f.cues, substr(i.date,1,10) day, i.subject
+                FROM ix.item_flags f JOIN items i ON i.id = f.item_id WHERE f.item_id IN {frag}""", (arg,))
+        return {r[0]: _item(r) for r in rows}
+
+    def conv_items(self, convs) -> dict[str, list[_Item]]:
+        """Every eligible item of these conversations, in date order."""
+        out: dict[str, list[_Item]] = {}
+        if not convs:
+            return out
+        frag, arg = _in(convs)
+        rows = self.conn.execute(
+            f"""SELECT f.item_id, f.conv, f.mass, f.doc_type, f.cues, substr(i.date,1,10) day, i.subject
+                FROM ix.item_flags f JOIN items i ON i.id = f.item_id WHERE f.conv IN {frag}
+                ORDER BY i.date, f.item_id""", (arg,))
+        for r in rows:
+            it = _item(r)
+            out.setdefault(it.conv, []).append(it)
+        return out
+
+    def all_items(self) -> list[_Item]:
+        rows = self.conn.execute(
+            """SELECT f.item_id, f.conv, f.mass, f.doc_type, f.cues, substr(i.date,1,10) day, i.subject
+               FROM ix.item_flags f JOIN items i ON i.id = f.item_id""")
+        return [_item(r) for r in rows]
+
+    def candidates(self, cids) -> dict[int, dict]:
+        if not cids:
+            return {}
+        frag, arg = _in(cids)
+        out = {}
+        for r in self.conn.execute(f"SELECT * FROM ix.candidates WHERE cid IN {frag}", (arg,)):
+            out[r["cid"]] = _candidate(r)
+        return out
+
+
+def _item(r) -> _Item:
+    return _Item(item_id=r[0], conv=r[1], mass=bool(r[2]), doc_type=r[3] or "other",
+                 cues=frozenset(c for c in (r[4] or "").split(",") if c), day=r[5] or "", subject=r[6] or "")
+
+
+def _candidate(r) -> dict:
+    def lst(v):
+        try:
+            x = json.loads(v or "[]")
+            return x if isinstance(x, list) else []
+        except ValueError:
+            return []
+    return {"cid": r["cid"], "name": r["name"] or "", "name_key": r["name_key"] or "", "emails": lst(r["emails"]),
+            "phones": lst(r["phones"]), "how": r["how"], "blob": r["blob"], "item_id": r["item_id"], "pid": r["pid"],
+            "skills": lst(r["skills"]), "ambiguous": bool(r["ambiguous"])}
+
+
+class _Funnel:
+    def __init__(self, conn: sqlite3.Connection, plan: Plan, exclude: set[str]):
+        self.ix = _Index(conn)
+        self.conn = conn
+        self.plan = plan
+        self.exclude = exclude
+        self.what = what_text(plan)
+        self.labels = {s.family: s.label for s in skills.TAXONOMY}
+        self.evs, self.docs = event_targets(plan.events)
+        self.window = _window(plan.date_from, plan.date_to, plan.date_meaning)
+        self.near = _near_window(plan)
+        self.stages: list[dict] = []
+        self.piles: list[dict] = []
+        self._masker: Masker | None = None
+        self.cands: dict[int, dict] = {}            # seed candidates (S6)
+        self.cid_labels: dict[int, str] = {}        # cid -> skill label of its first link
+
+    # ------------------------------------------------------------------ helpers
+    def stage(self, n: int, name: str, label: str, count: int) -> None:
+        self.stages.append({"n": n, "name": name, "label": label, "count": int(count)})
+
+    def pile(self, name: str, label: str, count: int, sample: list[int], one: str = "") -> None:
+        """A pile of set-aside conversations; `one` is its label for a count of 1 ("1 conversation outside the
+        dates"), so every place that shows "{count} {label}" reads right."""
+        if count:
+            self.piles.append({"name": name, "label": one if count == 1 and one else label, "count": int(count),
+                               "sample": sample[:20]})
+
+    def in_dates(self, items: list[_Item]) -> bool:
+        """True when a non-mass email of the conversation is in the S4 window (always, with no dates)."""
+        if self.window is None:
+            return True
+        lo, hi = self.window
+        return any(not it.mass and it.day and lo <= it.day <= hi for it in items)
+
+    def event_near(self, items: list[_Item]) -> bool:
+        """True when a non-mass email that shows the asked event was sent in the near window (always, with none).
+        The near window holds the asked dates, so an event email sent on one of them always passes."""
+        if self.near is None:
+            return True
+        lo, hi = self.near
+        return any(not it.mass and it.day and lo <= it.day <= hi and _shows_event(it, self.evs, self.docs)
+                   for it in items)
+
+    def in_window(self, items: list[_Item]) -> bool:
+        return self.in_dates(items) and self.event_near(items)
+
+    @property
+    def masker(self) -> Masker:
+        if self._masker is None:
+            self._masker = Masker()
+        return self._masker
+
+    # ------------------------------------------------------------------ S1
+    def group_a(self) -> dict[int, _Hit]:
+        hits: dict[int, _Hit] = {}
+        if self.plan.skills:
+            frag, arg = _in(skills.expand(self.plan.skills))
+            rows = self.conn.execute(
+                f"""SELECT s.item_id, s.family, s.source, s.blob FROM ix.item_skills s
+                    JOIN ix.item_flags f ON f.item_id = s.item_id WHERE s.family IN {frag}""", (arg,))
+            for item_id, family, source, blob in rows:
+                h = hits.setdefault(item_id, _Hit())
+                if family not in h.families:
+                    h.families.append(family)
+                if source in ("subject", "body") and family not in h.in_message:
+                    h.in_message.append(family)
+                if source == "subject":
+                    h.subject = True
+                else:
+                    h.body_att += 1
+                if source == "attachment" and blob:
+                    h.blobs.add(blob)
+        for word in [*self.plan.skill_words, *self.plan.extra_terms]:
+            in_subject = self.ix.fts_items(word, "subject")
+            in_message = self.ix.fts_items(word, "{subject body_text}")
+            for item_id in self.ix.fts_items(word):
+                h = hits.setdefault(item_id, _Hit())
+                if word not in h.words:
+                    h.words.append(word)
+                if item_id in in_message and word not in h.in_message:
+                    h.in_message.append(word)
+                if item_id in in_subject:
+                    h.subject = True
+                else:
+                    h.body_att += 1
+            for item_id, blobs in self.ix.fts_att(word).items():
+                h = hits.setdefault(item_id, _Hit())
+                if word not in h.words:
+                    h.words.append(word)
+                h.body_att += 1
+                h.blobs |= blobs
+        return hits
+
+    def group_b(self) -> set[int]:
+        company = self.plan.company
+        if not company:
+            return set()
+        return self.ix.fts_items(company) | set(self.ix.fts_att(company))
+
+    def event_items(self) -> set[int]:
+        """S1 with no skills, words or company: items showing the plan's events (or, with no events, the
+        placement, submission and interview defaults, plus items that mention a known candidate)."""
+        found = {it.item_id for it in self.ix.all_items() if _shows_event(it, self.evs, self.docs)}
+        if not self.plan.events:
+            found |= {r[0] for r in self.conn.execute(
+                "SELECT DISTINCT item_id FROM ix.candidate_mentions WHERE part <> 'quoted'")}
+        return found
+
+    # ------------------------------------------------------------------ run
+    def run(self) -> FunnelResult:
+        plan = self.plan
+        use_a = bool(plan.skills or plan.skill_words or plan.extra_terms)
+        use_b = bool(plan.company)
+        hits = self.group_a() if use_a else {}
+        b_items = self.group_b() if use_b else set()
+        matched_ids = set(hits) if use_a else (b_items if use_b else self.event_items())
+        info = self.ix.items(matched_ids | b_items)
+        matched = {i: info[i] for i in matched_ids if i in info}
+
+        # S1, S2
+        self.stage(1, "match", f"emails mention {self.what}", len(matched))
+        mass = sorted(i for i, it in matched.items() if it.mass)
+        self.stage(2, "mass", "hotlists and mass emails set aside", len(mass))
+        self.pile("mass", "hotlists and mass emails", len(mass), mass, one="hotlist or mass email")
+        live = {i: it for i, it in matched.items() if not it.mass}
+
+        # S3: conversations (and the company filter)
+        by_conv: dict[str, list[int]] = {}
+        for i in sorted(live):
+            by_conv.setdefault(live[i].conv, []).append(i)
+        if use_a and use_b:
+            b_convs = {info[i].conv for i in b_items if i in info and not info[i].mass}
+            failed = [c for c in by_conv if c not in b_convs]
+            self.pile("no_company", f"conversations mention {self.what} but not {plan.company}", len(failed),
+                      [by_conv[c][0] for c in failed], one=f"conversation mentions {self.what} but not {plan.company}")
+            for c in failed:
+                del by_conv[c]
+            self.stage(3, "conversations", f"conversations that also mention {plan.company}", len(by_conv))
+        else:
+            self.stage(3, "conversations", "conversations", len(by_conv))
+        conv_items = self.ix.conv_items(by_conv)
+
+        # S4: dates, per conversation
+        if self.window is not None:
+            failed = [c for c in by_conv if not self.in_dates(conv_items.get(c, []))]
+            self.pile("outside_dates", "conversations outside the dates", len(failed), [by_conv[c][0] for c in failed],
+                      one="conversation outside the dates")
+            for c in failed:
+                del by_conv[c]
+            self.stage(4, "dates", "conversations with an email in the dates", len(by_conv))
+
+        # S5: event words
+        if plan.events:
+            phrase = events_phrase(plan.events) or "the events asked for"
+            without = [c for c in by_conv
+                       if not any(not it.mass and _shows_event(it, self.evs, self.docs) for it in conv_items.get(c, []))]
+            if plan.event_filter_required:
+                self.pile("no_event_words", f"conversations mention {self.what} but not {_singular(phrase)}",
+                          len(without), [by_conv[c][0] for c in without],
+                          one=f"conversation mentions {self.what} but not {_singular(phrase)}")
+                for c in without:
+                    del by_conv[c]
+            with_words = len(by_conv) if plan.event_filter_required else len(by_conv) - len(without)
+            if self.near is not None:
+                # In the dates and showing the event, but no email showing it was sent near the dates.
+                far = [c for c in by_conv if not self.event_near(conv_items.get(c, []))]
+                self.pile("event_not_near", f"conversations in the dates with no email about {phrase} near them",
+                          len(far), [by_conv[c][0] for c in far],
+                          one=f"conversation in the dates with no email about {phrase} near it")
+                for c in far:
+                    del by_conv[c]
+                self.stage(5, "events", f"conversations with an email about {phrase} near the dates", len(by_conv))
+            else:
+                self.stage(5, "events", f"conversations with {phrase} words", with_words)
+
+        # S6: the candidate step
+        links, reached = self.candidate_step(hits, info, b_items) if use_a else ([], {})
+        added: dict[str, list[int]] = {}
+        # Only conversations reached by following a candidate (those passed the event and company checks) are
+        # added. A seed's own conversation is in `reached` just to carry its cids; if S3-S5 dropped it, it stays out.
+        new_convs = [c for c in reached if c not in by_conv and reached[c]["items"]]
+        if new_convs:
+            extra_items = self.ix.conv_items(new_convs)
+            conv_items.update(extra_items)
+            for c in new_convs:
+                if self.in_window(extra_items.get(c, [])):
+                    added[c] = sorted(reached[c]["items"])
+        if use_a:
+            self.stage(6, "candidates",
+                       f"conversations about candidates linked to {self.what} resumes or submissions", len(added))
+
+        # S7: rank
+        ranked = self.rank(by_conv, added, reached, conv_items, hits, b_items)
+        self.stage(7, "ranked", "conversations to read", len(ranked))
+        return FunnelResult(ranked=ranked, stages=self.stages, piles=self.piles, links=links,
+                            matched=len(matched), set_aside=len(mass))
+
+    # ------------------------------------------------------------------ S6
+    def candidate_step(self, hits: dict[int, _Hit], info: dict[int, _Item],
+                       b_items: set[int]) -> tuple[list[Link], dict[str, dict]]:
+        seeds_items = [i for i in hits if i in info and not info[i].mass]
+        if not seeds_items:
+            return [], {}
+        seeds: list[tuple[int, int, str, str | None, str]] = []    # (cid, item, how, blob, family-or-word)
+
+        # (a) resume attachments of matched items whose candidate has a plan skill (or whose text matched a word)
+        frag, arg = _in(seeds_items)
+        resume_rows = self.conn.execute(
+            f"""SELECT a.item_id, a.blob FROM attachments a JOIN ix.att_text t ON t.blob = a.blob
+                WHERE a.item_id IN {frag} AND t.is_resume = 1""", (arg,)).fetchall()
+        blobs = sorted({r[1] for r in resume_rows})
+        by_blob: dict[str, list[dict]] = {}
+        if blobs:
+            bfrag, barg = _in(blobs)
+            for r in self.conn.execute(f"SELECT * FROM ix.candidates WHERE blob IN {bfrag}", (barg,)):
+                c = _candidate(r)
+                by_blob.setdefault(c["blob"], []).append(c)
+        for item_id, blob in resume_rows:
+            for c in by_blob.get(blob, []):
+                fam = next((f for f in skills.expand(self.plan.skills) if f in set(c["skills"])), None)
+                h = hits[item_id]
+                word = h.words[0] if h.words and blob in h.blobs else None
+                if fam or word:
+                    seeds.append((c["cid"], item_id, "resume", blob, fam or word))
+
+        # (b) submission-subject candidates of matched items, and (c) candidates mentioned (not only in quoted
+        # text) in matched items. They give a "subject" link only when the email itself (its subject or its own
+        # text) names the skill. When the skill matched only inside an attachment, such as a resume that lists
+        # Java on a QA submission, the candidate is still followed, but the email is no evidence of the job's
+        # skill; a resume is linked by (a), with the candidate's own skills.
+        for r in self.conn.execute(
+                f"SELECT cid, item_id FROM ix.candidates WHERE how = 'submission_subject' AND item_id IN {frag}",
+                (arg,)):
+            seeds.append(self._message_seed(r[0], r[1], hits[r[1]]))
+        ambiguous = {r[0] for r in self.conn.execute("SELECT cid FROM ix.candidates WHERE ambiguous = 1")}
+        for cid, item_id, how in self.conn.execute(
+                f"""SELECT DISTINCT cid, item_id, how FROM ix.candidate_mentions
+                    WHERE item_id IN {frag} AND part IN ('subject','own','attachment')""", (arg,)):
+            if how == "name" and cid in ambiguous:
+                continue          # "Priya Sharma" could be either Priya: never seed or follow by name alone
+            seeds.append(self._message_seed(cid, item_id, hits[item_id]))
+        if not seeds:
+            return [], {}
+
+        cands = self.ix.candidates({s[0] for s in seeds})
+        links = self.make_links(seeds, cands, info)
+
+        # follow the seed candidates into other conversations that show the plan's events
+        seed_cids = sorted(cands)
+        cfrag, carg = _in(seed_cids)
+        follow = self.conn.execute(
+            f"""SELECT DISTINCT cid, item_id, how FROM ix.candidate_mentions
+                WHERE cid IN {cfrag} AND part <> 'quoted'""", (carg,)).fetchall()
+        target_ids = {r[1] for r in follow if not (r[2] == "name" and cands[r[0]]["ambiguous"])}
+        targets = self.ix.items(target_ids)
+        b_convs = {info[i].conv for i in b_items if i in info and not info[i].mass}
+        reached: dict[str, dict] = {}
+        for cid, item_id, how in follow:
+            it = targets.get(item_id)
+            if it is None or it.mass or (how == "name" and cands[cid]["ambiguous"]):
+                continue
+            if not _shows_event(it, self.evs, self.docs):
+                continue
+            if self.plan.company and it.conv not in b_convs:
+                continue
+            if it.conv in self.exclude:
+                continue
+            entry = reached.setdefault(it.conv, {"items": set(), "cids": set()})
+            entry["items"].add(item_id)
+            entry["cids"].add(cid)
+        # seeds also count as links for the conversations they sit in
+        for cid, item_id, *_ in seeds:
+            if item_id in info and cid in cands:
+                entry = reached.setdefault(info[item_id].conv, {"items": set(), "cids": set()})
+                entry["cids"].add(cid)
+        self.cands = cands
+        for lk in links:
+            self.cid_labels.setdefault(lk.cid, lk.label)
+        return links, reached
+
+    def _message_seed(self, cid: int, item_id: int, hit: _Hit) -> tuple[int, int, str, None, str]:
+        """A (b)/(c) seed: a "subject" link when the email names the skill, else a follow-only seed."""
+        for topic in hit.in_message:
+            return cid, item_id, "subject", None, topic
+        return cid, item_id, "follow", None, ""
+
+    def _label_of(self, topic: str) -> str:
+        return self.labels.get(topic, topic)
+
+    def make_links(self, seeds, cands: dict[int, dict], info: dict[int, _Item]) -> list[Link]:
+        order = {"resume": 0, "subject": 1}
+        per_cid: dict[int, int] = {}
+        seen: set[tuple] = set()
+        links: list[Link] = []
+        for cid, item_id, how, blob, topic in sorted(seeds, key=lambda s: (order.get(s[2], 2), s[1])):
+            c = cands.get(cid)
+            if c is None or how not in order or not topic or (cid, how, item_id, topic) in seen:
+                continue
+            if per_cid.get(cid, 0) >= MAX_LINKS_PER_CANDIDATE:
+                continue
+            quote = self._resume_quote(blob, topic) if how == "resume" else self._item_quote(item_id, topic)
+            if how == "subject" and not quote:
+                continue          # the email does not show the skill in words a person can check
+            seen.add((cid, how, item_id, topic))
+            per_cid[cid] = per_cid.get(cid, 0) + 1
+            family = topic if topic in self.labels else ""
+            links.append(Link(cid=cid, name=c["name"], name_key=c["name_key"] or name_key(c["name"]),
+                              emails=c["emails"], phones=c["phones"], family=family, label=self._label_of(topic),
+                              item_id=item_id, blob=blob, how=how, quote=quote))
+        return links
+
+    def _line_has(self, line: str, topic: str) -> bool:
+        if topic in self.labels:
+            return topic in skills.scan(line)
+        return bool(loose(topic)) and loose(topic) in loose(line)
+
+    def _short(self, line: str) -> str:
+        return self.masker.mask(re.sub(r"\s+", " ", line).strip()[:QUOTE_CHARS])
+
+    def _resume_quote(self, blob: str | None, topic: str) -> str:
+        r = self.conn.execute("SELECT text FROM ix.att_text WHERE blob = ?", (blob,)).fetchone() if blob else None
+        for line in ((r[0] if r else "") or "").splitlines():
+            if line.strip() and self._line_has(line, topic):
+                return self._short(line)
+        return ""
+
+    def _item_quote(self, item_id: int, topic: str) -> str:
+        """The subject line when it names the skill, else the first line of the email's own text (signature
+        left out) that does; "" when neither does, so a link is never shown with a quote that lacks the skill."""
+        r = self.conn.execute("SELECT subject, body_text, body_full FROM items WHERE id = ?", (item_id,)).fetchone()
+        if r is None:
+            return ""
+        subject = r["subject"] or ""
+        if self._line_has(subject, topic):
+            return self._short(subject)
+        own, _ = split_quoted(full_text(r))
+        signature = {line.strip() for line in signature_lines(own)}
+        for line in own.splitlines():
+            if line.strip() and line.strip() not in signature and self._line_has(line, topic):
+                return self._short(line)
+        return ""
+
+    # ------------------------------------------------------------------ S7
+    def rank(self, by_conv: dict[str, list[int]], added: dict[str, list[int]], reached: dict[str, dict],
+             conv_items: dict[str, list[_Item]], hits: dict[int, _Hit], b_items: set[int]) -> list[Ranked]:
+        cands = self.cands
+        rows: list[Ranked] = []
+        days = [it.day for c in (*by_conv, *added) for it in conv_items.get(c, []) if it.day]
+        lo = date.fromisoformat(min(days)).toordinal() if days else 0
+        hi = date.fromisoformat(max(days)).toordinal() if days else 0
+        for conv, items in [*by_conv.items(), *added.items()]:
+            if conv in self.exclude:
+                continue
+            all_items = conv_items.get(conv, [])
+            live = [it for it in all_items if not it.mass] or all_items
+            linked = reached.get(conv, {}).get("cids", set())
+            score = max((DOC_WEIGHT.get(it.doc_type, 0) for it in live), default=0)
+            conv_hits = [hits[i] for i in items if i in hits]
+            if any(h.subject for h in conv_hits):
+                score += 3
+            score += min(3, sum(h.body_att for h in conv_hits))
+            if linked:
+                score += 3
+            last = max((it.day for it in all_items if it.day), default="")
+            first = min((it.day for it in all_items if it.day), default="")
+            if last and hi > lo:
+                score += (date.fromisoformat(last).toordinal() - lo) / (hi - lo)
+            if conv in added:
+                names = [cands[c]["name"] for c in sorted(linked) if c in cands][:2]
+                topic = next((self.cid_labels[c] for c in sorted(linked) if c in self.cid_labels), self.what)
+                match = f"mentions {' and '.join(names) or 'a candidate'}, linked to a {topic} resume or submission"
+            else:
+                match = self._match_label(conv_hits, items, b_items)
+            title = strip_subject_prefixes((all_items[0].subject if all_items else "") or "")[:MAX_TITLE]
+            ids = sorted(set(items) | set(reached.get(conv, {}).get("items", set())))[:MAX_IDS]
+            rows.append(Ranked(conv=conv, rank=0, score=round(score, 3), match=match, item_ids=ids,
+                               cids=sorted(linked)[:20], title=title, first_date=first, last_date=last))
+        return _numbered(rows, by_score=True)
+
+    def _match_label(self, conv_hits: list[_Hit], items: list[int], b_items: set[int]) -> str:
+        names: list[str] = []
+        for h in conv_hits:
+            for t in (*h.families, *h.words):
+                label = self._label_of(t)
+                if label not in names:
+                    names.append(label)
+        if self.plan.company:        # every conversation that passed S3 mentions the company somewhere
+            names.append(self.plan.company)
+        if names:
+            return "mentions " + " and ".join(names[:3])
+        return f"has {events_phrase(self.plan.events) or 'placement'} words"
+
+
+def _numbered(rows: list[Ranked], *, by_score: bool) -> list[Ranked]:
+    """Rank order: best score first (when by_score), then newest last email, then conversation id; ranks 1..n."""
+    rows.sort(key=lambda r: r.conv)
+    rows.sort(key=lambda r: r.last_date or "", reverse=True)
+    if by_score:
+        rows.sort(key=lambda r: r.score, reverse=True)
+    for n, r in enumerate(rows, start=1):
+        r.rank = n
+    return rows
+
+
+def _singular(phrase: str) -> str:
+    return {"placements": "a placement", "submissions": "a submission", "interviews": "an interview",
+            "offers": "an offer", "requirements": "a requirement", "starts": "a start"}.get(phrase, phrase)
+
+
+def run(conn: sqlite3.Connection, plan: Plan, *, exclude_convs: set[str] = frozenset()) -> FunnelResult:
+    """Every conversation that matches the plan, ranked (conn has ix attached)."""
+    return _Funnel(conn, plan, set(exclude_convs)).run()
+
+
+# --------------------------------------------------------------------------------------------- people
+
+_LEAD = re.compile(r"^\s*(?:who\s+is|who's|tell\s+me\s+(?:everything\s+)?about|everything\s+about|"
+                   r"what\s+do\s+(?:we|you|i)\s+know\s+about|show\s+me|find)\s+", re.I)
+
+
+def _person_entry(r) -> dict:
+    return {"pid": r["pid"], "name": r["name"] or "", "email": r["email"] or "",
+            "n_items": int((r["n_from"] or 0) + (r["n_to"] or 0))}
+
+
+def _candidate_entry(conn: sqlite3.Connection, c: dict) -> dict:
+    # a name two people share counts only the emails tied to this one (people.own_mentions)
+    n = len(own_mentions(conn, [c["cid"]])[0])
+    return {"cid": c["cid"], "name": c["name"], "email": (c["emails"] or [""])[0], "n_items": int(n or 0)}
+
+
+def resolve_person(conn: sqlite3.Connection, text: str) -> list[dict]:
+    """People and candidates the text names, best first (most emails): an exact email address first, then the
+    same name (in any order, initials ignored), then names holding every word typed. A person who is also a
+    candidate is one entry carrying both "pid" and "cid"."""
+    found: list[dict] = []
+    addresses = emails_in(text or "")
+    if addresses:
+        afrag, aarg = _in(addresses)
+        found += [_person_entry(r) for r in conn.execute(f"SELECT * FROM ix.people WHERE email IN {afrag}", (aarg,))]
+        rows = conn.execute(f"""SELECT * FROM ix.candidates c WHERE EXISTS
+                                (SELECT 1 FROM json_each(c.emails) e WHERE lower(e.value) IN {afrag})""", (aarg,))
+        found += [_candidate_entry(conn, _candidate(r)) for r in rows]
+    else:
+        name = _LEAD.sub("", text or "").strip(" ?.!\"'")
+        key = name_key(name)
+        if key:
+            found = _by_name(conn, key)
+            if not found:
+                found = _by_tokens(conn, key.split())
+    return _merge_people(conn, found)
+
+
+def _by_name(conn: sqlite3.Connection, key: str) -> list[dict]:
+    out = [_person_entry(r) for r in conn.execute(
+        "SELECT * FROM ix.people WHERE name_key = ? AND kind NOT IN ('role')", (key,))]
+    first = key.split()[0]
+    # other display names the person used (people.names), checked in Python
+    for r in conn.execute("SELECT * FROM ix.people WHERE names LIKE ? AND name_key <> ? AND kind NOT IN ('role')",
+                          (f"%{first}%", key)):
+        try:
+            names = json.loads(r["names"] or "[]")
+        except ValueError:
+            names = []
+        if any(name_key(n) == key for n in names if isinstance(n, str)):
+            out.append(_person_entry(r))
+    out += [_candidate_entry(conn, _candidate(r)) for r in conn.execute(
+        "SELECT * FROM ix.candidates WHERE name_key = ?", (key,))]
+    return out
+
+
+def _by_tokens(conn: sqlite3.Connection, tokens: list[str]) -> list[dict]:
+    tokens = [t for t in tokens if len(t) >= 3]
+    if not tokens:
+        return []
+    like = f"%{tokens[0]}%"
+    want = set(tokens)
+    out = [_person_entry(r) for r in conn.execute(
+        "SELECT * FROM ix.people WHERE name_key LIKE ? AND kind NOT IN ('role') LIMIT 500", (like,))
+        if want <= set((r["name_key"] or "").split())]
+    out += [_candidate_entry(conn, _candidate(r)) for r in conn.execute(
+        "SELECT * FROM ix.candidates WHERE name_key LIKE ? LIMIT 500", (like,))
+        if want <= set((r["name_key"] or "").split())]
+    return out[:20]
+
+
+def _merge_people(conn: sqlite3.Connection, found: list[dict]) -> list[dict]:
+    by_pid: dict[int, dict] = {}
+    out: list[dict] = []
+    seen_cids: set[int] = set()
+    for e in found:
+        if "pid" in e and e["pid"] is not None:
+            if e["pid"] in by_pid:
+                continue
+            by_pid[e["pid"]] = e
+            out.append(e)
+    for e in found:
+        if "cid" not in e or e["cid"] in seen_cids:
+            continue
+        seen_cids.add(e["cid"])
+        r = conn.execute("SELECT pid FROM ix.candidates WHERE cid = ?", (e["cid"],)).fetchone()
+        pid = r[0] if r else None
+        if pid is not None and pid in by_pid:
+            by_pid[pid].setdefault("cid", e["cid"])
+            continue
+        out.append(e)
+    for e in out:          # a person who is also a candidate
+        if "pid" in e and "cid" not in e:
+            r = conn.execute("SELECT cid FROM ix.candidates WHERE pid = ? ORDER BY cid LIMIT 1", (e["pid"],)).fetchone()
+            if r:
+                e["cid"] = r[0]
+    out.sort(key=lambda e: (-e.get("n_items", 0), e.get("name", ""), e.get("email", "")))
+    return out
+
+
+def person_convs(conn: sqlite3.Connection, who: dict) -> FunnelResult:
+    """The conversations of one person (person asks): their own emails (people) and the emails that mention
+    them (candidates), mass mail set aside, newest first. Optional keys of `who`: date_from, date_to and
+    date_meaning (from the plan) apply the S4 date rule."""
+    ix = _Index(conn)
+    label = who.get("name") or who.get("email") or "this person"
+    ids: set[int] = set()
+    pid, cid = who.get("pid"), who.get("cid")
+    if pid is not None:
+        ids |= {r[0] for r in conn.execute("SELECT item_id FROM ix.person_items WHERE pid = ?", (pid,))}
+    cids = {cid} if cid is not None else set()
+    if pid is not None:
+        cids |= {r[0] for r in conn.execute("SELECT cid FROM ix.candidates WHERE pid = ?", (pid,))}
+    if cids:
+        frag, arg = _in(sorted(cids))
+        ids |= {r[0] for r in conn.execute(
+            f"SELECT item_id FROM ix.candidate_mentions WHERE cid IN {frag} AND part <> 'quoted'", (arg,))}
+    info = ix.items(ids)
+    stages: list[dict] = [{"n": 1, "name": "match", "label": f"emails with {label}", "count": len(info)}]
+    mass = sorted(i for i, it in info.items() if it.mass)
+    stages.append({"n": 2, "name": "mass", "label": "hotlists and mass emails set aside", "count": len(mass)})
+    piles = [{"name": "mass", "label": "hotlist or mass email" if len(mass) == 1 else "hotlists and mass emails",
+              "count": len(mass), "sample": mass[:20]}] if mass else []
+    by_conv: dict[str, list[int]] = {}
+    for i in sorted(info):
+        if not info[i].mass:
+            by_conv.setdefault(info[i].conv, []).append(i)
+    stages.append({"n": 3, "name": "conversations", "label": "conversations", "count": len(by_conv)})
+    conv_items = ix.conv_items(by_conv)
+    window = _window(who.get("date_from"), who.get("date_to"), who.get("date_meaning") or "event")
+    if window is not None:
+        lo, hi = window
+        failed = [c for c in by_conv
+                  if not any(not it.mass and it.day and lo <= it.day <= hi for it in conv_items.get(c, []))]
+        if failed:
+            piles.append({"name": "outside_dates", "count": len(failed), "sample": [by_conv[c][0] for c in failed][:20],
+                          "label": "conversation outside the dates" if len(failed) == 1 else
+                          "conversations outside the dates"})
+        for c in failed:
+            del by_conv[c]
+        stages.append({"n": 4, "name": "dates", "label": "conversations with an email in the dates",
+                       "count": len(by_conv)})
+    rows = []
+    for conv, items in by_conv.items():
+        all_items = conv_items.get(conv, [])
+        last = max((it.day for it in all_items if it.day), default="")
+        first = min((it.day for it in all_items if it.day), default="")
+        title = strip_subject_prefixes((all_items[0].subject if all_items else "") or "")[:MAX_TITLE]
+        rows.append(Ranked(conv=conv, rank=0, score=0.0, match=f"emails with {label}", item_ids=items[:MAX_IDS],
+                           cids=sorted(cids)[:20], title=title, first_date=first, last_date=last))
+    rows = _numbered(rows, by_score=False)
+    stages.append({"n": 7, "name": "ranked", "label": "conversations to read", "count": len(rows)})
+    return FunnelResult(ranked=rows, stages=stages, piles=piles, links=[], matched=len(info), set_aside=len(mass))

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import secrets
 import socket
 import threading
+import urllib.parse
 from pathlib import Path
 
 from .workfolder import platform_cache_dir
@@ -30,6 +32,10 @@ def _list(name: str, default: str = "") -> list[str]:
     raw = os.environ.get(name)
     raw = default if raw is None else raw
     return [x.strip() for x in raw.replace(";", ",").split(",") if x.strip()]
+
+
+def _bounded(value, low, high):
+    return max(low, min(high, value))
 
 
 GB = 1024 ** 3
@@ -121,6 +127,60 @@ EXIT_WHEN_IDLE_MINUTES = _int("PSTV_EXIT_WHEN_IDLE_MINUTES", 10)
 
 LOOPBACK_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 
+# Ask the mailbox (questions answered by an outside AI service). Off unless GROQ_API_KEY is set.
+# The key is read once, here, and removed from the environment, so no child process (file reading, downloads,
+# attachment text) ever inherits it. Only the ask child receives it, as an argument (llm.provider_settings).
+# There is exactly one key: a second key in the environment is ignored.
+_GROQ_KEY: str = os.environ.pop("GROQ_API_KEY", "").strip()
+AI_PROVIDER = os.environ.get("PSTV_AI_PROVIDER", "groq").strip().lower() or "groq"   # only "groq" in v1
+GROQ_MODEL = os.environ.get("PSTV_GROQ_MODEL", "").strip() or "openai/gpt-oss-120b"
+GROQ_BASE_URL = (os.environ.get("PSTV_GROQ_BASE_URL", "").strip() or "https://api.groq.com/openai/v1").rstrip("/")
+# Tests only: also accept http:// to this computer, for a local fake of the AI service.
+_ALLOW_LOOPBACK_HTTP = False
+
+# Groq free-tier limits. Daily limits refill continuously over a rolling 24 hours (there is no daily reset).
+GROQ_TOKENS_PER_MINUTE = max(1000, _int("PSTV_GROQ_TOKENS_PER_MINUTE", 8000))
+GROQ_REQUESTS_PER_DAY = max(2, _int("PSTV_GROQ_REQUESTS_PER_DAY", 1000))
+GROQ_TOKENS_PER_DAY = max(GROQ_TOKENS_PER_MINUTE, _int("PSTV_GROQ_TOKENS_PER_DAY", 200_000))
+AI_MAX_REQUEST_TOKENS = _bounded(_int("PSTV_AI_MAX_REQUEST_TOKENS", 6500), 1000, GROQ_TOKENS_PER_MINUTE)
+AI_MAX_OUTPUT_TOKENS = _bounded(_int("PSTV_AI_MAX_OUTPUT_TOKENS", 2500), 256, AI_MAX_REQUEST_TOKENS - 500)
+AI_TIMEOUT_SECONDS = _bounded(_float("PSTV_AI_TIMEOUT_SECONDS", 60), 5.0, 600.0)
+
+# Optional code that unlocks Ask alone (PSTV_ACCESS_CODE still gates the whole site). Recommended on public
+# sites: the free allowance is shared by everyone who uses the server.
+ASK_CODE = os.environ.get("PSTV_ASK_CODE", "")
+
+# How much one question reads, and how it is cut into AI requests (estimated tokens).
+ASK_MAX_UNITS = _bounded(_int("PSTV_ASK_MAX_UNITS", 400), 1, 2000)            # safety cap, conversations per question
+ASK_WAVE = _bounded(_int("PSTV_ASK_WAVE", 30), 5, 200)                         # conversations prepared at a time
+ASK_PERSON_MAX_UNITS = _bounded(_int("PSTV_ASK_PERSON_MAX_UNITS", 40), 1, 2000)
+ASK_UNITS_PER_CALL = _bounded(_int("PSTV_ASK_UNITS_PER_CALL", 3), 1, 5)
+ASK_DATA_TOKENS = _bounded(_int("PSTV_ASK_DATA_TOKENS", 2600), 300, AI_MAX_REQUEST_TOKENS)
+ASK_UNIT_TOKENS = _bounded(_int("PSTV_ASK_UNIT_TOKENS", 1300), 200, ASK_DATA_TOKENS)
+ASK_RESUME_TOKENS = _bounded(_int("PSTV_ASK_RESUME_TOKENS", 700), 100, ASK_UNIT_TOKENS)
+
+# Queue and fairness. One ask child runs at a time on the whole server, so the per-minute limit is never shared.
+ASK_MAX_ASKS_PER_SESSION = _bounded(_int("PSTV_ASK_MAX_ASKS_PER_SESSION", 20), 1, 200)
+AI_CONCURRENCY = 1                     # PSTV_AI_CONCURRENCY: only 1 is supported in this version
+AI_QUEUE_MAX = _bounded(_int("PSTV_AI_QUEUE_MAX", 10), 1, 100)
+AI_SLICE_SECONDS = _bounded(_int("PSTV_AI_SLICE_SECONDS", 300), 30, 3600)
+ASK_MIN_MINUTES = _bounded(_int("PSTV_ASK_MIN_MINUTES", 5), 0, 600)
+
+# The search index Ask builds the first time it is opened on a mailbox (attachment text, skills, people).
+PREINDEX_PARALLEL = _bounded(_int("PSTV_PREINDEX_PARALLEL", 1), 1, 8)
+PREINDEX_WORKERS = _bounded(_int("PSTV_PREINDEX_WORKERS", 0), 0, 16)          # 0 = min(2, number of CPUs)
+DOC_SECONDS = _bounded(_float("PSTV_DOC_SECONDS", 20), 1.0, 600.0)             # per attachment
+DOC_MEMORY_GB = _bounded(_float("PSTV_DOC_MEMORY_GB", 1), 0.0, 64.0)           # Linux only; 0 = no limit
+PREINDEX_PDF_PAGES = _bounded(_int("PSTV_PREINDEX_PDF_PAGES", 6), 1, 60)
+
+# Tracebacks in the ask and index children. Honoured only in local mode; the parent decides and passes it on.
+ASK_DEBUG = os.environ.get("PSTV_ASK_DEBUG", "0") == "1"
+
+ASK_PRIVACY_TEXT = ("Ask sends the text of matching emails and attachments to Groq, an outside AI service, so it "
+                    "can read them. ID numbers such as SSNs, dates of birth and bank or card numbers are hidden "
+                    "first; names, emails, phone numbers, rates and dates are sent. Nothing is sent until you ask "
+                    "a question.")
+
 
 def max_file_bytes() -> int:
     return int(MAX_FILE_GB * GB) if MAX_FILE_GB > 0 else 0
@@ -181,3 +241,48 @@ def ip_networks(values: list[str]) -> list:
         except ValueError:
             continue
     return out
+
+
+def ai_base_url_ok(url: str) -> bool:
+    """The AI service address must be plain https (no user name, password, query or fragment).
+    Tests may also use http to this computer, through _ALLOW_LOOPBACK_HTTP."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        _ = parts.port   # raises ValueError for a port that is not a number
+    except ValueError:
+        return False
+    if not host or parts.username or parts.password or parts.query or parts.fragment:
+        return False
+    if parts.scheme == "https":
+        return True
+    return _ALLOW_LOOPBACK_HTTP and parts.scheme == "http" and host in LOOPBACK_NAMES
+
+
+_ask_off_logged: set[str] = set()
+
+
+def _ask_off_reason() -> str | None:
+    if not _GROQ_KEY:
+        return "no_key"
+    if AI_PROVIDER != "groq":
+        return "Ask is off: PSTV_AI_PROVIDER must be groq."
+    if not ai_base_url_ok(GROQ_BASE_URL):
+        return "Ask is off: PSTV_GROQ_BASE_URL must start with https://."
+    return None
+
+
+def ask_enabled() -> bool:
+    """True when Ask can run: a key is set, the provider is groq and the service address is https.
+    A wrong setting is logged once (never the key or the address)."""
+    reason = _ask_off_reason()
+    if reason and reason != "no_key" and reason not in _ask_off_logged:
+        _ask_off_logged.add(reason)
+        logging.getLogger("pstviewer.ask").warning(reason)
+    return reason is None
+
+
+def ask_info() -> dict:
+    """The "ask" block of /api/config. Never contains the key."""
+    return {"enabled": ask_enabled(), "needs_code": bool(ASK_CODE), "provider": "Groq", "model": GROQ_MODEL,
+            "privacy": ASK_PRIVACY_TEXT}

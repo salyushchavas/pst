@@ -1,0 +1,940 @@
+"""The Ask pipeline. run() is what the ask child process does; run_directory() builds an "Everyone in this
+mailbox" table with no AI, in whatever thread or process holds the ask (spec 3.4).
+
+run() is idempotent and resumable: each step is skipped when its result is already stored, so a paused,
+yielded or crashed ask continues where it stopped. The steps: plan, person timeline, search funnel, then
+waves of units and the task loop (extract, refine, ops, replan, read_more). Progress goes to state.json and
+events.jsonl as counts and plain labels built here; no email or attachment text goes into either, and the
+log gets only state names, counts and codes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import math
+import sqlite3
+import time
+from datetime import date
+from pathlib import Path
+from typing import Callable
+
+from . import askplan, askread, funnel, indexdb, llm, people, refine, skills, table, textutil, units, verify
+from .aitypes import (AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated, ProviderUnavailable,
+                      QuotaExhausted, Refused, RequestTooLarge, Stopped, TlsFailed)
+from .askstore import AskStore, JobLimits, Plan, Task, Unit
+from .mask import Masker
+from .ratelimit import MINUTE_SHARE, Ledger, Limiter
+
+__all__ = ["EXIT_DONE", "EXIT_PAUSED", "EXIT_DEADLINE", "EXIT_YIELD", "JobLimits", "run", "run_directory"]
+
+EXIT_DONE, EXIT_PAUSED, EXIT_DEADLINE, EXIT_YIELD = 0, 10, 11, 12
+
+log = logging.getLogger("pstviewer.ask")
+
+# Labels (spec 7.3). {time} and {d} in paused labels are filled by the panel from resume_at: {time} in the
+# person's local time, {d} counting down while the panel is open.
+LABEL_PLANNING = "Understanding your question…"
+LABEL_SEARCHING = "Searching…"
+LABEL_YIELD = "Taking turns: another question is being read. Yours continues in a few minutes."
+LABEL_PAUSED_QUOTA = ("Paused: the free AI allowance is used up for now. Continues by itself at {time} (in {d}). "
+                      "Keep this tab open; results so far are below.")
+LABEL_PAUSED_BUSY = "The AI service is busy; trying again at {time}."
+LABEL_AUTH = "Ask is switched off: the AI service refused this site's key. Tell whoever runs this site."
+LABEL_TLS = "Ask cannot check the AI service's certificate from this computer. Tell whoever runs this site."
+LABEL_INTERNAL = "Something went wrong while answering. Your partial results are kept."
+LABEL_AI_OFF = "Ask is switched off on this server."
+LABEL_UNSUPPORTED = ("Not answered: Ask answers only from the emails in this mailbox. Try a question like "
+                     "“Java placements in 2024 with client and rate”.")
+WHY_STOPPED = "Stopped by you."
+WHY_DEADLINE = "This mailbox session is ending."
+WHY_QUOTA = "The free AI allowance will not return before this file is deleted."
+WAIT_MINUTE = "Waiting {s} s for the per-minute limit"
+WAIT_BUSY = "The AI service is busy; trying again in {s} s"
+FREE_PLAN = " (free plan: about 1 to 2 conversations a minute)"
+LABEL_NO_INDEX = "Could not prepare this mailbox for questions: its search data is missing."
+MAY_PAUSE = " · may pause when the free allowance runs out"
+
+# Sizes for the time estimate, measured in live gpt-oss-120b asks (2026-12-11): the fixed part of an EXTRACT
+# request (system, schema, job) and the reasoning of each call, in tokens; the answer per email is
+# askread.answer_rate. A typical unit (tokens, emails) stands in for conversations not yet cut into units.
+CALL_OVERHEAD = 1250
+CALL_REASONING = 330
+TYPICAL_UNIT = 900
+TYPICAL_EMAILS = 4
+REFUSED_NOTE = "the AI service refused this request"
+SAFETY_MARGIN_S = 60
+
+
+class _Exit(Exception):
+    """Ends the round with an exit code (the state is already written)."""
+
+    def __init__(self, code: int):
+        super().__init__(code)
+        self.code = code
+
+
+class _Fail(Exception):
+    """Ends the ask as failed with an error code and a label for staff."""
+
+    def __init__(self, code: str, label: str):
+        super().__init__(code)
+        self.code = code
+        self.label = label
+
+
+def read_all(convs) -> str:
+    """'the 1 matching conversation' or 'all 3 matching conversations' (ask labels and exports share it)."""
+    return "the 1 matching conversation" if int(convs or 0) == 1 else f"all {_count(convs, 'matching conversation')}"
+
+
+def done_label(convs: int, rows: int, review: int) -> str:
+    return f"Done: read {read_all(convs)} · {_count(rows, 'row')} · {_needs_review(review)}."
+
+
+def _n(value) -> str:
+    return f"{int(value or 0):,}"
+
+
+def count(value, one: str, many: str | None = None) -> str:
+    """'1 row', '3 rows', '1,200 conversations'."""
+    n = int(value or 0)
+    return f"{n:,} {one if n == 1 else (many or one + 's')}"
+
+
+_count = count
+
+
+def _needs_review(value) -> str:
+    return f"{_n(value)} need{'s' if int(value or 0) == 1 else ''} review"
+
+
+def _duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "less than a minute"
+    minutes = round(seconds / 60)
+    if minutes < 90:
+        return f"{minutes} minute{'s' if minutes != 1 else ''}"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+
+
+def _tag(ask_dir: Path) -> str:
+    """The ask id as it may appear in logs."""
+    return hashlib.sha256(ask_dir.name.encode()).hexdigest()[:8]
+
+
+def _a(noun: str) -> str:
+    """The article for a noun ("an interview", "a placement")."""
+    return "an" if noun[:1].lower() in "aeiou" else "a"
+
+
+def _event_noun(events: list[str]) -> str:
+    phrase = askplan.events_phrase(events)
+    return {"placements": "placement", "submissions": "submission", "interviews": "interview", "offers": "offer",
+            "requirements": "requirement", "starts": "start", "accepted offers": "accepted offer"}.get(
+        phrase, "matching event")
+
+
+class _Job:
+    def __init__(self, ask_dir: Path, session_dir: Path, *, provider, ledger_path: Path, deadline: float,
+                 limits: JobLimits, debug: bool, today: date, clock: Callable[[], float]):
+        self.dir = ask_dir
+        self.session_dir = session_dir
+        self.provider = provider
+        self.ledger_path = Path(ledger_path)
+        self.deadline = float(deadline)
+        self.limits = limits
+        self.debug = debug
+        self.today = today
+        self.clock = clock
+        self.tag = _tag(ask_dir)
+        self.store = AskStore(ask_dir)
+        self.conn = None
+        self.limiter: Limiter | None = None
+        self.ledger: Ledger | None = None
+        self.masker = Masker()
+        self.plan: Plan | None = None
+        self.who: dict | None = None
+        self.round = 0
+        self.sent: set[str] | None = None
+        self.requeued: set[str] = set()
+        self.current: Task | None = None
+        self.answered = False         # the service answered the current task this round (a cut-off answer too)
+        self.last_state: str | None = None
+        self.noted = False
+
+    def close(self) -> None:
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+        self.store.close()
+
+    # ------------------------------------------------------------------ state and events (this child holds them)
+    def set_state(self, state: str, label: str, **fields) -> None:
+        AskStore.write_state(self.dir, state=state, label=label, **fields)
+        if state != self.last_state:
+            self.store.event("state", state=state, label=label)
+            self.last_state = state
+            log.info("ask %s state %s", self.tag, state)
+
+    def partial(self, why: str) -> None:
+        cp, rc = self.store.conv_progress(), self.store.ranked_counts()
+        label = f"Read {_n(cp['read'])} of {_count(rc['all'], 'matching conversation')}. {why}"
+        self.set_state("partial", label, why=None, resume_at=None, note=None, **self.progress())
+        self.store.event("partial", label=label)
+
+    def fail(self, code: str, label: str) -> int:
+        AskStore.write_state(self.dir, state="failed", label=label, error=code, why=None, resume_at=None, note=None)
+        log.info("ask %s failed: %s", self.tag, code)
+        try:        # ask.db may be what broke; state.json above is what the panel reads
+            self.store.event("error", code=code, label=label)
+            self.store.event("state", state="failed", label=label)
+        except Exception as e:
+            log.info("ask %s could not record the failure: %s", self.tag, type(e).__name__)
+        return EXIT_DONE
+
+    # ------------------------------------------------------------------ flags and the deadline
+    def _flag(self, name: str) -> Path:
+        return self.dir / name
+
+    def should_stop(self) -> bool:
+        return self._flag("stop.flag").exists() or self.clock() >= self.deadline
+
+    def checkpoint(self) -> None:
+        """Between steps and before each task: Stop, the session deadline, then taking turns."""
+        if self._flag("stop.flag").exists():
+            self.store.hold_pending(("extract",))
+            self.store.put("stopped", True)
+            self._flag("stop.flag").unlink(missing_ok=True)
+            self.partial(WHY_STOPPED)
+            raise _Exit(EXIT_DONE)
+        if self.clock() >= self.deadline:
+            self.partial(WHY_DEADLINE)
+            raise _Exit(EXIT_DEADLINE)
+        if self._flag("yield.flag").exists():
+            self._flag("yield.flag").unlink(missing_ok=True)
+            self.set_state("queued", LABEL_YIELD, why="yield", note=None)
+            self.store.event("queued", ahead=1, label=LABEL_YIELD)
+            raise _Exit(EXIT_YIELD)
+
+    # ------------------------------------------------------------------ the AI call (usage recorded here only)
+    def call(self, req: ChatRequest) -> ChatResult:
+        if self.provider is None:
+            raise _Fail("ai_off", LABEL_AI_OFF)
+        model = getattr(self.provider, "model", "") or ""
+        started = time.monotonic()
+        try:
+            result = llm.call(self.provider, self.limiter, req, should_stop=self.should_stop, on_wait=self.on_wait)
+        except (BadOutput, OutputTruncated, Refused, RequestTooLarge) as e:
+            self.store.add_usage(req.purpose, model, getattr(e, "usage", None),
+                                 int((time.monotonic() - started) * 1000), e.code, self.round)
+            self.answered = self.answered or isinstance(e, (BadOutput, OutputTruncated))
+            raise
+        finally:
+            if self.noted:
+                AskStore.write_state(self.dir, note=None)
+                self.noted = False
+        self.store.add_usage(req.purpose, result.model or model, result.usage, result.ms, "ok", self.round)
+        self.answered = True
+        return result
+
+    def on_wait(self, seconds: float, why: str) -> None:
+        s = max(1, round(seconds))
+        note = (WAIT_MINUTE if why == "minute_limit" else WAIT_BUSY).format(s=s)
+        AskStore.write_state(self.dir, note=note)
+        self.noted = True
+        self.store.event("wait", seconds=s, why=why)
+
+    # ------------------------------------------------------------------ the round
+    def run(self) -> int:
+        try:
+            self.start_round()
+            self.plan_step()
+            self.timeline_step()
+            self.search_step()
+            return self.task_loop()
+        except _Exit as e:
+            return e.code
+        except _Fail as e:
+            self.requeue()
+            return self.fail(e.code, e.label)
+        except QuotaExhausted as e:
+            return self.pause("quota", e.resume_at)
+        except ProviderUnavailable as e:
+            return self.pause("busy", e.retry_at)
+        except AuthFailed:
+            self.requeue()
+            return self.fail("auth", LABEL_AUTH)
+        except TlsFailed:
+            self.requeue()
+            return self.fail("tls", LABEL_TLS)
+        except Stopped:
+            self.requeue()
+            try:
+                self.checkpoint()
+            except _Exit as e:
+                return e.code
+            self.set_state("queued", LABEL_YIELD, why="yield", note=None)
+            return EXIT_YIELD
+        except Exception as e:
+            # The task stays "running" with its attempt counted, as after a crash: the next round's
+            # reset_running gives it back, or retires it after MAX_TASK_ATTEMPTS, so one bad task cannot fail
+            # every later round.
+            self.current = None
+            log.error("ask %s stopped by an internal error: %s", self.tag, type(e).__name__, exc_info=self.debug)
+            return self.fail("internal", LABEL_INTERNAL)
+
+    def requeue(self) -> None:
+        """The task being worked on goes back to pending (it was not answered)."""
+        if self.current is not None:
+            try:
+                self.store.requeue_task(self.current.task_id)
+            except Exception:
+                pass
+            self.current = None
+
+    def start_round(self) -> None:
+        self.round = int(self.store.get("round", 0) or 0) + 1
+        self.store.put("round", self.round)
+        self.store.reset_running()
+        if self.round > 1:
+            self.store.event("resumed", round=self.round)
+        self.last_state = AskStore.read_state(self.dir).get("state")
+        AskStore.write_state(self.dir, round=self.round, why=None, resume_at=None, note=None, error=None)
+        log.info("ask %s round %d", self.tag, self.round)
+        self.conn = indexdb.open_mail(self.session_dir)
+        if not indexdb.has_index(self.conn):
+            raise _Fail("index", LABEL_NO_INDEX)
+        model = getattr(self.provider, "model", "") or "default"
+        self.ledger = Ledger(self.ledger_path, model)
+        self.limiter = Limiter(self.ledger, tpm=self.limits.tpm, rpd=self.limits.rpd, tpd=self.limits.tpd,
+                               clock=self.clock, sleep=getattr(self.clock, "sleep", time.sleep),
+                               probe_per_task=True)
+        self.checkpoint()
+
+    # ------------------------------------------------------------------ step 2: plan
+    def plan_step(self) -> None:
+        plan = self.store.plan()
+        if plan is None:
+            self.set_state("planning", LABEL_PLANNING)
+            request = str(self.store.get("request", "") or "")
+            if self.store.get("kind") == "directory":
+                plan = askplan.directory_plan(request)
+            else:
+                plan = askplan.quick_route(request)
+                if plan is None:
+                    try:
+                        plan = askplan.make_plan(request, askplan.mailbox_stats(self.conn), self.call, self.today)
+                    finally:
+                        self.limiter.release_probe()
+            if plan.route == "person":
+                self.resolve(plan, request)
+            self.store.save_plan(plan)
+            self.checkpoint()
+        self.plan = plan
+        if plan.route == "unsupported":
+            # A fixed lead says what happened and what to ask instead; the model's own note (one sentence, from
+            # PLAN, which never sees the emails) follows as the reason.
+            why = f" Why: {plan.note[:200]}" if plan.note else ""
+            raise _Fail("unsupported", LABEL_UNSUPPORTED + why)
+        if plan.route == "directory":
+            _build_directory(self.store, self.dir, self.conn, self.set_state)
+            raise _Exit(EXIT_DONE)
+        if self.provider is None:
+            raise _Fail("ai_off", LABEL_AI_OFF)
+        if plan.route == "person":
+            self.who = self.store.get("person")
+
+    def resolve(self, plan: Plan, request: str) -> None:
+        """Person asks: the first person or candidate the question names; the others become "Also found"."""
+        target = plan.person or request
+        matches = funnel.resolve_person(self.conn, target)
+        if not matches:
+            name = (plan.person or request).strip()[:80]
+            raise _Fail("no_person", f"No one called {name} was found in this mailbox.")
+        who = matches[0]
+        name, email = who.get("name") or "", who.get("email") or ""
+        plan.person = f"{name} <{email}>" if name and email else (name or email or plan.person)
+        self.store.put("person", who)
+        self.store.put("also_found", matches[1:6])
+
+    # ------------------------------------------------------------------ step 3: person timeline
+    def timeline_step(self) -> None:
+        if self.plan.route != "person" or self.store.get("timeline") is not None:
+            return
+        timeline, metas = people.person_timeline(self.conn, self.who,
+                                                 tz_min=textutil.tz_minutes(self.store.get("tz_min")))
+        self.store.add_items_meta(metas)
+        self.store.put("timeline", timeline)
+        self.store.event("timeline", count=len(timeline))
+        self.checkpoint()
+
+    # ------------------------------------------------------------------ step 4: search
+    def search_step(self) -> None:
+        if self.store.get("searched") is not None:
+            return
+        plan = self.plan
+        self.set_state("searching", LABEL_SEARCHING)
+        self.store.clear_search()
+        if plan.route == "person":
+            who = {**(self.who or {}), "date_from": plan.date_from, "date_to": plan.date_to,
+                   "date_meaning": plan.date_meaning}
+            result = funnel.person_convs(self.conn, who)
+            cap = self.limits.person_max_units
+            # Conversations tied to the person by more than a name: a namesake's rows are told apart by them.
+            self.store.put("person_convs", people.person_convs(self.conn, self.who or {}))
+        else:
+            result = funnel.run(self.conn, plan)
+            cap = self.limits.max_units
+        for s in result.stages:
+            self.store.save_stage(s["n"], s["name"], s["label"], s["count"])
+        for p in result.piles:
+            self.store.save_pile(p["name"], p["label"], p["count"], p.get("sample") or [])
+        for i, r in enumerate(result.ranked):
+            r.status = "queued" if i < cap else "over_cap"
+        self.store.save_ranked(result.ranked)
+        self.save_links(result.links)
+        self.store.put("cap", cap)
+        self.store.put("matched", result.matched)
+        self.store.put("set_aside", result.set_aside)
+        chips = askplan.chips(plan, stages=result.stages, piles=result.piles,
+                              also_found=self.store.get("also_found"))
+        self.store.put("understood", chips)
+        self.store.put("searched", _searched(plan, len(result.ranked)))
+        self.store.event("understood", chips=chips)
+        for s in result.stages:
+            self.store.event("stage", n=s["n"], name=s["name"], label=s["label"], count=s["count"])
+        log.info("ask %s searched: %d items, %d set aside, %d conversations", self.tag, result.matched,
+                 result.set_aside, len(result.ranked))
+        if not result.ranked:
+            table.rebuild(self.store)
+            label = self.empty_label(result.matched, result.piles)
+            self.set_state("done", label, **self.progress())
+            self.store.event("done", label=label)
+            raise _Exit(EXIT_DONE)
+        self.set_state("searching", self.searching_label(result.matched, result.set_aside, len(result.ranked), cap),
+                       **self.progress())
+        self.checkpoint()
+
+    def save_links(self, links) -> None:
+        if not links:
+            return
+        self.store.add_links(links)
+        self.store.add_facts(verify.code_facts(links, self.round))
+        self.store.add_items_meta(units.item_metas(self.conn, [lk.item_id for lk in links]))
+
+    def searching_label(self, matched: int, set_aside: int, convs: int, cap: int) -> str:
+        what = askplan.what_text(self.plan)
+        if self.plan.route == "person":
+            return f"Searching… {_n(matched)} emails with {self.plan.person} · narrowed to {_n(convs)} conversations"
+        label = (f"Searching… {_n(matched)} emails mention {what} · {_n(set_aside)} hotlists and mass emails set "
+                 f"aside · narrowed to {_n(convs)} conversations")
+        if convs > cap:
+            label += f"; reading the best {_n(cap)}. Add dates or a client to cover the rest."
+        return label
+
+    def empty_label(self, matched: int = 0, piles: list[dict] | None = None) -> str:
+        if self.plan.route == "person":
+            return f"No conversations with {self.plan.person} were found to read."
+        what = askplan.what_text(self.plan)
+        if not matched:
+            return (f"No emails mention {what} (subjects, bodies and attachments searched). "
+                    "Try another word or a client name.")
+        # Emails did match, but the search set every conversation aside (dates, client, events, mass mail):
+        # never "no emails mention" then; say what set them aside, with the counts the chips show.
+        aside = "; ".join(f"{_n(p['count'])} {p['label']}" for p in piles or [] if p.get("count"))
+        label = (f"{_count(matched, 'email')} mention{'s' if int(matched) == 1 else ''} {what}, but none was left "
+                 f"to read{': ' + aside if aside else ''}.")
+        if "submitted" not in self.plan.events and any(p.get("name") == "no_event_words" and p.get("count")
+                                                       for p in piles or []):
+            label += " Say \"include submissions\" to widen."
+        if any(p.get("name") == "event_not_near" and p.get("count") for p in piles or []):
+            label += " Widen the dates to read the conversations whose emails about it are further away."
+        return label
+
+    # ------------------------------------------------------------------ step 5: waves of units
+    def wave(self) -> bool:
+        """Cuts the next wave of queued conversations into units and queues their extract tasks."""
+        if self.store.get("stopped") or self.store.pending_count(("extract",)) > 0:
+            return False
+        queued = self.store.ranked("queued", limit=self.limits.wave)
+        if not queued:
+            return False
+        if self.sent is None:
+            self.sent = units.sent_keys_from_blocks(self.store.blocks_of_kind(("att_header", "tracker_row")))
+        ids = self.store.next_ids()
+        new_units, blocks, metas = units.build_units(
+            self.conn, self.session_dir / "blobs", queued, self.plan, self.masker,
+            unit_tokens=self.limits.unit_tokens, resume_tokens=self.limits.resume_tokens,
+            cpt=self.ledger.chars_per_token(), start_unit=ids["unit"], start_e=ids["e"], start_a=ids["a"],
+            sent=self.sent)
+        self.store.add_units(new_units, blocks, metas)
+        self.note_namesakes(new_units)
+        self.store.set_ranked_status([r.conv for r in queued], "unit")
+        self.queue_extracts(new_units)
+        self.store.event("units", total=sum(self.store.unit_counts().values()))
+        log.info("ask %s wave: %d conversations, %d units", self.tag, len(queued), len(new_units))
+        return True
+
+    def note_namesakes(self, new_units) -> None:
+        """Names the pre-index found shared by two or more people, among the candidates of these units: the
+        table never folds a mention by name only into one of them (table._identities)."""
+        cids = sorted({c for u in new_units for c in u.cids or [] if c is not None})
+        if not cids:
+            return
+        keys = set(self.store.get("namesakes", []) or [])
+        try:
+            for i in range(0, len(cids), 500):
+                chunk = cids[i:i + 500]
+                keys |= {r[0] for r in self.conn.execute(
+                    f"SELECT name_key FROM ix.candidates WHERE ambiguous = 1 AND cid IN ({','.join('?' * len(chunk))})",
+                    chunk) if r[0]}
+        except sqlite3.Error:
+            return
+        if keys:
+            self.store.put("namesakes", sorted(keys))
+
+    def queue_extracts(self, new_units) -> None:
+        by_id = {u.unit_id: u for u in new_units}
+        for batch in askread.make_batches(new_units, data_budget=self.limits.data_tokens,
+                                          per_call=self.limits.units_per_call):
+            rank = min((by_id[u].rank for u in batch if u in by_id), default=0)
+            self.store.add_task("extract", list(batch), [], {}, max(0, int(rank)))
+
+    def repair(self) -> bool:
+        """Puts right what an interrupted round can leave behind: units of failed tasks are marked failed,
+        conversations already cut into units are marked so, and unread units that no task covers get one.
+        Returns True when it queued new tasks."""
+        covered: set[str] = set()
+        for t in self.store.tasks(kinds=("extract",)):
+            if t.status == "failed":
+                for u in self.store.units_by_id(t.unit_ids):
+                    if u.status == "unread":
+                        self.store.set_unit_status(u.unit_id, "failed")
+            elif t.status in ("pending", "running", "held"):
+                covered.update(t.unit_ids)
+        with_units = {u.conv for u in self.store.units()}
+        stray = [r.conv for r in self.store.ranked("queued") if r.conv in with_units]
+        self.store.set_ranked_status(stray, "unit")
+        if self.store.get("stopped"):
+            return False
+        orphans = [u for u in self.store.units("unread") if u.unit_id not in covered]
+        for u in orphans:
+            if u.unit_id in self.requeued:      # a task already covered it this round and left it unread
+                self.store.set_unit_status(u.unit_id, "failed")
+        orphans = [u for u in orphans if u.unit_id not in self.requeued]
+        self.requeued.update(u.unit_id for u in orphans)
+        if orphans:
+            self.queue_extracts(orphans)
+        return bool(orphans)
+
+    # ------------------------------------------------------------------ step 6: the task loop
+    def task_loop(self) -> int:
+        self.repair()
+        self.set_state("reading", self.reading_label(), **self.progress())
+        while True:
+            self.checkpoint()
+            self.wave()
+            task = self.store.next_task()
+            if task is None:
+                if self.repair():
+                    continue
+                return self.finish()
+            self.current = task
+            self.answered = False
+            self.dispatch(task)
+            self.current = None
+            self.after_task()
+
+    def dispatch(self, task: Task) -> None:
+        """Runs one task. The day's probe, when it is in use, covers the whole task: its own resends go under it
+        and the next task waits for the next probe."""
+        try:
+            self._dispatch(task)
+        finally:
+            self.limiter.release_probe()
+
+    def _dispatch(self, task: Task) -> None:
+        try:
+            if task.kind == "extract":
+                ctx = verify.context(self.store, self.conn, self.store.units_by_id(task.unit_ids), self.plan)
+                askread.read_batch(self.store, task, self.plan, self.call, ctx, self.round, self.limits,
+                                   lambda: getattr(self.provider, "output_cap", None))
+            elif task.kind == "refine":
+                refine.run_ai_refine(self.store, task, self.call, self.plan)
+            elif task.kind == "ops":
+                refine.enqueue_ai_ops(self.store, list(task.payload.get("ops") or []), self.plan, self.limits)
+            elif task.kind == "replan":
+                self.replan(task)
+            elif task.kind == "read_more":
+                self.read_more(task)
+            else:
+                self.store.finish_task(task.task_id, "failed", "unknown task")
+                return
+        except (Refused, BadOutput, OutputTruncated, RequestTooLarge) as e:
+            self.task_failed(task, REFUSED_NOTE if isinstance(e, Refused) else e.code)
+            return
+        current = self.store.task(task.task_id)
+        if current is not None and current.status == "running":
+            self.store.finish_task(task.task_id, "done")
+
+    def task_failed(self, task: Task, note: str) -> None:
+        self.store.finish_task(task.task_id, "failed", note)
+        if task.kind == "extract":
+            for u in self.store.units_by_id(task.unit_ids):
+                if u.status == "unread":
+                    self.store.set_unit_status(u.unit_id, "failed")
+        if note == REFUSED_NOTE:
+            notes = list(self.store.get("batch_notes", []) or [])
+            notes.append({"task_id": task.task_id, "units": list(task.unit_ids), "about": "", "reason": REFUSED_NOTE})
+            self.store.put("batch_notes", notes[-500:])
+        log.info("ask %s task %s failed: %s", self.tag, task.kind, note if note != REFUSED_NOTE else "refused")
+
+    def after_task(self) -> None:
+        rev = table.rebuild(self.store)
+        if self.plan.route == "person":
+            try:
+                rows = table.materialize(self.store, self.store.current_v(), "answer", limit=200).get("rows", [])
+                self.store.put("summary", people.template_summary(rows, self.store.get("timeline") or [],
+                                                                  self.who or {}))
+            except Exception as e:      # the summary is a nicety; the table is what matters
+                log.info("ask %s summary skipped: %s", self.tag, type(e).__name__)
+        prog = self.progress()
+        self.store.event("batch", done=prog["done"], total=prog["total"], rows=prog["rows"])
+        self.store.event("rows", rows_rev=rev, rows=prog["rows"], review=prog["review"], outside=prog["outside"])
+        self.set_state("reading", self.reading_label(prog), **prog)
+
+    # ------------------------------------------------------------------ follow-up tasks
+    def replan(self, task: Task) -> None:
+        """Searches again with widened filters; conversations not ranked before are added (cap applies)."""
+        if self.plan.route != "person":
+            wide = _widened(self.plan, task.payload.get("filters") or {})
+            known = {r.conv for r in self.store.ranked()}
+            result = funnel.run(self.conn, wide, exclude_convs=known)
+            rc = self.store.ranked_counts()
+            room = max(0, int(self.store.get("cap", self.limits.max_units) or 0) - rc["queued"] - rc["unit"])
+            base = self.store.max_rank()
+            for i, r in enumerate(result.ranked):
+                r.rank = base + i + 1
+                r.status = "queued" if i < room else "over_cap"
+            self.store.save_ranked(result.ranked)
+            self.save_links(result.links)
+            searched = dict(self.store.get("searched") or {})
+            self.store.put("searched", _merge_searched(searched, wide, len(result.ranked)))
+            label = "more conversations after your change"
+            self.store.save_stage(8, "widened", label, len(result.ranked))
+            self.store.event("stage", n=8, name="widened", label=label, count=len(result.ranked))
+        self.store.finish_task(task.task_id, "done")
+
+    def read_more(self, task: Task) -> None:
+        try:
+            n = int(task.payload.get("n") or 50)
+        except (TypeError, ValueError):
+            n = 50
+        n = max(1, min(n, 2000))
+        self.store.put("cap", int(self.store.get("cap", self.limits.max_units) or 0) + n)
+        more = self.store.ranked("over_cap", limit=n)
+        self.store.set_ranked_status([r.conv for r in more], "queued")
+        if self.store.get("stopped"):
+            self.store.put("stopped", False)
+            self.store.release_held()
+        self.store.finish_task(task.task_id, "done")
+
+    # ------------------------------------------------------------------ steps 7-10: endings
+    def pause(self, why: str, resume_at: float) -> int:
+        if self.answered:
+            # The service already answered this task (perhaps cut off): the attempt counts. The task stays
+            # running; the next round's reset_running puts it back, or retires it after MAX_TASK_ATTEMPTS.
+            self.current = None
+        self.requeue()
+        resume_at = float(resume_at or 0) or (self.clock() + 600)
+        if resume_at >= self.deadline - SAFETY_MARGIN_S:
+            self.partial(WHY_QUOTA if why == "quota" else WHY_DEADLINE)
+            return EXIT_DONE
+        if why == "quota":
+            label = LABEL_PAUSED_QUOTA          # the panel fills {time} and {d} from resume_at, live
+        else:
+            label = LABEL_PAUSED_BUSY
+        self.set_state("paused", label, why=why, resume_at=resume_at, note=None, **self.progress())
+        self.store.event("paused", resume_at=resume_at, why=why, label=label)
+        log.info("ask %s paused (%s) for %d s", self.tag, why, int(resume_at - self.clock()))
+        return EXIT_PAUSED
+
+    def finish(self) -> int:
+        """No task is left. Done only when every matched conversation was read."""
+        prog = self.progress()
+        if self.store.get("stopped"):
+            self.partial(WHY_STOPPED)
+            return EXIT_DONE
+        rc, uc, cp = self.store.ranked_counts(), self.store.unit_counts(), self.store.conv_progress()
+        if rc["queued"] == 0 and rc["over_cap"] == 0 and uc["unread"] == 0 and uc["failed"] == 0:
+            label = done_label(rc["all"], prog["rows"], prog["review"])
+            empty = None
+            if not prog["rows"] and prog["outside"]:
+                # Something was found, but your filter (dates, client, skill or event) set it aside: say so,
+                # never "none showed a placement".
+                out = prog["outside"]
+                empty = (f"Read {_count(rc['all'], 'conversation')}; {_count(out, 'row')} found "
+                         f"{'is' if out == 1 else 'are'} outside your filter. Open “Outside your filter” "
+                         "to see why.")
+            elif not prog["rows"]:
+                noun = _event_noun(self.plan.events)
+                empty = f"Read {_count(rc['all'], 'conversation')}; none showed {_a(noun)} {noun}."
+                if "submitted" not in self.plan.events:
+                    empty += " Say \"include submissions\" to widen."
+            self.store.put("empty_label", empty)
+            self.set_state("done", label, why=None, resume_at=None, note=None, **prog)
+            self.store.event("done", label=label, empty=empty)
+            return EXIT_DONE
+        whys = []
+        if rc["over_cap"]:
+            whys.append(f"Matched {_n(rc['all'])} conversations; the limit is {_n(self.store.get('cap', 0))}. "
+                        "Say \"read more\" or add dates or a client.")
+        failed = cp["failed"] + (rc["unit"] - cp["done"])     # the second part: unread units no task covers
+        if failed:
+            whys.append(f"{_n(failed)} could not be read.")
+        self.partial(" ".join(whys) or WHY_STOPPED)
+        return EXIT_DONE
+
+    # ------------------------------------------------------------------ counts and labels
+    def progress(self) -> dict:
+        rc, cp = self.store.ranked_counts(), self.store.conv_progress()
+        try:
+            counts = table.counts(self.store, self.store.current_v())
+        except Exception as e:
+            log.info("ask %s counts unavailable: %s", self.tag, type(e).__name__)
+            counts = {}
+        return {"matched": int(self.store.get("matched", 0) or 0), "set_aside": int(self.store.get("set_aside", 0) or 0),
+                "convs": rc["all"], "cap": int(self.store.get("cap", 0) or 0), "cap_hit": rc["over_cap"] > 0,
+                "done": cp["done"], "total": rc["queued"] + rc["unit"], "rows": int(counts.get("answer", 0) or 0),
+                "review": int(counts.get("review", 0) or 0), "outside": int(counts.get("outside", 0) or 0),
+                "unread": int(counts.get("unread", 0) or 0), "eta_s": self.eta()[0]}
+
+    def eta(self) -> tuple[int, bool]:
+        """(seconds left, whether the tokens still to spend are more than the daily allowance left).
+
+        Calls are counted as the job makes them: queue_extracts groups whole units by email text and units a
+        call, and askread splits a group whose expected answer would not fit the answer room, never a unit. The
+        unread units count as they are; each queued conversation as the mean built conversation (its units, email
+        text and emails). A call goes only when the minute's tokens so far plus its reservation (its own prompt
+        and the whole answer room) fit in the minute's share, so that sets the pace: usually one call a minute
+        on the free plan."""
+        unread = self.store.units("unread")
+        built = self.store.units()
+        queued = self.store.ranked_counts()["queued"]
+        if not unread and not queued:
+            return 0, False
+        rate = askread.answer_rate(self.store)
+        room = askread.max_output(self.limits, getattr(self.provider, "output_cap", None))
+        calls = self._calls(unread, rate, room)               # (prompt, spent) a call
+        if queued:
+            convs_built = len({u.conv for u in built})
+            per_conv = len(built) / convs_built if built else 1
+            emails = sum(askread.unit_weight(u) for u in built) / len(built) if built else TYPICAL_EMAILS
+            est = sum(u.est_tokens for u in built) / len(built) if built else TYPICAL_UNIT
+            # One wave's units batch the same way every time: count one wave, then repeat it.
+            n = max(1, math.ceil(queued * per_conv))
+            wave = max(1, min(n, math.ceil(self.limits.wave * per_conv)))
+            typical = [Unit(unit_id=f"T{i}", conv="", part=0, rank=0, item_ids=[0] * max(1, round(emails)), blobs=[],
+                            est_tokens=round(est), multi_candidate=False, cids=[], match="", title="", first_date="",
+                            last_date="", text_sha="") for i in range(wave)]
+            calls += self._calls(typical, rate, room) * (n // wave) + self._calls(typical[:n % wave], rate, room)
+        budget = MINUTE_SHARE * self.limits.tpm
+        minutes, used = 1, 0
+        for prompt, spent in calls:
+            if used and used + prompt + room > budget:      # this call waits for the next minute
+                minutes, used = minutes + 1, 0
+            used += spent
+        seconds = minutes * 60
+        tokens = sum(spent for _, spent in calls)
+        over = False
+        if self.limiter is not None and tokens:
+            try:
+                over = tokens > int(self.limiter.allowance().get("tokens_left") or 0)
+            except Exception:
+                over = False
+        return seconds, over
+
+    def _calls(self, todo: list[Unit], rate: float, room: int) -> list[tuple[int, float]]:
+        """(prompt tokens, tokens spent) of each call that reads `todo`: grouped as queue_extracts does, then
+        split as askread does before sending."""
+        by_id = {u.unit_id: u for u in todo}
+        out = []
+        for group in askread.make_batches(todo, data_budget=self.limits.data_tokens,
+                                          per_call=self.limits.units_per_call):
+            group = [by_id[i] for i in group]
+            for batch in askread.make_batches(group, data_budget=self.limits.data_tokens,
+                                              per_call=self.limits.units_per_call,
+                                              answer_room=room - askread.REASONING_ROOM, answer_rate=rate):
+                batch = [by_id[i] for i in batch]
+                prompt = CALL_OVERHEAD + sum(u.est_tokens for u in batch)
+                out.append((prompt, prompt + sum(askread.unit_weight(u) for u in batch) * rate + CALL_REASONING))
+        return out
+
+    def reading_label(self, prog: dict | None = None) -> str:
+        prog = prog or self.progress()
+        seconds, over = self.eta()
+        left = "less than a minute left" if seconds < 60 else f"about {_duration(seconds)} left"
+        label = (f"Reading {_n(prog['done'])} of {_count(prog['total'], 'conversation')} · "
+                 f"{_count(prog['rows'], 'row')} so far · {left}{FREE_PLAN}")
+        return label + (MAY_PAUSE if over else "")
+
+
+# --------------------------------------------------------------------------------------------- plans
+
+def _searched(plan: Plan, convs: int) -> dict:
+    """What the search covered; refine.followup compares a filter change against it to see if it widens."""
+    return {"skills": list(plan.skills), "skill_words": list(plan.skill_words), "extra_terms": list(plan.extra_terms),
+            "company": plan.company, "events": list(plan.events), "event_filter_required": plan.event_filter_required,
+            "date_from": plan.date_from, "date_to": plan.date_to, "date_meaning": plan.date_meaning, "convs": convs}
+
+
+def _merge_searched(old: dict, wide: Plan, added: int) -> dict:
+    out = dict(old)
+    for key in ("skills", "skill_words", "extra_terms", "events"):
+        out[key] = list(dict.fromkeys([*(old.get(key) or []), *getattr(wide, key)]))
+    if not wide.company:
+        out["company"] = None
+    if wide.date_from is None or (old.get("date_from") and wide.date_from < old["date_from"]):
+        out["date_from"] = wide.date_from
+    if wide.date_to is None or (old.get("date_to") and wide.date_to > old["date_to"]):
+        out["date_to"] = wide.date_to
+    if not wide.event_filter_required:
+        out["event_filter_required"] = False
+    out["date_meaning"] = wide.date_meaning
+    out["convs"] = int(old.get("convs") or 0) + added
+    return out
+
+
+def _skill_names(values) -> tuple[list[str], list[str]]:
+    """set_filters skill values (family ids or plain words) -> (families, plain words)."""
+    families, words = [], []
+    for v in values or []:
+        if not isinstance(v, str) or not v.strip():
+            continue
+        known = skills.get(v.strip())
+        if known is not None:
+            if known.family not in families:
+                families.append(known.family)
+            continue
+        f, w = askplan.split_skills([v])
+        families += [x for x in f if x not in families]
+        words += [x for x in w if x not in words]
+    return families, words
+
+
+def _widened(plan: Plan, filters: dict) -> Plan:
+    """The plan with a set_filters change laid over it (None or a missing key = unchanged; an empty string
+    for company or a date = removed)."""
+    wide = Plan.from_dict(plan.to_dict())
+    if filters.get("events"):
+        wide.events = [e for e in filters["events"] if isinstance(e, str)]
+    if isinstance(filters.get("event_filter_required"), bool):
+        wide.event_filter_required = filters["event_filter_required"]
+    if filters.get("skills"):
+        wide.skills, wide.skill_words = _skill_names(filters["skills"])
+    if filters.get("skill_meaning") in ("job", "resume", "any"):
+        wide.skill_meaning = filters["skill_meaning"]
+    for key in ("date_from", "date_to"):
+        if key in filters and filters[key] is not None:
+            setattr(wide, key, filters[key] or None)
+    if filters.get("date_meaning") in ("event", "email"):
+        wide.date_meaning = filters["date_meaning"]
+    if "company" in filters and filters["company"] is not None:
+        wide.company = filters["company"] or None
+    return wide
+
+
+# --------------------------------------------------------------------------------------------- directory
+
+def _build_directory(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., None] | None = None) -> None:
+    request = str(store.get("request", "") or "")
+    plan = store.plan()
+    if plan is None or plan.route != "directory":
+        plan = askplan.directory_plan(request)
+        store.save_plan(plan)
+    rows, metas = people.directory_rows(conn)
+    seen: dict[str, int] = {}
+    for r in rows:
+        key = r.row_key or f"row:{len(seen)}"
+        seen[key] = seen.get(key, 0) + 1
+        r.row_key = key if seen[key] == 1 else f"{key}#{seen[key]}"
+    # people.directory_rows has no store, so ids come from here; keyed by row_key they stay the same on a rebuild
+    for r, rid in zip(rows, store.row_ids_for([[r.row_key] for r in rows]), strict=True):
+        r.row_id = rid
+    rev = store.replace_rows(rows, [])
+    store.add_items_meta(metas)
+    store.put("columns", plan.columns)
+    chips = askplan.chips(plan, stages=[], piles=[])
+    store.put("understood", chips)
+    store.put("searched", {"directory": True})
+    n = len(rows)
+    label = f"Everyone in this mailbox: {_n(n)} people and companies."
+    fields = {"matched": n, "set_aside": 0, "convs": 0, "cap": 0, "cap_hit": False, "done": 0, "total": 0,
+              "rows": n, "review": 0, "outside": 0, "unread": 0, "eta_s": 0, "why": None, "resume_at": None,
+              "note": None, "error": None}
+    store.event("understood", chips=chips)
+    store.event("rows", rows_rev=rev, rows=n, review=0, outside=0)
+    if set_state is not None:
+        set_state("done", label, **fields)
+    else:
+        AskStore.write_state(ask_dir, state="done", label=label, **fields)
+        store.event("state", state="done", label=label)
+    store.event("done", label=label)
+
+
+def run_directory(ask_dir: Path, session_dir: Path) -> None:
+    """Builds an "Everyone in this mailbox" ask with no AI. Synchronous; the caller holds the ask."""
+    ask_dir, session_dir = Path(ask_dir), Path(session_dir)
+    tag = _tag(ask_dir)
+    store = conn = None
+    try:
+        store = AskStore(ask_dir)
+        conn = indexdb.open_mail(session_dir)
+        if not indexdb.has_index(conn):
+            label = LABEL_NO_INDEX
+            AskStore.write_state(ask_dir, state="failed", label=label, error="index")
+            store.event("error", code="index", label=label)
+            return
+        _build_directory(store, ask_dir, conn)
+        log.info("ask %s directory built", tag)
+    except Exception as e:
+        log.error("ask %s directory failed: %s", tag, type(e).__name__)
+        if ask_dir.is_dir():
+            AskStore.write_state(ask_dir, state="failed", label=LABEL_INTERNAL, error="internal")
+        if store is not None:
+            try:
+                store.event("error", code="internal", label=LABEL_INTERNAL)
+            except Exception:
+                pass
+    finally:
+        if conn is not None:
+            conn.close()
+        if store is not None:
+            store.close()
+
+
+# --------------------------------------------------------------------------------------------- entry point
+
+def run(ask_dir: Path, session_dir: Path, *, provider, ledger_path: Path, deadline: float,
+        limits: JobLimits | None = None, debug: bool = False, today: date | None = None,
+        clock: Callable[[], float] = time.time) -> int:
+    """One round of an ask, in the ask child. Returns EXIT_DONE, EXIT_PAUSED, EXIT_DEADLINE or EXIT_YIELD.
+    `clock` may carry a `sleep(seconds)` method (a test clock); waits then use it instead of time.sleep."""
+    ask_dir = Path(ask_dir)
+    try:
+        job = _Job(ask_dir, Path(session_dir), provider=provider, ledger_path=Path(ledger_path), deadline=deadline,
+                   limits=limits or JobLimits.from_config(), debug=debug, today=today or date.today(), clock=clock)
+    except Exception as e:
+        log.error("ask %s could not start: %s", _tag(ask_dir), type(e).__name__, exc_info=debug)
+        if ask_dir.is_dir():         # a deleted ask has nowhere to say so, and nobody to tell
+            AskStore.write_state(ask_dir, state="failed", label=LABEL_INTERNAL, error="internal")
+        return EXIT_DONE
+    try:
+        return job.run()
+    finally:
+        job.close()

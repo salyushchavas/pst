@@ -1005,7 +1005,7 @@ class Extractor:
         owner = self._guess_owner()
         if owner:
             odomain = _domain(owner)
-            internal_ok = odomain and odomain not in classify.PUBLIC_MAIL_DOMAINS
+            internal_ok = odomain and not classify.is_public_domain(odomain)
             db.execute(
                 """UPDATE items SET direction = CASE
                      WHEN sender_email = :o THEN 'sent'

@@ -6,15 +6,21 @@ import errno
 import json
 import multiprocessing
 import os
+import signal
 import sqlite3
 import sys
 import threading
 import time
 import traceback
 from pathlib import Path
+from typing import Callable
 
 DISK_FULL = "The server ran out of disk space while reading this file. Please try again later or ask IT."
 DISK_FULL_EXPORT = "The server ran out of disk space while preparing this download. Please try again later."
+
+# Run (each in its own try/except) when the web server goes away, just before this child stops. The pre-index
+# child registers its docworker pool here, so no document reader is left running on its own.
+ON_EXIT: list[Callable[[], None]] = []
 
 
 def write_json(path: Path, data: dict, attempts: int = 3) -> bool:
@@ -68,9 +74,18 @@ def _exit_with_parent() -> None:
 
     def watch() -> None:
         parent.join()
+        _run_on_exit()
         os._exit(3)
 
     threading.Thread(target=watch, name="pstv-parent-watch", daemon=True).start()
+
+
+def _run_on_exit() -> None:
+    for fn in list(ON_EXIT):
+        try:
+            fn()
+        except Exception:
+            pass
 
 
 def _limit_resources(memory_gb: float) -> None:
@@ -162,3 +177,101 @@ def export_main(session_dir: str, export_id: str, fmt: str, params: dict, title:
                            else "The download could not be prepared."}, attempts=10)
         return
     write_json(state, {"status": "ready", **result}, attempts=10)
+
+
+# ---------------------------------------------------------------------- Ask: pre-index and AI children
+def _report(exc: BaseException, debug: bool) -> None:
+    """Last-resort report of the Ask children: only the error's type, never its message (it could quote mailbox
+    text). The full traceback is written only when the parent asked for it (local mode with PSTV_ASK_DEBUG=1)."""
+    try:
+        if debug:
+            traceback.print_exception(exc, file=sys.stderr)
+        else:
+            sys.stderr.write(type(exc).__name__ + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _index_error(exc: BaseException) -> str:
+    """The short code kept in index/status.json for a failed pre-index (never a message)."""
+    if isinstance(exc, MemoryError):
+        return "memory"
+    if _disk_full(exc):
+        return "disk"
+    if type(exc).__module__.rsplit(".", 1)[-1] in ("docworker", "doctext"):
+        return "docs"
+    return "internal"
+
+
+def run_preindex(session_dir: str, opts: dict, debug: bool, *, on_pool: Callable | None = None) -> bool:
+    """Build index/index.db and keep index/status.json up to date; True when the index is ready.
+
+    preindex_main runs this in its own process. Tests may run it in a thread (it installs no signal handler)."""
+    d = Path(session_dir)
+    idx = d / "index"
+    idx.mkdir(mode=0o700, exist_ok=True)
+    path = idx / "status.json"
+    status = {"state": "building", "stage": "", "done": 0, "total": 0, "started": time.time(), "finished": None,
+              "stats": {}, "error": None, "attempts": int(read_json(path).get("attempts") or 0) + 1}
+    write_json(path, status, attempts=10)
+
+    def progress(stage: str, done: int, total: int) -> None:
+        status.update(stage=str(stage), done=int(done or 0), total=int(total or 0))
+        write_json(path, status)
+
+    try:
+        from . import preindex
+        stats = preindex.build(d, preindex.PreindexOptions(**opts), progress, on_pool=on_pool)
+    except Exception as exc:
+        _report(exc, debug)
+        status.update(state="failed", error=_index_error(exc), finished=time.time())
+        write_json(path, status, attempts=10)
+        return False
+    status.update(state="ready", stage="done", done=status["total"], finished=time.time(),
+                  stats=stats if isinstance(stats, dict) else {})
+    write_json(path, status, attempts=10)
+    return True
+
+
+def preindex_main(session_dir: str, opts: dict, debug: bool) -> None:
+    """Child process: build the Ask pre-index of one mailbox (no AI)."""
+    from . import config
+    _limit_resources(config.WORKER_MEMORY_GB)
+
+    def own_pool(pool) -> None:
+        # The docworkers run in their own process groups: stop them when this child is told to stop or when the
+        # web server goes away, so no document reader outlives the mailbox it was reading. (preindex.build keeps
+        # index/preindex.json, the list of their live groups, up to date itself.)
+        ON_EXIT.append(pool.close)
+
+        def on_term(_signum, _frame) -> None:
+            try:
+                pool.close()
+            finally:
+                os._exit(0)
+
+        signal.signal(signal.SIGTERM, on_term)
+
+    try:
+        run_preindex(session_dir, opts, debug, on_pool=own_pool)
+    except Exception as exc:          # run_preindex reports its own failures; this is the last resort
+        _report(exc, debug)
+
+
+def ask_main(ask_dir: str, session_dir: str, ledger: str, deadline: float, ai: dict | None, debug: bool) -> None:
+    """Child process: answer one question (the only place the AI service is called). The exit code tells the server
+    what happened next: 0 done, 10 paused, 11 session ending, 12 taking turns; anything else is a crash."""
+    code = 1
+    try:
+        from . import config
+        _limit_resources(config.WORKER_MEMORY_GB)
+        from . import askjob, llm
+        provider = llm.make_provider(ai) if ai else None
+        ai = None                     # the key now lives only inside the provider
+        code = askjob.run(Path(ask_dir), Path(session_dir), provider=provider, ledger_path=Path(ledger),
+                          deadline=deadline, debug=debug)
+    except Exception as exc:
+        _report(exc, debug)
+        code = 1
+    sys.exit(code if isinstance(code, int) else 1)
