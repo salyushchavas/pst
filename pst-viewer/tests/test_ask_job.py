@@ -641,16 +641,19 @@ def test_no_provider_fails_ai_off(indexed_small, ask_runner):
     assert st["state"] == "failed"
 
 
-def test_unsupported_question_gets_a_fixed_lead_and_the_reason(indexed_small, ask_runner):
-    """A question that is not about the mailbox ends as failed/unsupported (5.2) with a fixed first sentence
-    that says nothing was answered and what to ask instead; the PLAN note only follows it as the reason."""
+def test_a_plan_that_says_unsupported_is_answered_in_words(indexed_small, ask_runner):
+    """Nothing is refused: a model that still says "unsupported" gets a written answer from the best-matching
+    emails (route "answer"), with one ANSWER request and no table extraction."""
     note = "The query asks for the capital of France, which is unrelated to the mailbox content."
-    prov = ScriptedProvider([fake_ai.chat_result({"route": "unsupported", "note": note})])
+    prov = ScriptedProvider([fake_ai.chat_result({"route": "unsupported", "note": note})],
+                            fallback=OracleProvider(indexed_small.truth))
     code, ask_dir = ask_runner(indexed_small, "what is the capital of France?", prov)
     st = state(ask_dir)
-    assert code == askjob.EXIT_DONE and st["state"] == "failed" and st["error"] == "unsupported"
-    assert st["label"].startswith(askjob.LABEL_UNSUPPORTED)
-    assert st["label"].endswith("Why: " + note)
+    assert code == askjob.EXIT_DONE and st["state"] == "done"
+    assert [r.purpose for r in prov.requests] == ["plan", "answer"]
+    with AskStore(ask_dir) as s:
+        assert s.plan().route == "answer"
+        assert (s.get("answer") or {}).get("text")
 
 
 class _StartDateOnly(OracleProvider):
@@ -706,12 +709,16 @@ def test_person_ask_by_email(indexed_small, ask_runner):
         assert "person: " in r.user
 
 
-def test_person_not_found(indexed_small, ask_runner):
+def test_person_not_found_is_answered_from_the_emails(indexed_small, ask_runner):
+    # nobody by that address: not a failure, a written answer that says so and searches the words instead
     rc, ask_dir = ask_runner(indexed_small, "What do we know about nobody.here@freemail.test",
                              OracleProvider(indexed_small.truth))
     st = state(ask_dir)
-    assert st["state"] == "failed" and st["error"] == "no_person"
-    assert st["label"].startswith("No one called")
+    assert st["state"] == "done"
+    with AskStore(ask_dir) as s:
+        plan = s.plan()
+        assert plan.route == "answer"
+        assert any(a.startswith("No one called") for a in plan.assumptions)
 
 
 def test_directory_route(indexed_small, ask_runner):
@@ -1150,15 +1157,18 @@ def test_plan_refused_for_its_form_is_still_used_when_it_validates(small_stats):
     assert askplan.make_plan("java devs placed thru larkspur", small_stats, prov.chat, TODAY).source == "rules"
 
 
-@pytest.mark.parametrize("request_text", ["what is the capital of the moon?", "hello", "write me a poem",
-                                          "how many emails did dana send?"])
+@pytest.mark.parametrize("request_text", ["what is the capital of the moon?", "hello", "write me a poem"])
 def test_rules_plan_does_not_read_the_mailbox_for_a_question_with_nothing_to_look_for(small_stats, request_text):
     # PLAN failed (bad JSON twice, or the AI is unreachable): the rules must not turn an off-topic question into
-    # "every conversation", which reads the whole mailbox and fills the table with rows that answer nothing.
+    # "every conversation", which reads the whole mailbox; it is answered in words from a few emails instead.
     plan = askplan.rules_plan(request_text, date(2024, 7, 1), small_stats)
-    assert plan.route == "unsupported"
+    assert plan.route == "answer" and plan.row_kind == "mail"
     assert plan.source == "rules"
-    assert plan.note == askplan.RULES_NOTHING
+
+
+def test_rules_plan_lists_the_emails_someone_sent(small_stats):
+    plan = askplan.rules_plan("how many emails did dana send?", date(2024, 7, 1), small_stats)
+    assert plan.route == "mails" and plan.person == "dana" and plan.direction == "received"
 
 
 @pytest.mark.parametrize("request_text", ["list all candidates with rates", "everyone we placed",

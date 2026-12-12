@@ -488,7 +488,7 @@ def _wait(limiter: Limiter, seconds: float, why: str, should_stop: Callable[[], 
 
 
 def _purpose(req: ChatRequest) -> str:
-    return req.purpose if req.purpose in ("plan", "extract", "refine", "smoke") else "other"
+    return req.purpose if req.purpose in ("plan", "extract", "refine", "answer", "smoke") else "other"
 
 
 # Expected on the free plan and handled by waiting, pausing or splitting: logged at INFO, not as warnings.
@@ -502,7 +502,7 @@ def _log_failure(req: ChatRequest, e: AIError) -> None:
 
 # ------------------------------------------------------------------ live smoke test
 def smoke(provider: Provider) -> list[dict]:
-    """Live test only: one tiny request with each real schema (plan, extract, refine), so the service itself
+    """Live test only: one tiny request with each real schema (plan, extract, refine, answer), so the service itself
     checks every schema shape. Returns counts and statuses only, never content."""
     return [_smoke_one(provider, req) for req in _smoke_requests()]
 
@@ -539,6 +539,8 @@ def _smoke_requests() -> list[ChatRequest]:
             prompts.extract_schema(fields), 1200),
         req("refine", prompts.REFINE_SYSTEM, prompts.refine_user("hide the rate column", columns, rows, filters),
             "refine", prompts.refine_schema([c["key"] for c in columns]), 700),
+        req("answer", prompts.ANSWER_SYSTEM, prompts.answer_user("When did Nikhil Varmaan start?", date(2024, 7, 1),
+                                                                 [unit]), "answer", prompts.answer_schema(), 700),
     ]
 
 

@@ -17,7 +17,7 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class ChatRequest:
-    purpose: str                # plan|extract|refine|smoke
+    purpose: str                # plan|extract|refine|answer|smoke
     system: str
     user: str
     schema_name: str            # ^[a-z_]{1,40}$

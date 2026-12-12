@@ -195,6 +195,8 @@ class OracleProvider:
             data = self._extract(req)
         elif req.purpose == "refine":
             data = self._refine(req)
+        elif req.purpose == "answer":
+            data = answer_from_data(req)
         else:
             data = {}
         return chat_result(data, req, model=self.model, request_id=f"oracle_{len(self.requests)}")
@@ -439,6 +441,37 @@ def full_op(**kw) -> dict:
     return base
 
 
+_ANSWER_STOP = frozenset("what which when where were with have from that this they them their about there does did "
+                         "tell show give list many much emails email mails mail".split())
+
+
+def answer_from_data(req: ChatRequest) -> dict:
+    """An ANSWER reply from the conversations sent (no truth needed): the blocks that hold the question's words,
+    each cited by its real block id; "The emails do not say." when none does."""
+    question = (between(req.user, "Question:\n<<<", ">>>") or "").strip()
+    raw = between(req.user, "<<<DATA", "DATA>>>") or "{}"
+    try:
+        data = json.loads(raw.strip())
+    except ValueError:
+        data = {}
+    words = [w for w in re.findall(r"[a-z0-9]{4,}", question.casefold()) if w not in _ANSWER_STOP]
+    hits = []
+    for u in data.get("units") or []:
+        for b in u.get("blocks") or []:
+            if words and any(w in _norm(b.get("text", "")) for w in words):
+                hits.append(b)
+    if not hits:
+        return {"answer": "The emails do not say.", "points": []}
+    hits = hits[:3]
+    points = [{"text": " ".join(str(b.get("text", "")).split())[:120] or "An email about it.", "cites": [b["id"]]}
+              for b in hits]
+    return {"answer": f"The emails mention it in {len(hits)} place{'s' if len(hits) != 1 else ''}.", "points": points}
+
+
+_ANSWER_START = re.compile(r"(?i)^\s*(?:what|why|how|when|did|does|do|is|was|were|who|summari[sz]e|tell|explain)\b")
+_LIST_WORDS = re.compile(r"(?i)\b(?:list|all|every|table|placements?|placed|submissions?|candidates?|consultants?)\b")
+
+
 def fallback_plan(question: str) -> dict:
     """A plan for questions the truth does not list (dev server use): simple keyword reading."""
     q = question.casefold()
@@ -449,7 +482,8 @@ def fallback_plan(question: str) -> dict:
     cols = [{"label": l, "field": f} for l, f in (("Candidate", "candidate_name"), ("Technology", "technology"),
                                                   ("Event", "event"), ("Date", "event_date"),
                                                   ("Client", "end_client"), ("Vendor", "vendor"), ("Rate", "rate"))]
-    return {"route": "table", "row_kind": "event" if "every" in q else "candidate",
+    route = "answer" if _ANSWER_START.search(question) and not _LIST_WORDS.search(question) else "table"
+    return {"route": route, "row_kind": "event" if "every" in q else "candidate", "direction": "any",
             "row_definition": "One row per candidate.", "columns": cols, "skills": skills, "skill_meaning": "job",
             "events": events, "event_filter_required": bool(events),
             "date_from": f"{years[0]}-01-01" if years else None, "date_to": f"{years[0]}-12-31" if years else None,
@@ -650,7 +684,7 @@ class FakeGroqServer:
         fmt = (body.get("response_format") or {}).get("json_schema") or {}
         msgs = {m.get("role"): m.get("content") or "" for m in body.get("messages") or []}
         name = str(fmt.get("name") or "")
-        req = ChatRequest(purpose=name if name in ("plan", "extract", "refine") else "smoke",
+        req = ChatRequest(purpose=name if name in ("plan", "extract", "refine", "answer") else "smoke",
                           system=msgs.get("system", ""), user=msgs.get("user", ""), schema_name=name,
                           schema=fmt.get("schema") or {}, max_output_tokens=int(body.get("max_completion_tokens") or 0),
                           effort=str(body.get("reasoning_effort") or "low"))

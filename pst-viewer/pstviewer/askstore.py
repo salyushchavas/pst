@@ -24,6 +24,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+# The chat about one question: each message typed after its answer (a change, a file asked for) and the reply.
+# Rows, not a meta value: the server and the job write it at the same time, and a row is written whole.
+CHAT_SCHEMA = """CREATE TABLE IF NOT EXISTS chat(n INTEGER PRIMARY KEY, created TEXT, text TEXT, reply TEXT,
+  state TEXT, fmt TEXT, task_id INTEGER, rows INTEGER, ask TEXT, plan TEXT);"""
+CHAT_MAX = 200
+# working: the AI is on it; done: the table changed; said: a reply with no change; error; file: a download of
+# this answer; new: another question (reply holds it, written out in full) not asked yet; asked: that question
+# was asked (ask holds its id).
+CHAT_STATES = ("working", "done", "said", "error", "file", "new", "asked")
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS stages(n INTEGER PRIMARY KEY, name TEXT, label TEXT, count INTEGER, note TEXT);
@@ -63,7 +73,8 @@ CREATE TABLE IF NOT EXISTS versions(v INTEGER PRIMARY KEY, parent INTEGER, creat
   origin TEXT);
 CREATE TABLE IF NOT EXISTS usage(n INTEGER PRIMARY KEY, purpose TEXT, model TEXT, prompt INTEGER,
   completion INTEGER, reasoning INTEGER, cached INTEGER, ms INTEGER, status TEXT, round INTEGER, created TEXT);
-"""
+""" + CHAT_SCHEMA
+
 
 # Task kinds and their meaning are in spec 3.3 / 4.3.5. Statuses: pending|running|done|failed|held.
 TASK_KINDS = ("extract", "refine", "ops", "replan", "read_more")
@@ -107,8 +118,8 @@ class Filters:
 
 @dataclass(slots=True)
 class Plan:
-    route: str                    # table|directory|person|unsupported
-    row_kind: str                 # candidate|event|requirement|person_event
+    route: str                    # table|directory|person|mails|answer (unsupported: older stored plans only)
+    row_kind: str                 # candidate|event|requirement|person_event|mail
     row_definition: str
     columns: list[dict]           # [{"key","label","field","hidden"}]
     skills: list[str]             # skill families (resolved)
@@ -126,6 +137,7 @@ class Plan:
     assumptions: list[str]
     note: str | None
     source: str                   # ai|rules|quick
+    direction: str = "any"        # mails: sent|received|any, as seen from the mailbox's owner ("we")
 
     def filters(self) -> Filters:
         return Filters(events=list(self.events), event_filter_required=bool(self.event_filter_required),
@@ -143,11 +155,24 @@ class Plan:
             "route": "table", "row_kind": "candidate", "row_definition": "", "columns": [], "skills": [],
             "skill_words": [], "skill_meaning": "any", "events": [], "event_filter_required": False,
             "date_from": None, "date_to": None, "date_meaning": "event", "person": None, "company": None,
-            "extra_terms": [], "assumptions": [], "note": None, "source": "ai",
+            "extra_terms": [], "assumptions": [], "note": None, "source": "ai", "direction": "any",
         }
         names = {f.name for f in fields(cls)}
         merged = {**defaults, **{k: v for k, v in (data or {}).items() if k in names}}
         return cls(**merged)
+
+
+# Answers whose rows are stored whole, as ready cells, instead of being rebuilt from the AI's facts: the people in
+# the mailbox, a list of emails, and the emails a written answer quotes. Their tables take only changes that need
+# no AI (hide, sort, filter rows, delete rows); "only 2024" asks the question again instead.
+STATIC_ROUTES = ("directory", "mails", "answer")
+# Kinds of ask built at once in the web process, with no AI and no place in the AI queue.
+STATIC_KINDS = ("directory", "mails")
+
+
+def is_static(store, plan: "Plan | None") -> bool:
+    """Is this ask's table made of stored cells (STATIC_ROUTES)? `store` is the ask's AskStore."""
+    return (plan is not None and plan.route in STATIC_ROUTES) or store.get("kind") in STATIC_KINDS
 
 
 @dataclass(slots=True)
@@ -870,6 +895,83 @@ class AskStore:
                 "counted": max(0, r["prompt"] - r["cached"]) + r["completion"], "prompt": r["prompt"],
                 "completion": r["completion"], "reasoning": r["reasoning"], "cached": r["cached"], "ms": r["ms"],
                 "by_purpose": by_purpose, "model": self._last_model()}
+
+    # ------------------------------------------------------------------ the chat about this question
+    def add_chat(self, text: str, reply: str = "", state: str = "done", *, fmt: str | None = None,
+                 task_id: int | None = None, rows: int | None = None, plan: Plan | None = None) -> int:
+        """Keeps one typed message and its reply (the oldest go once there are CHAT_MAX). plan: the list of
+        emails a "new" message asks for, read without the AI (it is asked with that plan)."""
+        if state not in CHAT_STATES:
+            raise ValueError(state)
+        with self._tx() as c:
+            c.execute(CHAT_SCHEMA)                # questions made before the chat was kept have no table yet
+            cur = c.execute("INSERT INTO chat(created,text,reply,state,fmt,task_id,rows,plan) VALUES(?,?,?,?,?,?,?,?)",
+                            (_now_iso(), str(text)[:1000], str(reply or "")[:1000], state, fmt, task_id, rows,
+                             json.dumps(plan.to_dict()) if plan is not None else None))
+            c.execute("DELETE FROM chat WHERE n <= (SELECT MAX(n) FROM chat) - ?", (CHAT_MAX,))
+            return int(cur.lastrowid)
+
+    def finish_chat(self, task_id: int, reply: str, state: str = "done", *, rows: int | None = None) -> None:
+        """The reply to a message the AI worked on (its task), once that work is over."""
+        if state not in CHAT_STATES:
+            raise ValueError(state)
+        with self._tx() as c:
+            c.execute(CHAT_SCHEMA)
+            c.execute("UPDATE chat SET reply=?, state=?, rows=COALESCE(?, rows) WHERE task_id=? AND state='working'",
+                      (str(reply or "")[:1000], state, rows, int(task_id)))
+
+    def end_refines(self, reply: str, *, before: str | None = None) -> int:
+        """Typed changes the AI will not make now (the work on this answer ended): their tasks fail and their
+        messages get `reply`, instead of "Working on it…" for ever. before: only messages typed before this
+        time (ISO), so one just typed and not queued yet is left alone. Returns how many messages were closed."""
+        with self._tx() as c:
+            c.execute(CHAT_SCHEMA)
+            rows = c.execute("SELECT n, task_id FROM chat WHERE state='working' AND (? IS NULL OR created < ?)",
+                             (before, before)).fetchall()
+        if before is None:
+            ids = {t.task_id for status in ("pending", "running") for t in self.tasks(status=status, kinds=("refine",))}
+        else:
+            ids = {int(r["task_id"]) for r in rows if r["task_id"] is not None}
+        for task_id in ids:
+            t = self.task(task_id)
+            if t is not None and t.status in ("pending", "running"):
+                self.finish_task(task_id, "failed", "round ended")
+        with self._tx() as c:
+            for r in rows:
+                c.execute("UPDATE chat SET reply=?, state='error' WHERE n=? AND state='working'",
+                          (str(reply or "")[:1000], r["n"]))
+        return len(rows)
+
+    def chat(self) -> list[dict]:
+        try:
+            rows = self.conn.execute("SELECT n, created, text, reply, state, fmt, rows, ask FROM chat "
+                                     "ORDER BY n").fetchall()
+        except sqlite3.OperationalError:          # no table: nothing was typed after the answer
+            return []
+        return [dict(r) for r in rows]
+
+    def chat_entry(self, n: int) -> dict | None:
+        """One message, with the plan it was read as (chat() leaves plans out)."""
+        try:
+            r = self.conn.execute("SELECT n, created, text, reply, state, fmt, rows, ask, plan FROM chat WHERE n=?",
+                                  (int(n),)).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if r is None:
+            return None
+        out = dict(r)
+        try:
+            out["plan"] = Plan.from_dict(json.loads(out["plan"])) if out.get("plan") else None
+        except (ValueError, TypeError, KeyError):
+            out["plan"] = None
+        return out
+
+    def chat_asked(self, n: int, aid: str) -> bool:
+        """A "new" message was asked as question `aid`; False when it was asked already (by another tab)."""
+        with self._tx() as c:
+            c.execute(CHAT_SCHEMA)
+            cur = c.execute("UPDATE chat SET state='asked', ask=? WHERE n=? AND state='new'", (str(aid), int(n)))
+            return cur.rowcount == 1
 
     def _last_model(self) -> str:
         r = self.conn.execute("SELECT model FROM usage WHERE model<>'' ORDER BY n DESC LIMIT 1").fetchone()

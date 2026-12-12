@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 
 from . import skills
-from .askplan import events_phrase, what_text
+from .askplan import events_phrase, skill_labels, what_text
 from .askstore import Link, Plan, Ranked
 from .cues import EVENT_DOC_TYPES, PLACED_EVENTS, PLACEMENT_TYPES
 from .emlbuild import full_text
@@ -637,6 +637,118 @@ def _singular(phrase: str) -> str:
 def run(conn: sqlite3.Connection, plan: Plan, *, exclude_convs: set[str] = frozenset()) -> FunnelResult:
     """Every conversation that matches the plan, ranked (conn has ix attached)."""
     return _Funnel(conn, plan, set(exclude_convs)).run()
+
+
+# --------------------------------------------------------------------------------------------- written answers
+
+_BM25 = "bm25(fts, 6.0, 4.0, 2.0, 1.0, 3.0, 2.0)"
+
+
+def answer_words(plan: Plan) -> list[str]:
+    """What a written answer searches for: the plan's words, skills, client and person, in that order."""
+    words = [*plan.extra_terms, *skill_labels(plan)]
+    if plan.company:
+        words.append(plan.company)
+    if plan.person:
+        words += emails_in(plan.person) or [plan.person]
+    return list(dict.fromkeys(w for w in words if isinstance(w, str) and w.strip()))
+
+
+def _in_window(day: str, date_from: str | None, date_to: str | None) -> bool:
+    if not day:
+        return False
+    return (not date_from or day >= date_from[:10]) and (not date_to or day <= date_to[:10])
+
+
+def _plural_stem(word: str) -> str:
+    """"invoices" -> "invoice" (searched as a prefix, it finds both); "policies" -> "polic"."""
+    w = word.strip()
+    low = w.casefold()
+    if " " in w or "@" in w or len(w) < 5 or not w.isalpha():
+        return w
+    if low.endswith("ies"):
+        return w[:-3]
+    if low.endswith(("ches", "shes", "sses", "xes", "zes")):
+        return w[:-2]
+    if low.endswith("s") and not low.endswith(("ss", "us", "is")):
+        return w[:-1]
+    return w
+
+
+def top_conversations(conn: sqlite3.Connection, plan: Plan, *, limit: int = 12,
+                      fallback: bool = True, exact: frozenset[str] = frozenset()) -> FunnelResult:
+    """The conversations that best match a question to answer in words (no staffing bias, no mass-mail set
+    aside): ranked by how many of the words they hold, then by not being mass mail, then by text relevance.
+    With no word to search for, or no match, the newest conversations stand in (said in the stage label);
+    fallback=False: none do when the words were searched and nothing held them (a person or an address that
+    no email mentions is not answered from unrelated emails)."""
+    words = answer_words(plan)
+    idx = _Index(conn)
+    where, args = [], []
+    if plan.date_from:
+        where.append("i.date >= ?")
+        args.append(plan.date_from)
+    if plan.date_to:
+        where.append("i.date < ?")
+        args.append(plan.date_to + "T99")           # the whole last day (ISO text compares by character)
+    dated = (" AND " + " AND ".join(where)) if where else ""
+    score: dict[int, float] = {}
+    cover: dict[int, set[str]] = {}
+    for w in words:
+        whole = " " in w.strip() or "@" in w or w in exact     # a name asked about: as written, not "Quill*"
+        term = _fts_term(w if whole else _plural_stem(w), phrase=whole)
+        if term is None:
+            continue
+        try:
+            rows = conn.execute(f"""SELECT fts.rowid, -{_BM25} FROM fts JOIN ix.item_flags f ON f.item_id = fts.rowid
+                                    JOIN items i ON i.id = fts.rowid WHERE fts MATCH ?{dated}
+                                    ORDER BY {_BM25} LIMIT 2000""", (term, *args)).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        for item_id, sc in rows:
+            score[item_id] = max(score.get(item_id, 0.0), float(sc or 0.0))
+            cover.setdefault(item_id, set()).add(w)
+        att = list(idx.fts_att(w if whole else _plural_stem(w)))
+        if att and where:                           # an attachment's email, in the dates asked, as above
+            att = [i for i, it in idx.items(att).items() if _in_window(it.day, plan.date_from, plan.date_to)]
+        for item_id in att:
+            cover.setdefault(item_id, set()).add(w)
+            score.setdefault(item_id, 0.5)
+    stage = "best matches for the words of your question"
+    searched = any(_fts_term(w, phrase=" " in w.strip() or "@" in w) is not None for w in words)
+    if not score and searched and not fallback:
+        return FunnelResult(ranked=[], stages=[{"n": 1, "name": "answer", "label": "no email held the words of "
+                                                "your question", "count": 0}], piles=[], links=[], matched=0,
+                            set_aside=0)
+    if not score:
+        rows = conn.execute(f"""SELECT f.item_id FROM ix.item_flags f JOIN items i ON i.id = f.item_id
+                                WHERE f.mass = 0{dated} ORDER BY i.date DESC LIMIT 200""", args).fetchall()
+        score = {r[0]: 0.0 for r in rows}
+        stage = "the newest conversations (no email held the words of your question)"
+    items = idx.items(list(score))
+    by: dict[str, dict] = {}
+    for item_id, it in items.items():
+        e = by.setdefault(it.conv, {"items": [], "score": 0.0, "words": set(), "mass": True, "last": ""})
+        e["items"].append(item_id)
+        e["score"] = max(e["score"], score.get(item_id, 0.0))
+        e["words"] |= cover.get(item_id, set())
+        e["mass"] = e["mass"] and it.mass
+        e["last"] = max(e["last"], it.day or "")
+    order = sorted(by.items(), key=lambda kv: (len(kv[1]["words"]), not kv[1]["mass"], kv[1]["score"],
+                                               kv[1]["last"], kv[0]), reverse=True)
+    conv_items = idx.conv_items([c for c, _ in order[:limit]])
+    ranked: list[Ranked] = []
+    for n, (conv, e) in enumerate(order, start=1):
+        its = conv_items.get(conv) or [items[i] for i in sorted(e["items"]) if i in items]
+        days = [it.day for it in its if it.day]
+        found = sorted(e["words"])
+        ranked.append(Ranked(conv=conv, rank=n, score=round(e["score"], 3),
+                             match=("mentions " + " and ".join(found[:3])) if found else "newest",
+                             item_ids=sorted(e["items"])[:MAX_IDS], cids=[],
+                             title=strip_subject_prefixes(its[0].subject if its else "")[:MAX_TITLE],
+                             first_date=min(days, default=""), last_date=max(days, default="")))
+    return FunnelResult(ranked=ranked, stages=[{"n": 1, "name": "answer", "label": stage, "count": len(ranked)}],
+                        piles=[], links=[], matched=len(score), set_aside=0)
 
 
 # --------------------------------------------------------------------------------------------- people

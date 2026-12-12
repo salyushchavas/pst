@@ -69,6 +69,7 @@
     info: "M12 22a10 10 0 1 1 0-20a10 10 0 0 1 0 20zM12 16v-4M12 8h.01",
     table: "M3 4h18v16H3zM3 10h18M3 15h18M9 10v10",
     split: "M3 4h18v16H3zM9 4v16",
+    arrowUp: "M12 19V5M5 12l7-7 7 7",
   };
   function icon(name, cls) {
     const svg = document.createElementNS(SVGNS, "svg");
@@ -314,7 +315,10 @@
     if (!App.cfg.access_ok) return renderGate();
     const { path, params } = parseHash();
     const m = path.match(/^\/f\/([A-Za-z0-9_-]{20,64})$/);
-    document.body.classList.toggle("in-viewer", !!m);
+    // an answer's whole table, opened from the chat in its own tab
+    const t = path.match(/^\/f\/([A-Za-z0-9_-]{20,64})\/ask\/([A-Za-z0-9_-]{8,64})$/);
+    document.body.classList.toggle("in-viewer", !!(m || t));
+    if (t) return AskPage.open(t[1], t[2]);
     if (m) return Viewer.open(m[1], params);
     return Home.render();
   }
@@ -1004,7 +1008,7 @@
     },
 
     close() {
-      Ask.detach();
+      Chat.detach();
       this.timers.forEach(clearInterval);
       this.timers = [];
       document.removeEventListener("keydown", this.onKey);
@@ -1123,7 +1127,7 @@
       const act = (ic, label, onclick, cls, hint, short) => h("button", { class: "btn" + (cls ? " " + cls : ""), type: "button", onclick, title: hint || label, "aria-label": label },
         icon(ic), h("span", { class: "lbl" }, label), h("span", { class: "lbl-short", "aria-hidden": "true" }, short || label));
       el.askBtn = App.cfg.ask && App.cfg.ask.enabled
-        ? act("thread", "Ask", () => Ask.toggle(), "ask-toggle", "Ask a question about this mailbox") : null;
+        ? act("thread", "Ask", () => Chat.open(true), "ask-toggle", "Ask a question about this mailbox, in a chat") : null;
       const vbar = h("header", { class: "vbar" },
         h("a", { class: "vbar-home", href: "#/", title: "Back to your files", "aria-label": "Back to your files" },
           h("img", { src: "/static/icon.svg", alt: "", width: "26", height: "26" })),
@@ -1171,8 +1175,8 @@
       if (savedW > 300) el.main.style.setProperty("--list-w", savedW + "px");
       this.setupSplitter();
       el.panes = h("div", { class: "panes" }, el.side, el.main);
-      if (el.askBtn) Ask.attach(this.sid, el.askBtn, el.panes);
       el.root = h("div", { class: "viewer" }, vbar, el.banner, el.panes);
+      if (el.askBtn) Chat.attach(this.sid, el.askBtn, el.root, this.s.filename);
       this.applyLayout();
       setView(el.root);
       this.listWide = listPane.getBoundingClientRect().width >= LIST_TABLE_MIN;
@@ -1244,7 +1248,7 @@
     // or is inside another control: the arrow keys move through the list only when the list (or nothing) has focus.
     onKey: (e) => {
       const v = Viewer;
-      if (!v.sid || dlg.open || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!v.sid || Chat.isOpen || dlg.open || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === "Escape" && v.el.side.classList.contains("show")) { e.preventDefault(); v.closeDrawer(v.el.sideBtn); return; }
       const t = e.target;
       const tag = (t.tagName || "").toLowerCase();
@@ -2315,22 +2319,18 @@
   };
 
   // ================================================================ ask the mailbox
-  // Everything from the mailbox, the person or the AI is set as text through h(); never as HTML.
+  // Two places: a chat over the whole viewer (questions and short answers), and each answer's full table in its
+  // own browser tab (#/f/<file>/ask/<question>). Everything from the mailbox, the person or the AI is set as text
+  // through h(); never as HTML.
   const ASK_RUNNING = new Set(["planning", "searching", "reading"]);
   const ASK_WAITING = new Set(["queued_index", "queued", "paused"]);
   const ASK_FINAL = new Set(["done", "partial", "failed"]);
-  const ASK_EXAMPLES = [
-    "Java placements in 2024 with client and rate",
-    "Everyone in this mailbox",
-    "Every submission for Salesforce roles last year",
-    "What do we know about priya@example.com",
-  ];
   const ASK_TABS = [["answer", "Answer"], ["review", "Needs review"], ["outside", "Outside your filter"], ["unread", "Not read yet"]];
   const ASK_PAGE = 100;
+  const ASK_PREVIEW = 10;            // rows of an answer shown in the chat; the whole table opens in its own tab
   // Date columns hold a sortable ISO date ("norm"); they are shown like every other date in the viewer.
-  const ASK_DATE_FIELDS = new Set(["event_date", "start_date", "end_date", "first_seen", "last_seen"]);
+  const ASK_DATE_FIELDS = new Set(["event_date", "start_date", "end_date", "first_seen", "last_seen", "email_date"]);
   const ASK_MAX_ROWS = 50000;        // the server refuses bigger downloads
-  const ASK_DOCK = "(min-width: 1300px)";
   const ASK_STATE_WORDS = {
     queued_index: "Preparing", queued: "Waiting", planning: "Understanding the question", searching: "Searching",
     reading: "Reading", paused: "Paused", done: "Done", partial: "Partly answered", failed: "Not answered",
@@ -2345,28 +2345,15 @@
     rate_confirmation: "rate confirmation", interview: "interview", offer: "offer", onboarding: "onboarding",
     po_sow: "PO or SOW", start_confirmation: "start confirmation", timesheet_invoice: "timesheet or invoice", newsletter: "newsletter",
   };
+  const ASK_NOUNS = {
+    candidate: ["candidate", "candidates"], event: ["event", "events"], requirement: ["job opening", "job openings"],
+    person_event: ["fact", "facts"], mail: ["email", "emails"],
+  };
+  const ASK_STATIC = new Set(["directory", "mails"]);   // built at once from the mailbox, without the AI
   // Measured live (gpt-oss-120b, test mailbox): 24 conversations took about 15 minutes and 70,000 tokens, so the
   // daily allowance (about 200,000 tokens) covers roughly 65 to 90 conversations (spec 7.5).
   const ASK_FREE_PLAN_CONVS = 65;
   const ASK_FREE_PLAN = "On the free plan about 65 to 90 conversations can be read before this file is deleted. Add dates or a client to narrow, or download what was found.";
-  const ASK_LEARN = "Finding the matching emails, sorting, hiding, filtering, Undo and the people list happen on this server, without the AI. " +
-    "Your question, typed changes the program cannot do by itself (sent with up to 5 rows of the table), new columns, " +
-    "and reading the matching conversations use the AI service. On its free plan it reads about 1 to 2 conversations a minute, " +
-    "so 70 conversations take about 45 minutes, and roughly 65 to 90 conversations can be read per day. " +
-    "When the free allowance runs out, Ask pauses and continues by itself; what was found so far stays visible and can be downloaded. " +
-    "Adding dates or a client name to a question makes it faster.";
-  // Groq's paid plan (the server learns it from Groq's answers): no daily allowance, far higher per-minute limits.
-  const ASK_LEARN_PAID = "Finding the matching emails, sorting, hiding, filtering, Undo and the people list happen on this server, without the AI. " +
-    "Your question, typed changes the program cannot do by itself (sent with up to 5 rows of the table), new columns, " +
-    "and reading the matching conversations use the AI service. This site uses its paid plan: there is no daily allowance, " +
-    "and conversations are read one batch after another without waiting. " +
-    "Adding dates or a client name to a question makes it faster.";
-  // The paid plan with a daily limit that whoever runs this site set (PSTV_GROQ_TOKENS_PER_DAY).
-  const ASK_LEARN_PAID_CAP = "Finding the matching emails, sorting, hiding, filtering, Undo and the people list happen on this server, without the AI. " +
-    "Your question, typed changes the program cannot do by itself (sent with up to 5 rows of the table), new columns, " +
-    "and reading the matching conversations use the AI service. This site uses its paid plan, with a daily limit on AI use " +
-    "set by whoever runs it. When that limit is reached, Ask pauses and continues by itself; what was found so far stays " +
-    "visible and can be downloaded. Adding dates or a client name to a question makes it faster.";
   /** The plan as a running question last saw it (its state), else as the server's panel status says now: a
    *  finished question's plan may be from before the site's plan changed. */
   const askPlan = (st, x) => {
@@ -2375,91 +2362,214 @@
     const paid = (own ? st.plan : a.plan) === "paid";
     return { paid, cap: paid && !!(own ? st.daily_cap : a.daily_cap) };
   };
-  const askLearnText = (plan) => (plan.paid ? (plan.cap ? ASK_LEARN_PAID_CAP : ASK_LEARN_PAID) : ASK_LEARN);
   /** Sets a node's text only when it changes, so a refresh does not clear someone's selection in it. */
   const setText = (node, text) => { if (node.textContent !== text) node.textContent = text; };
   const askSr = (text) => h("span", { class: "sr-only" }, text);
+  const askUrlOf = (sid, aid) => `/api/sessions/${sid}/asks/${aid}`;
+  const askTableHref = (sid, aid) => `#/f/${sid}/ask/${aid}`;
+  const askDownloadHref = (sid, aid, fmt, v) =>
+    `${askUrlOf(sid, aid)}/download?format=${fmt}&v=${v}&tab=answer&tz=${-new Date().getTimezoneOffset()}`;
+  /** Fill {time} and {d} in a paused label from resume_at, in this computer's time. */
+  function askFillTime(label, st) {
+    const at = st && st.resume_at;
+    label = String(label || "");
+    if (!at) return label.replace(/\{time\}/g, "later").replace(/ ?\(in \{d\}\)/g, "");
+    const left = at - Date.now() / 1000;
+    if (left <= 0) {   // its time has come: it starts again as soon as the AI service is free
+      const when = (st.ahead || 0) > 0 ? " once the question ahead of it has finished" : " in a moment";
+      return label.replace(/ at \{time\}( \(in \{d\}\))?/g, when).replace(/\{time\}/g, clockTime(at));
+    }
+    return label.replace(/\{time\}/g, clockTime(at)).replace(/\{d\}/g, fmtDuration(left) || "a moment");
+  }
+  /** A cell's value as text, dates in the viewer's format. */
+  function askCellText(cell, c) {
+    if (!cell) return "";
+    const flag = cell.flag || "ok";
+    const v = cell.v === null || cell.v === undefined ? "" : String(cell.v);
+    // the server sends the value as an ISO date ("norm" is left out of the page), shown in the viewer's format
+    const norm = String(cell.norm || v);
+    const iso = ASK_DATE_FIELDS.has(c.field) && flag !== "edited" && /^\d{4}-\d{2}-\d{2}$/.test(norm) && v === norm;
+    return iso ? fmtDay(`${norm}T00:00:00Z`) : v;
+  }
+  /** "Done: hid Rate." from a change's label, with its dates in the viewer's format. */
+  const askDoneText = (label) => (label ? `Done: ${plainDates(label).replace(/[.\s]+$/, "")}.` : "Done.");
 
-  const Ask = {
-    sid: null, btn: null, host: null, el: null, isOpen: false, status: null, off: false, gen: 0,
-    aid: null, d: null, st: null, last: 0, tab: "answer", page: null, shown: 0, timer: null, errors: 0,
-    pending: 0, stopping: false, detailSig: "", pop: null, backBtn: null, scrollTop: 0, mql: null, wantFocus: false,
+  // ---------------------------------------------------------------- the crocodile (the assistant's picture)
+  let crocSeq = 0;
+  function svgNode(tag, attrs, ...kids) {
+    const e = document.createElementNS(SVGNS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, String(v));
+    e.append(...kids);
+    return e;
+  }
+  /** A round badge with a crocodile's head, drawn from plain shapes; colours come from the --croc-* tokens. */
+  function croc(cls) {
+    const clip = `croc-clip-${++crocSeq}`;
+    return svgNode("svg", { viewBox: "0 0 48 48", class: "croc" + (cls ? " " + cls : ""), "aria-hidden": "true", focusable: "false" },
+      svgNode("defs", null, svgNode("clipPath", { id: clip }, svgNode("circle", { cx: 24, cy: 24, r: 24 }))),
+      svgNode("g", { "clip-path": `url(#${clip})` },
+        svgNode("circle", { class: "croc-bg", cx: 24, cy: 24, r: 24 }),
+        // neck and head, facing right, the snout's tip inside the badge
+        svgNode("path", { class: "croc-skin", d: "M1 48C2 39 4.5 31 9 26.5C9.5 19 13 13.5 18.5 13.5C22.5 13.5 25 15.8 26 18.6L36.8 18.6C38 17.1 40.6 17 41.8 19C43.7 19.6 44.6 21.4 44.6 23.4C44.6 26.6 42.7 28.8 39.4 28.8L24.5 30C20.6 30.4 18.4 33.4 18.6 37.4L19.4 48Z" }),
+        // the lower jaw and throat, a lighter green
+        svgNode("path", { class: "croc-belly", d: "M24.5 30L39.4 28.8C41.3 28.8 42.8 28 43.7 26.6C41 27.6 33 27.8 24 27.9C19.5 28 16.5 31 15.8 35.5L15.4 48H19.4L18.6 37.4C18.4 33.4 20.6 30.4 24.5 30Z" }),
+        // scales along the back
+        svgNode("circle", { class: "croc-scale", cx: 10.6, cy: 29.2, r: 1.9 }),
+        svgNode("circle", { class: "croc-scale", cx: 8.4, cy: 35, r: 1.9 }),
+        svgNode("circle", { class: "croc-scale", cx: 6.8, cy: 41, r: 1.9 }),
+        // the mouth, with three teeth
+        svgNode("path", { class: "croc-line", d: "M22 25.6C28.5 26.3 35.5 26 42.6 24.6" }),
+        svgNode("path", { class: "croc-tooth", d: "M26.2 26.1L27.4 28.3L28.6 26.2Z" }),
+        svgNode("path", { class: "croc-tooth", d: "M31.4 26.2L32.6 28.3L33.8 26.1Z" }),
+        svgNode("path", { class: "croc-tooth", d: "M36.5 25.9L37.6 27.9L38.8 25.6Z" }),
+        // nostril and eye
+        svgNode("ellipse", { class: "croc-ink", cx: 40.6, cy: 20.4, rx: 1.15, ry: 0.85 }),
+        svgNode("circle", { class: "croc-eye", cx: 18.8, cy: 18.2, r: 4.3 }),
+        svgNode("ellipse", { class: "croc-ink", cx: 19.7, cy: 18.4, rx: 1.35, ry: 2.9 }),
+        svgNode("circle", { class: "croc-eye", cx: 18.6, cy: 16.8, r: 0.9 })));
+  }
+  const crocDots = () => h("span", { class: "chat-dots", "aria-hidden": "true" }, h("i"), h("i"), h("i"));
+
+  // ---------------------------------------------------------------- the chat
+  // One box. A message after an answer goes to that answer first: the server makes it a change to the table, a
+  // file of it ("in PDF"), or a question of its own, and keeps it, so the chat looks the same after a reload.
+
+  // The file a question asks for ("… as an Excel sheet", "make a pdf"): its answer offers that file first.
+  // The same words as the server's askchat.wants.
+  function askWants(text) {
+    const t = String(text || "");
+    if (/\bcsv\b/i.test(t)) return "csv";
+    if (/\bpdf\b/i.test(t)) return "pdf";
+    if (/\b(?:docx?|word\s+(?:doc(?:ument)?|file|format)|ms\s*word)\b|\b(?:as|in|into|to)\s+(?:a\s+|an\s+)?word\b|\bword\s*$/i.test(t)) return "docx";
+    if (/\b(?:excel|xlsx|xls|spreadsheet|work\s?book|sheet)\b/i.test(t)) return "xlsx";
+    return null;
+  }
+  const ASK_FILES = [["xlsx", "Excel"], ["csv", "CSV"], ["pdf", "PDF"], ["docx", "Word"]];
+  const ASK_FILE_NAMES = Object.fromEntries(ASK_FILES);
+  const ASK_FILE_A = { xlsx: "an Excel file", csv: "a CSV file", pdf: "a PDF", docx: "a Word document" };
+  const ASK_BULLET = /^(?:[-*•]|\d{1,2}[.)])\s+/;
+
+  /** A written answer as text nodes: paragraphs, lists ("- x" lines), and each point with numbered links to the
+   *  emails it came from (each opens in a new tab). Never HTML. */
+  function askAnswerNodes(ans, base) {
+    const out = [];
+    for (const block of String(ans.text || "").split(/\n\s*\n/)) {
+      const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+      if (!lines.length) continue;
+      if (lines.length > 1 && lines.every((l) => ASK_BULLET.test(l))) {
+        out.push(h(/^\d/.test(lines[0]) ? "ol" : "ul", { class: "chat-list" },
+          lines.map((l) => h("li", null, plainDates(l.replace(ASK_BULLET, ""))))));
+      } else out.push(h("p", { class: "chat-answer" }, plainDates(lines.join("\n"))));
+    }
+    const parts = ans.parts || [];
+    if (parts.length) {
+      out.push(h("ul", { class: "chat-list chat-points" }, parts.map((pt) => h("li", null, plainDates(pt.text),
+        (pt.src || []).filter((x) => x && x.item_id).map((x, j) => h("a", { class: "chat-cite", target: "_blank", rel: "noopener",
+          href: `${base}/items/${encodeURIComponent(x.item_id)}/print`,
+          title: [fmtDate(x.date) || x.date, x.sender, x.subject].filter(Boolean).join(" · "),
+          "aria-label": `Source ${j + 1}: ${x.subject || "an email"} (opens in a new tab)` }, String(j + 1)))))));
+    }
+    return out;
+  }
+
+  const Chat = {
+    sid: null, btn: null, host: null, filename: "", el: null, isOpen: false, status: null, off: false, gen: 0,
+    timer: null, errors: 0, info: new Map(), sending: false, backFocus: false,
 
     base() { return `/api/sessions/${this.sid}`; },
-    askUrl(aid = this.aid) { return `/api/sessions/${this.sid}/asks/${aid}`; },
-    docked() { return window.matchMedia(ASK_DOCK).matches; },
+    askUrl(aid) { return askUrlOf(this.sid, aid); },
 
-    attach(sid, btn, host) {
+    attach(sid, btn, host, filename) {
       this.detach();
-      this.sid = sid; this.btn = btn; this.host = host;
-      btn.setAttribute("aria-controls", "ask-panel");
-      btn.setAttribute("aria-expanded", "false");
-      this.mql = window.matchMedia(ASK_DOCK);
-      this.mql.addEventListener("change", this.onWidth);
-      document.addEventListener("pointerdown", this.onOutside, true);
+      Object.assign(this, { sid, btn, host, filename: filename || "" });
+      window.addEventListener("popstate", this.onPop);
+      document.addEventListener("visibilitychange", this.onVisible);
+      // Reloaded while the chat was open: it opens again.
+      if (history.state && history.state.pstvChat === sid) setTimeout(() => { if (this.sid === sid) this.open(true, true); }, 0);
     },
 
     detach() {
       this.gen++;
       this.stopPolling();
-      if (this.mql) { this.mql.removeEventListener("change", this.onWidth); this.mql = null; }
-      document.removeEventListener("pointerdown", this.onOutside, true);
-      if (this.el) this.el.panel.remove();
-      this.removeBack();
-      Object.assign(this, { sid: null, btn: null, host: null, el: null, isOpen: false, status: null, off: false, aid: null,
-        d: null, st: null, last: 0, page: null, pop: null, detailSig: "" });
+      window.removeEventListener("popstate", this.onPop);
+      document.removeEventListener("visibilitychange", this.onVisible);
+      if (this.el) this.el.root.remove();
+      if (this.host) this.host.classList.remove("chatting");
+      Object.assign(this, { sid: null, btn: null, host: null, el: null, isOpen: false, status: null, off: false,
+        info: new Map(), sending: false });
     },
 
-    onWidth: () => Ask.applyMode(),
-    onOutside: (e) => {
-      const p = Ask.pop;
-      if (p && !p.node.contains(e.target) && !(p.anchor && p.anchor.contains(e.target))) Ask.closePop(false);
+    onPop: () => {
+      const c = Chat;
+      if (c.isOpen && !(history.state && history.state.pstvChat === c.sid)) c.close(c.backFocus, true);
+    },
+    onVisible: () => {
+      // Coming back from an answer's table tab: changes made there show here too.
+      if (Chat.isOpen && document.visibilityState === "visible") Chat.refresh(false);
     },
 
-    toggle() { if (this.isOpen) this.close(true); else this.open(true); },
-
-    open(focus) {
-      if (!this.sid) return;
+    /** Over the whole viewer. It has its own browser history step, so the browser's Back button closes it. */
+    open(focus = true, restoring = false) {
+      if (!this.sid || this.isOpen) return;
       if (!this.el) this.build();
-      this.removeBack();
       this.isOpen = true;
-      this.el.panel.hidden = false;
-      this.host.classList.add("ask-open");
-      this.btn.setAttribute("aria-expanded", "true");
-      this.applyMode();
-      // Until the first answer from the server only the close button is there: focus moves on once the form shows.
-      if (focus) this.wantFocus = !this.focusFirst();
-      this.refresh();
+      this.el.root.hidden = false;
+      this.host.classList.add("chatting");
+      if (!restoring) history.pushState({ pstvChat: this.sid }, "", location.href);
+      if (focus) this.el.input.focus({ preventScroll: true });
+      this.refresh(true);
     },
 
-    close(focusBtn) {
+    close(focusBtn = true, fromHistory = false) {
       if (!this.isOpen) return;
-      this.closePop(false);
+      if (!fromHistory && history.state && history.state.pstvChat === this.sid) {
+        this.backFocus = focusBtn;
+        history.back();             // the popstate that follows closes it
+        return;
+      }
       this.isOpen = false;
+      this.backFocus = false;
       this.stopPolling();
-      this.el.panel.hidden = true;
-      this.host.classList.remove("ask-open");
-      this.btn.setAttribute("aria-expanded", "false");
-      this.applyMode();
-      if (focusBtn) this.btn.focus();
+      this.el.root.hidden = true;
+      this.host.classList.remove("chatting");
+      if (focusBtn && this.btn) this.btn.focus();
     },
 
-    /** Docked beside the list from 1300 px wide; below that it covers the page, and what is behind cannot be reached meanwhile. */
-    applyMode() {
-      if (!this.el) return;
-      const overlay = this.isOpen && !this.docked();
-      this.el.panel.classList.toggle("ask-overlay", overlay);
-      const v = Viewer.el;
-      if (v.side) v.side.inert = overlay;
-      if (v.main) v.main.inert = overlay || (!!v.side && v.side.classList.contains("show"));
+    // ---------------------------------------------------------------- questions in this file
+    ensure(a) {
+      let info = this.info.get(a.id);
+      if (!info) {
+        info = { aid: a.id, a, st: { state: a.state, label: a.label }, d: null, preview: null, last: 0, loaded: false,
+          loading: false, pending: 0, stopping: false, samples: [], outbox: [], asked: new Set(), askErr: {}, busyWait: new Set(), sig: "", fsig: "",
+          previewAt: 0, previewDue: false };
+        this.info.set(a.id, info);
+      } else info.a = Object.assign({}, info.a, a);
+      return info;
     },
-
-    /** Focus the code field or the question box; false when neither is shown yet. */
-    focusFirst() {
-      const el = this.el;
-      const t = [el.code, el.req].find((x) => !x.closest("[hidden]"));
-      (t || el.close).focus({ preventScroll: true });
-      return !!t;
+    ordered() { return [...this.info.values()].sort((x, y) => (x.a.created || 0) - (y.a.created || 0)); },
+    /** The latest question, once it is understood: a message after it goes to it first. */
+    target() {
+      const list = this.ordered();
+      const last = list[list.length - 1];
+      return last && last.d && last.d.route ? last : null;
+    },
+    /** Messages typed after an answer: those the server keeps, then those still being sent. A message that became
+     *  a question of its own shows as that question's turn instead. */
+    followList(info) {
+      return (((info.d && info.d.chat) || []).filter((e) => e.state !== "asked")).concat(info.outbox);
+    },
+    chatBusy(info) { return this.followList(info).some((f) => f.state === "working"); },
+    /** Messages that are questions of their own, waiting for the question before them to finish. */
+    waitingNew(info) { return ((info.d && info.d.chat) || []).filter((e) => e.state === "new" && info.busyWait.has(e.n)); },
+    baseV(info) { return (info.d && info.d.current_v) || (info.preview && info.preview.v) || 1; },
+    anyActive() {
+      if (this.ordered().some((i) => i.loaded && !ASK_FINAL.has(i.st && i.st.state))) return true;
+      return ((this.status && this.status.asks) || []).some((a) => !ASK_FINAL.has(a.state) && !(this.info.get(a.id) || {}).loaded);
+    },
+    indexBusy() {
+      const x = this.status;
+      // "missing" too: the server is about to start preparing (it reports "building" once asked to)
+      return !!(x && x.unlocked && x.index && !["ready", "failed"].includes(x.index.state));
     },
 
     // ---------------------------------------------------------------- polling
@@ -2468,22 +2578,20 @@
       clearTimeout(this.timer);
       this.timer = this.isOpen ? setTimeout(() => this.tick(), ms) : null;
     },
-    /** How long until the next look: every second while reading, every 5 s while waiting, not at all when finished. */
+    watching(info) {
+      return info.loaded && (info.pending > 0 || !ASK_FINAL.has(info.st && info.st.state) || this.chatBusy(info) ||
+        this.waitingNew(info).length > 0);
+    },
+    /** Every second while something is being read, every 5 s while waiting, not at all when all is finished. */
     delay() {
-      const s = this.st && this.st.state;
-      if (this.aid && (this.pending > 0 || !s || ASK_RUNNING.has(s))) return 1000;
-      if (this.aid && ASK_WAITING.has(s)) return 5000;
-      return this.indexBusy() ? 5000 : 0;
-    },
-    indexBusy() {
-      const x = this.status;
-      // "missing" too: the server is about to start preparing (it reports "building" once asked to)
-      return !!(x && x.unlocked && x.index && !["ready", "failed"].includes(x.index.state));
-    },
-    anyActive() {
-      if (this.aid && this.st && !ASK_FINAL.has(this.st.state)) return true;
-      // the shown question's own state is fresher than the list's
-      return ((this.status && this.status.asks) || []).some((a) => a.id !== this.aid && !ASK_FINAL.has(a.state));
+      let ms = 0;
+      for (const i of this.info.values()) {
+        if (!i.loaded) continue;
+        const s = i.st && i.st.state;
+        if (i.pending > 0 || i.previewDue || ASK_RUNNING.has(s) || (this.chatBusy(i) && !ASK_WAITING.has(s))) return 1000;
+        if (ASK_WAITING.has(s) || !s || this.chatBusy(i) || this.waitingNew(i).length) ms = 5000;
+      }
+      return ms || (this.indexBusy() ? 5000 : 0);
     },
     guard(promise) {
       return Promise.resolve(promise).catch((e) => { if (!this.handle(e)) toast(e.message, "error"); });
@@ -2495,9 +2603,807 @@
       const gen = this.gen;
       try {
         let more = false;
-        if (this.aid && (this.pending > 0 || !this.st || !ASK_FINAL.has(this.st.state))) more = await this.pollEvents(gen);
-        if (gen !== this.gen) return;
+        for (const info of [...this.info.values()]) {
+          if (this.watching(info) && await this.pollEvents(info, gen)) more = true;
+          if (gen !== this.gen) return;
+          if (info.previewDue && Date.now() - info.previewAt > 2000) {
+            await this.loadPreview(info, gen);
+            if (gen !== this.gen) return;
+            this.renderInfo(info);
+          }
+        }
         if (this.indexBusy()) await this.loadStatus();
+        if (gen !== this.gen) return;
+        // a message that became a question while another was being answered: asked once nothing runs
+        const running = this.ordered().some((i) => i.loaded && !ASK_FINAL.has(i.st && i.st.state));
+        if (!running) {
+          for (const info of [...this.info.values()]) {
+            for (const e of this.waitingNew(info)) { info.busyWait.delete(e.n); this.askFrom(info, e); }
+          }
+        }
+        this.errors = 0;
+        const ms = more ? 200 : this.delay();
+        if (ms) this.schedule(ms);
+      } catch (e) {
+        if (gen !== this.gen || this.handle(e)) return;
+        this.errors++;
+        if (this.errors === 1) toast(e.message, "error");
+        this.schedule(Math.min(30000, 5000 * this.errors));
+      }
+    },
+
+    /** New events of one question since the last look; true when more are waiting. */
+    async pollEvents(info, gen) {
+      const r = await api(`${this.askUrl(info.aid)}/events?after=${info.last}`);
+      if (gen !== this.gen) return false;
+      const was = info.st && info.st.state;
+      const events = r.events || [];
+      info.last = r.last;
+      let detail = false, rows = false;
+      for (const ev of events) {
+        if (["understood", "stage", "timeline", "units"].includes(ev.type)) detail = true;
+        else if (ev.type === "rows") rows = true;
+        else if (ev.type === "refined") detail = rows = true;      // its reply is in the kept chat
+        else if (["done", "partial", "error"].includes(ev.type)) detail = rows = true;
+      }
+      info.st = r.state || info.st;
+      const now = info.st && info.st.state;
+      // After a POST that queued the question, keep looking for a few seconds until the server shows it moving.
+      info.pending = ASK_FINAL.has(now) ? Math.max(0, info.pending - 1) : 0;
+      if (now !== was) detail = true;
+      if (ASK_FINAL.has(now)) info.stopping = false;
+      const finished = ASK_FINAL.has(now) && was && !ASK_FINAL.has(was);
+      this.sample(info);
+      if (detail) await this.loadDetail(info, gen);
+      if (gen !== this.gen) return false;
+      if (rows || detail) {
+        // rows arrive often while reading: the preview follows at most every 2 seconds
+        if (detail || finished || Date.now() - info.previewAt > 2000) await this.loadPreview(info, gen);
+        else info.previewDue = true;
+      }
+      if (gen !== this.gen) return false;
+      this.renderInfo(info);
+      if (finished) {
+        this.guard(this.loadStatus());
+        this.say(this.headline(info).text || "The answer is ready.");
+      }
+      return events.length >= 200;
+    },
+
+    /** Conversations read at this moment, kept for the last 3 minutes, to show how many are read a minute. */
+    sample(info) {
+      const st = info.st || {};
+      if (st.state !== "reading") { info.samples = []; return; }
+      const now = Date.now(), s = info.samples, last = s[s.length - 1];
+      if (!last || last[1] !== (st.done || 0) || now - last[0] > 5000) s.push([now, st.done || 0]);
+      while (s.length > 2 && now - s[0][0] > 180000) s.shift();
+    },
+    /** Conversations a minute: measured over the last minutes when there is enough, else the server's estimate. */
+    rate(info) {
+      const st = info.st || {}, s = info.samples || [];
+      if (s.length >= 2) {
+        const [t0, d0] = s[0], [t1, d1] = s[s.length - 1];
+        if (t1 - t0 >= 20000 && d1 > d0) return (d1 - d0) / ((t1 - t0) / 60000);
+      }
+      const left = (st.total || 0) - (st.done || 0);
+      return left > 0 && st.eta_s > 0 ? left / (st.eta_s / 60) : null;
+    },
+    rateText(info) {
+      const r = this.rate(info);
+      if (!r) return "";
+      if (r < 1) return `about 1 conversation every ${fmtDuration(60 / r)}`;
+      return `about ${plural(Math.round(r), "conversation")} a minute`;
+    },
+
+    // ---------------------------------------------------------------- loading
+    async refresh(first) {
+      const gen = this.gen;
+      try { await this.loadStatus(); } catch (e) { if (!this.handle(e)) toast(e.message, "error"); return; }
+      if (gen !== this.gen || !this.isOpen) return;
+      if (first) this.scrollEnd();
+      else for (const info of this.info.values()) if (info.loaded && !info.loading) this.guard(this.reload(info, gen));
+      this.schedule(0);
+    },
+
+    async loadStatus() {
+      const x = await api(`${this.base()}/ask/status`);
+      if (!this.el) return;
+      this.status = x;
+      this.off = false;
+      const ids = new Set();
+      for (const a of x.asks || []) {
+        ids.add(a.id);
+        const info = this.ensure(a);
+        if (!info.loaded && !info.loading) this.load(info);
+      }
+      for (const id of [...this.info.keys()]) if (!ids.has(id)) this.dropInfo(id);
+      this.renderStatus();
+      this.renderTurns();
+    },
+
+    dropInfo(id) {
+      const info = this.info.get(id);
+      if (info && info.node) info.node.remove();
+      this.info.delete(id);
+    },
+
+    /** A question's answer as it is now; events from before are skipped (the answer already shows them). */
+    async load(info) {
+      const gen = this.gen;
+      info.loading = true;
+      try {
+        for (;;) {
+          const r = await api(`${this.askUrl(info.aid)}/events?after=${info.last}`);
+          if (gen !== this.gen) return;
+          info.last = r.last;
+          info.st = r.state || info.st;
+          if ((r.events || []).length < 200) break;
+        }
+        info.loaded = true;
+        await this.loadDetail(info, gen);
+        if (gen === this.gen) await this.loadPreview(info, gen);
+      } catch (e) {
+        if (gen === this.gen && !this.handle(e)) { info.loaded = true; info.error = e.message; }
+      } finally {
+        info.loading = false;
+      }
+      if (gen !== this.gen) return;
+      this.renderInfo(info);
+      this.renderDock();
+      if (!this.timer) { const ms = this.delay(); if (ms) this.schedule(ms); }
+    },
+
+    async reload(info, gen = this.gen) {
+      await this.loadDetail(info, gen);
+      if (gen === this.gen) await this.loadPreview(info, gen);
+      if (gen === this.gen) { this.renderInfo(info); this.renderDock(); }
+    },
+
+    async loadDetail(info, gen = this.gen) {
+      const d = await api(this.askUrl(info.aid));
+      if (gen !== this.gen) return;
+      info.d = d;
+      info.error = null;
+      info.st = Object.assign({}, info.st, d.progress, { state: d.state, why: d.why, label: d.label, note: d.note,
+        resume_at: d.resume_at, ahead: (d.queue && d.queue.ahead) || 0 });
+      // A message the AI found to be a question of its own: asked once, here (the server refuses a second time).
+      for (const e of d.chat || []) {
+        if (e.state === "new" && !info.asked.has(e.n) && !info.busyWait.has(e.n) && !info.askErr[e.n] && this.isOpen) {
+          setTimeout(() => this.askFrom(info, e), 0);
+        }
+      }
+    },
+
+    async loadPreview(info, gen = this.gen) {
+      info.previewDue = false;
+      info.previewAt = Date.now();
+      const d = info.d;
+      if (!d || !d.route || d.route === "unsupported") { info.preview = null; return; }
+      const r = await api(`${this.askUrl(info.aid)}/table?tab=answer&offset=0&limit=${ASK_PREVIEW}`);
+      if (gen === this.gen) info.preview = r;
+    },
+
+    /** Errors any Ask call can get; true when handled here. */
+    handle(e) {
+      if (!this.el) return true;
+      if (e.code === "ask_off") { this.off = true; this.renderStatus(); return true; }
+      if (e.code === "ask_code") {
+        this.status = Object.assign({}, this.status, { unlocked: false, asks: [] });
+        for (const id of [...this.info.keys()]) this.dropInfo(id);
+        this.renderStatus();
+        this.renderTurns();
+        return true;
+      }
+      if (e.code === "ask_gone") {
+        toast(e.message, "error");
+        this.guard(this.loadStatus());
+        return true;
+      }
+      return false;
+    },
+
+    // ---------------------------------------------------------------- sending
+    onInput() {
+      const el = this.el, t = el.input;
+      t.style.height = "auto";
+      t.style.height = `${Math.min(t.scrollHeight, 200)}px`;
+      el.send.disabled = this.sending || !t.value.trim();
+    },
+
+    /** Like any chat: the first message is a question; later ones go to the latest answer, and the server says
+     *  what each one was (a change, a file, or another question). */
+    async send() {
+      const el = this.el, text = el.input.value.trim();
+      if (!text || this.sending) return;
+      el.error.textContent = "";
+      const target = this.target();
+      this.sending = true;
+      el.input.value = "";
+      this.onInput();
+      try {
+        if (target) await this.follow(target, text);
+        else await this.ask(text);
+      } catch (e) {
+        if (!this.handle(e)) {
+          el.error.textContent = e.message;
+          if (!el.input.value) { el.input.value = text; this.onInput(); }
+        }
+      } finally {
+        this.sending = false;
+        this.onInput();
+      }
+    },
+
+    /** A new question. shown: what the person typed, when the question asked is that message written out whole;
+     *  from: the message it came from ({ask, n}), so it is asked once only. */
+    async ask(text, { shown = "", from = null } = {}) {
+      // The time zone lets email dates show the day the user's calendar shows (an evening email is not tomorrow).
+      const body = { request: text, kind: "question", tz: -new Date().getTimezoneOffset() };
+      if (shown && shown !== text) body.shown = shown;
+      if (from) body.from = from;
+      const r = await api(`${this.base()}/asks`, { method: "POST", body });
+      if (!this.info.has(r.id)) {
+        const a = { id: r.id, request: text, shown: body.shown || "", kind: "question", state: r.state, label: "",
+          created: Date.now() / 1000, rows: 0 };
+        this.status = Object.assign({}, this.status, {
+          asks: [a].concat(((this.status && this.status.asks) || []).filter((x) => x.id !== r.id)) });
+        const info = this.ensure(a);
+        this.renderTurns();
+        this.scrollEnd();
+        await this.load(info);
+      }
+      this.guard(this.loadStatus());
+      this.schedule(0);
+    },
+
+    /** A message after an answer. The server keeps it with its reply; until then it shows as being worked on. */
+    async follow(info, text) {
+      const out = { text, state: "working", reply: "" };
+      info.outbox.push(out);
+      this.renderInfo(info);
+      this.scrollEnd();
+      const lastN = () => Math.max(0, ...((info.d && info.d.chat) || []).map((e) => e.n));
+      const before = lastN();
+      const drop = () => { info.outbox = info.outbox.filter((x) => x !== out); };
+      const post = () => api(`${this.askUrl(info.aid)}/refine`, { method: "POST", body: { text, base_v: this.baseV(info), open: true } });
+      try {
+        let r;
+        try { r = await post(); } catch (e) {
+          if (e.code !== "stale") throw e;
+          await this.loadDetail(info);        // changed meanwhile (in the table tab): once more, on the answer as it is now
+          r = await post();
+        }
+        if (r.kind === "queued" || r.queued) info.pending = 5;
+        await this.reload(info);
+        drop();
+        if (r.kind === "new") await this.askFrom(info, { n: r.n, text, reply: r.question });
+        this.schedule(0);
+      } catch (e) {
+        if (e.code === "not_ready") {         // the last question is still being understood: this is a new one
+          drop();
+          this.renderInfo(info);
+          await this.ask(text);
+          return;
+        }
+        if (this.handle(e)) { drop(); this.renderInfo(info); return; }
+        try { await this.reload(info); } catch (_) { /* the error below says enough */ }
+        if (lastN() > before) drop();         // the server kept the message with its reply
+        else Object.assign(out, { state: "error", reply: e.message });
+      }
+      this.renderInfo(info);
+      this.scrollEnd();
+    },
+
+    /** Asks a message that turned out to be a question of its own, once. */
+    async askFrom(info, e) {
+      if (info.asked.has(e.n) || !this.info.has(info.aid)) return;
+      info.asked.add(e.n);
+      delete info.askErr[e.n];
+      try {
+        await this.ask(e.reply || e.text, { shown: e.text, from: { ask: info.aid, n: e.n } });
+        await this.reload(info);
+      } catch (err) {
+        if (this.handle(err)) return;
+        if (err.code === "busy") {           // one question at a time: this one goes when the other has finished
+          info.asked.delete(e.n);
+          info.busyWait.add(e.n);
+          this.renderInfo(info);
+          this.schedule(5000);
+          return;
+        }
+        info.askErr[e.n] = err.message;
+        this.renderInfo(info);
+      }
+    },
+
+    hasTable(info) { return !!(info.preview && info.preview.columns && info.preview.columns.length); },
+
+    async stop(info) {
+      info.stopping = true;
+      this.renderInfo(info);
+      try {
+        const r = await api(`${this.askUrl(info.aid)}/stop`, { method: "POST", body: {} });
+        if (r.state !== "stopping") info.stopping = false;
+        this.schedule(0);
+      } catch (e) {
+        info.stopping = false;
+        this.renderInfo(info);
+        if (!this.handle(e)) toast(e.message, "error");
+      }
+    },
+
+    async resume(info) {
+      try {
+        await api(`${this.askUrl(info.aid)}/continue`, { method: "POST", body: {} });
+        info.pending = 5;
+        await this.loadDetail(info);
+        this.renderInfo(info);
+        this.schedule(0);
+      } catch (e) { if (!this.handle(e)) toast(e.message, "error"); }
+    },
+
+    async remove(info) {
+      const ok = await confirmDialog({ title: "Delete this question?", text: `“${info.a.request}” and its answer will be deleted from this file. This cannot be undone.`,
+        okLabel: "Delete", danger: true });
+      if (!ok) return;
+      try { await api(this.askUrl(info.aid), { method: "DELETE" }); } catch (e) { if (e.status !== 404 && !this.handle(e)) return toast(e.message, "error"); }
+      this.dropInfo(info.aid);
+      toast("The question was deleted.");
+      this.renderDock();
+      await this.guard(this.loadStatus());
+      if (this.el) this.el.input.focus({ preventScroll: true });
+    },
+
+    async unlock() {
+      const el = this.el, code = el.code.value;
+      if (!code) { el.code.focus(); return; }
+      el.codeBtn.disabled = true;
+      el.codeMsg.textContent = "";
+      try {
+        await api("/api/ask-access", { method: "POST", body: { code } });
+        el.code.value = "";
+        await this.refresh(true);
+        el.input.focus({ preventScroll: true });
+      } catch (e) {
+        el.codeMsg.textContent = e.message;
+      } finally {
+        el.codeBtn.disabled = false;
+      }
+    },
+
+    say(text) { if (this.el) { this.el.live.textContent = ""; setTimeout(() => { if (this.el) this.el.live.textContent = text; }, 50); } },
+
+    // ---------------------------------------------------------------- building
+    botMsg(kids, cls) {
+      return h("div", { class: "msg bot" + (cls ? " " + cls : "") }, croc(), h("div", { class: "msg-body" }, kids));
+    },
+    userMsg(text) { return h("div", { class: "msg user" }, h("p", { class: "bubble" }, text)); },
+
+    build() {
+      const el = this.el = {};
+      el.back = h("button", { class: "btn ghost chat-back", type: "button", onclick: () => this.close(true) }, icon("back"), h("span", null, "Back to mailbox"));
+      const head = h("header", { class: "chat-head" }, el.back,
+        h("div", { class: "chat-title" }, croc("croc-head"),
+          h("div", { class: "chat-title-text" }, h("h2", null, "Ask this mailbox"), h("span", { class: "chat-file", title: this.filename }, this.filename))));
+
+      const privacy = (App.cfg.ask && App.cfg.ask.privacy) || "";
+      const intro = this.botMsg([h("p", { class: "chat-answer chat-hello" }, "What do you need from this mailbox?"),
+        privacy ? h("p", { class: "small muted chat-privacy" }, privacy) : null], "chat-intro");
+
+      // what stops questions for now: Ask turned off, a code to enter, the mailbox still being prepared
+      el.off = this.botMsg([h("p", { class: "chat-answer" }, "Ask is not available on this server.")]);
+      el.code = h("input", { type: "password", autocomplete: "off", maxlength: "200", "aria-label": "Code for Ask" });
+      el.codeBtn = h("button", { class: "btn primary", type: "submit" }, "Unlock");
+      el.codeMsg = h("p", { class: "small chat-error", role: "alert" });
+      el.access = this.botMsg([h("form", { class: "chat-code", onsubmit: (e) => { e.preventDefault(); this.unlock(); } },
+        h("p", { class: "chat-answer" }, "Ask needs a code on this site. Ask whoever runs the site for it."),
+        h("div", { class: "chat-row" }, el.code, el.codeBtn), el.codeMsg)]);
+      el.broken = h("p", { class: "notice warn", role: "status" });
+      el.brokenMsg = this.botMsg([el.broken]);
+      el.indexText = h("p", { class: "chat-status" });
+      el.indexBar = h("div");
+      el.indexProg = h("div", { class: "progress chat-bar" }, el.indexBar);
+      el.index = this.botMsg([el.indexText, el.indexProg]);
+      for (const n of [el.off, el.access, el.brokenMsg, el.index]) n.hidden = true;
+      el.turns = h("div", { class: "chat-turns" });
+      el.thread = h("div", { class: "chat-thread" }, intro, el.off, el.access, el.brokenMsg, el.index, el.turns);
+      el.scroll = h("div", { class: "chat-scroll", tabindex: "-1" }, el.thread);
+
+      el.input = h("textarea", { rows: "1", maxlength: "1000", "aria-label": "Your message", "aria-describedby": "chat-hint",
+        placeholder: "Ask anything about this mailbox…", oninput: () => this.onInput(),
+        onkeydown: (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); this.send(); } } });
+      el.send = h("button", { class: "chat-send", type: "submit", "aria-label": "Send", title: "Send", disabled: true }, icon("arrowUp"));
+      el.error = h("p", { class: "small chat-error", role: "alert" });
+      el.keep = h("p", { class: "chat-keep small", hidden: true }, icon("info"),
+        h("span", null, `Keep this tab open and the computer awake. If it is closed for ${App.cfg.idle_minutes} minutes, the file and its answers are deleted.`));
+      el.form = h("form", { class: "chat-composer", hidden: true, onsubmit: (e) => { e.preventDefault(); this.send(); } },
+        h("div", { class: "chat-input-row" }, el.input, el.send));
+      el.hint = h("p", { class: "chat-hint small", id: "chat-hint" }, "Enter sends · Shift + Enter starts a new line");
+      const dock = h("div", { class: "chat-dock" }, h("div", { class: "chat-dock-in" }, el.keep, el.form, el.error, el.hint));
+      el.live = h("p", { class: "sr-only", role: "status" });
+      el.root = h("section", { class: "chat", "aria-label": "Ask this mailbox", hidden: true }, head, el.scroll, dock, el.live);
+      this.host.append(el.root);
+    },
+
+    // ---------------------------------------------------------------- rendering
+    renderStatus() {
+      const el = this.el, x = this.status || {};
+      if (!el) return;
+      const needsCode = !!(App.cfg.ask && App.cfg.ask.needs_code);
+      const locked = !this.off && needsCode && x.unlocked === false;
+      const usable = !this.off && !!this.status && !locked;
+      el.off.hidden = !this.off;
+      el.access.hidden = !locked;
+      el.brokenMsg.hidden = !(usable && x.ai_broken);
+      setText(el.broken, x.ai_broken || "");
+      const ix = x.index || {};
+      const preparing = usable && !!ix.state && ix.state !== "ready" && ix.state !== "missing";
+      el.index.hidden = !preparing;
+      if (preparing) {
+        const failed = ix.state === "failed";      // the server says failed only after its second try
+        setText(el.indexText, ix.label || (ix.total
+          ? `Getting this mailbox ready for questions: ${ix.stage || "working"} (${num(ix.done)} of ${num(ix.total)})`
+          : "Getting this mailbox ready for questions…"));
+        el.indexText.classList.toggle("chat-error", failed);
+        el.indexProg.hidden = failed;
+        el.indexProg.classList.toggle("indeterminate", !ix.total);
+        el.indexBar.style.width = ix.total ? `${Math.min(100, (ix.done / ix.total) * 100).toFixed(1)}%` : "";
+      }
+      const wasHidden = el.form.hidden;
+      el.form.hidden = !usable || ix.state === "failed";
+      el.hint.hidden = el.form.hidden;
+      if (wasHidden && !el.form.hidden && this.isOpen && document.activeElement === document.body) el.input.focus({ preventScroll: true });
+      el.keep.hidden = !usable || !this.anyActive();
+    },
+
+    renderDock() {
+      const el = this.el;
+      if (el) el.keep.hidden = el.form.hidden || !this.anyActive();
+    },
+
+    /** One turn per question, oldest first: the question, the answer, then the changes typed to it. */
+    renderTurns() {
+      const el = this.el;
+      if (!el) return;
+      this.ordered().forEach((info, i) => {
+        if (!info.node) {
+          info.bot = this.botMsg([]);
+          info.body = info.bot.lastChild;
+          info.followNode = h("div", { class: "chat-follow" });
+          info.node = h("div", { class: "chat-turn" }, this.userMsg(info.a.shown || info.a.request), info.bot, info.followNode);
+        }
+        if (el.turns.children[i] !== info.node) el.turns.insertBefore(info.node, el.turns.children[i] || null);
+        this.renderInfo(info);
+      });
+      this.renderDock();
+    },
+
+    atEnd() { const s = this.el.scroll; return s.scrollHeight - s.scrollTop - s.clientHeight < 120; },
+    scrollEnd() { const s = this.el.scroll; s.scrollTop = s.scrollHeight; },
+
+    renderInfo(info) {
+      if (!info.node || !this.el) return;
+      const end = this.atEnd();
+      const d = info.d;
+      const sig = JSON.stringify([info.st, d && [d.route, d.kind, d.row_kind, d.summary, d.answer, d.undo_label, d.current_v, d.stopped, d.empty_label],
+        this.followList(info).some((f) => f.state === "done"),
+        info.preview && [info.preview.v, info.preview.rows, info.preview.total, info.preview.counts, info.preview.columns],
+        info.stopping, info.pending > 0, info.error, info.loaded, this.rateText(info),
+        info.st && info.st.state === "paused" ? Math.floor(Date.now() / 30000) : 0]);
+      if (sig !== info.sig) {
+        info.sig = sig;
+        keepFocus(info.body, () => info.body.replaceChildren(...this.answerNodes(info).filter(Boolean)), () => this.el.input);
+      }
+      const list = this.followList(info);
+      // the table shows under the last change that made it (a reply that changed nothing comes after it)
+      let lastDone = list.length - 1;
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (list[i].state === "done") { lastDone = i; break; }
+        if (!["said", "error", "file"].includes(list[i].state)) break;
+      }
+      const fsig = JSON.stringify([list, info.askErr, [...info.busyWait], info.preview && info.preview.v, d && d.current_v]);
+      if (fsig !== info.fsig) {
+        info.fsig = fsig;
+        keepFocus(info.followNode, () => info.followNode.replaceChildren(...list.flatMap((f, i) =>
+          [this.userMsg(f.text), this.botMsg(this.followNodes(info, f, i, i === lastDone))])), () => this.el.input);
+      }
+      if (end) this.scrollEnd();
+      this.el.keep.hidden = this.el.form.hidden || !this.anyActive();
+    },
+
+    answerNodes(info) {
+      if (!info.loaded) return [h("p", { class: "chat-status" }, crocDots(), "Loading…")];
+      if (info.error && !info.d) return [h("p", { class: "chat-error" }, info.error)];
+      const st = info.st || {};
+      const starting = info.pending > 0 && ASK_FINAL.has(st.state);
+      const state = starting ? "queued" : (st.state || "queued");
+      return ASK_FINAL.has(state) ? this.finalNodes(info, state) : this.workingNodes(info, state, starting);
+    },
+
+    /** While the question is being answered: what is happening, and while reading how far and how fast. */
+    workingNodes(info, state, starting) {
+      const st = info.st || {}, d = info.d || {}, p = info.preview;
+      const out = [];
+      if (state === "reading" && st.total > 0) {
+        const done = Math.min(st.done || 0, st.total);
+        out.push(h("p", { class: "chat-status" }, "Reading the matching conversations: ",
+          h("strong", null, num(done)), ` of ${num(st.total)}`));
+        const bar = h("div");
+        bar.style.width = `${Math.min(100, (done / st.total) * 100).toFixed(1)}%`;
+        out.push(h("div", { class: "progress chat-bar", role: "progressbar", "aria-label": "Conversations read",
+          "aria-valuemin": "0", "aria-valuemax": String(st.total), "aria-valuenow": String(done) }, bar));
+        const speed = [this.rateText(info), st.eta_s > 0 ? `about ${fmtDuration(st.eta_s)} left` : ""].filter(Boolean);
+        if (speed.length) out.push(h("p", { class: "chat-stats" }, speed.join(" · ")));
+        out.push(h("p", { class: "chat-stats" }, this.sentText(st)));
+      } else {
+        const label = starting ? "Starting…" : askFillTime(st.label || ASK_STATE_WORDS[state] || "", st);
+        out.push(h("p", { class: "chat-status" }, state === "paused" ? null : crocDots(), plainDates(label)));
+        const ahead = state === "queued" ? (st.ahead || 0) : 0;
+        if (ahead && !/ahead of yours/.test(label)) out.push(h("p", { class: "chat-stats" }, `Waiting: ${plural(ahead, "question")} ahead of yours.`));
+        if (state === "paused" && st.total > 0) out.push(h("p", { class: "chat-stats" }, `Read ${num(st.done)} of ${plural(st.total, "conversation")} so far.`));
+      }
+      if (st.note) out.push(h("p", { class: "chat-stats" }, plainDates(st.note)));
+      if (!askPlan(st, this.status).paid && (st.convs || 0) > ASK_FREE_PLAN_CONVS) {
+        out.push(h("p", { class: "notice warn" }, icon("info"), h("span", null, ASK_FREE_PLAN)));
+      }
+      if (p && p.rows && p.rows.length) out.push(...this.previewNodes(info, "Found so far"));
+      out.push(this.actions(info, false));
+      return out;
+    },
+
+    /** What has gone to the AI: only the matching conversations, picked from the emails the search found. */
+    sentText(st) {
+      const parts = [`Going to the AI: ${plural(st.total, "conversation")}`];
+      if (st.matched) parts[0] += `, picked from ${plural(st.matched, "matching email")}`;
+      if (st.tokens) parts.push(`${num(st.tokens)} tokens used so far`);
+      return parts.join(" · ");
+    },
+
+    /** The one-line answer: what was found, and how many rows still need a person's check. */
+    headline(info) {
+      const st = info.st || {}, d = info.d || {}, p = info.preview;
+      const c = (p && p.counts) || {};
+      // the first reply keeps what was found; the changes typed after it say how many rows are left
+      const rows = d.found !== null && d.found !== undefined ? d.found : c.answer !== undefined ? c.answer : (st.rows || 0);
+      const review = c.review !== undefined ? c.review : (st.review || 0);
+      if (d.answer && d.answer.text) return { rows, review: 0, text: plainDates(d.answer.text.split("\n")[0]) };
+      if (d.kind === "directory" || d.route === "directory") {
+        return { rows, review: 0, text: rows ? `I found ${plural(rows, "person", "people")} in this mailbox.` : "I found nobody in this mailbox." };
+      }
+      const toRead = Math.max(0, (st.total || 0) - (st.done || 0));
+      if (!rows && toRead && st.state !== "done") {
+        // matched, but not read yet (paused, stopped, out of AI allowance): never "nothing matched"
+        return { rows, review, text: `Not answered yet: ${num(toRead)} of ${plural(st.total, "matching conversation")} still to read.` };
+      }
+      if (!rows) return { rows, review, text: plainDates(d.empty_label || "Nothing in the emails matched.") };
+      const noun = ASK_NOUNS[d.row_kind] || ["row", "rows"];
+      let text = `I found ${num(rows)} ${rows === 1 ? noun[0] : noun[1]}.`;
+      if (review) text += ` ${num(review)} more ${review === 1 ? "needs" : "need"} a quick check; ${review === 1 ? "it is" : "they are"} in the full table.`;
+      return { rows, review, noun, text };
+    },
+
+    finalNodes(info, state) {
+      const st = info.st || {}, d = info.d || {}, p = info.preview;
+      const c = (p && p.counts) || {};
+      const ans = d.answer && d.answer.text ? d.answer : null;
+      const out = [];
+      if (!ans && state === "failed" && !(st.rows || st.review || st.outside || st.unread || c.answer || c.review || c.outside)) {
+        out.push(h("p", { class: "chat-answer chat-error" }, plainDates(d.empty_label || st.label || "I could not answer this.")));
+        out.push(this.actions(info, true));
+        return out;
+      }
+      const head = this.headline(info);
+      if (ans) out.push(...askAnswerNodes(ans, this.base()));
+      else {
+        const noun = head.noun;
+        out.push(h("p", { class: "chat-answer" }, noun && head.rows
+          ? ["I found ", h("strong", null, `${num(head.rows)} ${head.rows === 1 ? noun[0] : noun[1]}`), ".",
+            head.review ? ` ${num(head.review)} more ${head.review === 1 ? "needs" : "need"} a quick check; ${head.review === 1 ? "it is" : "they are"} in the full table.` : ""]
+          : head.text));
+      }
+      const want = askWants(info.a.shown || info.a.request);
+      if (want && (head.rows || ans) && this.hasTable(info)) out.push(h("p", { class: "chat-answer" }, `Your ${ASK_FILE_NAMES[want]} file is ready.`));
+      // what the question asked that the list could not do ("everyone except …" left as everyone)
+      if (state === "done" && st.note) out.push(h("p", { class: "chat-answer" }, plainDates(st.note)));
+      if (state === "partial") {
+        const why = askFillTime(st.label || "", st);
+        if (why) out.push(h("p", { class: "chat-stats" }, plainDates(why)));
+      }
+      const sum = d.summary || [];
+      // after a change typed below, the changed table shows under that change, not twice
+      const changed = this.followList(info).some((f) => f.state === "done");
+      if (sum.length && !ans) {
+        out.push(h("ul", { class: "chat-list" }, sum.slice(0, 6).map((line) => h("li", null, plainDates(line.text)))));
+        if (sum.length > 6) out.push(h("p", { class: "small muted" }, `${plural(sum.length - 6, "more line")} in the table.`));
+      } else if (p && p.rows && p.rows.length && !changed) {
+        out.push(...this.previewNodes(info));
+      }
+      const facts = [];
+      const tokens = st.tokens || (d.usage && d.usage.tokens) || 0;
+      // a list the AI narrowed or changed (it says how many tokens that took) was not made "without the AI"
+      if (d.kind === "directory" || d.route === "directory") facts.push(tokens ? "Made from the emails' senders and recipients" : "Made from the emails' senders and recipients, without the AI");
+      else if (d.route === "mails") facts.push(tokens ? "Listed straight from the mailbox" : "Listed straight from the mailbox, without the AI");
+      else if (ans && ans.convs && ans.failed) facts.push(`Sent ${plural(ans.convs, "conversation")} to the AI service, which gave no answer`);
+      else if (ans && ans.convs) facts.push(`Read ${plural(ans.convs, "conversation")}`);
+      else if (st.total) facts.push(`Read ${num(Math.min(st.done || 0, st.total))} of ${plural(st.total, "matching conversation")}`);
+      if (tokens) facts.push(`AI used ${num(tokens)} tokens`);
+      if (d.undo_label && !this.followList(info).length) facts.push(`Last change: ${plainDates(d.undo_label)}`);   // else the chat below says
+      if (facts.length) out.push(h("p", { class: "chat-stats" }, facts.join(" · ")));
+      out.push(this.actions(info, true));
+      return out;
+    },
+
+    /** The first rows with every column shown in the answer (the box scrolls sideways when they are many). */
+    previewNodes(info, title) {
+      const p = info.preview;
+      const cols = (p.columns || []).filter((c) => !c.hidden);
+      const rows = p.rows.slice(0, ASK_PREVIEW);
+      const table = h("table", { class: "chat-table" },
+        h("caption", { class: "sr-only" }, `${title || "The answer"}: the first ${plural(rows.length, "row")} of ${num(p.total || 0)}`),
+        h("thead", null, h("tr", null, cols.map((c) => h("th", { scope: "col" }, c.label)))),
+        h("tbody", null, rows.map((r) => h("tr", null, cols.map((c) => {
+          const cell = (r.cells || {})[c.key];
+          const t = askCellText(cell, c);
+          const dim = !cell || cell.flag === "missing" || cell.flag === "pending";
+          return h("td", { class: dim ? "dim" : null, title: t.length > 40 ? t : null }, t);
+        })))));
+      const more = Math.max(0, (p.total || 0) - rows.length);
+      const out = [h("div", { class: "chat-table-wrap", tabindex: "0", role: "region", "aria-label": title || "The first rows of the answer" }, table)];
+      if (more) out.push(h("p", { class: "small muted chat-more" }, `${plural(more, "more row")} in the full table and the files.`));
+      return out;
+    },
+
+    /** Open the table (a new tab), download it, stop or continue the reading, delete the question. */
+    actions(info, final) {
+      const d = info.d || {}, p = info.preview, st = info.st || {};
+      const k = (x) => ({ key: `${x}-${info.aid}` });
+      const answered = !!(d.answer && d.answer.text);
+      const hasTable = !!(p && p.columns && p.columns.length) && (final ? true : (p.rows || []).length > 0);
+      const c = (p && p.counts) || {};
+      const tooMany = (c.answer || 0) + (c.review || 0) + (c.outside || 0) > ASK_MAX_ROWS;
+      const partial = st.state !== "done";
+      const kids = [];
+      if (hasTable && (final ? (c.answer || c.review || c.outside || answered || st.rows) : true)) {
+        // once changes were typed below, this reply's files are the answer as it was first found (as it says)
+        const firstV = d.found !== null && d.found !== undefined ? 1 : null;
+        kids.push(...this.fileButtons(info, final ? askWants(info.a.shown || info.a.request) : null, "a", tooMany, partial, firstV).childNodes);
+      }
+      if (!final && !ASK_STATIC.has(d.kind) && !ASK_STATIC.has(d.route)) {
+        kids.push(h("button", { class: "btn small", type: "button", dataset: k("stop"), disabled: info.stopping,
+          onclick: () => this.stop(info) }, info.stopping ? "Stopping…" : "Stop"));
+      }
+      if (final && st.state === "partial" && d.stopped) {
+        kids.push(h("button", { class: "btn small", type: "button", dataset: k("cont"), onclick: () => this.resume(info) }, "Continue reading"));
+      }
+      if (final) {
+        kids.push(h("button", { class: "btn small ghost icon-only chat-del", type: "button", dataset: k("del"), title: "Delete this question",
+          "aria-label": `Delete the question: ${info.a.shown || info.a.request}`, onclick: () => this.remove(info) }, icon("trash")));
+      }
+      return h("div", { class: "chat-actions" }, kids);
+    },
+
+    /** Open table (a new tab), then Excel, CSV, PDF and Word; the one asked for comes first and stands out. */
+    fileButtons(info, want, key, tooMany = false, partial = false, atV = null) {
+      const v = atV || this.baseV(info);
+      const open = h("a", { class: "btn small", href: askTableHref(this.sid, info.aid), target: "_blank", rel: "noopener",
+        dataset: { key: `${key}-open-${info.aid}` }, title: "The whole answer in a new tab: sort, filter, see where each value comes from" },
+      icon("open"), "Open table");
+      const files = tooMany ? [] : ASK_FILES.map(([fmt, name]) =>
+        h("a", { class: "btn small", href: askDownloadHref(this.sid, info.aid, fmt, v), download: "", dataset: { key: `${key}-${fmt}-${info.aid}`, fmt },
+          "aria-label": partial ? `Download what was found so far as ${name}` : `Download as ${name}` }, icon("download"), name));
+      const first = files.find((a) => a.dataset.fmt === want);
+      const lead = first || open;
+      lead.classList.add("primary");
+      if (first) first.lastChild.textContent = `Download ${ASK_FILE_NAMES[want]}`;
+      return h("div", { class: "chat-actions" }, lead, ...[open, ...files].filter((a) => a !== lead));
+    },
+
+    /** The reply to one message typed after an answer. */
+    followNodes(info, f, i, last) {
+      const key = `f${f.n || "o" + i}`;
+      if (f.state === "working") return [h("p", { class: "chat-status" }, crocDots(), "Working on it…")];
+      if (f.state === "new") {
+        const err = info.askErr[f.n];
+        if (info.busyWait.has(f.n)) return [h("p", { class: "chat-status" }, crocDots(), "Waiting for the question before this one to finish…")];
+        if (!err) return [h("p", { class: "chat-status" }, crocDots(), "Looking into it…")];
+        return [h("p", { class: "chat-error" }, err), h("div", { class: "chat-actions" },
+          h("button", { class: "btn small", type: "button", dataset: { key: `retry-${info.aid}-${f.n}` },
+            onclick: () => { info.asked.delete(f.n); this.askFrom(info, f); } }, "Try again"))];
+      }
+      if (f.state === "error") return [h("p", { class: "chat-error" }, plainDates(f.reply || "That did not work."))];
+      if (f.state === "file") {
+        return [h("p", { class: "chat-answer" }, `Here it is as ${ASK_FILE_A[f.fmt] || "a file"}.`), this.fileButtons(info, f.fmt, key)];
+      }
+      const rows = f.rows !== null && f.rows !== undefined && f.state === "done" ? ` Now ${plural(f.rows, "row")}.` : "";
+      const out = [h("p", { class: "chat-answer" }, plainDates(f.reply || "Done."), rows)];
+      if (last && f.state === "done" && this.hasTable(info)) {
+        const p = info.preview;
+        if (p && p.rows && p.rows.length) out.push(...this.previewNodes(info, "The changed answer"));
+        out.push(this.fileButtons(info, null, key));
+      }
+      return out;
+    },
+  };
+
+  // ---------------------------------------------------------------- an answer's whole table, in its own tab
+  const AskPage = {
+    sid: null, aid: null, el: null, isOpen: false, gen: 0, d: null, st: null, last: 0, tab: "answer", page: null, shown: 0,
+    timer: null, errors: 0, pending: 0, stopping: false, detailSig: "", pop: null, lastAnchor: null, pingT: null, title: "",
+
+    base() { return `/api/sessions/${this.sid}`; },
+    askUrl() { return askUrlOf(this.sid, this.aid); },
+
+    async open(sid, aid) {
+      this.leave();
+      Object.assign(this, { sid, aid, isOpen: true, title: document.title });
+      App.cleanup = () => this.leave();
+      document.addEventListener("pointerdown", this.onOutside, true);
+      document.addEventListener("visibilitychange", this.onVisible);
+      this.build();
+      setView(this.el.root);
+      this.pingT = setInterval(() => this.ping(), 60000);
+      api(`/api/sessions/${sid}`).then((s) => { if (this.el && this.sid === sid) setText(this.el.file, s.filename || ""); })
+        .catch((e) => { if (e.status === 404) this.gone(); });
+      await this.show();
+    },
+
+    leave() {
+      this.gen++;
+      this.stopPolling();
+      clearInterval(this.pingT);
+      document.removeEventListener("pointerdown", this.onOutside, true);
+      document.removeEventListener("visibilitychange", this.onVisible);
+      if (this.title) document.title = this.title;
+      Object.assign(this, { sid: null, aid: null, el: null, isOpen: false, d: null, st: null, page: null, pop: null,
+        pingT: null, detailSig: "", title: "" });
+    },
+
+    async ping() {
+      if (!this.sid) return;
+      try { await api(`${this.base()}/ping`, { method: "POST" }); } catch (e) { if (e.status === 404) this.gone(); }
+    },
+
+    gone(message) {
+      this.leave();
+      setView(h("div", { class: "gate" },
+        h("h1", null, "This answer is not available"),
+        h("p", { class: "muted" }, message || "The file or the question may have been deleted. Files are removed when nobody has looked at them for a while."),
+        h("a", { class: "btn primary", href: "#/" }, "Go to your files")));
+    },
+
+    onOutside: (e) => {
+      const p = AskPage.pop;
+      if (p && !p.node.contains(e.target) && !(p.anchor && p.anchor.contains(e.target))) AskPage.closePop(false);
+    },
+    onVisible: () => {
+      // Back from the chat tab: changes typed there show here too.
+      const a = AskPage;
+      if (a.isOpen && a.aid && document.visibilityState === "visible" && !a.pop) { a.guard(a.reloadAll()); a.schedule(0); }
+    },
+
+    // ---------------------------------------------------------------- polling
+    stopPolling() { clearTimeout(this.timer); this.timer = null; },
+    schedule(ms) {
+      clearTimeout(this.timer);
+      this.timer = this.isOpen ? setTimeout(() => this.tick(), ms) : null;
+    },
+    /** How long until the next look: every second while reading, every 5 s while waiting, not at all when finished. */
+    delay() {
+      const s = this.st && this.st.state;
+      if (this.pending > 0 || !s || ASK_RUNNING.has(s)) return 1000;
+      return ASK_WAITING.has(s) ? 5000 : 0;
+    },
+    guard(promise) {
+      return Promise.resolve(promise).catch((e) => { if (!this.handle(e)) toast(e.message, "error"); });
+    },
+
+    async tick() {
+      this.timer = null;
+      if (!this.isOpen) return;
+      const gen = this.gen;
+      try {
+        let more = false;
+        if (this.pending > 0 || !this.st || !ASK_FINAL.has(this.st.state)) more = await this.pollEvents(gen);
         if (gen !== this.gen) return;
         this.errors = 0;
         const ms = more ? 200 : this.delay();
@@ -2531,9 +3437,9 @@
       const now = this.st && this.st.state;
       // After a POST that queued the question, keep looking for a few seconds until the server shows it moving.
       this.pending = ASK_FINAL.has(now) ? Math.max(0, this.pending - 1) : 0;
-      if (now !== was) detail = true;                       // the buttons and chips follow the state
+      if (now !== was) detail = true;                       // the buttons follow the state
       if (ASK_FINAL.has(now)) this.stopping = false;
-      if (ASK_FINAL.has(now) && was && !ASK_FINAL.has(was)) { rows = true; this.guard(this.loadStatus()); }
+      if (ASK_FINAL.has(now) && was && !ASK_FINAL.has(was)) rows = true;
       this.renderProgress();
       if (detail) await this.loadDetail(gen);
       if (rows) await this.newRows(gen);
@@ -2549,56 +3455,17 @@
     /** Errors any Ask call can get; true when handled here. */
     handle(e) {
       if (!this.el) return true;
-      if (e.code === "ask_off") { this.off = true; this.renderStatus(); return true; }
-      if (e.code === "ask_code") {
-        this.status = Object.assign({}, this.status, { unlocked: false, asks: [] });
-        this.clearCurrent();
-        this.renderStatus();
-        return true;
-      }
-      if (e.code === "ask_gone" && this.aid) {
-        toast(e.message, "error");
-        this.clearCurrent();
-        this.guard(this.loadStatus());
-        return true;
-      }
+      if (e.code === "ask_off") { this.gone("Ask is not available on this server."); return true; }
+      if (e.code === "ask_code") { this.gone("Ask needs its code first: go back to the mailbox, open Ask and enter the code."); return true; }
+      if (e.code === "ask_gone") { this.gone(e.message); return true; }
       return false;
     },
 
     // ---------------------------------------------------------------- loading
-    async refresh() {
-      try { await this.loadStatus(); } catch (e) { if (!this.handle(e)) toast(e.message, "error"); return; }
-      if (!this.isOpen) return;
-      if (this.wantFocus) {
-        this.wantFocus = false;
-        if (document.activeElement === this.el.close) this.focusFirst();
-      }
-      const asks = (this.status && this.status.asks) || [];
-      if (this.aid && !asks.some((a) => a.id === this.aid)) this.clearCurrent();
-      if (!this.aid && asks.length) {
-        const pick = asks.find((a) => !ASK_FINAL.has(a.state)) || asks[0];
-        await this.show(pick.id);
-        return;
-      }
-      if (this.aid) this.schedule(0);
-      else if (this.delay()) this.schedule(this.delay());
-    },
-
-    async loadStatus() {
-      const x = await api(`${this.base()}/ask/status`);
-      if (!this.el) return;
-      this.status = x;
-      this.off = false;
-      this.renderStatus();
-    },
-
-    /** Make `aid` the question shown in the panel. */
-    async show(aid) {
+    async show() {
       const gen = ++this.gen;
-      this.closePop(false);
-      Object.assign(this, { aid, d: null, st: null, last: 0, tab: "answer", page: null, shown: 0, stopping: false,
+      Object.assign(this, { d: null, st: null, last: 0, tab: "answer", page: null, shown: 0, stopping: false,
         pending: 0, detailSig: "", errors: 0 });
-      this.renderSkeleton();
       try {
         // Events from before are skipped: the answer loaded below already shows what they did.
         for (;;) {
@@ -2611,19 +3478,11 @@
         this.renderProgress();
         await Promise.all([this.loadDetail(gen), this.loadTable(true, gen)]);
       } catch (e) {
-        if (gen === this.gen && !this.handle(e)) toast(e.message, "error");
+        if (gen === this.gen && !this.handle(e)) {
+          if (e.status === 404) this.gone(); else toast(e.message, "error");
+        }
       }
       if (gen === this.gen && this.delay()) this.schedule(this.delay());
-    },
-
-    clearCurrent() {
-      this.gen++;
-      this.closePop(false);
-      Object.assign(this, { aid: null, d: null, st: null, last: 0, page: null, shown: 0, pending: 0, stopping: false, detailSig: "" });
-      if (!this.el) return;
-      this.el.cur.hidden = true;
-      this.el.keep.hidden = !this.anyActive();
-      this.renderHistory();
     },
 
     async loadDetail(gen = this.gen) {
@@ -2664,48 +3523,6 @@
     },
 
     // ---------------------------------------------------------------- actions
-    async submit(kind, text) {
-      const el = this.el;
-      const request = (text === undefined ? el.req.value : text).trim();
-      el.reqMsg.textContent = "";
-      if (!request) { el.reqMsg.textContent = "Please type a question first."; el.req.focus(); return; }
-      el.askBtn.disabled = true;
-      try {
-        // The time zone lets email dates show the day the user's calendar shows (an evening email is not tomorrow).
-        const r = await api(`${this.base()}/asks`, { method: "POST", body: { request, kind, tz: -new Date().getTimezoneOffset() } });
-        if (text === undefined) el.req.value = "";
-        this.status = Object.assign({}, this.status, {
-          asks: [{ id: r.id, request, kind, state: r.state, label: "", created: Date.now() / 1000, rows: 0 }]
-            .concat(((this.status && this.status.asks) || []).filter((a) => a.id !== r.id)) });
-        await this.show(r.id);
-        this.guard(this.loadStatus());
-        const heading = el.curQ;
-        if (heading && !el.cur.hidden) heading.focus({ preventScroll: false });
-      } catch (e) {
-        if (!this.handle(e)) el.reqMsg.textContent = e.message;
-      } finally {
-        el.askBtn.disabled = false;
-      }
-    },
-
-    async unlock() {
-      const el = this.el;
-      const code = el.code.value;
-      if (!code) { el.code.focus(); return; }
-      el.codeBtn.disabled = true;
-      el.codeMsg.textContent = "";
-      try {
-        await api("/api/ask-access", { method: "POST", body: { code } });
-        el.code.value = "";
-        await this.refresh();
-        this.focusFirst();
-      } catch (e) {
-        el.codeMsg.textContent = e.message;
-      } finally {
-        el.codeBtn.disabled = false;
-      }
-    },
-
     async stop() {
       const el = this.el;
       this.stopping = true;
@@ -2719,7 +3536,7 @@
         this.renderProgress();
         if (!this.handle(e)) toast(e.message, "error");
       }
-      // Stop may now be hidden: keep the keyboard in the panel, not lost to the page
+      // Stop may now be hidden: keep the keyboard on the page, not lost
       const next = [el.stop, el.cont].find((b) => !b.hidden);
       (next || el.curQ).focus({ preventScroll: true });
     },
@@ -2780,17 +3597,6 @@
       } catch (e) { this.changeFailed(e); }
     },
 
-    async remove(a) {
-      const ok = await confirmDialog({ title: "Delete this question?", text: `“${a.request}” and its answer will be deleted from this file. This cannot be undone.`,
-        okLabel: "Delete", danger: true });
-      if (!ok) return;
-      try { await api(this.askUrl(a.id), { method: "DELETE" }); } catch (e) { if (e.status !== 404 && !this.handle(e)) return toast(e.message, "error"); }
-      if (a.id === this.aid) this.clearCurrent();
-      toast("The question was deleted.");
-      await this.guard(this.loadStatus());
-      if (this.el) (this.el.histList.querySelector("button") || this.el.req).focus();
-    },
-
     say(text, error) {
       if (!this.el) return;
       this.el.refineMsg.textContent = plainDates(text);
@@ -2812,29 +3618,12 @@
       this.guard(this.loadTable(true));
     },
 
-    /** Open an email from a source. When the panel covers the page it steps aside, with a button to come back. */
+    /** An email from a source opens in its own tab, as a page that can also be printed or saved as PDF. */
     openEmail(id) {
       if (!id) return;
       this.closePop(false);
-      if (!this.docked()) {
-        this.scrollTop = this.el.body.scrollTop;
-        this.close(false);
-        this.showBack();
-      }
-      Viewer.select(id);
+      window.open(`${this.base()}/items/${encodeURIComponent(id)}/print`, "_blank", "noopener");
     },
-    showBack() {
-      this.removeBack();
-      this.backBtn = h("button", { class: "btn primary ask-back", type: "button", onclick: () => this.back() }, icon("back"), "Back to answer");
-      document.body.append(this.backBtn);
-    },
-    back() {
-      const anchor = this.lastAnchor;
-      this.open(false);
-      this.el.body.scrollTop = this.scrollTop;
-      (anchor && anchor.isConnected ? anchor : this.el.close).focus({ preventScroll: true });
-    },
-    removeBack() { if (this.backBtn) { this.backBtn.remove(); this.backBtn = null; } },
 
     // ---------------------------------------------------------------- popover (sources, menus, small forms)
     openPop(anchor, title, kids) {
@@ -2849,6 +3638,8 @@
       host.append(node);
       const a = anchor.getBoundingClientRect(), b = host.getBoundingClientRect();
       node.style.top = `${Math.max(0, a.bottom - b.top + host.scrollTop + 4)}px`;
+      const w = node.getBoundingClientRect().width;
+      node.style.left = `${Math.max(12, Math.min(a.left - b.left + host.scrollLeft, b.width - w - 12))}px`;
       node.scrollIntoView({ block: "nearest" });
       this.focusPop();
     },
@@ -2991,53 +3782,18 @@
     // ---------------------------------------------------------------- building
     build() {
       const el = this.el = {};
-      const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
-      el.close = h("button", { class: "btn ghost icon-only", type: "button", "aria-label": "Close Ask", title: "Close", onclick: () => this.close(true) }, icon("x"));
-      el.learn = h("p", { class: "ask-learn small", id: "ask-learn", hidden: true }, ASK_LEARN);
-      el.learnBtn = h("button", { class: "linkish", type: "button", "aria-expanded": "false", "aria-controls": "ask-learn",
-        onclick: () => {
-          el.learn.hidden = !el.learn.hidden;
-          el.learnBtn.setAttribute("aria-expanded", el.learn.hidden ? "false" : "true");
-          el.learnBtn.textContent = el.learn.hidden ? "Learn more" : "Show less";
-        } }, "Learn more");
-      el.keep = h("p", { class: "notice info ask-keep", hidden: true }, icon("info"),
-        h("span", null, `Keep this tab open and the computer awake. If it is closed for ${App.cfg.idle_minutes} minutes, the file and this answer are deleted.`));
-      el.loading = h("p", { class: "small muted" }, "Loading…");
-      el.off = h("p", { class: "notice warn", hidden: true }, "Ask is not available on this server.");
+      el.curQ = h("h1", { class: "askpage-q", tabindex: "-1" }, "Loading…");
+      el.file = h("span", { class: "askpage-file" });
+      el.dlText = h("span", { class: "small ask-dl-text" });
+      el.xlsx = h("a", { class: "btn small", download: "" }, icon("download"), "Excel");
+      el.csv = h("a", { class: "btn small", download: "" }, icon("download"), "CSV");
+      el.pdf = h("a", { class: "btn small", download: "" }, icon("download"), "PDF");
+      el.docx = h("a", { class: "btn small", download: "" }, icon("download"), "Word");
+      el.dl = h("div", { class: "ask-row ask-dl", hidden: true }, el.dlText, el.xlsx, el.csv, el.pdf, el.docx);
+      const head = h("header", { class: "vbar askpage-head" }, croc("croc-head"),
+        h("div", { class: "askpage-title" }, el.curQ, el.file), el.dl);
 
-      el.code = h("input", { type: "password", autocomplete: "off", maxlength: "200", "aria-label": "Code for Ask" });
-      el.codeBtn = h("button", { class: "btn primary", type: "submit" }, "Unlock");
-      el.codeMsg = h("p", { class: "small ask-error", role: "alert" });
-      el.access = h("form", { class: "ask-section", hidden: true, onsubmit: (e) => { e.preventDefault(); this.unlock(); } },
-        h("p", { class: "small" }, "Ask needs a code on this site. Ask whoever runs the site for it."),
-        h("div", { class: "ask-row" }, el.code, el.codeBtn), el.codeMsg);
-
-      el.broken = h("p", { class: "notice warn", role: "status", hidden: true });
-      el.indexText = h("span");
-      el.indexBar = h("div");
-      el.indexProg = h("div", { class: "progress" }, el.indexBar);
-      el.index = h("div", { class: "ask-index", hidden: true }, h("p", { class: "small muted" }, el.indexText), el.indexProg);
-
-      el.req = h("textarea", { id: "ask-request", rows: "3", maxlength: "1000", "aria-describedby": "ask-req-hint",
-        placeholder: "For example: Java placements in 2024 with client and rate",
-        onkeydown: (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); this.submit("question"); } } });
-      el.askBtn = h("button", { class: "btn primary", type: "submit" }, "Ask");
-      el.reqMsg = h("p", { class: "small ask-error", role: "alert" });
-      el.reqForm = h("form", { class: "ask-section ask-form", hidden: true, onsubmit: (e) => { e.preventDefault(); this.submit("question"); } },
-        h("label", { class: "ask-label", for: "ask-request" }, "Your question about this mailbox"),
-        el.req,
-        h("div", { class: "ask-row ask-form-foot" }, h("span", { class: "small muted", id: "ask-req-hint" }, `${mac ? "⌘" : "Ctrl"} + Enter also asks`), el.askBtn),
-        el.reqMsg,
-        h("div", { class: "ask-examples", role: "group", "aria-label": "Example questions (fill the box)" },
-          ASK_EXAMPLES.map((t) => h("button", { class: "ask-chip", type: "button", onclick: () => this.fill(el.req, t) }, t))));
-      // Outside the question form: the directory needs no AI, so it stays usable when the AI service is off.
-      el.dirLink = h("p", { class: "small ask-dir-link", hidden: true },
-        h("button", { class: "linkish", type: "button", onclick: () => this.submit("directory", "Everyone in this mailbox") },
-          "Directory: Everyone in this mailbox"));
-
-      // the question being shown
-      el.curQ = h("h3", { class: "ask-q", tabindex: "-1" });
-      el.curKind = h("p", { class: "small muted ask-kind" });
+      el.curKind = h("p", { class: "small muted ask-kind", hidden: true });
       el.line = h("p", { class: "ask-line", "aria-live": "polite" });
       el.bar = h("div");
       el.barWrap = h("div", { class: "progress" }, el.bar);
@@ -3046,21 +3802,22 @@
       el.freePlan = h("p", { class: "notice warn", hidden: true }, icon("info"), h("span", null, ASK_FREE_PLAN));
       el.stop = h("button", { class: "btn small", type: "button", hidden: true, onclick: () => this.stop() }, "Stop");
       el.cont = h("button", { class: "btn small primary", type: "button", hidden: true, onclick: () => this.resume() }, "Continue");
-      const progress = h("div", { class: "ask-progress" }, el.line, el.barWrap, el.note, el.ahead, el.freePlan,
+      el.progress = h("div", { class: "ask-progress" }, el.line, el.barWrap, el.note, el.ahead, el.freePlan,
         h("div", { class: "ask-row ask-actions" }, el.stop, el.cont));
 
       el.facts = h("ul", { class: "ask-facts" });
       el.searchedList = h("ul", { class: "ask-plain-list small" });
-      el.searched = h("details", { class: "ask-details" }, h("summary", null, "Searched"), el.searchedList);
+      el.searched = h("div", { class: "ask-searched" }, h("h4", { class: "ask-sub" }, "Searched"), el.searchedList);
       el.assume = h("ul", { class: "ask-plain-list small" });
-      el.understood = h("section", { class: "ask-section", "aria-labelledby": "ask-understood-h", hidden: true },
-        h("h4", { class: "ask-sub", id: "ask-understood-h" }, "What I understood"), el.facts, el.assume, el.searched);
+      el.understood = h("details", { class: "ask-details askpage-how", hidden: true },
+        h("summary", null, "How I understood and searched"), el.facts, el.assume, el.searched);
 
       el.summary = h("ul", { class: "ask-summary" });
       el.timeline = h("ol", { class: "ask-timeline" });
       el.tlMore = h("button", { class: "linkish small", type: "button", hidden: true });
-      el.tlBox = h("details", { class: "ask-details", open: true }, h("summary", null, "Every email with this person"), el.timeline, el.tlMore);
+      el.tlBox = h("details", { class: "ask-details" }, h("summary", null, "Every email with this person"), el.timeline, el.tlMore);
       el.person = h("section", { class: "ask-section", hidden: true, "aria-label": "About this person" }, el.summary, el.tlBox);
+      el.answer = h("section", { class: "ask-section askpage-answer", hidden: true, "aria-label": "The answer" });
 
       el.tabs = h("div", { class: "ask-tabs", role: "tablist", "aria-label": "Parts of the answer" });
       el.empty = h("p", { class: "small muted ask-empty", hidden: true });
@@ -3073,128 +3830,31 @@
       el.tabPanel = h("div", { class: "ask-tabpanel", role: "tabpanel", id: "ask-tabpanel" },
         el.fresh, el.readNext, el.empty, el.tableNote, el.tableWrap, el.more, el.hiddenCols);
 
-      el.refineIn = h("input", { type: "text", maxlength: "500", "aria-label": "Change the answer",
+      el.refineIn = h("input", { type: "text", maxlength: "500", "aria-label": "Change the table",
         placeholder: "For example: only 2025, hide rate, add visa column" });
       el.refineBtn = h("button", { class: "btn", type: "submit" }, "Change");
       el.refineMsg = h("p", { class: "small ask-msg", role: "status" });
-      el.undo = h("button", { class: "btn small", type: "button", disabled: true, onclick: () => this.undo() }, "Undo");
-      el.dlText = h("span", { class: "small ask-dl-text" });
-      el.xlsx = h("a", { class: "btn small", download: "" }, icon("download"), "Excel");
-      el.csv = h("a", { class: "btn small", download: "" }, icon("download"), "CSV");
-      el.dl = h("div", { class: "ask-row ask-dl", hidden: true }, el.dlText, el.xlsx, el.csv);
+      el.undo = h("button", { class: "btn", type: "button", disabled: true, onclick: () => this.undo() }, "Undo");
       el.results = h("section", { class: "ask-section", "aria-label": "The answer", hidden: true },
         el.tabs, el.tabPanel,
-        h("form", { class: "ask-section ask-refine", onsubmit: (e) => { e.preventDefault(); this.refine(); } },
-          h("div", { class: "ask-row" }, el.refineIn, el.refineBtn), el.refineMsg),
-        h("div", { class: "ask-row ask-wrap" }, el.undo), el.dl);
+        h("form", { class: "ask-refine", onsubmit: (e) => { e.preventDefault(); this.refine(); } },
+          h("div", { class: "ask-row" }, el.refineIn, el.refineBtn, el.undo), el.refineMsg));
 
-      el.cur = h("section", { class: "ask-current", hidden: true, "aria-labelledby": "ask-cur-h" },
-        h("h3", { class: "sr-only", id: "ask-cur-h" }, "Current question"), el.curQ, el.curKind, progress, el.understood, el.person, el.results);
-
-      el.histList = h("ul", { class: "ask-hist-list" });
-      el.histSum = h("summary", null, "Your questions in this file");
-      el.history = h("details", { class: "ask-details ask-history", hidden: true }, el.histSum, el.histList);
-
-      el.body = h("div", { class: "ask-body" },
-        h("p", { class: "ask-privacy small muted" }, (App.cfg.ask && App.cfg.ask.privacy) || "", " ", el.learnBtn),
-        el.learn, el.keep, el.loading, el.off, el.access, el.broken, el.index, el.reqForm, el.dirLink, el.cur, el.history);
-      el.panel = h("aside", { class: "ask-panel", id: "ask-panel", role: "complementary", "aria-label": "Ask the mailbox", hidden: true,
-        onkeydown: (e) => {
-          if (e.key !== "Escape") return;
-          if (this.pop) { e.preventDefault(); this.closePop(true); }
-          else if (!this.docked()) { e.preventDefault(); this.close(true); }
-        } },
-        h("div", { class: "ask-head" }, h("h2", null, "Ask the mailbox"), el.close), el.body);
-      this.host.append(el.panel);
+      el.body = h("div", { class: "askpage-body" },
+        h("div", { class: "askpage-in" }, el.curKind, el.progress, el.answer, el.person, el.results, el.understood));
+      el.root = h("div", { class: "viewer askpage",
+        onkeydown: (e) => { if (e.key === "Escape" && this.pop) { e.preventDefault(); this.closePop(true); } } }, head, el.body);
     },
 
     // ---------------------------------------------------------------- rendering
-    renderStatus() {
-      const el = this.el, x = this.status || {};
-      if (!el) return;
-      el.loading.hidden = !!this.status || this.off;
-      const needsCode = !!(App.cfg.ask && App.cfg.ask.needs_code);
-      const locked = !this.off && needsCode && x.unlocked === false;
-      const usable = !this.off && !!this.status && !locked;
-      el.off.hidden = !this.off;
-      el.access.hidden = !locked;
-      el.broken.hidden = !(usable && x.ai_broken);
-      el.broken.textContent = x.ai_broken || "";
-      setText(el.learn, askLearnText(askPlan(this.st, x)));
-      const ix = x.index || {};
-      const ixFailed = ix.state === "failed";      // the server says failed only after its second try
-      el.reqForm.hidden = !usable || !!x.ai_broken || ixFailed;
-      el.dirLink.hidden = !usable || ixFailed;
-      const preparing = usable && !!ix.state && ix.state !== "ready" && ix.state !== "missing";
-      el.index.hidden = !preparing;
-      if (preparing) {
-        const failed = ix.state === "failed";
-        el.indexText.textContent = ix.label || (ix.total
-          ? `Preparing this mailbox for questions: ${ix.stage || "working"} (${num(ix.done)} of ${num(ix.total)})`
-          : "Preparing this mailbox for questions…");
-        el.index.classList.toggle("ask-failed", failed);
-        el.indexProg.hidden = failed;
-        el.indexProg.classList.toggle("indeterminate", !ix.total);
-        el.indexBar.style.width = ix.total ? `${Math.min(100, (ix.done / ix.total) * 100).toFixed(1)}%` : "";
-      }
-      if (this.off || locked) el.cur.hidden = true;
-      el.keep.hidden = !usable || !this.anyActive();
-      this.renderHistory();
-    },
-
-    renderHistory() {
-      const el = this.el;
-      const asks = (!this.off && this.status && this.status.asks) || [];
-      el.history.hidden = !asks.length;
-      el.histSum.textContent = `Your questions in this file (${asks.length})`;
-      keepFocus(el.histList, () => el.histList.replaceChildren(...asks.map((a) => {
-        const current = a.id === this.aid;
-        const words = [ASK_STATE_WORDS[a.state] || a.state, a.rows ? plural(a.rows, "row") : ""].filter(Boolean).join(" · ");
-        return h("li", { class: "ask-hist" + (current ? " current" : "") },
-          h("div", { class: "ask-hist-text" }, h("span", { class: "ask-hist-q", title: a.request }, a.request), h("span", { class: "small muted" }, words)),
-          h("button", { class: "btn small", type: "button", disabled: current, dataset: { key: `open-${a.id}` },
-            "aria-label": current ? "Shown above" : `Open: ${a.request}`, onclick: () => this.guard(this.show(a.id)) }, current ? "Shown" : "Open"),
-          h("button", { class: "btn small ghost icon-only danger", type: "button", title: "Delete", dataset: { key: `del-${a.id}` },
-            "aria-label": `Delete: ${a.request}`, onclick: () => this.remove(a) }, icon("trash")));
-      })), () => el.histList.querySelector("button:not([disabled])"));
-    },
-
-    renderSkeleton() {
-      const el = this.el;
-      const a = ((this.status && this.status.asks) || []).find((x) => x.id === this.aid);
-      el.cur.hidden = false;
-      el.curQ.textContent = a ? a.request : "";
-      el.curKind.hidden = true;
-      el.line.textContent = "Loading…";
-      el.barWrap.hidden = true;
-      for (const n of [el.note, el.ahead, el.freePlan, el.stop, el.cont, el.understood, el.person, el.results]) n.hidden = true;
-      el.refineMsg.textContent = "";
-      el.refineIn.value = "";
-      el.searched.open = false;
-      this.renderHistory();
-    },
-
-    /** Fill {time} and {d} in a paused label from resume_at, in this computer's time. */
-    fillTime(label) {
-      const at = this.st && this.st.resume_at;
-      if (!at) return label.replace(/\{time\}/g, "later").replace(/ ?\(in \{d\}\)/g, "");
-      const left = at - Date.now() / 1000;
-      if (left <= 0) {   // its time has come: it starts again as soon as the AI service is free
-        const ahead = (this.st && this.st.ahead) || (this.d && this.d.queue && this.d.queue.ahead) || 0;
-        const when = ahead > 0 ? " once the question ahead of it has finished" : " in a moment";
-        return label.replace(/ at \{time\}( \(in \{d\}\))?/g, when).replace(/\{time\}/g, clockTime(at));
-      }
-      return label.replace(/\{time\}/g, clockTime(at)).replace(/\{d\}/g, fmtDuration(left) || "a moment");
-    },
-
     renderProgress() {
       const el = this.el, st = this.st || {}, d = this.d || {};
       if (!el || !this.aid) return;
       const starting = this.pending > 0 && ASK_FINAL.has(st.state);
       const state = starting ? "queued" : (st.state || "queued");
       const final = ASK_FINAL.has(state);
-      const text = starting ? "Starting…" : this.fillTime(st.label || ASK_STATE_WORDS[state] || "");
-      if (el.line.textContent !== text) el.line.textContent = text;
+      const text = starting ? "Starting…" : askFillTime(st.label || ASK_STATE_WORDS[state] || "", st);
+      setText(el.line, plainDates(text));
       // A question Ask does not answer is not an error: the state says so before the details have loaded.
       const unsupported = d.route === "unsupported" || st.error === "unsupported";
       el.line.classList.toggle("ask-error", state === "failed" && !unsupported);
@@ -3207,26 +3867,23 @@
       const ahead = state === "queued" ? (st.ahead || 0) : 0;
       el.ahead.textContent = ahead ? `Waiting: ${plural(ahead, "question")} ahead of yours.` : "";
       el.ahead.hidden = !ahead || /ahead of yours/.test(text);
-      const plan = askPlan(st, this.status);
-      setText(el.learn, askLearnText(plan));
-      el.freePlan.hidden = final || plan.paid || !((st.convs || 0) > ASK_FREE_PLAN_CONVS);
+      el.freePlan.hidden = final || askPlan(st, null).paid || !((st.convs || 0) > ASK_FREE_PLAN_CONVS);
       const hadFocus = document.activeElement === el.stop || document.activeElement === el.cont;
       el.stop.hidden = final || d.kind === "directory";
       el.stop.disabled = this.stopping;
       el.stop.textContent = this.stopping ? "Stopping…" : "Stop";
       el.cont.hidden = !(state === "partial" && d.stopped);
-      // The button that had the keyboard was hidden (the question stopped or finished): keep focus in the panel
+      // The button that had the keyboard was hidden (the question stopped or finished): keep focus on the page
       if (hadFocus && (document.activeElement === document.body || document.activeElement.hidden)) {
         ([el.cont, el.stop].find((b) => !b.hidden) || el.curQ).focus({ preventScroll: true });
       }
-      el.keep.hidden = !this.anyActive();
       this.renderDownloads();
     },
 
     renderDetail() {
       const d = this.d, el = this.el;
-      el.cur.hidden = false;
-      el.curQ.textContent = d.request;
+      setText(el.curQ, d.shown || d.request || "");
+      document.title = `${d.shown || d.request || "Answer"} · Answer table`;
       el.curKind.hidden = d.kind !== "directory";
       el.curKind.textContent = "A list of everyone in this mailbox. It needs no AI.";
       const pr = d.progress || {};
@@ -3234,10 +3891,10 @@
       el.results.hidden = !d.route || d.route === "unsupported" || nothing;
       el.refineIn.placeholder = d.kind === "directory" ? "For example: hide Phone, sort by Last seen"
         : "For example: only 2025, hide rate, add visa column";
-      const sig = JSON.stringify([d.understood, d.stages, d.piles, d.assumptions, d.summary, d.timeline, d.undo_label, d.current_v]);
+      const sig = JSON.stringify([d.understood, d.stages, d.piles, d.assumptions, d.summary, d.answer, d.timeline, d.undo_label, d.current_v]);
       if (sig === this.detailSig) return;
       this.detailSig = sig;
-      keepFocus(el.cur, () => {
+      keepFocus(el.body, () => {
         this.renderUnderstood(d);
         this.renderPerson(d);
         el.undo.disabled = !d.undo_label;
@@ -3251,10 +3908,8 @@
       el.understood.hidden = !chips.length && !stages.length && !assume.length;
       el.facts.replaceChildren(...chips.map((c, i) => h("li", { class: "ask-fact" },
         h("span", null, h("b", null, `${c.k}: `), c.v),
-        c.say ? h("button", { class: "linkish small ask-say", type: "button", dataset: { key: `say-${i}` }, title: "Put this in the box below, to change the answer",
-          onclick: () => this.fill(el.refineIn, c.say) }, `Say: “${c.say}”`) : null,
-        c.ask ? h("button", { class: "linkish small ask-say", type: "button", dataset: { key: `ask-${i}` }, title: "Put this in the question box, to ask it as a new question",
-          onclick: () => this.fill(el.req, c.ask) }, `Ask: “${c.ask}”`) : null)));
+        c.say ? h("button", { class: "linkish small ask-say", type: "button", dataset: { key: `say-${i}` }, title: "Put this in the box above, to change the table",
+          onclick: () => this.fill(el.refineIn, c.say) }, `Say: “${c.say}”`) : null)));
       el.assume.hidden = !assume.length;
       el.assume.replaceChildren(...assume.map((a) => h("li", null, a)));
       el.searched.hidden = !stages.length && !piles.length;
@@ -3265,6 +3920,9 @@
 
     renderPerson(d) {
       const el = this.el;
+      const ans = d.answer && d.answer.text ? d.answer : null;
+      el.answer.hidden = !ans;
+      el.answer.replaceChildren(...(ans ? askAnswerNodes(ans, this.base()) : []));
       const sum = d.summary || [], tl = d.timeline || [];
       el.person.hidden = !sum.length && !tl.length;
       el.summary.hidden = !sum.length;
@@ -3385,8 +4043,7 @@
       const cell = (r.cells || {})[c.key] || { v: "", flag: "missing", src: [] };
       const flag = cell.flag || "ok";
       const v = cell.v === null || cell.v === undefined ? "" : String(cell.v);
-      const iso = ASK_DATE_FIELDS.has(c.field) && flag !== "edited" && /^\d{4}-\d{2}-\d{2}$/.test(String(cell.norm || "")) && v === cell.norm;
-      const kids = [h("span", { class: "ask-v" }, iso ? fmtDay(`${cell.norm}T00:00:00Z`) : v)];
+      const kids = [h("span", { class: "ask-v" }, askCellText(cell, c))];
       if (flag === "changed") kids.push(h("span", { class: "ask-dot", title: "Changed between emails", "aria-hidden": "true" }), askSr(", changed between emails"));
       else if (flag === "from_other") kids.push(h("span", { class: "ask-other", title: "From another email about this candidate", "aria-hidden": "true" }), askSr(", from another email about this candidate"));
       else if (flag === "from_email") kids.push(h("span", { class: "ask-other", title: "The date the email was sent (the email states no date)", "aria-hidden": "true" }), askSr(", the date the email was sent"));
@@ -3439,12 +4096,10 @@
       const c = p.counts || {};
       const tooMany = (c.answer || 0) + (c.review || 0) + (c.outside || 0) > ASK_MAX_ROWS;
       el.dlText.textContent = tooMany ? `More than ${num(ASK_MAX_ROWS)} rows: too many for one file. Narrow the answer first.`
-        : partial ? "Download what was found so far (partial):" : "Download:";
-      const tz = -new Date().getTimezoneOffset();
-      const url = (fmt) => `${this.askUrl()}/download?format=${fmt}&v=${p.v}&tab=answer&tz=${tz}`;
-      for (const [a, fmt, name] of [[el.xlsx, "xlsx", "Excel"], [el.csv, "csv", "CSV"]]) {
+        : partial ? "Found so far:" : "";
+      for (const [a, fmt, name] of [[el.xlsx, "xlsx", "Excel"], [el.csv, "csv", "CSV"], [el.pdf, "pdf", "PDF"], [el.docx, "docx", "Word"]]) {
         a.hidden = tooMany;
-        a.href = url(fmt);
+        a.href = askDownloadHref(this.sid, this.aid, fmt, p.v);
         a.setAttribute("aria-label", partial ? `Download what was found so far as ${name} (partial)` : `Download as ${name}`);
       }
     },

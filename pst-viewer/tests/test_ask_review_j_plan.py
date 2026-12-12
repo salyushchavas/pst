@@ -90,11 +90,16 @@ def test_rules_plan_reads_an_email_address_as_a_person():
     assert plan.route == "person" and plan.person == "priya.sharma@acme.com"
 
 
-@pytest.mark.parametrize("request_text", ["emails about the northwind project", "anything on northwind bank?",
-                                          "what's new with LARKSPUR"])
+@pytest.mark.parametrize("request_text", ["anything on northwind bank?", "what's new with LARKSPUR"])
 def test_rules_plan_finds_a_known_company_in_any_case(request_text):
     plan = askplan.rules_plan(request_text, TODAY, TO_JUNE)
     assert plan.route == "table" and plan.company in ("Northwind Bank", "Larkspur Tech")
+
+
+def test_rules_plan_lists_emails_about_a_word():
+    # "emails about X" is a list of the emails that mention X, made without the AI
+    plan = askplan.rules_plan("emails about the northwind project", TODAY, TO_JUNE)
+    assert plan.route == "mails" and "northwind" in plan.extra_terms
 
 
 def test_rules_plan_searches_a_phone_number():
@@ -109,9 +114,10 @@ def test_people_words_keep_a_listing_question(request_text):
 
 @pytest.mark.parametrize("request_text", ["write an email to my boss", "what is the capital of the moon?",
                                           "status of priya"])
-def test_rules_plan_still_refuses_a_question_with_nothing_to_search(request_text):
+def test_rules_plan_answers_a_question_with_nothing_to_list(request_text):
+    # nothing is refused: a question that is not a table is answered in words from the best-matching emails
     plan = askplan.rules_plan(request_text, TODAY, TO_JUNE)
-    assert plan.route == "unsupported" and plan.note == askplan.RULES_NOTHING
+    assert plan.route == "answer" and plan.row_kind == "mail" and plan.extra_terms
 
 
 @pytest.mark.parametrize("request_text,assumption", [

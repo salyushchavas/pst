@@ -288,7 +288,13 @@ def test_stop_continue_download_and_delete(site):
     r = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "csv"})
     assert r.status_code == 200 and r.content.startswith("﻿".encode())
     assert "-partial.csv" in r.headers["content-disposition"]
-    assert s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "pdf"}).status_code == 400
+    r = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "pdf"})
+    assert r.status_code == 200 and r.content.startswith(b"%PDF-") and r.headers["content-type"] == "application/pdf"
+    assert "-partial.pdf" in r.headers["content-disposition"]
+    r = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"})
+    assert r.status_code == 200 and r.content[:2] == b"PK" and "-partial.docx" in r.headers["content-disposition"]
+    assert "wordprocessingml" in r.headers["content-type"]
+    assert s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "html"}).status_code == 400
     r = s.post(aid, "/continue")
     assert r.status_code == 200 and r.json()["state"] in ("queued", "planning", "searching", "reading", "done")
     a = s.wait(aid, states={"done"})

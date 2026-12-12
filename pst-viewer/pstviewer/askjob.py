@@ -1,5 +1,5 @@
-"""The Ask pipeline. run() is what the ask child process does; run_directory() builds an "Everyone in this
-mailbox" table with no AI, in whatever thread or process holds the ask (spec 3.4).
+"""The Ask pipeline. run() is what the ask child process does; run_static() builds an answer that needs no AI
+("Everyone in this mailbox", a list of emails) in whatever thread or process holds the ask (spec 3.4).
 
 run() is idempotent and resumable: each step is skipped when its result is already stored, so a paused,
 yielded or crashed ask continues where it stopped. The steps: plan, person timeline, search funnel, then
@@ -11,22 +11,26 @@ log gets only state names, counts and codes.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
+import re
 import sqlite3
 import time
 from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from . import askplan, askread, funnel, indexdb, llm, people, refine, skills, table, textutil, units, verify
+from . import (askplan, askread, funnel, indexdb, llm, mails, people, prompts, refine, skills, table, textutil, units,
+               verify)
 from .aitypes import (AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated, ProviderUnavailable,
                       QuotaExhausted, Refused, RequestTooLarge, Stopped, TlsFailed)
 from .askstore import AskStore, JobLimits, Plan, Task, Unit
 from .mask import Masker
 from .ratelimit import MINUTE_SHARE, Ledger, Limiter
 
-__all__ = ["EXIT_DONE", "EXIT_PAUSED", "EXIT_DEADLINE", "EXIT_YIELD", "JobLimits", "run", "run_directory"]
+__all__ = ["EXIT_DONE", "EXIT_PAUSED", "EXIT_DEADLINE", "EXIT_YIELD", "JobLimits", "run", "run_directory",
+           "run_static"]
 
 EXIT_DONE, EXIT_PAUSED, EXIT_DEADLINE, EXIT_YIELD = 0, 10, 11, 12
 
@@ -48,8 +52,13 @@ LABEL_AUTH = "Ask is switched off: the AI service refused this site's key. Tell 
 LABEL_TLS = "Ask cannot check the AI service's certificate from this computer. Tell whoever runs this site."
 LABEL_INTERNAL = "Something went wrong while answering. Your partial results are kept."
 LABEL_AI_OFF = "Ask is switched off on this server."
+NOTE_NOT_NARROWED = "Everyone is listed: the list could not be narrowed the way the question asks."
 LABEL_UNSUPPORTED = ("Not answered: Ask answers only from the emails in this mailbox. Try a question like "
                      "“Java placements in 2024 with client and rate”.")
+LABEL_ANSWERING = "Reading the conversations that match best…"
+ANSWER_CONVS = 12             # conversations a written answer may read (as many as fit in one request)
+ANSWER_PAID_REQUEST = 16_000  # one answer request's tokens on a paid plan (the free plan's request size otherwise)
+NO_ANSWER = "The AI service could not answer from these emails. Ask again, or say it another way."
 WHY_STOPPED = "Stopped by you."
 WHY_DEADLINE = "This mailbox session is ending."
 WHY_QUOTA = "The free AI allowance will not return before this file is deleted."
@@ -197,10 +206,21 @@ class _Job:
         label = f"Read {_n(cp['read'])} of {_count(rc['all'], 'matching conversation')}. {why}"
         self.set_state("partial", label, why=None, resume_at=None, note=None, **self.progress())
         self.store.event("partial", label=label)
+        self.end_refines(why)
+
+    def end_refines(self, why: str) -> None:
+        """Typed changes the AI has not made when a round ends without coming back (failed, stopped, out of
+        time): failed, and their chat message says so, instead of "Working on it…" for ever. Typing the change
+        again asks for it again."""
+        try:
+            self.store.end_refines(f"That change was not made. {why}".strip())
+        except Exception as e:
+            log.info("ask %s could not close its typed changes: %s", self.tag, type(e).__name__)
 
     def fail(self, code: str, label: str) -> int:
         AskStore.write_state(self.dir, state="failed", label=label, error=code, why=None, resume_at=None, note=None)
         log.info("ask %s failed: %s", self.tag, code)
+        self.end_refines(label)
         try:        # ask.db may be what broke; state.json above is what the panel reads
             self.store.event("error", code=code, label=label)
             self.store.event("state", state="failed", label=label)
@@ -265,6 +285,8 @@ class _Job:
         try:
             self.start_round()
             self.plan_step()
+            if self.plan.route == "answer":
+                return self.answer_step()
             self.timeline_step()
             self.search_step()
             return self.task_loop()
@@ -335,8 +357,10 @@ class _Job:
             request = str(self.store.get("request", "") or "")
             if self.store.get("kind") == "directory":
                 plan = askplan.directory_plan(request)
+            elif self.store.get("kind") == "mails":
+                plan = mails.plan_for(request, self.conn, self.today) or askplan.mails_plan(None)
             else:
-                plan = askplan.quick_route(request)
+                plan = askplan.quick_route(request, today=self.today, stats=mails.mailbox_dates(self.conn))
                 if plan is None:
                     try:
                         plan = askplan.make_plan(request, askplan.mailbox_stats(self.conn), self.call, self.today)
@@ -346,32 +370,250 @@ class _Job:
                 self.resolve(plan, request)
             self.store.save_plan(plan)
             self.checkpoint()
-        self.plan = plan
         if plan.route == "unsupported":
-            # A fixed lead says what happened and what to ask instead; the model's own note (one sentence, from
-            # PLAN, which never sees the emails) follows as the reason.
-            why = f" Why: {plan.note[:200]}" if plan.note else ""
-            raise _Fail("unsupported", LABEL_UNSUPPORTED + why)
-        if plan.route == "directory":
-            _build_directory(self.store, self.dir, self.conn, self.set_state)
+            # A plan stored before every question was answered: it is answered in words now.
+            plan = askplan.answer_plan(str(self.store.get("request", "") or ""), source=plan.source)
+            self.store.save_plan(plan)
+        self.plan = plan
+        if plan.route in ("directory", "mails"):
+            if self.store.get("searched") is None:          # not built yet
+                if plan.route == "directory":
+                    _build_directory(self.store, self.dir, self.conn, self.set_state)
+                    request = str(self.store.get("request", "") or "")
+                    if askplan.directory_narrows(request):
+                        if self.provider is None:
+                            AskStore.write_state(self.dir, note=NOTE_NOT_NARROWED)
+                        else:
+                            # "everyone except acmetalent": everyone, then the AI reads which of them as a change
+                            self.store.add_task("refine", [], [], {"text": request, "first": True,
+                                                                   "base_v": self.store.current_v()}, -100)
+                else:
+                    _build_mails(self.store, self.dir, self.conn, self.set_state, self.today)
+            self.list_changes()
             raise _Exit(EXIT_DONE)
         if self.provider is None:
             raise _Fail("ai_off", LABEL_AI_OFF)
         if plan.route == "person":
             self.who = self.store.get("person")
 
+    def list_changes(self) -> None:
+        """Typed changes to a list made without the AI (people, emails) that the program could not make by
+        itself: one REFINE call each. The list stays as it was built (done), now changed."""
+        if not self.store.tasks(status="pending", kinds=("refine",)):
+            return
+        if self.provider is None:
+            self.end_refines(LABEL_AI_OFF)
+            return
+        before = AskStore.read_state(self.dir)
+        first = any(isinstance(t.payload, dict) and t.payload.get("first")
+                    for t in self.store.tasks(status="pending", kinds=("refine",)))
+        v0 = self.store.current_v()
+        while True:
+            task = self.store.next_task()
+            if task is None:
+                break
+            if task.kind != "refine":
+                self.store.finish_task(task.task_id, "failed", "not for a list")
+                continue
+            self.current = task
+            self.dispatch(task)
+            self.current = None
+        counts = table.counts(self.store, self.store.current_v())
+        note = None
+        if first and self.store.current_v() == v0:
+            note = NOTE_NOT_NARROWED
+        AskStore.write_state(self.dir, state="done", label=before.get("label") or "", why=None, resume_at=None,
+                             note=note, error=None, rows=int(counts.get("answer") or 0),
+                             review=int(counts.get("review") or 0), outside=int(counts.get("outside") or 0))
+
     def resolve(self, plan: Plan, request: str) -> None:
         """Person asks: the first person or candidate the question names; the others become "Also found"."""
         target = plan.person or request
         matches = funnel.resolve_person(self.conn, target)
         if not matches:
+            # Nobody by that name writes or is written to here: the emails that mention it answer instead.
             name = (plan.person or request).strip()[:80]
-            raise _Fail("no_person", f"No one called {name} was found in this mailbox.")
+            answer = askplan.answer_plan(request, source=plan.source)
+            if plan.person:                 # searched for first: the emails that mention them, if any do
+                who = textutil.emails_in(plan.person) or [plan.person.strip()[:80]]
+                parts = {p.casefold() for p in re.findall(r"[\w.'-]+", who[0])}
+                # "Zed Quill" as written: not "Quill" alone, which would find "Quillon" (the name is said once)
+                rest = [w for w in answer.extra_terms if w.casefold() not in parts]
+                answer.extra_terms = list(dict.fromkeys([who[0], *rest]))
+                self.store.put("asked_about", who[0])
+            answer.assumptions.append(f"No one called {name} is among this mailbox's senders and recipients, so "
+                                      "the emails that mention the words of your question were read.")
+            for key in ("route", "row_kind", "row_definition", "columns", "extra_terms", "assumptions",
+                        "date_meaning", "person"):
+                setattr(plan, key, getattr(answer, key))
+            return
         who = matches[0]
         name, email = who.get("name") or "", who.get("email") or ""
         plan.person = f"{name} <{email}>" if name and email else (name or email or plan.person)
         self.store.put("person", who)
         self.store.put("also_found", matches[1:6])
+
+    # ------------------------------------------------------------------ a question answered in words
+    def answer_step(self) -> int:
+        """Search the conversations that match the question best, send as many as fit in one request, and
+        keep the AI's written answer with the emails it quotes (as a mail-list table). Resumable: each part is
+        skipped once stored."""
+        if self.provider is None:
+            raise _Fail("ai_off", LABEL_AI_OFF)
+        plan = self.plan
+        if not plan.columns:
+            plan.columns = mails.mail_columns()
+            self.store.save_plan(plan)
+        if self.store.get("searched") is None:
+            self.set_state("searching", LABEL_SEARCHING)
+            self.answer_search()
+            self.checkpoint()
+        if self.store.get("answer") is None:
+            sent = [u for u in self.store.units() if u.status == "unread"] or self.store.units()
+            if not sent:
+                words = ", ".join(funnel.answer_words(plan)[:4]) or "the words of your question"
+                where = "in this mailbox"
+                if plan.date_from or plan.date_to:
+                    where = (f"from {plan.date_from} to {plan.date_to}" if plan.date_from and plan.date_to else
+                             f"since {plan.date_from}" if plan.date_from else f"up to {plan.date_to}")
+                self.store.put("answer", {"text": f"I found no emails about {words} {where}.", "parts": [],
+                                          "convs": 0, "emails": 0})
+            else:
+                self.set_state("reading", LABEL_ANSWERING, **self.progress())
+                self.answer_call(sent)
+        answer = self.store.get("answer") or {}
+        rev = int(self.store.get("rows_rev", 0) or 0)
+        n = int(answer.get("convs") or 0)
+        label = f"Answered from {_count(n, 'conversation')}." if n else "Answered: no emails matched."
+        if answer.get("failed"):
+            label = f"Not answered: the AI service gave no answer from {_count(n, 'conversation')}."
+        if not answer.get("parts") and not n:
+            self.store.put("empty_label", answer.get("text") or label)
+        prog = self.progress()
+        self.store.event("rows", rows_rev=rev, rows=prog["rows"], review=prog["review"], outside=prog["outside"])
+        self.set_state("done", label, why=None, resume_at=None, note=None, **prog)
+        self.store.event("done", label=label)
+        return EXIT_DONE
+
+    def answer_room(self) -> tuple[int, int]:
+        """(tokens one answer request may hold, its answer room): bigger on a paid plan."""
+        room = askread.max_output(self.limits, getattr(self.provider, "output_cap", None))
+        total = max(self.limits.max_request_tokens, ANSWER_PAID_REQUEST) if self._paid() \
+            else self.limits.max_request_tokens
+        return total, room
+
+    def answer_search(self) -> None:
+        """The best conversations, cut into units, as many as fit in one request (the rest are not kept)."""
+        plan = self.plan
+        self.store.clear_search()
+        # someone, an address or a company that no email names: no stand-in emails, the answer says so
+        asked = str(self.store.get("asked_about") or "")
+        named = bool(asked or plan.person or plan.company) or any("@" in w for w in funnel.answer_words(plan))
+        result = funnel.top_conversations(self.conn, plan, limit=ANSWER_CONVS, fallback=not named,
+                                          exact=frozenset({asked} if asked else ()))
+        total, room = self.answer_room()
+        overhead = llm.estimate_tokens(prompts.ANSWER_SYSTEM + json.dumps(prompts.answer_schema())) + \
+            llm.estimate_tokens(str(self.store.get("request", "") or "")) + 200
+        budget = max(600, total - room - overhead)
+        kept, used = [], 0
+        if not self.store.units():      # a search cut short after its units were kept keeps them
+            for r in result.ranked[:ANSWER_CONVS]:
+                ids = self.store.next_ids()
+                new_units, blocks, metas = units.build_units(
+                    self.conn, self.session_dir / "blobs", [r], plan, self.masker,
+                    unit_tokens=self.limits.unit_tokens, resume_tokens=self.limits.resume_tokens,
+                    cpt=self.ledger.chars_per_token(), start_unit=ids["unit"], start_e=ids["e"], start_a=ids["a"],
+                    sent=set())
+                size = sum(u.est_tokens for u in new_units)
+                if not new_units or (kept and used + size > budget):
+                    continue
+                if not kept and size > budget:        # the best conversation alone is too long: its first parts
+                    new_units = _first_units(new_units, budget)
+                    keep_ids = {u.unit_id for u in new_units}
+                    blocks = [b for b in blocks if b.unit_id in keep_ids]
+                r.status = "unit"
+                kept.append(r)
+                used += sum(u.est_tokens for u in new_units)
+                self.store.add_units(new_units, blocks, metas)
+                if used >= budget:
+                    break
+            self.store.save_ranked(kept)
+        for st in result.stages:
+            self.store.save_stage(st["n"], st["name"], st["label"], len(kept) or st["count"])
+        self.store.put("cap", ANSWER_CONVS)
+        self.store.put("matched", result.matched)
+        self.store.put("set_aside", 0)
+        chips = askplan.chips(plan, stages=result.stages, piles=[])
+        self.store.put("understood", chips)
+        self.store.put("searched", {"answer": True, "convs": len(kept)})
+        self.store.event("understood", chips=chips)
+        for st in result.stages:
+            self.store.event("stage", n=st["n"], name=st["name"], label=st["label"], count=len(kept))
+        log.info("ask %s answer search: %d items, %d conversations sent", self.tag, result.matched, len(kept))
+
+    def answer_call(self, sent: list[Unit]) -> None:
+        """One ANSWER call over these units; the answer, its quoted emails (as rows) and the units' status."""
+        request = str(self.store.get("request", "") or "")
+        owner = indexdb.owner(self.conn).get("email") or ""
+        _, room = self.answer_room()
+        data: dict | None = None
+        todo = list(sent)
+        for _ in range(3):
+            unit_dicts = [askread._unit_dict(self.store, u) for u in todo]
+            system, user, schema = prompts.ANSWER_SYSTEM, prompts.answer_user(request, self.today, unit_dicts, owner), \
+                prompts.answer_schema()
+            req = ChatRequest(purpose="answer", system=system, user=user, schema_name="answer", schema=schema,
+                              max_output_tokens=room, effort="low",
+                              est_input_tokens=llm.estimate_tokens(system + user + json.dumps(schema)))
+            try:
+                try:
+                    data = self.call(req).data
+                finally:
+                    self.limiter.release_probe()
+                break
+            except BadOutput as e:
+                log.info("ask %s answer bad output", self.tag)
+                if isinstance(e.draft, dict):
+                    data = e.draft
+                    break
+            except (OutputTruncated, RequestTooLarge) as e:
+                log.info("ask %s answer %s with %d units", self.tag, e.code, len(todo))
+                if len(todo) > 1:
+                    todo = todo[:max(1, len(todo) // 2)]
+            except Refused:
+                break
+        data = data if isinstance(data, dict) else {}
+        sent_ids = {b.block_id: b.item_id for u in todo for b in self.store.blocks(u.unit_id)}
+        text = data.get("answer") if isinstance(data.get("answer"), str) else ""
+        text = " ".join(text.split())[:prompts.MAX_ANSWER_CHARS]
+        failed = not text                     # refused, cut off or unreadable: said so, not "answered"
+        text = text or NO_ANSWER
+        parts, cited = [], []
+        for p in (data.get("points") if isinstance(data.get("points"), list) else [])[:prompts.MAX_POINTS]:
+            if not isinstance(p, dict) or not isinstance(p.get("text"), str) or not p["text"].strip():
+                continue
+            ids = [sent_ids[c] for c in (p.get("cites") or []) if isinstance(c, str) and sent_ids.get(c) is not None]
+            ids = list(dict.fromkeys(ids))
+            if not ids:
+                continue                       # a fact no sent email shows is left out (never shown as found)
+            parts.append({"text": " ".join(p["text"].split())[:300], "src": [{"item_id": i} for i in ids[:10]]})
+            cited += ids
+        shown = list(dict.fromkeys(cited)) or sorted({i for i in sent_ids.values() if i is not None})
+        rows, metas = mails.rows_for_items(self.conn, shown, tz_min=textutil.tz_minutes(self.store.get("tz_min")))
+        for r, rid in zip(rows, self.store.row_ids_for([[r.row_key] for r in rows]), strict=True):
+            r.row_id = rid
+        self.store.replace_rows(rows, [])
+        self.store.add_items_meta(metas)
+        self.store.put("columns", self.plan.columns)
+        read = {t.unit_id for t in todo}
+        for u in self.store.units():
+            if u.unit_id in read:
+                self.store.set_unit_status(u.unit_id, "read")
+            elif u.status == "unread":            # dropped to fit the request: not read, and said so
+                self.store.set_unit_status(u.unit_id, "failed")
+        emails = len({i for i in sent_ids.values() if i is not None})
+        self.store.put("answer", {"text": text, "parts": parts, "convs": len({u.conv for u in todo}),
+                                  "emails": emails, "quoted": len(set(cited)), "failed": failed})
 
     # ------------------------------------------------------------------ step 3: person timeline
     def timeline_step(self) -> None:
@@ -738,8 +980,17 @@ class _Job:
                 "done": cp["done"], "total": rc["queued"] + rc["unit"], "rows": int(counts.get("answer", 0) or 0),
                 "review": int(counts.get("review", 0) or 0), "outside": int(counts.get("outside", 0) or 0),
                 "unread": int(counts.get("unread", 0) or 0), "eta_s": self.eta()[0],
+                "tokens": self._tokens_sent(),
                 "plan": self.limiter.plan() if self.limiter is not None else None,
                 "daily_cap": bool(self.limiter is not None and self.limiter.daily_cap)}
+
+    def _tokens_sent(self) -> int:
+        """Tokens this question has sent to and received from the AI service so far (the chat shows them)."""
+        try:
+            return int((self.store.usage_totals() or {}).get("tokens") or 0)
+        except Exception as e:
+            log.info("ask %s usage unavailable: %s", self.tag, type(e).__name__)
+            return 0
 
     def eta(self) -> tuple[int, bool]:
         """(seconds left, whether the tokens still to spend are more than the daily allowance left).
@@ -930,8 +1181,49 @@ def _build_directory(store: AskStore, ask_dir: Path, conn, set_state: Callable[.
     store.event("done", label=label)
 
 
-def run_directory(ask_dir: Path, session_dir: Path) -> None:
-    """Builds an "Everyone in this mailbox" ask with no AI. Synchronous; the caller holds the ask."""
+def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., None] | None = None,
+                 today: date | None = None) -> None:
+    """A list of emails (route "mails"), counted and listed from the mailbox with no AI."""
+    request = str(store.get("request", "") or "")
+    plan = store.plan()
+    if plan is None or plan.route != "mails":
+        plan = mails.plan_for(request, conn, today or date.today()) or askplan.mails_plan(None)
+    info = mails.mail_rows(conn, plan, tz_min=textutil.tz_minutes(store.get("tz_min")))
+    if info.get("who"):
+        plan.person = mails.who_text(info, plan)
+    store.save_plan(plan)
+    rows = info["rows"]
+    for r, rid in zip(rows, store.row_ids_for([[r.row_key] for r in rows]), strict=True):
+        r.row_id = rid
+    rev = store.replace_rows(rows, [])
+    store.add_items_meta(info["metas"])
+    store.put("columns", plan.columns)
+    store.put("also_found", info.get("also_found") or [])
+    chips = askplan.chips(plan, stages=[], piles=[], also_found=info.get("also_found"))
+    store.put("understood", chips)
+    store.put("searched", {"mails": True})
+    store.put("mailbox_dates", mails.mailbox_dates(conn))   # what "in March" means in a message typed after it
+    text = mails.headline(info, plan)
+    store.put("answer", {"text": text, "parts": [], "count": info["count"]})
+    store.put("empty_label", None if rows else text)
+    n = len(rows)
+    label = f"Listed {_count(info['count'], 'email')}." if info["count"] else "No emails matched."
+    fields = {"matched": info["count"], "set_aside": 0, "convs": 0, "cap": 0, "cap_hit": False, "done": 0,
+              "total": 0, "rows": n, "review": 0, "outside": 0, "unread": 0, "eta_s": 0, "why": None,
+              "resume_at": None, "note": None, "error": None}
+    store.event("understood", chips=chips)
+    store.event("rows", rows_rev=rev, rows=n, review=0, outside=0)
+    if set_state is not None:
+        set_state("done", label, **fields)
+    else:
+        AskStore.write_state(ask_dir, state="done", label=label, **fields)
+        store.event("state", state="done", label=label)
+    store.event("done", label=label)
+
+
+def run_static(ask_dir: Path, session_dir: Path) -> None:
+    """Builds an ask that needs no AI ("Everyone in this mailbox", a list of emails). Synchronous; the caller
+    holds the ask."""
     ask_dir, session_dir = Path(ask_dir), Path(session_dir)
     tag = _tag(ask_dir)
     store = conn = None
@@ -943,10 +1235,13 @@ def run_directory(ask_dir: Path, session_dir: Path) -> None:
             AskStore.write_state(ask_dir, state="failed", label=label, error="index")
             store.event("error", code="index", label=label)
             return
-        _build_directory(store, ask_dir, conn)
-        log.info("ask %s directory built", tag)
+        if store.get("kind") == "mails":
+            _build_mails(store, ask_dir, conn)
+        else:
+            _build_directory(store, ask_dir, conn)
+        log.info("ask %s built without AI", tag)
     except Exception as e:
-        log.error("ask %s directory failed: %s", tag, type(e).__name__)
+        log.error("ask %s build without AI failed: %s", tag, type(e).__name__)
         if ask_dir.is_dir():
             AskStore.write_state(ask_dir, state="failed", label=LABEL_INTERNAL, error="internal")
         if store is not None:
@@ -959,6 +1254,19 @@ def run_directory(ask_dir: Path, session_dir: Path) -> None:
             conn.close()
         if store is not None:
             store.close()
+
+
+run_directory = run_static      # the name the directory had before mail lists joined it
+
+
+def _first_units(us: list[Unit], budget: int) -> list[Unit]:
+    out, used = [], 0
+    for u in us:
+        if out and used + u.est_tokens > budget:
+            break
+        out.append(u)
+        used += u.est_tokens
+    return out
 
 
 # --------------------------------------------------------------------------------------------- entry point

@@ -22,7 +22,7 @@ from dataclasses import asdict
 from datetime import date
 
 from . import cues, skills, textutil, verify
-from .askstore import Filters, Plan, ReviewEntry, Row
+from .askstore import Filters, Plan, ReviewEntry, Row, is_static
 
 LOCAL_OPS = ("filter_rows", "sort", "hide_column", "show_column", "rename_column", "delete_rows", "include_rows",
              "exclude_rows", "edit_cell", "dedupe", "merge_rows", "add_column", "set_filters")
@@ -34,13 +34,16 @@ MAX_VERSIONS = 200
 MAX_CHAIN_OPS = 400
 TOO_MANY_CHANGES = "Too many changes on this answer. Undo some, or ask the question again."
 MATCHES = ("contains", "equals", "not_contains", "empty", "not_empty", "before", "after", "gte", "lte")
+# filter_rows on ANY_COLUMN keeps (or drops) the rows that mention a word in any of their cells: "only people from
+# bluepeak" on a list of people, where the word may be in the company, the address or the name.
+ANY_COLUMN = "*"
 TABS = ("answer", "review", "outside", "unread")
 
 NOT_STATED = "Not stated"
 READING = "Reading…"
 MULTI_FIELDS = frozenset({"candidate_email", "candidate_phone"})
 CHANGE_FIELDS = ("start_date", "end_date", "rate", "rate_terms")
-DATE_FIELDS = frozenset({"event_date", "start_date", "end_date", "first_seen", "last_seen"})
+DATE_FIELDS = frozenset({"event_date", "start_date", "end_date", "first_seen", "last_seen", "email_date"})
 SAME_EVENT_DAYS = 45       # two dates for one event type this close together are one event that changed
 
 EVENT_LABELS = {"requirement": "Requirement", "submitted": "Submitted", "interview": "Interview", "offer": "Offer",
@@ -210,7 +213,9 @@ class _UF:
 
 
 def _is_directory(store, plan: Plan | None) -> bool:
-    return (plan is not None and plan.route == "directory") or store.get("kind") == "directory"
+    """Rows stored whole as ready cells (a directory, a list of emails, a written answer's emails), never
+    rebuilt from facts."""
+    return is_static(store, plan)
 
 
 def rebuild(store) -> int:
@@ -1434,6 +1439,45 @@ def _contains(text: str, needle: str, needle_loose: str) -> bool:
     return needle_loose in textutil.loose(text)
 
 
+def _word_forms(value: str) -> re.Pattern | None:
+    """The word or words as whole words, with or without a plural ending: "ben" is Ben and ben@x, not Bench;
+    "submissions" is also "Submission"; "bluepeak" is in rhea@bluepeak.test."""
+    words = re.findall(r"[^\W_]+(?:[.@'&-][^\W_]+)*", value or "")
+    if not words:
+        return None
+    parts = []
+    for w in words:
+        stem = re.escape(w)
+        low = w.casefold()
+        if len(w) > 3 and low.endswith("ies"):
+            stem = re.escape(w[:-3]) + "(?:y|ies)"
+        elif len(w) > 3 and low.endswith(("ses", "xes", "ches", "shes")):
+            stem = re.escape(w[:-2]) + "(?:es)?"
+        elif len(w) > 3 and low.endswith("s") and not low.endswith("ss"):
+            stem = re.escape(w[:-1]) + "s?"
+        else:
+            stem += "(?:e?s)?"
+        parts.append(stem)
+    return re.compile(r"(?<![^\W_])" + r"[\s,;:/()-]+".join(parts) + r"(?![^\W_])", re.I)
+
+
+def _row_mentions(row: dict, rx: re.Pattern | None) -> bool:
+    if rx is None:
+        return False
+    for cell in (row.get("cells") or {}).values():
+        if not isinstance(cell, dict) or cell.get("flag") in ("missing", "pending"):
+            continue
+        if rx.search(str(cell.get("v") or "")):
+            return True
+    return False
+
+
+def mentions(store, v: int, value: str) -> int:
+    """How many rows of version v's answer mention `value` (as whole words) in any cell."""
+    rx = _word_forms(value)
+    return sum(1 for r in _composed(store, v)["answer"] if _row_mentions(r, rx))
+
+
 def _row_matches(cell: dict, field: str, match: str, value: str, needle_loose: str = "") -> bool:
     empty = cell.get("flag") in ("missing", "pending") or not str(cell.get("v") or "").strip()
     if match == "empty":
@@ -1556,14 +1600,19 @@ def _replay(state: dict, cols: list[dict], ops: list[dict]) -> int:
             continue
         if name == "filter_rows":
             key = op.get("column")
-            if key not in field_of:
+            if key not in field_of and key != ANY_COLUMN:
                 skipped += 1
                 continue
             keep, drop = [], []
             value = str(op.get("value") or "")
             needle = textutil.loose(value)
+            rx = _word_forms(value) if key == ANY_COLUMN else None
             for r in state["answer"]:
-                ok = _row_matches(r["cells"].get(key, {}), field_of[key], op.get("match", "contains"), value, needle)
+                if key == ANY_COLUMN:
+                    ok = _row_mentions(r, rx) == (op.get("match") != "not_contains")
+                else:
+                    ok = _row_matches(r["cells"].get(key, {}), field_of[key], op.get("match", "contains"), value,
+                                      needle)
                 (keep if ok else drop).append(r)
             said = describe([op], cols)
             why = "left out by your change: " + said[:1].lower() + said[1:]
@@ -1917,13 +1966,14 @@ def validate_ops(ops: list[dict], columns: list[dict]) -> list[dict]:
             raise OpError("One of the changes is not something the table can do.")
         name = op["op"]
         clean: dict = {"op": name}
+        anywhere = name == "filter_rows" and op.get("column") == ANY_COLUMN
         if name in ("filter_rows", "sort", "hide_column", "show_column", "rename_column", "edit_cell"):
-            if op.get("column") not in keys:
+            if op.get("column") not in keys and not anywhere:
                 raise OpError("That column is not in this table.")
             clean["column"] = op["column"]
         if name == "filter_rows":
             match = op.get("match") or "contains"
-            if match not in MATCHES:
+            if match not in MATCHES or (anywhere and match not in ("contains", "not_contains")):
                 raise OpError("That filter is not one the table knows.")
             clean["match"] = match
             if match not in ("empty", "not_empty"):
@@ -2075,7 +2125,10 @@ def describe(ops: list[dict], columns: list[dict]) -> str:
     parts: list[str] = []
     for op in ops:
         name = op.get("op")
-        if name == "filter_rows":
+        if name == "filter_rows" and op.get("column") == ANY_COLUMN:
+            no = " do not" if op.get("match") == "not_contains" else ""
+            parts.append(f"only rows that{no} mention {op.get('value')}")
+        elif name == "filter_rows":
             value = f" {op.get('value')}" if op.get("match") not in ("empty", "not_empty") else ""
             parts.append(f"only rows where {col(op.get('column'))} {_MATCH_WORDS.get(op.get('match'), 'contains')}"
                          f"{value}")

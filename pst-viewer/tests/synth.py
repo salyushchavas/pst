@@ -668,7 +668,7 @@ def _plan(**kw) -> dict:
             "columns": _cols("candidate_name", "technology", "event", "event_date", "end_client", "vendor", "rate"),
             "skills": [], "skill_meaning": "job", "events": [], "event_filter_required": False,
             "date_from": None, "date_to": None, "date_meaning": "event", "person": None, "company": None,
-            "extra_terms": [], "assumptions": [], "note": None}
+            "extra_terms": [], "assumptions": [], "note": None, "direction": "any"}
     base.update(kw)
     return base
 

@@ -572,55 +572,191 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .toast.error { background: var(--danger-fill); color: var(--on-fill); }
 
 /* ================================================================ ask the mailbox */
-:root { --ask-w: 420px; }
-.btn.ask-toggle[aria-expanded="true"] { background: var(--accent-soft); border-color: var(--soft-line); color: var(--accent-ink); }
-.panes.ask-open { position: relative; }
-.ask-panel { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--surface); border-left: 1px solid var(--line); }
-.ask-head { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 16px; border-bottom: 1px solid var(--line); flex: none; }
-.ask-head h2 { margin: 0; flex: 1; font-size: 15px; font-weight: 650; }
-.ask-body { position: relative; flex: 1; min-height: 0; overflow: auto; padding: 12px 16px 32px; }
-.ask-body > * + * { margin-top: 10px; }
-.ask-privacy, .ask-learn { margin: 0; max-width: 62ch; }
-.ask-learn { color: var(--text-2); }
-.ask-panel .notice { margin: 10px 0 0; }
+/* the assistant's picture: a crocodile in a round badge, in its own greens (both themes) */
+:root {
+  --croc-bg: oklch(0.93 0.055 150);
+  --croc-skin: oklch(0.56 0.13 150);
+  --croc-belly: oklch(0.74 0.11 140);
+  --croc-scale: oklch(0.46 0.11 152);
+  --croc-ink: oklch(0.25 0.05 155);
+  --croc-eye: #fff;
+  --bubble: oklch(0.94 0.03 258);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --croc-bg: oklch(0.33 0.06 150);
+    --croc-skin: oklch(0.64 0.14 150);
+    --croc-belly: oklch(0.78 0.11 140);
+    --croc-scale: oklch(0.52 0.12 152);
+    --croc-ink: oklch(0.2 0.04 155);
+    --bubble: oklch(0.31 0.045 258);
+  }
+}
+.croc { width: 32px; height: 32px; flex: none; display: block; }
+.croc-head { width: 30px; height: 30px; }
+.croc-bg { fill: var(--croc-bg); }
+.croc-skin { fill: var(--croc-skin); }
+.croc-belly { fill: var(--croc-belly); }
+.croc-scale { fill: var(--croc-scale); }
+.croc-ink { fill: var(--croc-ink); }
+.croc-eye { fill: var(--croc-eye); }
+.croc-tooth { fill: var(--croc-eye); }
+.croc-line { fill: none; stroke: var(--croc-ink); stroke-width: 1.5; stroke-linecap: round; }
+
+/* the chat: over the whole viewer, the conversation in the middle, the box to type in at the bottom */
+.viewer.chatting > :is(.vbar, .banner, .panes) { display: none !important; }
+.chat { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.chat-head {
+  flex: none; display: flex; align-items: center; gap: 12px; height: 56px; padding: 0 16px 0 8px;
+  background: var(--surface); border-bottom: 1px solid var(--line);
+}
+.chat-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.chat-title-text { min-width: 0; line-height: 1.25; }
+.chat-title h2 { margin: 0; font-size: 15px; font-weight: 650; }
+.chat-file { display: block; font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46ch; }
+.chat-scroll { flex: 1; min-height: 0; overflow: auto; outline: none; }
+.chat-thread { max-width: 800px; margin: 0 auto; padding: 28px 24px 24px; display: flex; flex-direction: column; gap: 26px; }
+.chat-turns, .chat-turn, .chat-follow { display: flex; flex-direction: column; gap: 26px; }
+.chat-turns:empty, .chat-follow:empty { display: none; }
+
+.msg { display: flex; gap: 14px; align-items: flex-start; animation: msg-in .28s var(--ease); }
+.msg.user { justify-content: flex-end; }
+.msg .bubble {
+  margin: 0; max-width: min(78%, 560px); padding: 10px 16px; border-radius: 18px 18px 6px 18px;
+  background: var(--bubble); color: var(--text); font-size: 15px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.msg-body { flex: 1; min-width: 0; padding-top: 4px; font-size: 15px; line-height: 1.55; }
+.msg-body > * { margin: 0; }
+.msg-body > * + * { margin-top: 12px; }
+.msg-body > .chat-stats { margin-top: 6px; }
+.chat-answer { max-width: 68ch; overflow-wrap: anywhere; white-space: pre-line; }
+.chat-hello { font-size: 17px; font-weight: 600; }
+.chat-answer strong { font-weight: 650; }
+.chat-status { display: flex; align-items: center; gap: 10px; color: var(--text); overflow-wrap: anywhere; }
+.chat-stats { font-size: 13px; color: var(--text-2); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.chat-error { color: var(--danger); overflow-wrap: anywhere; }
+.chat-error:empty { display: none; }
+.msg-body .progress.chat-bar { max-width: 460px; height: 8px; margin-top: 10px; }
+.msg-body .notice { margin-top: 12px; max-width: 68ch; }
+.chat-list { padding-left: 22px; max-width: 68ch; overflow-wrap: anywhere; }
+.chat-list li + li { margin-top: 6px; }
+.chat-list li::marker { color: var(--text-3); }
+/* a point's sources: small numbers, each opening the email it came from */
+.chat-cite {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px;
+  margin-left: 4px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--line);
+  font-size: 11px; font-weight: 600; line-height: 1; color: var(--text-2); text-decoration: none; vertical-align: 1px;
+  font-variant-numeric: tabular-nums; position: relative; transition: background-color .12s var(--ease), color .12s var(--ease);
+}
+.chat-cite::after { content: ""; position: absolute; inset: -4px; }
+.chat-cite:hover { background: var(--accent-soft); color: var(--accent-ink); border-color: var(--soft-line); }
+.chat-privacy { max-width: 68ch; }
+.chat-code .chat-row { display: flex; gap: 8px; margin-top: 10px; max-width: 420px; }
+.chat-code input { flex: 1; min-width: 0; }
+
+/* typing dots while the question is understood or searched */
+.chat-dots { display: inline-flex; gap: 4px; flex: none; }
+.chat-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--croc-skin); animation: chat-dot 1.2s infinite var(--ease); }
+.chat-dots i:nth-child(2) { animation-delay: .15s; }
+.chat-dots i:nth-child(3) { animation-delay: .3s; }
+@keyframes chat-dot { 0%, 60%, 100% { opacity: .3; transform: none; } 30% { opacity: 1; transform: translateY(-3px); } }
+@keyframes msg-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+/* the first rows of an answer, read-only; the whole table opens in a new tab */
+.chat-table-wrap { overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.chat-table { border-collapse: collapse; width: 100%; font-size: 13.5px; line-height: 1.4; }
+.chat-table th {
+  text-align: left; font-weight: 600; color: var(--text-2); background: var(--surface-2); padding: 8px 12px;
+  border-bottom: 1px solid var(--line); white-space: nowrap;
+}
+.chat-table td { padding: 8px 12px; border-top: 1px solid var(--line); max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-table tbody tr:first-child td { border-top: 0; }
+.chat-table td.dim { color: var(--text-3); }
+.msg-body > .chat-more { margin-top: 6px; }
+.chat-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.chat-actions:empty { display: none; }
+.chat-del { margin-left: auto; color: var(--text-3); }
+.chat-del:hover { color: var(--danger); }
+
+/* the box to type in */
+.chat-dock { flex: none; padding: 10px 24px 14px; background: var(--bg); }
+.chat-dock-in { max-width: 800px; margin: 0 auto; padding-left: 46px; }
+.chat-keep { display: flex; gap: 6px; align-items: flex-start; margin: 0 0 8px; color: var(--text-2); }
+.chat-keep svg { width: 14px; height: 14px; flex: none; margin-top: 2px; }
+.chat-composer {
+  background: var(--surface); border: 1px solid var(--input-line); border-radius: 20px; padding: 8px 8px 8px 16px;
+  transition: border-color .15s var(--ease), box-shadow .15s var(--ease);
+}
+.chat-composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.chat-input-row { display: flex; align-items: flex-end; gap: 8px; }
+.chat-input-row textarea {
+  flex: 1; min-width: 0; border: 0; outline: none; resize: none; background: transparent; color: var(--text);
+  font: inherit; font-size: 15px; line-height: 1.5; padding: 7px 0; max-height: 200px; overflow-y: auto;
+}
+.chat-input-row textarea::placeholder { color: var(--text-3); opacity: 1; }
+.chat-send {
+  flex: none; width: 38px; height: 38px; border-radius: 50%; border: 0; display: inline-flex; align-items: center; justify-content: center;
+  background: var(--accent-fill); color: var(--on-fill); cursor: pointer; transition: background-color .12s var(--ease);
+}
+.chat-send svg { width: 18px; height: 18px; }
+.chat-send:hover { background: var(--accent-fill-hover); }
+.chat-send:disabled { background: var(--track); color: var(--text-3); cursor: default; }
+.chat-dock-in > .chat-error { margin: 6px 0 0; }
+.chat-hint { margin: 6px 0 0; color: var(--text-3); text-align: center; }
+:is(.chat-send, .chat-scroll, .chat-table-wrap, .chat-cite):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 860px) {
+  .chat-thread { padding: 18px 14px; gap: 22px; }
+  .chat-dock { padding: 8px 10px 10px; }
+  .chat-dock-in { padding-left: 0; }
+  .msg { gap: 10px; }
+  .msg .bubble { max-width: 88%; }
+  .chat-back span { display: none; }
+  .chat-file { max-width: 30ch; }
+  .chat-hint { display: none; }
+}
+
+/* an answer's whole table, in its own tab */
+.askpage-head { gap: 12px; }
+.askpage-title { flex: 1; min-width: 0; line-height: 1.3; }
+.askpage-q { margin: 0; font-size: 15px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; outline: none; }
+.askpage-file { display: block; font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.askpage-head .ask-dl { margin: 0; flex-wrap: nowrap; }
+.askpage-head .ask-dl-text { flex-basis: auto; white-space: nowrap; }
+.askpage-body { position: relative; flex: 1; min-height: 0; overflow: auto; }
+.askpage-in { max-width: 1400px; margin: 0 auto; padding: 16px 24px 40px; }
+.askpage-in > * + * { margin-top: 14px; }
+.askpage .ask-table-wrap { max-height: calc(100vh - 250px); min-height: 160px; }
+.askpage .ask-grid td, .askpage .ask-grid thead th { max-width: 300px; }
+.askpage .ask-pop { right: auto; width: min(460px, calc(100% - 24px)); }
+.askpage .notice { margin: 8px 0 0; }
+.askpage-how { margin-top: 24px; }
+.askpage-how > * + * { margin-top: 8px; }
+@media (max-width: 860px) {
+  .askpage-in { padding: 12px 12px 32px; }
+  .askpage-head .ask-dl-text { display: none; }
+}
+
 .ask-section { margin-top: 14px; }
+.askpage-answer { font-size: 15px; line-height: 1.55; }
+.askpage-answer > * { margin: 0; }
+.askpage-answer > * + * { margin-top: 10px; }
 .ask-sub { font-size: 13px; font-weight: 650; margin: 0 0 6px; }
 .ask-row { display: flex; gap: 8px; align-items: center; }
 .ask-row > input { flex: 1; }
-.ask-wrap, .ask-dl { flex-wrap: wrap; }
+.ask-dl { flex-wrap: wrap; }
 .ask-error { color: var(--danger); }
 .ask-error:empty, .ask-msg:empty { display: none; }
 .ask-msg { margin: 6px 0 0; color: var(--text-2); overflow-wrap: anywhere; }
-.ask-index { margin-top: 12px; }
-.ask-index p { margin: 0; }
-.ask-index.ask-failed p { color: var(--warn-ink); }
-.ask-panel .progress { margin: 6px 0 2px; }
-
-/* the question box */
-.ask-label { display: block; font-weight: 600; margin-bottom: 6px; }
-.ask-form textarea {
-  display: block; width: 100%; min-height: 78px; resize: vertical; padding: 8px 10px; font: inherit; color: inherit;
-  background: var(--surface); border: 1px solid var(--input-line); border-radius: var(--radius-s);
-}
-.ask-form textarea::placeholder, .ask-refine input::placeholder { color: var(--text-3); opacity: 1; }
-.ask-form-foot { justify-content: space-between; margin-top: 6px; }
-.ask-form p { margin: 6px 0 0; }
-.ask-dir-link { margin: 8px 0 0; }
-.ask-examples { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .ask-chip {
   border: 1px solid var(--soft-line); background: var(--accent-soft); color: var(--accent-ink); border-radius: 999px;
   padding: 3px 10px; font: inherit; font-size: 12.5px; line-height: 1.35; cursor: pointer; text-align: left; max-width: 100%;
   overflow-wrap: anywhere; transition: background-color .12s var(--ease);
 }
 .ask-chip:hover { background: var(--chip-hover); }
-
-/* the question being answered */
-.ask-current { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
-.ask-q { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; outline: none; }
-.ask-q::before { content: "“"; }
-.ask-q::after { content: "”"; }
-.ask-kind { margin: 2px 0 0; }
-.ask-progress { margin-top: 8px; }
+.ask-kind { margin: 0; }
+.ask-progress { max-width: 640px; }
+.ask-progress .progress { margin: 6px 0 2px; }
+.ask-progress:has(.ask-line:empty) { display: none; }
 .ask-line { margin: 0; overflow-wrap: anywhere; }
 .ask-note, .ask-ahead { margin: 2px 0 0; }
 .ask-actions { margin-top: 8px; }
@@ -636,12 +772,12 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .ask-details summary:hover { color: var(--text); }
 
 /* person questions */
-.ask-summary { margin: 0; padding-left: 18px; font-size: 13.5px; }
+.ask-summary { margin: 0; padding-left: 18px; font-size: 14px; max-width: 80ch; }
 .ask-summary li { margin: 3px 0; overflow-wrap: anywhere; }
 .ask-ref { font-size: 10.5px; padding: 0 2px; margin-left: 1px; line-height: 1; vertical-align: baseline; position: relative; }
 /* a 24 px target (WCAG 2.5.8) without changing the line's height */
 .ask-ref::after { content: ""; position: absolute; left: 50%; top: 50%; width: 24px; height: 24px; transform: translate(-50%, -50%); }
-.ask-timeline { list-style: none; margin: 6px 0 0; padding: 0; border: 1px solid var(--line); border-radius: var(--radius-s); max-height: 280px; overflow: auto; }
+.ask-timeline { list-style: none; margin: 6px 0 0; padding: 0; border: 1px solid var(--line); border-radius: var(--radius-s); max-height: 320px; overflow: auto; max-width: 900px; }
 .ask-tl {
   display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; gap: 0 8px; align-items: center; width: 100%; text-align: left;
   border: 0; border-top: 1px solid var(--line); background: var(--surface); padding: 6px 10px; cursor: pointer; font: inherit; font-size: 12.5px; color: inherit;
@@ -654,7 +790,7 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .ask-tl-subj { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* tabs and the table */
-.ask-tabs { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px; background: var(--segment); border-radius: var(--radius); }
+.ask-tabs { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px; background: var(--segment); border-radius: var(--radius); max-width: 720px; }
 .ask-tab {
   flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 30px; padding: 0 8px; border: 0;
   border-radius: var(--radius-s); background: transparent; cursor: pointer; font: inherit; font-size: 12.5px; font-weight: 500; color: var(--text-2); white-space: nowrap;
@@ -717,47 +853,17 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .ask-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .ask-field input, .ask-field select { width: 100%; }
 
-/* history */
-.ask-history { margin-top: 20px; }
-.ask-hist-list { list-style: none; margin: 6px 0 0; padding: 0; }
-.ask-hist { display: flex; align-items: center; gap: 6px; padding: 6px 0; border-top: 1px solid var(--line); }
-.ask-hist.current .ask-hist-q { font-weight: 600; }
-.ask-hist-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.ask-hist-q { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
-
-.ask-back { position: fixed; right: 16px; bottom: 16px; z-index: var(--z-toast); box-shadow: var(--shadow-pop); }
-
-:is(.ask-chip, .ask-tab, .ask-grid .cell, .ask-tl):focus-visible,
-.ask-panel textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* the table's controls */
+:is(.ask-chip, .ask-tab, .ask-grid .cell, .ask-tl):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .ask-grid .cell:focus-visible { outline-offset: -2px; }
-
-/* docked beside the list on wide screens; over it below 1300 px (docking there would leave the email too narrow
-   to read); the whole width on phones. While docked the list never takes the reading pane's last 320 px, whatever
-   width was saved by dragging the splitter with the panel closed. */
-@media (min-width: 1300px) {
-  .panes.ask-open { grid-template-columns: 264px minmax(0, 1fr) var(--ask-w); }
-  .panes.ask-open.layout-columns .main-col {
-    grid-template-columns: min(var(--list-w, 51%), calc(100% - 329px)) 9px minmax(320px, 1fr);
-  }
-}
-@media (max-width: 1299.98px) {
-  .ask-panel.ask-overlay {
-    position: absolute; top: 0; right: 0; bottom: 0; width: min(var(--ask-w), 100%); z-index: var(--z-drawer);
-    box-shadow: var(--shadow-pop); animation: ask-in .22s var(--ease);
-  }
-}
-@keyframes ask-in { from { opacity: 0; transform: translateX(16px); } to { opacity: 1; transform: none; } }
-@media (max-width: 860px) {
-  .ask-panel.ask-overlay { width: 100%; border-left: 0; }
-}
 @media (pointer: coarse) {
   .ask-chip, .ask-tab, .ask-tl { min-height: 44px; }
   .ask-grid .cell, .ask-grid .ask-plain { padding-block: 12px; }
   .ask-ref { min-width: 24px; min-height: 24px; }
-  .ask-form textarea { font-size: 16px; }
+  .chat-input-row textarea { font-size: 16px; }
 }
 @media print {
-  .ask-panel, .ask-back { display: none !important; }
+  .chat-head, .chat-dock, .askpage-head .ask-dl { display: none !important; }
 }
 
 /* ================================================================ smaller screens */

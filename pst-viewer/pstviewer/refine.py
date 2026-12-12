@@ -19,7 +19,7 @@ from typing import Callable
 
 from . import askread, cues, llm, prompts, skills, table, textutil
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
-from .askstore import AskStore, Filters, Plan, Task, VersionConflict
+from .askstore import STATIC_ROUTES, AskStore, Filters, Plan, Task, VersionConflict
 
 log = logging.getLogger("pstviewer.ask")
 
@@ -338,8 +338,9 @@ _COMPARE = (("before", "before"), ("after", "after"), ("at least", "gte"), ("ove
 
 
 def _parse_row_filter(t: str, columns: list[dict]) -> list[dict] | None:
-    m = re.fullmatch(r"(only|keep|show only|remove|drop|delete|hide)\s+(?:the\s+)?(?:rows?|ones|those)\s+"
-                     r"(?:where|with|whose|that have|having)\s+(.+)", t, flags=re.I)
+    m = re.fullmatch(r"(only|keep|show only|remove|drop|delete|hide)\s+(?:the\s+)?(?:rows?|ones|those|people|"
+                     r"persons|contacts|e-?mails|mails|messages)\s+(?:where|with|whose|(?:that|who|which)\s+(?:have|has)|"
+                     r"having)\s+(.+)", t, flags=re.I)
     if not m:
         m2 = re.fullmatch(r"only\s+(?:rows?\s+)?(?:where|with)\s+(.+)", t, flags=re.I)
         if not m2:
@@ -406,7 +407,7 @@ def _parse_columns(t: str, columns: list[dict], plan: Plan) -> list[dict] | None
                      r"\s+(?:the\s+|their\s+)?(.{2,40})", t, flags=re.I) or \
         re.fullmatch(r"(?:add|include|show)\s+(?:a\s+|an\s+|the\s+|their\s+)?(.+?)\s+columns?", t, flags=re.I) or \
         re.fullmatch(r"add\s+(?:a\s+|an\s+|the\s+|their\s+|his\s+|her\s+)?(.{2,40})", t, flags=re.I)
-    if m and plan.route != "directory":
+    if m and plan.route not in STATIC_ROUTES:
         phrase = m.group(1).strip(" '\"")
         col = _match_column(phrase, columns)
         if col:
@@ -420,10 +421,87 @@ def _parse_columns(t: str, columns: list[dict], plan: Plan) -> list[dict] | None
         label = phrase[:1].upper() + phrase[1:]
         return [{"op": "add_column", "field": field, "label": label[:60]},
                 {"op": "add_field", "field": field, "label": label[:60]}]
-    if m and plan.route == "directory":
+    if m and plan.route in STATIC_ROUTES:
         col = _match_column(m.group(1), columns)
         return [{"op": "show_column", "column": col["key"]}] if col else None
     return None
+
+
+_ROW_NOUNS = (r"(?:people|persons|contacts|names|ones|those|rows|e-?mails|mails|messages|entries|records|results|"
+              r"addresses|senders|recipients|companies|folks|guys)")
+_ROW_PREP = (r"(?:from|at|with|in|of|about|on|for|named|called|mentioning|containing|including|"
+             r"(?:that|which|who)\s+(?:mention|mentions|contain|contains|include|includes)|related\s+to)")
+_ROW_WHO = r"(?:(?:who|that|which)\s+(?:are|is|were|was|come|comes|came|work|works)\s+)?"
+_KEEP_MENTION = (
+    re.compile(rf"(?:(?:please\s+)?(?:show|give|list)\s+(?:me\s+)?)?(?:only|just)\s+(?:show\s+|keep\s+|list\s+)?"
+               rf"(?:the\s+)?(?:{_ROW_NOUNS}\s+)?{_ROW_WHO}(?:{_ROW_PREP}\s+)?(.+?)(?:\s+only)?", re.I),
+    re.compile(rf"(?:show\s+(?:me\s+)?|keep\s+|list\s+)?(?:the\s+)?{_ROW_NOUNS}\s+{_ROW_WHO}{_ROW_PREP}\s+(.+?)\s+only",
+               re.I),
+    re.compile(r"filter\s+(?:it\s+|them\s+|this\s+|the\s+list\s+|the\s+table\s+)?(?:down\s+)?(?:to|by|on|for)\s+(.+)",
+               re.I),
+    re.compile(rf"(?:keep|narrow\s+(?:it\s+|this\s+)?(?:down\s+)?to)\s+(?:only\s+)?(?:the\s+)?(?:{_ROW_NOUNS}\s+)?"
+               rf"{_ROW_WHO}(?:{_ROW_PREP}\s+)?(.+)", re.I),
+)
+_DROP_MENTION = (
+    re.compile(rf"(?:remove|drop|exclude|leave\s+out|take\s+out|hide|skip|without|except|not)\s+(?:the\s+)?"
+               rf"(?:{_ROW_NOUNS}\s+)?{_ROW_WHO}(?:{_ROW_PREP}\s+)?(.+)", re.I),
+    re.compile(rf"(?:no|none\s+of\s+the)\s+{_ROW_NOUNS}\s+{_ROW_WHO}{_ROW_PREP}\s+(.+)", re.I),
+)
+_NOT_A_VALUE = frozenset({"it", "them", "this", "that", "these", "those", "ones", "rows", "people", "one", "row",
+                          "duplicates", "duplicate", "the", "a", "an", "me", "us", "all", "everything", "everyone"})
+
+
+def parse_mention(text: str) -> dict | None:
+    """A word to keep (or drop) the rows that mention it, in any cell: "only people from bluepeak", "just the
+    ones at larkspurtech.test", "filter to selma", "remove the ones from contoso". For lists the program built
+    without the AI (people, emails), where there is no search to run again. None when the sentence is not one.
+    Returns {"match": "contains" | "not_contains", "value": word}."""
+    t = _clean_text(text)
+    if not t or len(t) > 200:
+        return None
+    for match, patterns in (("contains", _KEEP_MENTION), ("not_contains", _DROP_MENTION)):
+        for rx in patterns:
+            m = rx.fullmatch(t)
+            if not m:
+                continue
+            value = re.sub(r"^(?:the|a|an)\s+", "", m.group(1).strip(" '\"“”‘’"), flags=re.I)
+            value = re.sub(r"\s+(?:please|ones|people|only)$", "", value, flags=re.I).strip(" '\"“”‘’")
+            if _plain_value(value):
+                return {"match": match, "value": value}
+    return None
+
+
+# Words that make "only X" more than one word to look for ("more than 10 emails", "not from acme", "the top 10",
+# "x and y", "the names", "she sent"): the AI reads those.
+_NOT_IN_VALUE = frozenset("""
+not no non more less than over under above below least most top first last latest newest oldest recent earliest
+number count total how many much names name columns column and or but nor either neither both all every each any
+who whom whose which what when where why that this these those them they she he her him his hers their it its
+me us we i you my our your sent received send receive got emailed wrote replied forwarded with without has have
+had having is are was were be been do does did can could should would will just only also too very please
+checking going sure ok okay thanks thank yes nope
+email emails mail mails message messages people persons person contacts contact rows row ones one entries entry
+results result everyone everybody list table file
+""".split())
+
+
+def _plain_value(value: str) -> bool:
+    """One to three words, a name, a company or an address, worth looking for in the rows."""
+    if not 2 <= len(value) <= 60 or value.casefold() in _NOT_A_VALUE or re.search(r"[?!,;:()\d]", value):
+        return False
+    words = value.split()
+    if len(words) > 3:
+        return False
+    low = [w.casefold().strip(".'\"") for w in words]
+    if any(w in _NOT_IN_VALUE or askplan_month(w) for w in low):
+        return False
+    return True
+
+
+def askplan_month(word: str) -> bool:
+    return bool(re.fullmatch(r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+                             r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|today|yesterday|"
+                             r"week|weeks|month|months|year|years", word))
 
 
 def parse_local(text: str, columns: list[dict], plan: Plan, *, filters: Filters | None = None,
@@ -455,7 +533,7 @@ def parse_local(text: str, columns: list[dict], plan: Plan, *, filters: Filters 
     rows = _parse_row_filter(t, columns)
     if rows:
         return rows
-    if plan.route != "directory":
+    if plan.route not in STATIC_ROUTES:
         for parser in (lambda: _parse_dates(t, current), lambda: _parse_events(t, current),
                        lambda: _parse_skills(t, current),
                        lambda: _parse_company(t, [*(companies or []), *([plan.company] if plan.company else []),
@@ -516,7 +594,7 @@ def _extracted(plan: Plan) -> set[str]:
 
 def followup(ops: list[dict], plan: Plan, searched: dict) -> list[dict]:
     """Task specs [{"kind","payload","priority"}] for the AI part of validated operations. Pure."""
-    if plan is None or plan.route == "directory":
+    if plan is None or plan.route in STATIC_ROUTES:
         return []
     out: list[dict] = []
     extracted = _extracted(plan)
@@ -627,7 +705,9 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
     sample = [{"id": r["id"], "cells": {k: str(c.get("v") or "")[:200] for k, c in r["cells"].items() if k in visible}}
               for r in page]
     system = prompts.REFINE_SYSTEM
-    user = prompts.refine_user(text, cols, sample, _filters_dict(filters))
+    fixed = plan.route in STATIC_ROUTES      # a list of people or emails: no search to change, no fields to read
+    user = prompts.refine_user(text, cols, sample, _filters_dict(filters), str(store.get("request") or ""),
+                               fixed_list=fixed)
     schema = prompts.refine_schema([c["key"] for c in cols])
     est = llm.estimate_tokens(system + user + json.dumps(schema, separators=(",", ":")))
     req = ChatRequest(purpose="refine", system=system, user=user, schema_name="refine", schema=schema,
@@ -651,23 +731,37 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
             log.info("refine failed", extra={"task": task.task_id, "code": e.code})
             break
     if data is None:
-        store.event("refined", v=base_v, label="",
-                    reply="I could not work out that change. Try saying it another way.")
+        store.event("refined", v=base_v, label="", reply=NOT_WORKED_OUT)
+        _chat(store, task, NOT_WORKED_OUT, "error")
         store.finish_task(task.task_id, "failed", "refine_failed")
         return
     reply = data.get("reply")
     reply = re.sub(r"\s+", " ", reply).strip()[:300] if isinstance(reply, str) else ""
+    question = data.get("new_question")
+    question = re.sub(r"\s+", " ", question).strip()[:prompts.MAX_REQUEST_CHARS] if isinstance(question, str) else ""
     raw_ops = data.get("ops")
     raw_ops = (raw_ops if isinstance(raw_ops, list) else [] if raw_ops is None else [raw_ops])[:MAX_OPS]
     dropped = 0
     ops: list[dict] = []
     for raw in raw_ops:
         op = _clean_op(raw) if isinstance(raw, dict) else {}
+        if fixed and op.get("op") in _NOT_FOR_LISTS:
+            dropped += 1
+            continue
         if not op or not _well_formed(op) or not _rows_named(op, text) or \
                 (op.get("op") == "edit_cell" and not _typed(op.get("value") or "", text)):
             dropped += 1
             continue
         ops.append(op)
+    if question and not ops and payload.get("first"):
+        question = ""                 # the question itself, narrowing its own list: not another question
+    if question and not ops:
+        # Another question, not a change: the browser asks it (the question goes in the chat, never an event).
+        _chat(store, task, question, "new")
+        store.event("refined", v=base_v, label="", reply="", new=True)
+        store.finish_task(task.task_id, "done")
+        log.info("refine became a new question", extra={"task": task.task_id})
+        return
     # The answer may have changed while the AI was asked (the person hid a column, pressed Undo): the change is
     # applied on top of the version current now, never on the one read before the call.
     v, label, valid, bad = base_v, "", [], 0
@@ -692,11 +786,30 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
     dropped += bad
     if dropped:
         reply = (reply + " " if reply else "") + "Some changes could not be applied."
-    for spec in followup(valid, plan, store.get("searched") or {}):
+    for spec in ([] if fixed else followup(valid, plan, store.get("searched") or {})):
         store.add_task(spec["kind"], [], [], spec["payload"], spec["priority"])
     store.event("refined", v=v, label=label, reply=reply)
+    said = " ".join(x for x in (f"Done: {label.rstrip('.')}." if label else "", reply if reply != label else "") if x)
+    try:
+        rows = int(table.counts(store, v).get("answer") or 0) if label else None
+    except Exception:
+        rows = None
+    _chat(store, task, said or "Done.", "done" if label else "said", rows=rows)
     store.finish_task(task.task_id, "done")
     log.info("refine applied", extra={"task": task.task_id, "ops": len(valid), "dropped": dropped})
+
+
+NOT_WORKED_OUT = "I could not work out that change. Try saying it another way."
+# operations a list made without the AI cannot take: it has no search to change and no emails read for fields
+_NOT_FOR_LISTS = frozenset({"set_filters", "add_field", "read_more", "add_column"})
+
+
+def _chat(store: AskStore, task: Task, reply: str, state: str, *, rows: int | None = None) -> None:
+    """The reply to the typed message this task answers, in the chat kept with the question."""
+    try:
+        store.finish_chat(task.task_id, reply, state, rows=rows)
+    except Exception as e:          # the chat is a record; the change itself is what matters
+        log.info("refine chat not kept: %s", type(e).__name__)
 
 
 def _valid_ops(ops: list[dict], cols: list[dict]) -> tuple[list[dict], int]:

@@ -30,10 +30,10 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from . import (__version__, askexport, askplan, askstore, config, emlbuild, export, indexdb, picker, ratelimit,
-               refine, search, store, table, textutil, triage, workfolder)
-from .sessions import (ASK_GONE, BROKEN_LABELS, NOT_PST, Session, SessionError, index_failed_label, index_label,
-                       index_stage_words, manager)
+from . import (__version__, askchat, askexport, askplan, askstore, config, emlbuild, export, indexdb, mails, picker,
+               ratelimit, refine, search, store, table, textutil, triage, workfolder)
+from .sessions import (ASK_GONE, BROKEN_LABELS, FINAL_STATES, NOT_PST, Session, SessionError, index_failed_label,
+                       index_label, index_stage_words, manager)
 from .worker import read_json
 
 log = logging.getLogger("pstviewer.web")
@@ -1261,6 +1261,9 @@ NO_AI_HERE = ("This list is built from the mailbox without AI, so it cannot read
               "information. Ask a new question for that.")
 NOT_UNDERSTOOD = ("I did not understand that change. Try for example: hide Phone, sort by Last seen, or only rows "
                   "where Company contains acme.")
+DOWNLOADS = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+             "csv": "text/csv; charset=utf-8", "pdf": "application/pdf",
+             "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
 MAX_DOWNLOAD_ROWS = 50_000
 _ask_locks = [threading.Lock() for _ in range(64)]
 
@@ -1300,6 +1303,16 @@ def _ask_lock(aid: str) -> threading.Lock:
     return _ask_locks[int(hashlib.sha256(aid.encode()).hexdigest()[:4], 16) % len(_ask_locks)]
 
 
+_message_locks = [threading.Lock() for _ in range(64)]
+
+
+def _message_lock(aid: str, n: int) -> threading.Lock:
+    """One chat message is asked as a new question once at a time. Held around ask locks taken one after the
+    other, never inside one: two of the 64 ask locks are never held together (they may be the same lock)."""
+    key = f"{aid}:{n}".encode()
+    return _message_locks[int(hashlib.sha256(key).hexdigest()[:4], 16) % len(_message_locks)]
+
+
 @contextmanager
 def _ask_store(sid: str, aid: str):
     try:
@@ -1330,12 +1343,13 @@ def _plan_of(st: askstore.AskStore):
     plan = st.plan()
     if plan is None and st.get("kind") == "directory":
         plan = askplan.quick_route(st.get("request") or "") or askplan.quick_route("Everyone in this mailbox")
-    return plan
+    return plan if plan is not None or st.get("kind") != "mails" else askplan.mails_plan(None)
 
 
 def _no_ai(st: askstore.AskStore, plan) -> bool:
-    """A directory is built without AI: it takes table changes only."""
-    return st.get("kind") == "directory" or (plan is not None and plan.route == "directory")
+    """Tables of stored cells (a directory, a list of emails, a written answer's emails) take only the changes
+    the program makes by itself; anything else is asked as a new question."""
+    return askstore.is_static(st, plan)
 
 
 def _ai_ready() -> None:
@@ -1434,6 +1448,21 @@ def _summary(st: askstore.AskStore) -> list[dict] | None:
             refs = line.get("src") if isinstance(line.get("src"), list) else []
             out.append({"text": str(line["text"]), "src": src.many(refs[:5]), "src_total": len(refs)})
     return out
+
+
+def _answer(st: askstore.AskStore) -> dict | None:
+    """The written answer (a mail list's sentence, or the AI's answer with its facts' sources resolved)."""
+    raw = st.get("answer")
+    if not isinstance(raw, dict) or not raw.get("text"):
+        return None
+    src = _Sources(st)
+    parts = []
+    for p in raw.get("parts") or []:
+        if isinstance(p, dict) and p.get("text"):
+            refs = p.get("src") if isinstance(p.get("src"), list) else []
+            parts.append({"text": str(p["text"]), "src": src.many(refs[:5]), "src_total": len(refs)})
+    return {"text": str(raw["text"]), "parts": parts, "convs": int(raw.get("convs") or 0),
+            "emails": int(raw.get("emails") or 0), "count": raw.get("count"), "failed": bool(raw.get("failed"))}
 
 
 def _has_table(st: askstore.AskStore) -> bool:
@@ -1579,21 +1608,50 @@ async def create_ask(request: Request, sid: str):
     if kind not in ("question", "directory"):
         return _err("Unknown kind of question.", 400)
     tz = textutil.tz_minutes(body.get("tz")) if isinstance(body.get("tz"), int) else 0
+    shown = body.get("shown") if isinstance(body.get("shown"), str) else ""
+    shown = shown.strip()[:1000] if shown.strip() != text.strip() else ""
+    # A message typed after another answer that turned out to be a new question: {"ask": aid, "n": message}
+    origin = body.get("from") if isinstance(body.get("from"), dict) else None
+    from_aid = origin.get("ask") if origin and isinstance(origin.get("ask"), str) else None
+    from_n = origin.get("n") if origin and isinstance(origin.get("n"), int) and not isinstance(origin.get("n"), bool) \
+        else None
 
-    def work() -> tuple[str, str]:
+    def start(given=None) -> tuple[str, str]:
+        """given: the plan a chat message was already read as (a changed list of emails)."""
         k = kind
-        if k == "question":
+        if given is not None and given.route in askstore.STATIC_KINDS:
+            k = given.route
+        elif k == "question":
             plan = askplan.quick_route(text)
-            if plan is not None and plan.route == "directory":
-                k = "directory"          # needs no AI: built at once instead of waiting for the AI service
+            if plan is not None and plan.route in askstore.STATIC_KINDS and \
+                    not (plan.route == "directory" and askplan.directory_narrows(text)):
+                k = plan.route           # needs no AI: built at once instead of waiting for the AI service
         manager.want_index(sid)
-        aid, state = manager.start_ask(sid, s.owner, text, k, tz_min=tz)
-        if k == "directory" and state == "searching":
-            state = manager.build_directory(sid, aid)
+        aid, state = manager.start_ask(sid, s.owner, text, k, tz_min=tz, shown=shown)
+        if given is not None and k in askstore.STATIC_KINDS:
+            with _ask_lock(aid), _ask_store(sid, aid) as b:
+                b.save_plan(given)
+        if k in askstore.STATIC_KINDS and state == "searching":
+            state = manager.build_static(sid, aid)
         return aid, state
 
-    aid, state = await run_in_threadpool(work)
-    return JSONResponse({"id": aid, "state": state}, status_code=201)
+    def work() -> tuple[str, str, bool]:
+        if not (from_aid and from_n is not None):
+            return (*start(), True)
+        with _message_lock(from_aid, from_n):
+            with _ask_lock(from_aid), _ask_store(sid, from_aid) as a:
+                entry = a.chat_entry(from_n)
+                if entry is None or entry["state"] not in ("new", "asked"):
+                    raise SessionError("That message is not a question to ask.", 400, "bad_request")
+                if entry["state"] == "asked" and entry.get("ask"):
+                    return entry["ask"], manager.ask_state(sid, entry["ask"]).get("state") or "queued", False
+            aid, state = start(entry.get("plan"))       # takes the new ask's lock: not inside the other one
+            with _ask_lock(from_aid), _ask_store(sid, from_aid) as a:
+                a.chat_asked(from_n, aid)
+            return aid, state, True
+
+    aid, state, created = await run_in_threadpool(work)
+    return JSONResponse({"id": aid, "state": state}, status_code=201 if created else 200)
 
 
 @app.get("/api/sessions/{sid}/asks/{aid}")
@@ -1606,26 +1664,54 @@ def get_ask(request: Request, sid: str, aid: str):
         version = a.version(v) or {}
         usage = a.usage_totals() or {}
         filters = None
-        if plan is not None and plan.route != "directory":
+        if plan is not None and not askstore.is_static(a, plan):
             filters = _jsonable(table.effective_filters(a, v))
+        chat = a.chat()
+        if any(e["state"] == "working" for e in chat) and st.get("state") in FINAL_STATES \
+                and not manager.ask_active(sid, aid):
+            # the work on this answer ended without making a typed change (stopped, switched off, the session
+            # ended, its process was lost): the message says so, instead of "Working on it…" for ever
+            why = str(st.get("label") or "").strip()
+            before = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 15))   # as chat times are
+            with _ask_lock(aid):
+                a.end_refines(f"That change was not made. {why}".strip() if why else
+                              "That change was not made. Type it again to try once more.", before=before)
+            chat = a.chat()
         return {
-            "id": aid, "request": a.get("request") or "", "kind": a.get("kind") or "question",
+            "id": aid, "request": a.get("request") or "", "shown": a.get("shown") or "",
+            "kind": a.get("kind") or "question",
             "route": plan.route if plan else a.get("route"), "row_kind": plan.row_kind if plan else a.get("row_kind"),
             "state": st.get("state") or "queued", "why": st.get("why"), "label": st.get("label") or "",
             "note": st.get("note"), "round": st.get("round") or 0, "resume_at": st.get("resume_at"),
             "expires_at": s.expires_at(),
             "progress": {k: st.get(k) for k in ("matched", "convs", "done", "total", "rows", "review", "outside",
-                                                "unread", "eta_s", "cap", "cap_hit", "plan", "daily_cap")},
+                                                "unread", "eta_s", "cap", "cap_hit", "plan", "daily_cap",
+                                                "tokens", "set_aside")},
             "understood": a.get("understood") or [], "assumptions": list(plan.assumptions) if plan else [],
             "stages": a.stages(), "piles": a.piles(), "columns": a.get("columns") or [], "filters": filters,
             "current_v": v, "parent_v": version.get("parent"),
             "undo_label": version.get("label") if v > 1 else None, "rows_rev": a.get("rows_rev") or 0,
-            "summary": _summary(a), "timeline": a.get("timeline"), "also_found": a.get("also_found"),
+            "found": _found(a, v),
+            "summary": _summary(a), "answer": _answer(a), "chat": chat, "timeline": a.get("timeline"),
+            "also_found": a.get("also_found"),
             "partial": st.get("state") != "done", "stopped": bool(a.get("stopped")),
             "empty_label": a.get("empty_label"),
             "usage": {"requests": int(usage.get("requests") or 0), "tokens": int(usage.get("tokens") or 0)},
             "queue": {"ahead": st.get("ahead") or 0},
         }
+
+
+def _found(a: askstore.AskStore, v: int) -> int | None:
+    """The rows the answer first had, once changes typed after it have changed them (the chat's first reply
+    keeps saying what was found; each change says how many rows are left)."""
+    if v <= 1 or not _has_table(a):
+        return None
+    try:
+        if not a.chat():
+            return None     # changed only by the question's own words or the table's buttons: the rows now
+        return int(table.counts(a, 1).get("answer") or 0)
+    except Exception:
+        return None
 
 
 @app.get("/api/sessions/{sid}/asks/{aid}/events")
@@ -1678,13 +1764,22 @@ async def ask_ops(request: Request, sid: str, aid: str):
 
 @app.post("/api/sessions/{sid}/asks/{aid}/refine")
 async def ask_refine(request: Request, sid: str, aid: str):
-    _ask_session(request, sid)
+    s = _ask_session(request, sid)
     body = await _json(request)
     text = body.get("text")
-    if not isinstance(text, str) or not text.strip() or len(text) > 500:
-        return _err("Please type a change of at most 500 characters.", 400)
+    # open: a chat message that may also be a file of this answer or another question (the program decides)
+    open_ = body.get("open") is True
+    longest = 1000 if open_ else 500
+    if not isinstance(text, str) or not text.strip() or len(text) > longest:
+        return _err(f"Please type a change of at most {longest} characters.", 400)
     text = text.strip()
     base_v = _int_arg(body, "base_v")
+
+    def rows_now(a, v) -> int | None:
+        try:
+            return int(table.counts(a, v).get("answer") or 0)
+        except Exception:
+            return None
 
     def work() -> dict:
         with _ask_lock(aid), _ask_store(sid, aid) as a:
@@ -1692,36 +1787,99 @@ async def ask_refine(request: Request, sid: str, aid: str):
             plan = _plan_of(a)
             if plan is None:
                 raise SessionError(NOT_READY, 409, "not_ready")
+            if open_:
+                fmt = askchat.file_only(text)
+                if fmt:
+                    n = a.add_chat(text, "", "file", fmt=fmt)
+                    return {"kind": "file", "fmt": fmt, "n": n}
+            static = askstore.is_static(a, plan)
             # "include offers" adds to the filters of the version shown, not to the plan's first ones
-            filters = table.effective_filters(a, cur) if plan.route != "directory" else None
-            companies = table.company_names(a) if plan.route != "directory" else None
+            filters = table.effective_filters(a, cur) if not static else None
+            companies = table.company_names(a) if not static else None
             ops = refine.parse_local(text, _columns(a, cur), plan, filters=filters, companies=companies)
+            if ops is None and open_ and plan.route == "mails" and (_LEANS.match(text) or not _own_question(text)):
+                # "and in 2023?", "what about Selma?", "and the ones she sent us?": this list, changed (a whole
+                # question, "emails we got in the last week of March", is its own list, asked below)
+                merged = _mail_follow_up(s, text, plan, a.get("mailbox_dates") or {})
+                if merged is not None:
+                    return _new_question(a, text, askplan.mails_question(merged), plan=merged)
+            if ops is None and open_ and static:
+                # "only people from bluepeak", "remove ben": the rows of this list that mention it (as a whole
+                # word); when no row does, the AI reads the message below
+                want = refine.parse_mention(text)
+                if want and table.mentions(a, cur, want["value"]):
+                    ops = [{"op": "filter_rows", "column": table.ANY_COLUMN, **want}]
+            if ops is None and open_ and _own_question(text):
+                # a question of its own ("everyone", "emails to x"), unless it leans on this one ("and to x?")
+                return _new_question(a, text, askchat.with_context(text, a.get("request") or "")
+                                     if askchat.leans(text) else text)
             if ops is None:          # not a change the program understands by itself: one AI request
-                if _no_ai(a, plan):
+                # a list of people or emails: the AI changes it, or says which new question the message is
+                ai_list = open_ and plan.route in askstore.STATIC_KINDS
+                if _no_ai(a, plan) and not ai_list:
+                    if open_:
+                        return _new_question(a, text, askchat.with_context(text, a.get("request") or ""))
                     raise SessionError(NOT_UNDERSTOOD, 400, "not_understood")
                 _ai_ready()
                 _can_queue(a, sid, aid, refine_task=True)
                 task_id = a.add_task("refine", [], [], {"text": text, "base_v": cur}, -100)
+                a.add_chat(text, "", "working", task_id=task_id)
             elif not ops:
                 v = table.undo(a)
                 _note_counts(sid, aid, a, v)
+                a.add_chat(text, "Undone.", "done", rows=rows_now(a, v))
                 return {"kind": "undo", "v": v}
             else:
                 result, tasks = _apply_ops(a, cur, ops, queue_check=lambda: _can_queue(a, sid, aid))
                 if not tasks:
                     _note_counts(sid, aid, a, result["v"])
+                label = str(result.get("label") or "").rstrip(".")
+                a.add_chat(text, f"Done: {label}." if label else "Done.", "done", rows=rows_now(a, result["v"]))
                 result = {"kind": "local", **result}
                 return _enqueue_after(sid, aid, result) if tasks else result
         try:
             manager.enqueue_ask(sid, aid)
-        except SessionError:
+        except SessionError as e:
             # Refused after all (the queue filled meanwhile): the typed change is not kept for later.
             with _ask_lock(aid), _ask_store(sid, aid) as a:
                 a.finish_task(task_id, "failed", "not queued")
+                a.finish_chat(task_id, str(e), "error")
             raise
         return {"kind": "queued", "reply": "Working on it…"}
 
     return await run_in_threadpool(work)
+
+
+# a message that starts by leaning on the answer above it ("and from ben", "now selma", "only march")
+_LEANS = re.compile(r"(?i)\s*(?:and|also|plus|but|or|now|then|only|just|same|instead|what\s+about|how\s+about)\b")
+_BACK_REFERENCE = re.compile(r"(?i)\b(?:she|he|her|him|hers|his|they|them|their|it|its|those|these|that|same)\b")
+
+
+def _own_question(text: str) -> bool:
+    """A chat message that is a question of its own ("everyone in this mailbox", "emails to x@y"), not one
+    that leans on the answer above it ("how many did she send": she is the person of that answer)."""
+    plan = askplan.quick_route(text)
+    if plan is None:
+        return False
+    return not (_BACK_REFERENCE.search(text) and not plan.person)
+
+
+def _mail_follow_up(s: Session, text: str, plan, stats: dict):
+    """mails_follow_up, with the mailbox's people to tell a name ("and ben?") from a word ("with invoice")."""
+    try:
+        with _db(s) as conn:
+            if indexdb.has_index(conn):
+                return askplan.mails_follow_up(text, plan, stats=stats, known=lambda n: mails.is_known(conn, n))
+    except (SessionError, sqlite3.Error, OSError):
+        pass
+    return askplan.mails_follow_up(text, plan, stats=stats)
+
+
+def _new_question(a: askstore.AskStore, text: str, question: str, plan=None) -> dict:
+    """A chat message that is another question: kept in this answer's chat, for the browser to ask. plan: the
+    list of emails it was read as, which the new question is built from (no reading again, no AI)."""
+    n = a.add_chat(text, question[:1000], "new", plan=plan)
+    return {"kind": "new", "n": n, "question": question[:1000]}
 
 
 @app.post("/api/sessions/{sid}/asks/{aid}/undo")
@@ -1758,7 +1916,7 @@ async def ask_continue(request: Request, sid: str, aid: str):
 def ask_download(request: Request, sid: str, aid: str, fmt: str = Query("xlsx", alias="format"), v: int = 0,
                  tab: str = "answer", tz: int = 0):
     _ask_session(request, sid)
-    if fmt not in ("xlsx", "csv") or tab not in ASK_TABS:
+    if fmt not in DOWNLOADS or tab not in ASK_TABS:
         return _err("Unknown download format.", 400)
     tz = max(-14 * 60, min(14 * 60, tz))
     with _ask_store(sid, aid) as a:
@@ -1773,9 +1931,13 @@ def ask_download(request: Request, sid: str, aid: str, fmt: str = Query("xlsx", 
                         "first, for example to one year or one client.", 413, code="too_many_rows")
         if fmt == "xlsx":
             data = askexport.build_xlsx(a, v, tz_offset_min=tz)
-            ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        elif fmt == "pdf":
+            data = askexport.build_pdf(a, v, tz_offset_min=tz)
+        elif fmt == "docx":
+            data = askexport.build_docx(a, v, tz_offset_min=tz)
         else:
-            data, ctype = askexport.build_csv(a, v, tab), "text/csv; charset=utf-8"
+            data = askexport.build_csv(a, v, tab)
+        ctype = DOWNLOADS[fmt]
         name = askexport.file_name(a, fmt, tz_offset_min=tz)
     return Response(data, media_type=ctype, headers={"Content-Disposition": _disposition("attachment", name),
                                                      "Cache-Control": "no-store"})

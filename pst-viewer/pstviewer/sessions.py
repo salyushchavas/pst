@@ -92,10 +92,12 @@ class AiEntry:
 @dataclass
 class AskInfo:
     """What the Manager keeps in memory about one ask (the rest lives in the ask's folder)."""
-    kind: str                         # question | directory
+    kind: str                         # question | directory | mails (directory and mails need no AI)
     request: str
     created: float
     waiting_index: bool = False       # in state queued_index: released when the pre-index is ready
+    shown: str = ""                   # what the person typed, when the question asked is a fuller one built
+    #                                   from it and the question before ("and in 2023?")
 
 
 EXIT_YIELD = askjob.EXIT_YIELD
@@ -109,6 +111,8 @@ LABEL_TLS = "Ask cannot check the AI service's certificate from this computer. T
 LABEL_INTERNAL = "Something went wrong while answering. Your partial results are kept."
 BROKEN_LABELS = {"auth": LABEL_AUTH, "tls": LABEL_TLS}
 LABEL_DIRECTORY = "Listing everyone in this mailbox…"
+LABEL_MAILS = "Listing the emails…"
+_STATIC_LABELS = {"directory": LABEL_DIRECTORY, "mails": LABEL_MAILS}
 WHY_STOPPED = "Stopped by you."
 WHY_ENDING = "This mailbox session is ending."
 ONE_ACTIVE_ASK = ("You already have a question being answered, perhaps in another file you have open. Stop it "
@@ -764,11 +768,11 @@ class Manager:
         return indexdb.status(s.dir)
 
     def start_ask(self, sid: str, owner: str, request: str, kind: str = "question", *,
-                  tz_min: int = 0) -> tuple[str, str]:
+                  tz_min: int = 0, shown: str = "") -> tuple[str, str]:
         """Create an ask and start it with no other call. Returns (aid, state). A directory ask returned in state
         "searching" is built by the caller with build_directory (the index is ready). `tz_min` is the user's time
         zone (minutes east of UTC): email dates in the answer are days of that zone."""
-        if kind not in ("question", "directory"):
+        if kind != "question" and kind not in askstore.STATIC_KINDS:
             raise SessionError("Unknown kind of question.", 400)
         request = (request or "").strip()
         if not request or len(request) > MAX_REQUEST_CHARS:
@@ -784,18 +788,18 @@ class Manager:
             try:
                 ask_dir.parent.mkdir(mode=0o700, exist_ok=True)
                 ask_dir.mkdir(mode=0o700)
-                self._create_store(ask_dir, request, kind, now, tz_min)
+                self._create_store(ask_dir, request, kind, now, tz_min, shown)
             except (OSError, sqlite3.Error) as exc:
                 shutil.rmtree(ask_dir, ignore_errors=True)
                 log.warning("session %s ask not created (%s)", s.id[:6], type(exc).__name__)
                 raise SessionError("The question could not be started. The server may be out of disk space.",
                                    507) from None
-            s.asks[aid] = AskInfo(kind=kind, request=request, created=now)
+            s.asks[aid] = AskInfo(kind=kind, request=request, created=now, shown=shown)
             s.index_wanted = True
             if not self._index_ready(s):
                 state = self._wait_index(s, aid)
-            elif kind == "directory":
-                self._set_state(ask_dir, "searching", LABEL_DIRECTORY)
+            elif kind in askstore.STATIC_KINDS:
+                self._set_state(ask_dir, "searching", _STATIC_LABELS[kind])
                 state = "searching"
             else:
                 self._enqueue(s, aid)
@@ -803,18 +807,21 @@ class Manager:
         log.info("session %s ask %s created (%s)", s.id[:6], _tag(aid), kind)
         return aid, state
 
-    def build_directory(self, sid: str, aid: str) -> str:
-        """Build a directory ask now, with no AI. The calling thread is the ask's holder until it returns."""
+    def build_static(self, sid: str, aid: str) -> str:
+        """Build an ask that needs no AI (a directory or a list of emails) now. The calling thread is the ask's
+        holder until it returns."""
         s = self._ask_session(sid)
         with self.lock:
             ask_dir = self._check_aid(s, aid)
         try:
-            askjob.run_directory(ask_dir, s.dir)
+            askjob.run_static(ask_dir, s.dir)
         except Exception as exc:
-            log.warning("ask %s directory failed (%s)", _tag(aid), type(exc).__name__)
+            log.warning("ask %s build without AI failed (%s)", _tag(aid), type(exc).__name__)
             if ask_dir.is_dir():
                 self._fail(ask_dir, "internal", LABEL_INTERNAL)
         return askstore.AskStore.read_state(ask_dir).get("state") or "failed"
+
+    build_directory = build_static
 
     def enqueue_ask(self, sid: str, aid: str, not_before: float = 0.0) -> None:
         """New work was added to an ask (a refine or follow-up task): run its child for it."""
@@ -822,7 +829,9 @@ class Manager:
         with self.lock:
             self._check_aid(s, aid)
             self._check_enqueue(s, aid)
-            self._enqueue(s, aid, not_before)
+            info = s.asks.get(aid)
+            # a list made without the AI stays shown as it is (done) while the AI makes a typed change to it
+            self._enqueue(s, aid, not_before, write=not (info and info.kind in askstore.STATIC_KINDS))
 
     def note_counts(self, sid: str, aid: str, counts: dict) -> None:
         """A change made here (a deleted row, a filter, Undo) changed the table: the progress line and History
@@ -877,7 +886,7 @@ class Manager:
                 return "stopping"
             info = s.asks[aid]
             current = askstore.AskStore.read_state(ask_dir)
-            if info.kind == "directory" or current.get("state") in FINAL_STATES:
+            if info.kind in askstore.STATIC_KINDS or current.get("state") in FINAL_STATES:
                 return current.get("state") or "partial"
             # Hold first: if ask.db cannot be written the ask stays queued, rather than leaving the queue while
             # its state still says it is waiting.
@@ -939,6 +948,15 @@ class Manager:
         with self.lock:
             return self._check_aid(s, aid)
 
+    def ask_active(self, sid: str, aid: str) -> bool:
+        """Has this ask a child running, or is it queued or waiting for its index (work still to come)?"""
+        s = self._ask_session(sid)
+        with self.lock:
+            self._check_aid(s, aid)
+            info = s.asks.get(aid)
+            return s.ask_running == aid or any(e.aid == aid for e in self.ai_queue) or \
+                bool(info and info.waiting_index)
+
     def ask_state(self, sid: str, aid: str) -> dict:
         """state.json as the panel needs it: waiting labels reflect the queue and the pre-index right now."""
         s = self._ask_session(sid)
@@ -960,8 +978,9 @@ class Manager:
         out = []
         for aid, info in items:
             st = askstore.AskStore.read_state(s.dir / "asks" / aid)
-            out.append({"id": aid, "request": info.request, "kind": info.kind, "state": st.get("state") or "queued",
-                        "label": st.get("label") or "", "created": info.created, "rows": int(st.get("rows") or 0)})
+            out.append({"id": aid, "request": info.request, "shown": info.shown, "kind": info.kind,
+                        "state": st.get("state") or "queued", "label": st.get("label") or "",
+                        "created": info.created, "rows": int(st.get("rows") or 0)})
         return out
 
     def ai_status(self, aid: str | None = None) -> dict:
@@ -1039,10 +1058,12 @@ class Manager:
         return not (e.resume or (e.rerun and self._pending(ask_dir) > 0))
 
     @staticmethod
-    def _create_store(ask_dir: Path, request: str, kind: str, now: float, tz_min: int = 0) -> None:
+    def _create_store(ask_dir: Path, request: str, kind: str, now: float, tz_min: int = 0, shown: str = "") -> None:
         st = askstore.AskStore(ask_dir, create=True)
         try:
             st.put("request", request)
+            if shown:
+                st.put("shown", shown)
             st.put("kind", kind)
             st.put("created", now)
             if tz_min:
@@ -1314,9 +1335,9 @@ class Manager:
             if not info.waiting_index:
                 continue
             info.waiting_index = False
-            if info.kind == "directory":
-                self._set_state(s.dir / "asks" / aid, "searching", LABEL_DIRECTORY)
-                threading.Thread(target=self.build_directory, args=(s.id, aid), name="pstv-directory",
+            if info.kind in askstore.STATIC_KINDS:
+                self._set_state(s.dir / "asks" / aid, "searching", _STATIC_LABELS[info.kind])
+                threading.Thread(target=self.build_static, args=(s.id, aid), name="pstv-static",
                                  daemon=True).start()
             else:
                 self._enqueue(s, aid)

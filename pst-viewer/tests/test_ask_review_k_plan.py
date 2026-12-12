@@ -138,13 +138,12 @@ COMPANIES = {**TO_JUNE, "companies": ["Robert Half", "Kelly Services", "Northwin
                                           "what did kelly say", "any update from kelly?"])
 def test_a_first_name_is_not_a_company(request_text):
     plan = askplan.rules_plan(request_text, TODAY, COMPANIES)
-    assert plan.route == "unsupported" and plan.company is None
+    assert plan.route == "answer" and plan.company is None
 
 
 @pytest.mark.parametrize("request_text,want", [
     ("robert half status", "Robert Half"), ("anything from kelly services", "Kelly Services"),
-    ("emails about the northwind project", "Northwind Bank"), ("news on the northwind account", "Northwind Bank"),
-    ("anything on northwind bank?", "Northwind Bank"),
+    ("news on the northwind account", "Northwind Bank"), ("anything on northwind bank?", "Northwind Bank"),
 ])
 def test_a_company_named_in_full_or_with_a_company_word(request_text, want):
     plan = askplan.rules_plan(request_text, TODAY, COMPANIES)

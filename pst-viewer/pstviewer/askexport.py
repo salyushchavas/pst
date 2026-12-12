@@ -1,4 +1,4 @@
-"""Download an answer as Excel (4 sheets) or CSV.
+"""Download an answer as Excel (4 sheets), CSV, PDF or Word.
 
 The workbook stays traceable after the session is deleted: every Answer cell's sources are listed in Sources
 (date, sender, recipients, subject, folder, attachment and the quote), and How this was made says what was
@@ -13,8 +13,8 @@ import re
 import time
 from datetime import date, datetime, timedelta, timezone
 
-from . import askjob, prompts, table, textutil, xlsx
-from .askstore import AskStore
+from . import askjob, docxdoc, pdfdoc, prompts, table, textutil, xlsx
+from .askstore import STATIC_KINDS, AskStore, is_static
 from .export import csv_cell
 
 NOT_STATED = table.NOT_STATED
@@ -51,8 +51,14 @@ def _state(store: AskStore) -> dict:
 
 
 def _directory(store: AskStore) -> bool:
+    """Rows stored whole (a directory, a list of emails, a written answer's emails): finished once built."""
+    return is_static(store, store.plan())
+
+
+def _no_ai(store: AskStore) -> bool:
+    """Built with no AI at all (a directory, a list of emails)."""
     plan = store.plan()
-    return (plan is not None and plan.route == "directory") or store.get("kind") == "directory"
+    return (plan is not None and plan.route in ("directory", "mails")) or store.get("kind") in STATIC_KINDS
 
 
 def _progress(store: AskStore) -> dict:
@@ -81,8 +87,8 @@ def is_partial(store: AskStore) -> bool:
 
 
 def file_name(store: AskStore, fmt: str, *, tz_offset_min: int = 0) -> str:
-    """ask-YYYYMMDD-HHMM[-partial].xlsx|csv, in the browser's local time."""
-    ext = "csv" if fmt == "csv" else "xlsx"
+    """ask-YYYYMMDD-HHMM[-partial].xlsx|csv|pdf|docx, in the browser's local time."""
+    ext = fmt if fmt in ("csv", "pdf", "docx") else "xlsx"
     stamp = _now_local(tz_offset_min).strftime("%Y%m%d-%H%M")
     return f"ask-{stamp}{'-partial' if is_partial(store) else ''}.{ext}"
 
@@ -230,7 +236,28 @@ def _review_sheet(store: AskStore, v: int, outside: list[dict], cols: list[dict]
 
 def _status(store: AskStore) -> str:
     if _directory(store):
-        return "Complete: built from the whole mailbox"
+        plan = store.plan()
+        route = plan.route if plan is not None else store.get("kind")
+        st = _state(store)
+        if is_partial(store):                 # downloaded before it was finished: never called complete
+            state = st.get("state")
+            if state == "failed":
+                why = "stopped by an error"
+            elif state == "paused":
+                why = _paused_why(st)
+            elif state == "partial":
+                label = str(st.get("label") or "")
+                m = re.match(r"Read [\d,]+ of [\d,]+ matching conversations?\. (.+)", label, re.S)
+                why = (m.group(1).strip() if m else label).rstrip(".") or "stopped"
+                why = why[:1].lower() + why[1:]
+            else:
+                why = "still being worked on"
+            return f"Not finished: {why}"
+        if route == "answer":
+            label = str(st.get("label") or "").strip()
+            return f"Complete: {label.rstrip('.')}" if label else "Complete"
+        return "Complete: built from the whole mailbox" if route == "directory" else \
+            "Complete: built from the emails' headers"
     p = _progress(store)
     st = _state(store)
     if not is_partial(store):
@@ -279,9 +306,13 @@ def _plan_words(st: dict) -> str:
 def _how_sheet(store: AskStore, v: int, counts: dict, *, tz_offset_min: int) -> list[list]:
     out: list[list] = [["Item", "Detail"], ["Status", _status(store)]]
     out.append(["Question", str(store.get("request") or "")])
-    directory = _directory(store)
+    directory = _no_ai(store)
     if directory:
         out.append(["How", DIRECTORY_NOTE])
+    answer = store.get("answer") or {}
+    if answer.get("text"):
+        out.append(["Answer", "\n".join([str(answer["text"]), *(f"- {p.get('text')}" for p in answer.get("parts") or []
+                                                                 if isinstance(p, dict))])])
     understood = store.get("understood") or []
     if understood:
         out.append(["What I understood", "\n".join(f"{c.get('k')}: {c.get('v')}" for c in understood
@@ -295,7 +326,7 @@ def _how_sheet(store: AskStore, v: int, counts: dict, *, tz_offset_min: int) -> 
     piles = store.piles()
     if piles:
         out.append(["Set aside", "\n".join(f"{p.get('label') or p.get('name')}: {p.get('count')}" for p in piles)])
-    if not directory:
+    if not _directory(store):
         p = _progress(store)
         out.append(["Conversations", f"read {p['read']} · not read {p['unread']} · could not be read {p['failed']}"
                     + (f" · beyond the limit {p['over_cap']}" if p["over_cap"] else "")])
@@ -395,3 +426,83 @@ def build_csv(store: AskStore, v: int, tab: str = "answer") -> bytes:
         for u in table.unread_rows(store):
             w.writerow([csv_cell(x) for x in (u.get("title"), u.get("first_date"), u.get("last_date"), u["reason"])])
     return ("﻿" + buf.getvalue()).encode("utf-8")
+
+
+# --------------------------------------------------------------------------------------------- PDF and Word
+
+_ISO_DAY = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+MAX_DOC_ROWS = 5_000         # rows a PDF or Word file holds; Excel and CSV hold them all
+
+
+def _day_text(d: date) -> str:
+    return f"{d:%b} {d.day}, {d.year}"
+
+
+def _days_in(text: str) -> str:
+    """ISO days in a sentence written for people ("from 2023-10-02") as "Oct 2, 2023"."""
+    def one(m):
+        try:
+            return _day_text(date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+        except ValueError:
+            return m.group(0)
+    return _ISO_DAY.sub(one, text or "")
+
+
+def _document(store: AskStore, v: int, *, tz_offset_min: int = 0) -> dict:
+    """What a PDF or Word file of the answer holds: the question as its title, a line of status, the written
+    answer (or the person summary) and the table's visible columns."""
+    title = str(store.get("shown") or store.get("request") or "Answer").strip()
+    made = _now_local(tz_offset_min)
+    meta = [f"{_status(store)} · made {_day_text(made.date())} at {made:%H:%M}"]
+    understood = [f"{c.get('k')}: {c.get('v')}" for c in store.get("understood") or [] if isinstance(c, dict)]
+    if understood:
+        meta.append("What I understood: " + "; ".join(understood))
+    paragraphs: list[str] = []
+    answer = store.get("answer") or {}
+    tz = _ask_tz(store)
+    if answer.get("text"):
+        paragraphs.append(_days_in(str(answer["text"])))
+        for part in answer.get("parts") or []:
+            if not isinstance(part, dict) or not part.get("text"):
+                continue
+            where = []
+            for src in table.sources(store, part.get("src") or [], limit=None)[:3]:
+                if src.get("item_id"):
+                    day = _days_in(_short(src.get("date") or "", tz))
+                    where.append(f"{day} · {src.get('subject') or ''}".strip(" ·"))
+            paragraphs.append("• " + _days_in(str(part["text"])) + (f" (from: {'; '.join(where)})" if where else ""))
+    plan = store.plan()
+    if plan is not None and plan.route == "person":
+        paragraphs += [_days_in(str(x.get("text"))) for x in store.get("summary") or [] if isinstance(x, dict)]
+    page = table.materialize(store, v, "answer", limit=MAX_DOC_ROWS)
+    vis = _visible(page["columns"])
+    rows = []
+    for r in page["rows"]:
+        line = []
+        for c in vis:
+            value = _answer_value(c, r["cells"].get(c["key"]))
+            line.append("" if value is None else _day_text(value) if isinstance(value, date) else str(value))
+        rows.append(line)
+    total = int(page.get("total") or len(rows))
+    changes = [str(ver.get("label") or "").rstrip(".") for ver in store.chain(v) if int(ver.get("v") or 1) > 1]
+    changes = [c for c in changes if c]
+    if changes:
+        # the answer's sentence counts what was found first; the table is the list as changed in the chat
+        meta.append(f"Changed after it was found: {_days_in('; '.join(changes))}. {total:,} row"
+                    f"{'s' if total != 1 else ''} now.")
+    if total > len(rows):
+        meta.append(f"The first {len(rows):,} of {total:,} rows are shown; Excel and CSV hold every row.")
+    elif not rows and not paragraphs and is_partial(store):
+        paragraphs.append("The answer was not finished when this file was made. Download it again once it is.")
+    elif not rows and not paragraphs:
+        paragraphs.append(_days_in(str(store.get("empty_label") or "Nothing in the emails matched.")))
+    return {"title": title, "meta": meta, "columns": [c["label"] for c in vis] if rows else [], "rows": rows,
+            "paragraphs": paragraphs}
+
+
+def build_pdf(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
+    return pdfdoc.build(**_document(store, v, tz_offset_min=tz_offset_min))
+
+
+def build_docx(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
+    return docxdoc.build(**_document(store, v, tz_offset_min=tz_offset_min))
