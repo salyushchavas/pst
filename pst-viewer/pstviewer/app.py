@@ -1261,6 +1261,11 @@ NO_AI_HERE = ("This list is built from the mailbox without AI, so it cannot read
               "information. Ask a new question for that.")
 NOT_UNDERSTOOD = ("I did not understand that change. Try for example: hide Phone, sort by Last seen, or only rows "
                   "where Company contains acme.")
+# "everyone except acmetalent" while the AI is still narrowing it: a change or a file now would be of everyone
+NARROWING = "The list is still being narrowed as your question asks; type this again when it is done."
+NARROWING_OPS = "The list is still being narrowed as your question asks; try this again when it is done."
+NOTHING_TO_UNDO = "Nothing to undo: this is the answer as it was found."
+BEFORE_NARROWED = "Nothing to undo: this is the whole list, before it was narrowed as your question asks."
 DOWNLOADS = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
              "csv": "text/csv; charset=utf-8", "pdf": "application/pdf",
              "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
@@ -1541,6 +1546,17 @@ def _apply_ops(st: askstore.AskStore, base_v: int, ops: list, label: str | None 
     return {"v": v, "label": text, "queued": bool(tasks)}, len(tasks)
 
 
+def _narrowing(st: askstore.AskStore, sid: str, aid: str) -> bool:
+    """The question's own first narrowing of its list ("everyone except acmetalent") is still being made: the
+    list shown is everyone, which is not the answer yet. A flag left behind on a finished ask never counts."""
+    if not st.get("narrowing"):
+        return False
+    try:
+        return manager.ask_state(sid, aid).get("state") not in FINAL_STATES
+    except SessionError:
+        return False
+
+
 def _note_counts(sid: str, aid: str, st: askstore.AskStore, v: int) -> None:
     """After a change made here, the progress line and History count the rows of the table shown now."""
     try:
@@ -1683,33 +1699,52 @@ def get_ask(request: Request, sid: str, aid: str):
             "route": plan.route if plan else a.get("route"), "row_kind": plan.row_kind if plan else a.get("row_kind"),
             "state": st.get("state") or "queued", "why": st.get("why"), "label": st.get("label") or "",
             "note": st.get("note"), "round": st.get("round") or 0, "resume_at": st.get("resume_at"),
+            # what the question asked that its list could not do, kept with it (later changes keep it too)
+            "not_narrowed": askexport.not_narrowed(a),
             "expires_at": s.expires_at(),
             "progress": {k: st.get(k) for k in ("matched", "convs", "done", "total", "rows", "review", "outside",
                                                 "unread", "eta_s", "cap", "cap_hit", "plan", "daily_cap",
-                                                "tokens", "set_aside")},
-            "understood": a.get("understood") or [], "assumptions": list(plan.assumptions) if plan else [],
+                                                "tokens", "set_aside", "narrowing")},
+            "understood": askexport.understood(a, v), "assumptions": list(plan.assumptions) if plan else [],
+            # a list the AI changed (a version it made is in this one's chain), not only one it was sent
+            "ai_changed": askexport.ai_changed(a, v),
             "stages": a.stages(), "piles": a.piles(), "columns": a.get("columns") or [], "filters": filters,
             "current_v": v, "parent_v": version.get("parent"),
             "undo_label": version.get("label") if v > 1 else None, "rows_rev": a.get("rows_rev") or 0,
-            "found": _found(a, v),
+            "found": _found(a, v), "found_v": _found_v(a),
             "summary": _summary(a), "answer": _answer(a), "chat": chat, "timeline": a.get("timeline"),
             "also_found": a.get("also_found"),
             "partial": st.get("state") != "done", "stopped": bool(a.get("stopped")),
             "empty_label": a.get("empty_label"),
+            # the state line naming what was searched for ("95 emails mention Java"), shown in place of "label"
+            # while that is the same line with counts only ("95 emails matched"): state.json holds no such word
+            "label_words": a.get("label_words"),
             "usage": {"requests": int(usage.get("requests") or 0), "tokens": int(usage.get("tokens") or 0)},
             "queue": {"ahead": st.get("ahead") or 0},
         }
 
 
+def _found_v(a: askstore.AskStore) -> int:
+    """The version the question itself ended at: 1, or the one its own narrowing made ("everyone except
+    acmetalent"). The chat's first reply counts and downloads it once changes were typed after it."""
+    try:
+        return max(1, int(a.get("found_v") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _found(a: askstore.AskStore, v: int) -> int | None:
     """The rows the answer first had, once changes typed after it have changed them (the chat's first reply
     keeps saying what was found; each change says how many rows are left)."""
-    if v <= 1 or not _has_table(a):
+    base = _found_v(a)
+    if v == base or not _has_table(a):
         return None
     try:
-        if not a.chat():
-            return None     # changed only by the question's own words or the table's buttons: the rows now
-        return int(table.counts(a, 1).get("answer") or 0)
+        # only a message that changed the rows counts: a file of the answer ("as excel") or a reply with no
+        # change leaves the first reply as it is; the table's own buttons change the rows shown now
+        if not any(e.get("state") == "done" for e in a.chat()):
+            return None
+        return int(table.counts(a, base).get("answer") or 0)
     except Exception:
         return None
 
@@ -1754,6 +1789,8 @@ async def ask_ops(request: Request, sid: str, aid: str):
 
     def work() -> dict:
         with _ask_lock(aid), _ask_store(sid, aid) as a:
+            if _narrowing(a, sid, aid):
+                raise SessionError(NARROWING_OPS, 409, "narrowing")
             result, tasks = _apply_ops(a, base_v, ops, queue_check=lambda: _can_queue(a, sid, aid))
             if not tasks:
                 _note_counts(sid, aid, a, result["v"])
@@ -1787,9 +1824,17 @@ async def ask_refine(request: Request, sid: str, aid: str):
             plan = _plan_of(a)
             if plan is None:
                 raise SessionError(NOT_READY, 409, "not_ready")
+            narrowing = _narrowing(a, sid, aid)
+
+            def not_while_narrowing() -> None:
+                # "everyone except acmetalent" still being narrowed: a change or a file now would be of everyone
+                if narrowing:
+                    raise SessionError(NARROWING, 409, "narrowing")
+
             if open_:
                 fmt = askchat.file_only(text)
                 if fmt:
+                    not_while_narrowing()
                     n = a.add_chat(text, "", "file", fmt=fmt)
                     return {"kind": "file", "fmt": fmt, "n": n}
             static = askstore.is_static(a, plan)
@@ -1797,39 +1842,59 @@ async def ask_refine(request: Request, sid: str, aid: str):
             filters = table.effective_filters(a, cur) if not static else None
             companies = table.company_names(a) if not static else None
             ops = refine.parse_local(text, _columns(a, cur), plan, filters=filters, companies=companies)
-            if ops is None and open_ and plan.route == "mails" and (_LEANS.match(text) or not _own_question(text)):
-                # "and in 2023?", "what about Selma?", "and the ones she sent us?": this list, changed (a whole
-                # question, "emails we got in the last week of March", is its own list, asked below)
-                merged = _mail_follow_up(s, text, plan, a.get("mailbox_dates") or {})
+            # "and in 2023?", "emails from her", "what about selma?": it leans on this answer
+            leans = bool(_LEANS.match(text) or _BACK_REFERENCE.search(text))
+            # "emails from anyone but rhea", "emails sent to me or selma": a whole question for emails that leans
+            # on nothing above. Asked as typed (PLAN reads what the rules do not), never merged into this list.
+            alone = ops is None and open_ and not leans and askplan._mail_reading(text) is not None
+            # "for selma@larkspurtech.test", "with selma@larkspurtech.test please": this list for (or with)
+            # someone else. Read alone it is her timeline (every date, every email): never taken for that.
+            cued = ops is None and open_ and _cued_address(text)
+            # after a table or a list of people too: this answer for (or with) someone else, read with it
+            to_ai = cued and plan.route != "mails"
+            if ops is None and open_ and plan.route == "mails" and not alone and not _stands_alone(text) and \
+                    (leans or cued or not _own_question(text)):
+                # "and in 2023?", "what about Selma?", "and the ones she sent us?": this list, changed. Never "the
+                # other ones" or "emails with other people" (read as emails that mention "other"): the AI below
+                merged = None if askchat.NOT_IN_IT.search(text) else \
+                    _mail_follow_up(s, text, plan, a.get("mailbox_dates") or {})
                 if merged is not None:
                     return _new_question(a, text, askplan.mails_question(merged), plan=merged)
+                # "and the ones she replied to?", "for selma@larkspurtech.test": more than the rules read, about
+                # this list: the AI reads it with the list (and says when it is another question), never asked alone
+                to_ai = leans or cued
             if ops is None and open_ and static:
                 # "only people from bluepeak", "remove ben": the rows of this list that mention it (as a whole
                 # word); when no row does, the AI reads the message below
                 want = refine.parse_mention(text)
                 if want and table.mentions(a, cur, want["value"]):
                     ops = [{"op": "filter_rows", "column": table.ANY_COLUMN, **want}]
-            if ops is None and open_ and _own_question(text):
-                # a question of its own ("everyone", "emails to x"), unless it leans on this one ("and to x?")
-                return _new_question(a, text, askchat.with_context(text, a.get("request") or "")
-                                     if askchat.leans(text) else text)
+            if ops is None and open_ and not to_ai and (alone or _own_question(text) or _who_is(s, text)):
+                # a question of its own ("everyone", "and emails to selma?", "who is selma?"): asked as typed,
+                # never glued to this one, whose words would then decide the new answer
+                return _new_question(a, text, text)
             if ops is None:          # not a change the program understands by itself: one AI request
                 # a list of people or emails: the AI changes it, or says which new question the message is
                 ai_list = open_ and plan.route in askstore.STATIC_KINDS
                 if _no_ai(a, plan) and not ai_list:
                     if open_:
+                        # "how many emails was that?" after a written answer: written out with the question
+                        # before it, which only the AI reads (askchat.glued)
                         return _new_question(a, text, askchat.with_context(text, a.get("request") or ""))
                     raise SessionError(NOT_UNDERSTOOD, 400, "not_understood")
+                not_while_narrowing()
                 _ai_ready()
                 _can_queue(a, sid, aid, refine_task=True)
                 task_id = a.add_task("refine", [], [], {"text": text, "base_v": cur}, -100)
                 a.add_chat(text, "", "working", task_id=task_id)
             elif not ops:
-                v = table.undo(a)
+                not_while_narrowing()
+                v, reply = _typed_undo(a, cur)
                 _note_counts(sid, aid, a, v)
-                a.add_chat(text, "Undone.", "done", rows=rows_now(a, v))
-                return {"kind": "undo", "v": v}
+                a.add_chat(text, reply, "done", rows=rows_now(a, v))
+                return {"kind": "undo", "v": v, "reply": reply}
             else:
+                not_while_narrowing()
                 result, tasks = _apply_ops(a, cur, ops, queue_check=lambda: _can_queue(a, sid, aid))
                 if not tasks:
                     _note_counts(sid, aid, a, result["v"])
@@ -1852,16 +1917,83 @@ async def ask_refine(request: Request, sid: str, aid: str):
 
 # a message that starts by leaning on the answer above it ("and from ben", "now selma", "only march")
 _LEANS = re.compile(r"(?i)\s*(?:and|also|plus|but|or|now|then|only|just|same|instead|what\s+about|how\s+about)\b")
-_BACK_REFERENCE = re.compile(r"(?i)\b(?:she|he|her|him|hers|his|they|them|their|it|its|those|these|that|same)\b")
+# "how many did she send", "how many emails was that?" (not "emails that mention the invoice": askchat)
+_BACK_REFERENCE = askchat.BACK_REFERENCE
+# "who is selma?", "and who's Ben Achterberg", "tell me about bluepeak": a question about someone, not a change
+_WHO_IS = re.compile(r"(?is)^\s*(?:(?:and|but|also|so|ok(?:ay)?|now|then)\b[\s,]*)?(?:who\s+(?:is|are|was|were)|"
+                     r"who'?s|tell\s+me\s+(?:more\s+)?about|what\s+do\s+(?:we|you|i)\s+know\s+about)\s+(?P<who>\S.*)$")
+# "who is the client?", "who was the latest?", "who are the top 5?": not someone named, but one of the answer
+# above (or of its rows), which the AI reads with it
+_NOT_SOMEONE = re.compile(r"(?i)^(?:the|a|an|this|that|these|those|our|my|your|their|his|her|its|any|some|each|every|"
+                          r"all|one|ones|other|others|another|top|latest|last|first|most|least|newest|oldest|"
+                          r"earliest|recent|next|previous|main|best|biggest|same)\b|^\d")
+
+
+# "for x@y", "with x@y please": an address after a word that sets whom a list of emails is for
+_CUES = frozenset("for with to from by".split())
+_POLITE = frozenset("please pls kindly thanks thank you".split())
+
+
+def _cued_address(text: str) -> bool:
+    """Only an address after for, with, to, from or by (and a "please"): "for selma@larkspurtech.test", "please
+    with selma@larkspurtech.test". Not "about x@y", "info for x@y" or "who is x@y" (about the person)."""
+    addresses = askplan.emails_in(text)
+    if len(addresses) != 1:
+        return False
+    words = [w.lower() for w in re.findall(r"[A-Za-z]+", re.sub(re.escape(addresses[0]), " ", text, flags=re.I))]
+    words = [w for w in words if w not in _POLITE]
+    return len(words) == 1 and words[0] in _CUES
 
 
 def _own_question(text: str) -> bool:
     """A chat message that is a question of its own ("everyone in this mailbox", "emails to x@y"), not one
-    that leans on the answer above it ("how many did she send": she is the person of that answer)."""
-    plan = askplan.quick_route(text)
-    if plan is None:
+    that leans on the answer above it ("how many did she send", "emails from ben about it": she and it are of
+    that answer, even when someone is named)."""
+    if _BACK_REFERENCE.search(text):
         return False
-    return not (_BACK_REFERENCE.search(text) and not plan.person)
+    return askplan.quick_route(text) is not None
+
+
+def _who_is(s: Session, text: str) -> bool:
+    """A question about someone named in it: "who is selma?", "tell me about rhea@bluepeak.test". Not "who is
+    she?" or "who is the client?" (of the answer above), nor a name no one in this mailbox has: those go to the
+    AI with the answer they lean on."""
+    m = _WHO_IS.match(text)
+    if not m or _BACK_REFERENCE.search(text):
+        return False
+    who = m.group("who").strip(" \t?.!,;:\"'“”‘’")
+    if not who or _NOT_SOMEONE.match(who):
+        return False
+    addresses = askplan.emails_in(who)
+    if addresses:
+        return len(addresses) == 1 and who.lower() == addresses[0]
+    try:
+        with _db(s) as conn:
+            # "who is bench?": only a word of longer names (is_known gives None), which the AI tells apart
+            return indexdb.has_index(conn) and mails.is_known(conn, who) is True
+    except (SessionError, sqlite3.Error, OSError):
+        return False            # cannot tell: the AI reads it with the answer above
+
+
+def _typed_undo(a: askstore.AskStore, cur: int) -> tuple[int, str]:
+    """A typed "undo": back one change, never below the answer as the question found it (its own narrowing,
+    "everyone except acmetalent", is part of that answer). Returns (version shown now, the reply)."""
+    found_v = _found_v(a)
+    if cur == found_v:
+        return cur, NOTHING_TO_UNDO
+    chain = [int(x["v"]) for x in a.chain(cur)]
+    if found_v in chain or len(chain) > 1:
+        return table.undo(a), "Undone."
+    return cur, BEFORE_NARROWED          # the whole list (the table's own Undo went back past the narrowing)
+
+
+def _stands_alone(text: str) -> bool:
+    """A message that is never a change to a list of emails: a question for everyone ("now everyone in this
+    mailbox") or about someone ("who is selma?"; "who is she?" goes to the AI)."""
+    if _WHO_IS.match(text):
+        return True
+    plan = askplan.quick_route(text)
+    return plan is not None and plan.route == "directory"
 
 
 def _mail_follow_up(s: Session, text: str, plan, stats: dict):

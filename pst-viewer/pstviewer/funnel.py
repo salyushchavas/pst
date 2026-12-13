@@ -156,8 +156,11 @@ class _Index:
     def fts_att(self, phrase: str) -> dict[int, set[str]]:
         """item_id -> blobs, for attachments whose text or file name holds the phrase."""
         term = _fts_term(phrase, phrase=True)
-        if term is None:
-            return {}
+        return {} if term is None else self.att_match(term)
+
+    def att_match(self, term: str) -> dict[int, set[str]]:
+        """item_id -> blobs, for attachments whose text or file name matches an FTS expression
+        ('"parties" OR "party"')."""
         try:
             rows = self.conn.execute(
                 """SELECT a.item_id, t.blob FROM ix.att_text t JOIN attachments a ON a.blob = t.blob
@@ -660,28 +663,242 @@ def _in_window(day: str, date_from: str | None, date_to: str | None) -> bool:
     return (not date_from or day >= date_from[:10]) and (not date_to or day <= date_to[:10])
 
 
-def _plural_stem(word: str) -> str:
-    """"invoices" -> "invoice" (searched as a prefix, it finds both); "policies" -> "polic"."""
+_PREFIX_MIN = 5          # a shorter word is never the start of longer ones ("ben" would find "bench")
+# _more_forms are read when over 3 times as many emails hold them as the word's own forms: "bills" with two
+# emails signed "Bill" and 23 that say "Billing"; never "notes" (six emails) with the one that says "as noted"
+_MORE_FORMS_SHARE = 3
+_VOWELS = "aeiou"
+# Past forms English does not spell with -ed ("what did we pay?" finds "paid")
+_IRREGULAR: dict[str, tuple[str, ...]] = {
+    "pay": ("paid",), "lay": ("laid",), "meet": ("met",), "hold": ("held",), "keep": ("kept",), "sell": ("sold",),
+    "buy": ("bought",), "win": ("won",), "lose": ("lost",), "take": ("took", "taken"), "hear": ("heard",),
+    "mean": ("meant",), "deal": ("dealt",), "lend": ("lent",), "run": ("ran",), "feel": ("felt",),
+    "spend": ("spent",), "build": ("built",), "bring": ("brought",), "begin": ("began", "begun"),
+    "speak": ("spoke", "spoken"), "break": ("broke", "broken"), "choose": ("chose", "chosen"),
+    "write": ("wrote", "written"), "teach": ("taught",)}
+# Short words office staff type for longer ones, searched as both ("dev" finds "Java Developer", "subs" finds
+# "Submission - Chen Wexley - Java")
+_SHORT_FOR: dict[str, tuple[str, ...]] = {
+    "dev": ("developer", "developers", "development"),
+    "sub": ("submission", "submissions", "subcontractor", "subcontractors"),
+    "req": ("requirement", "requirements", "requisition", "requisitions"), "mgr": ("manager", "managers"),
+    "eng": ("engineer", "engineers", "engineering"), "doc": ("document", "documents"),
+    "ref": ("reference", "references"), "exp": ("experience",), "info": ("information",),
+    "app": ("application", "applications")}
+_NOT_PLURAL = frozenset({"news"})       # "news" is not more than one "new"
+
+
+def _plural(w: str) -> str:
+    """"party" -> parties, "box" -> boxes, "bill" -> bills."""
+    if w.endswith("y") and w[-2] not in _VOWELS:
+        return w[:-1] + "ies"
+    if w.endswith(("s", "x", "z", "ch", "sh")):
+        return w + "es"
+    return w + "s"
+
+
+def _doubles(w: str) -> bool | None:
+    """Whether English doubles the last letter before -ed, -ing, -er: "plan" -> planned, "quit" -> quitting
+    (one vowel sound before one last consonant); "join" -> joined, "bill" -> billed, "pay" -> paying do not.
+    None for a word of more vowel sounds, which goes either way ("submit" -> submitted, "open" -> opened)."""
+    s = w.replace("qu", "qw")                       # the u of "qu" is not a vowel sound
+    if len(s) < 3 or s[-1] in _VOWELS + "wxy" or s[-2] not in _VOWELS or s[-3] in _VOWELS:
+        return False
+    return True if len(re.findall(f"[{_VOWELS}]+", s)) == 1 else None
+
+
+def _with_ending(w: str, ending: str) -> list[str]:
+    """The word with an ending, spelled as English spells it: "bill" + ing -> billing, "hire" + ed -> hired,
+    "agree" + ing -> agreeing, "copy" + ed -> copied, "plan" + ed -> planned, "submit" + ed -> submitted and
+    submited (one of them is the word); "pay" + ment -> payment, "place" + ment -> placement."""
+    if ending[0] not in _VOWELS:
+        return [w + ending]
+    if w.endswith("ee"):
+        # "fee" + d would be "feed", another word
+        return [w + ending] if ending == "ing" else [w[:-1] + ending] if len(w) > 3 else []
+    if w.endswith("e"):
+        return [w[:-1] + ending]                    # hired, hiring, manager
+    if w.endswith("y") and w[-2] not in _VOWELS:
+        return [w + ending] if ending == "ing" else [w[:-1] + "i" + ending]     # copying; copied, copier
+    double = _doubles(w)
+    if double is None:
+        return [w + w[-1] + ending, w + ending]
+    return [w + w[-1] + ending] if double else [w + ending]
+
+
+def _inflections(w: str, *, agent: bool) -> list[str]:
+    """The other whole forms of a singular word: "bill" -> bills, billed, billing; "join" -> joins, joined,
+    joining; "pay" -> pays, paid, paying, payment, payments (a spare form like "billment" that no email holds
+    finds nothing). With agent also -er and -ers ("manage" -> manager), which a short word does not get:
+    "late" -> later and "form" -> former are other words."""
+    out = [_plural(w)]
+    for ending in ("ed", "ing", "ment", "ments") + (("er", "ers") if agent else ()):
+        out += _with_ending(w, ending)
+    return out + list(_IRREGULAR.get(w, ()))
+
+
+def _singulars(w: str) -> tuple[list[str], list[str]]:
+    """(the singular spellings of an -s word, the ones whose other forms it also finds); both empty for a word
+    that is not one. "parties" -> party, partie (only party's forms: "movies" is not "moving"); "boxes" -> box,
+    boxe; "bills" -> bill; "pays" -> pay; "news", "class", "status", "analysis" -> none."""
+    if len(w) < 4 or w in _NOT_PLURAL or not w.endswith("s") or w.endswith(("ss", "us", "is")):
+        return [], []
+    if len(w) >= _PREFIX_MIN and w.endswith("ies"):
+        return [w[:-3] + "y", w[:-3] + "ie"], [w[:-3] + "y"]
+    if len(w) >= _PREFIX_MIN and w.endswith(("ches", "shes", "sses", "xes", "zes", "uses")):
+        return [w[:-2], w[:-1]], [w[:-2], w[:-1]]               # "caches" -> cache, "statuses" -> status
+    return [w[:-1]], [w[:-1]]
+
+
+def _word_forms(word: str, *, name: bool = False) -> tuple[list[str], bool]:
+    """(the whole words one question word is searched as, whether the first one also finds longer words in an
+    email). A plural and its singular: "parties" -> parties, party, partie, partied, partying (never "part",
+    which finds "Partners"); "boxes" -> boxes, box, boxe; "bills" -> bills, bill; "submits" -> submits, submit,
+    submitted, submitting (a singular of _PREFIX_MIN letters or more brings its other forms; a shorter one's,
+    "billed" and "billing", are _more_forms). A singular and its other forms: "party" -> party, parties,
+    partied...; "bill" -> bill, bills, billed, billing; "pay" -> pay, pays, paid, paying, payment, payments;
+    "dev" -> dev, devs..., developer, developers. A short name (name: "Ben" for Ben Achterberg, the company
+    asked about) or a short word typed with a capital ("Ben", "Java") is the word and its plural only. Only a
+    singular of _PREFIX_MIN letters or more is also the start of longer words ("agree" finds "agreement"); a
+    shorter one would find "bench" for "ben"."""
+    typed = word.strip()
+    w = typed.casefold()
+    if len(w) < 3:
+        return [w], False                                       # "go", "qa": as typed
+    short = len(w) < _PREFIX_MIN
+    if short and (name or typed[:1].isupper()):
+        return [w, _plural(w)], False                           # "Ben" is not "Benning", "Bill" not "billing"
+    spellings, stems = _singulars(w)
+    if spellings:
+        forms = [w, *spellings]
+        for s in stems:
+            forms += _SHORT_FOR.get(s, ())                      # "devs" -> developers
+            if len(s) >= _PREFIX_MIN:
+                forms += _inflections(s, agent=True)            # "submits" -> submitted, as "submit" finds it
+        return list(dict.fromkeys(forms)), False
+    if not short:
+        return [w, *_inflections(w, agent=True)], True
+    return [w, *_inflections(w, agent=False), *_SHORT_FOR.get(w, ())], False
+
+
+def _more_forms(word: str, *, name: bool = False) -> list[str]:
+    """The forms a word is also searched with when few emails hold its own (_MORE_FORMS_SHARE), ranked below
+    them: the other forms of a short singular for an -s word ("bills" -> billed, billing; "joins" -> joined,
+    joining; "pays" -> paid, paying, payment), and of a short first name typed with a capital ("Bill" -> billed,
+    billing: "Bill rates for our placements?" may only start with a capital, even with a contact called Bill).
+    Not always: "notes" is in the tracker and three emails, and the one that says "as noted" is about something
+    else; "Ben" is in eleven emails, and a few that say "Benning Road" are not read. None for any other word, or
+    for a name searched only as written (name: the person or company asked about, a skill like "Java")."""
+    typed = word.strip()
+    w = typed.casefold()
+    if not w.isalpha() or name:
+        return []
+    have = set(_word_forms(typed)[0])
+    if len(w) < _PREFIX_MIN and typed[:1].isupper():
+        more = _word_forms(w)[0] + _more_forms(w)               # "Bill": bill, bills, billed, billing
+    else:
+        more = [f for s in _singulars(w)[1] for f in _word_forms(s)[0]]
+    return [f for f in dict.fromkeys(more) if f not in have]
+
+
+def _word_match(word: str, *, whole: bool = False, name: bool = False, attachment: bool = False) -> str | None:
+    """The FTS expression for one word of a question: as written when whole (a name or a phrase: "Zed Quill",
+    not "Quill*"); else its whole forms (_word_forms: '"parties" OR "party" OR "partie"'). An email and its
+    attachments are searched with the same forms, except that in an email a singular of _PREFIX_MIN letters
+    or more also finds longer words ('"agree"* OR ...'); an attachment never does (resumes say "Harborview
+    Logistics", which is not "harbor"). A word that is not only letters is searched as before in an email
+    ("C#", "part-time"), and as written in an attachment."""
     w = word.strip()
-    low = w.casefold()
-    if " " in w or "@" in w or len(w) < 5 or not w.isalpha():
-        return w
-    if low.endswith("ies"):
-        return w[:-3]
-    if low.endswith(("ches", "shes", "sses", "xes", "zes")):
-        return w[:-2]
-    if low.endswith("s") and not low.endswith(("ss", "us", "is")):
-        return w[:-1]
-    return w
+    if whole or not w.isalpha():
+        return _fts_term(w, phrase=whole or attachment)
+    forms, prefix = _word_forms(w, name=name)
+    return _any_of(forms, prefix=prefix and not attachment)
+
+
+def _any_of(forms: list[str], *, prefix: bool = False) -> str | None:
+    """'"bill" OR "bills" OR "billed"': the first one also the start of longer words with prefix."""
+    terms = [t for t in (_fts_term(f, phrase=True) for f in dict.fromkeys(forms)) if t]
+    if terms and prefix:
+        terms[0] += "*"
+    return " OR ".join(terms) or None
+
+
+def _name_words(conn: sqlite3.Connection, plan: Plan, words: list[str]) -> set[str]:
+    """The short words of a question searched as names (the word and its plural, never "benning" or
+    "billing"): the person or company the question is about, and a word typed with a capital that is a skill
+    ("Java") or a word of the name of someone who writes to or hears from the mailbox ("Ben" for Ben
+    Achterberg) or of a person in a resume. A capital alone is not a name: "Bill rates for our placements?"
+    only starts with one. Nor is a word of a newsletter's or a mailing list's name ("Tech Hiring Digest",
+    "Vendor Desk 00"), or a word typed in lower case ("what are the bill rates?" with a contact called Bill).
+    A first name's other forms are still read when few emails hold the name (_more_forms: "Bill" with a
+    contact called Bill finds "Billing" after his emails)."""
+    about = {plan.person, plan.company} - {None, ""}
+    out: set[str] = set()
+    for word in words:
+        w = word.strip()
+        if not (w.isalpha() and 3 <= len(w) < _PREFIX_MIN):
+            continue
+        if word in about or (w[:1].isupper() and
+                             (skills.resolve(w) is not None or _known_name(conn, w.casefold()))):
+            out.add(word)
+    return out
+
+
+def _known_name(conn: sqlite3.Connection, w: str) -> bool:
+    """Whether a word is a word of the name of a person in a resume, or of someone with an email of the mailbox
+    that is not mass mail (not a role box or a name with a number in it, like "Vendor Desk 00")."""
+    like = f"% {w} %"
+    try:
+        return conn.execute(
+            """SELECT 1 FROM ix.people p WHERE ' ' || p.name_key || ' ' LIKE ? AND p.kind <> 'role'
+                   AND p.name_key NOT GLOB '*[0-9]*'
+                   AND EXISTS (SELECT 1 FROM ix.person_items pi JOIN ix.item_flags f ON f.item_id = pi.item_id
+                               WHERE pi.pid = p.pid AND f.mass = 0)
+               UNION ALL SELECT 1 FROM ix.candidates WHERE ' ' || name_key || ' ' LIKE ? LIMIT 1""",
+            (like, like)).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _full_name(conn: sqlite3.Connection, w: str, words: list[str]) -> bool:
+    """Whether a first name is typed with another capitalised word of the question that is the rest of one
+    person's name ("Mark" in "what did Mark Tollen say?" with a contact called Mark Tollen): a name, then."""
+    others = [o.strip().casefold() for o in words if o.strip().isalpha() and o.strip()[:1].isupper()
+              and o.strip().casefold() != w.casefold()]
+    if not others:
+        return False
+    first, ors = f"% {w.casefold()} %", " OR ".join(["' ' || name_key || ' ' LIKE ?"] * len(others))
+    rest = [f"% {o} %" for o in others]
+    try:
+        return conn.execute(
+            f"""SELECT 1 FROM ix.people WHERE kind <> 'role' AND ' ' || name_key || ' ' LIKE ? AND ({ors})
+                UNION ALL SELECT 1 FROM ix.candidates WHERE ' ' || name_key || ' ' LIKE ? AND ({ors}) LIMIT 1""",
+            (first, *rest, first, *rest)).fetchone() is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _typed_inside(word: str, question: str) -> bool:
+    """Whether a word is typed with its capital inside a sentence of the question, where a capital is a name
+    ("what did Mark say?", "what does Mark want?"), not only at its start ("Bill rates for our placements?",
+    "Thanks. Bill rate for Hugo?", "... (follow-up: Bill rates?)")."""
+    for m in re.finditer(rf"(?<![\w'-]){re.escape(word)}(?![\w'-])", question or ""):
+        before = question[:m.start()].rstrip(" \t\"'(")
+        if before and before[-1] not in ".?!:;\n":
+            return True
+    return False
 
 
 def top_conversations(conn: sqlite3.Connection, plan: Plan, *, limit: int = 12,
-                      fallback: bool = True, exact: frozenset[str] = frozenset()) -> FunnelResult:
+                      fallback: bool = True, exact: frozenset[str] = frozenset(),
+                      question: str = "") -> FunnelResult:
     """The conversations that best match a question to answer in words (no staffing bias, no mass-mail set
-    aside): ranked by how many of the words they hold, then by not being mass mail, then by text relevance.
+    aside): ranked by how many of the words they hold, then by how many in the words' own forms rather than
+    _more_forms, then by not being mass mail, then by text relevance.
     With no word to search for, or no match, the newest conversations stand in (said in the stage label);
     fallback=False: none do when the words were searched and nothing held them (a person or an address that
-    no email mentions is not answered from unrelated emails)."""
+    no email mentions is not answered from unrelated emails). question: the text asked, which tells a first
+    name typed inside a sentence ("what did Mark say?") from a capital that only starts it ("Bill rates?")."""
     words = answer_words(plan)
     idx = _Index(conn)
     where, args = [], []
@@ -694,28 +911,65 @@ def top_conversations(conn: sqlite3.Connection, plan: Plan, *, limit: int = 12,
     dated = (" AND " + " AND ".join(where)) if where else ""
     score: dict[int, float] = {}
     cover: dict[int, set[str]] = {}
-    for w in words:
-        whole = " " in w.strip() or "@" in w or w in exact     # a name asked about: as written, not "Quill*"
-        term = _fts_term(w if whole else _plural_stem(w), phrase=whole)
-        if term is None:
-            continue
+
+    def search(term: str, att_term: str | None) -> tuple[list, list[int]]:
+        """(email rowid and relevance, attachment email ids) in the dates asked."""
         try:
             rows = conn.execute(f"""SELECT fts.rowid, -{_BM25} FROM fts JOIN ix.item_flags f ON f.item_id = fts.rowid
                                     JOIN items i ON i.id = fts.rowid WHERE fts MATCH ?{dated}
                                     ORDER BY {_BM25} LIMIT 2000""", (term, *args)).fetchall()
         except sqlite3.OperationalError:
             rows = []
+        # the same words as in the email ("obligations" or "obligation"), never the start of a longer one
+        att = list(idx.att_match(att_term)) if att_term else []
+        if att and where:                           # an attachment's email, in the dates asked, as above
+            att = [i for i, it in idx.items(att).items() if _in_window(it.day, plan.date_from, plan.date_to)]
+        return rows, att
+
+    names = _name_words(conn, plan, words)
+    about = {plan.person, plan.company} - {None, ""}
+    terms: dict[str, tuple[str | None, str | None, str | None]] = {}
+    for w in words:
+        whole = " " in w.strip() or "@" in w or w in exact     # a name asked about, an address or a phrase:
+        name = w in names                                       # as written, not "Quill*"
+        # a capital that is no one's name may only start the question: "Bill rates for our placements?"
+        typed = w.casefold() if w.isalpha() and not (whole or name) else w
+        # so may a first name ("Bill" with a contact called Bill), whose other forms are _more_forms; the person
+        # or company asked about, a skill ("Java"), a first name with the rest of the name ("Mark Tollen") or
+        # typed with its capital inside a sentence ("what did Mark say?") are only that, never "marked"
+        only_name = name and (w in about or skills.resolve(w) is not None or _full_name(conn, w, words)
+                              or _typed_inside(w, question))
+        terms[w] = (_word_match(typed, whole=whole, name=name),
+                    _word_match(typed, whole=whole, name=name, attachment=True),
+                    None if whole else _any_of(_more_forms(typed, name=only_name)))
+    held: dict[int, set[str]] = {}                  # the words an email holds in their own forms
+
+    def add(w: str, rows: list, att: list[int]) -> None:
         for item_id, sc in rows:
             score[item_id] = max(score.get(item_id, 0.0), float(sc or 0.0))
             cover.setdefault(item_id, set()).add(w)
-        att = list(idx.fts_att(w if whole else _plural_stem(w)))
-        if att and where:                           # an attachment's email, in the dates asked, as above
-            att = [i for i, it in idx.items(att).items() if _in_window(it.day, plan.date_from, plan.date_to)]
         for item_id in att:
             cover.setdefault(item_id, set()).add(w)
             score.setdefault(item_id, 0.5)
+
+    for w, (term, att_term, more) in terms.items():
+        if term is None:
+            continue
+        rows, att = search(term, att_term)
+        add(w, rows, att)
+        own = {i for i, _ in rows} | set(att)
+        for item_id in own:
+            held.setdefault(item_id, set()).add(w)
+        if more:                                    # "bills": billed, billing, ranked after bill and bills
+            more_rows, more_att = search(more, more)
+            new = ({i for i, _ in more_rows} | set(more_att)) - own
+            if len(new) > _MORE_FORMS_SHARE * len(own):
+                add(w, [r for r in more_rows if r[0] in new], [i for i in more_att if i in new])
+                if not own:                         # no email says bills or bill: "Billing" is as good
+                    for item_id in new:
+                        held.setdefault(item_id, set()).add(w)
     stage = "best matches for the words of your question"
-    searched = any(_fts_term(w, phrase=" " in w.strip() or "@" in w) is not None for w in words)
+    searched = any(t is not None for t, _, _ in terms.values())
     if not score and searched and not fallback:
         return FunnelResult(ranked=[], stages=[{"n": 1, "name": "answer", "label": "no email held the words of "
                                                 "your question", "count": 0}], piles=[], links=[], matched=0,
@@ -728,14 +982,17 @@ def top_conversations(conn: sqlite3.Connection, plan: Plan, *, limit: int = 12,
     items = idx.items(list(score))
     by: dict[str, dict] = {}
     for item_id, it in items.items():
-        e = by.setdefault(it.conv, {"items": [], "score": 0.0, "words": set(), "mass": True, "last": ""})
+        e = by.setdefault(it.conv, {"items": [], "score": 0.0, "words": set(), "held": set(), "mass": True,
+                                    "last": ""})
         e["items"].append(item_id)
         e["score"] = max(e["score"], score.get(item_id, 0.0))
         e["words"] |= cover.get(item_id, set())
+        e["held"] |= held.get(item_id, set())
         e["mass"] = e["mass"] and it.mass
         e["last"] = max(e["last"], it.day or "")
-    order = sorted(by.items(), key=lambda kv: (len(kv[1]["words"]), not kv[1]["mass"], kv[1]["score"],
-                                               kv[1]["last"], kv[0]), reverse=True)
+    # the most words first; of as many, the most in their own forms ("Bill" before "Billing" for "bills")
+    order = sorted(by.items(), key=lambda kv: (len(kv[1]["words"]), len(kv[1]["held"]), not kv[1]["mass"],
+                                               kv[1]["score"], kv[1]["last"], kv[0]), reverse=True)
     conv_items = idx.conv_items([c for c, _ in order[:limit]])
     ranked: list[Ranked] = []
     for n, (conv, e) in enumerate(order, start=1):

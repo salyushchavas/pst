@@ -472,7 +472,7 @@ def parse_mention(text: str) -> dict | None:
 
 
 # Words that make "only X" more than one word to look for ("more than 10 emails", "not from acme", "the top 10",
-# "x and y", "the names", "she sent"): the AI reads those.
+# "x and y", "the names", "she sent", "remove others", "keep the remaining clients"): the AI reads those.
 _NOT_IN_VALUE = frozenset("""
 not no non more less than over under above below least most top first last latest newest oldest recent earliest
 number count total how many much names name columns column and or but nor either neither both all every each any
@@ -482,6 +482,7 @@ had having is are was were be been do does did can could should would will just 
 checking going sure ok okay thanks thank yes nope
 email emails mail mails message messages people persons person contacts contact rows row ones one entries entry
 results result everyone everybody list table file
+others other rest remaining else
 """.split())
 
 
@@ -731,8 +732,8 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
             log.info("refine failed", extra={"task": task.task_id, "code": e.code})
             break
     if data is None:
-        store.event("refined", v=base_v, label="", reply=NOT_WORKED_OUT)
         _chat(store, task, NOT_WORKED_OUT, "error")
+        _refined(store, task, base_v, failed=True)
         store.finish_task(task.task_id, "failed", "refine_failed")
         return
     reply = data.get("reply")
@@ -758,7 +759,7 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
     if question and not ops:
         # Another question, not a change: the browser asks it (the question goes in the chat, never an event).
         _chat(store, task, question, "new")
-        store.event("refined", v=base_v, label="", reply="", new=True)
+        _refined(store, task, base_v, new=True)
         store.finish_task(task.task_id, "done")
         log.info("refine became a new question", extra={"task": task.task_id})
         return
@@ -786,15 +787,18 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
     dropped += bad
     if dropped:
         reply = (reply + " " if reply else "") + "Some changes could not be applied."
+        if payload.get("first") and label:
+            # the question's own narrowing, made only in part (it has no chat message): the list says so
+            store.put("narrowed_in_part", True)
     for spec in ([] if fixed else followup(valid, plan, store.get("searched") or {})):
         store.add_task(spec["kind"], [], [], spec["payload"], spec["priority"])
-    store.event("refined", v=v, label=label, reply=reply)
     said = " ".join(x for x in (f"Done: {label.rstrip('.')}." if label else "", reply if reply != label else "") if x)
     try:
         rows = int(table.counts(store, v).get("answer") or 0) if label else None
     except Exception:
         rows = None
     _chat(store, task, said or "Done.", "done" if label else "said", rows=rows)
+    _refined(store, task, v, changed=bool(label), dropped=dropped)
     store.finish_task(task.task_id, "done")
     log.info("refine applied", extra={"task": task.task_id, "ops": len(valid), "dropped": dropped})
 
@@ -802,6 +806,23 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
 NOT_WORKED_OUT = "I could not work out that change. Try saying it another way."
 # operations a list made without the AI cannot take: it has no search to change and no emails read for fields
 _NOT_FOR_LISTS = frozenset({"set_filters", "add_field", "read_more", "add_column"})
+
+
+def _refined(store: AskStore, task: Task, v: int, **flags) -> None:
+    """The `refined` event: the version and flags only (n: the typed message it answers; first: the question's
+    own narrowing). Its words, the AI's reply and the change made, are kept in the chat with the question (the
+    page reads them there), never in events.jsonl."""
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    data: dict = {k: x for k, x in flags.items() if x}
+    try:
+        n = store.chat_of_task(task.task_id)
+    except Exception:           # the chat is a record; the event still says the change ended
+        n = None
+    if n is not None:
+        data["n"] = n
+    if payload.get("first"):
+        data["first"] = True
+    store.event("refined", v=v, **data)
 
 
 def _chat(store: AskStore, task: Task, reply: str, state: str, *, rows: int | None = None) -> None:

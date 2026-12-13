@@ -11,7 +11,7 @@ import sqlite3
 from datetime import date
 from typing import Callable
 
-from . import prompts, skills
+from . import askchat, prompts, skills
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
 from .askstore import Plan
 from .cues import EVENTS, PLACED_EVENTS
@@ -210,18 +210,48 @@ def _empty_plan(route: str, row_kind: str, row_definition: str, columns: list[di
 
 
 # Words that narrow a list of everyone ("everyone except acmetalent", "all people who work at bluepeak", "everyone
-# sorted by company"): the list is built, then those words are its first change (one REFINE call).
+# sorted by company", "everyone in bluepeak", "everyone we emailed in 2024"): the list is built, then those words
+# are its first change (one REFINE call).
 _IN_MAILBOX = re.compile(r"(?i)\b(?:who\s+is|who'?s|that\s+(?:is|are))\s+in\s+(?:this|my|our|the)\s+mailbox\b|"
-                         r"\bin\s+(?:this|my|our|the)\s+(?:mailbox|pst|file|inbox|e-?mails?)\b|\bhere\b")
-_NARROWS = re.compile(r"(?i)\b(?:except|excluding|exclude|but|other\s+than|apart\s+from|aside\s+from|without|not|no|"
+                         r"\bin\s+(?:this|my|our|the|your)\s+(?:mailbox|pst(?:\s+file)?|file|inbox|e-?mails?|mails?|"
+                         r"contacts|address\s+book|outlook|account|archive|directory|list)\b|"
+                         # "everyone in it", "all contacts in a table", "everyone in excel": not which of them
+                         r"\bin\s+(?:it|here|there|total|all|full|general|excel|csv|pdf|word)\b|\bhere\b|"
+                         # "everyone in a pdf", "in an excel sheet", "in a word file", "in one big list": a file
+                         # or the shape of the list, not which of them
+                         r"\bin\s+(?:a|an|one)\s+(?:(?:big|single|simple|plain|nice|full|long|complete|new|"
+                         r"separate|ms|microsoft)\s+)*(?:pdf|excel|csv|word|docx?|document|list|table|spreadsheet|"
+                         r"sheet|file|workbook)(?:\s+(?:file|sheet|doc|document|format|form|spreadsheet|workbook))?\b|"
+                         # "everyone in the whole mailbox", "in the entire pst": all of it
+                         r"\bin\s+(?:the|this|my|our|your)\s+(?:whole|entire|full|complete)\s+(?:mailbox|pst(?:\s+file)?|"
+                         r"file|inbox|archive|account|list|directory|outlook)\b")
+_NARROWS = re.compile(r"(?i)\b(?:except|exclud\w*|but|other\s+than|apart|aside|besides?|minus|save\s+for|barring|"
+                      r"without|not|no|omit\w*|skip\w*|ignor\w*|leav\w*\s+out|remov\w*|drop\w*|hid(?:e|ing)|"
                       r"only|just|from|at|who|whom|whose|that|which|named|called|work(?:s|ed|ing)?|based|located|"
                       r"with\s+(?:a|an|no|any|at\s+least|more|less|over|under)|over|under|more|less|fewer|most|least|"
-                      r"top|newest|oldest|latest|recent(?:ly)?|sort(?:ed)?|order(?:ed)?|by)\b|@")
+                      r"top|first\s+\d+|last\s+\d+|newest|oldest|latest|recent(?:ly)?|lately|sort(?:ed)?|"
+                      r"order(?:ed)?|alphabetic\w*|by|"
+                      # when: "everyone from 2023", "everyone we emailed last month", "everyone since march"
+                      r"(?:19|20)\d\d|january|february|march|april|june|july|august|september|october|november|"
+                      r"december|today|yesterday|weeks?|months?|years?|quarters?|since|until|till|before|after|during|"
+                      r"between|ago|"
+                      # "everyone we emailed", "everyone I've never written to": who did something with them
+                      r"(?:we|i)(?:'ve|'d)?\s+(?:have\s+|had\s+|ever\s+|never\s+|recently\s+|did\s+not\s+|"
+                      r"didn'?t\s+|haven'?t\s+)*(?:e-?mail(?:ed)?|mail(?:ed)?|sent|send|wrote|written|contact(?:ed)?|"
+                      r"receiv(?:e|ed)|got|get|hired?|placed?|met|meet|spoke|talk(?:ed)?|call(?:ed)?|"
+                      r"work(?:ed)?|repl(?:y|ied)|answer(?:ed)?|heard))\b|@|"
+                      # "everyone in bluepeak", "all people in our company": what is left of "in" names which
+                      r"\bin\s+[^\s?.!,;]")
+# "all vendors", "all the clients": some of everyone ("with their vendor" or "and clients" asks for a column)
+_ROLES = re.compile(r"(?i)(?<!their\s)(?<!with\s)(?<!and\s)\b(?:vendors?|clients?|customers?|suppliers?|partners?|"
+                    r"candidates?|recruiters?|consultants?|contractors?|employees?|colleagues?|co-?workers?|"
+                    r"managers?|staff)\b")
 
 
 def directory_narrows(request: str) -> bool:
     """A question for everyone in the mailbox that also says which of them, or in what order."""
-    return bool(_NARROWS.search(_IN_MAILBOX.sub(" ", _DIRECTORY.sub(" ", request or ""))))
+    text = request or ""
+    return bool(_ROLES.search(text) or _NARROWS.search(_IN_MAILBOX.sub(" ", _DIRECTORY.sub(" ", text))))
 
 
 def directory_plan(request: str) -> Plan:
@@ -237,33 +267,58 @@ def person_plan(person: str, *, source: str = "quick") -> Plan:
                        build_columns("person_event", []), source=source, person=person)
 
 
-def quick_route(request: str, *, today: date | None = None, stats: dict | None = None) -> Plan | None:
-    """Directory, mail-list and email-address person questions, answered without the PLAN call. `today` and
-    `stats` (mailbox_stats) read the dates of a mail list; without them a month named alone is this year's."""
+def quick_route(request: str, *, today: date | None = None, stats: dict | None = None,
+                known: Callable[[str], bool | None] | None = None) -> Plan | None:
+    """Directory, mail-list and email-address person questions, answered without the PLAN call. A mail list only
+    when every word of the question is understood (mails_request). `today` and `stats` (mailbox_stats) read the
+    dates of a mail list; without them a month named alone is this year's. known: who is in this mailbox
+    (mails.is_known), also carried by mails.mailbox_dates ("did we send invoices": no one here is called that)."""
     text = request or ""
-    if _DIRECTORY.search(text) and not _TABLE_WORDS.search(text) and not skills.scan(text):
+    known = known or getattr(stats, "known", None)
+    if askchat.glued(text):
+        return None        # "Everyone in this mailbox (follow-up: and emails to selma?)": the AI reads it (PLAN)
+    # "emails from everyone except rhea", "emails to all vendors": emails, never the list of everyone
+    asks_mails = _mail_reading(text) is not None
+    if _DIRECTORY.search(text) and not _TABLE_WORDS.search(text) and not skills.scan(text) and not asks_mails:
         return directory_plan(text)
-    found = mails_request(text)
+    found = mails_request(text, known)
     if found is not None:
         return mails_plan_for(text, found, today=today, stats=stats)
+    if asks_mails:
+        # "first email from x@y", "emails from x@y about the 2023 audit": emails the rules did not read in full,
+        # for PLAN; never the person's timeline, which would drop the dates, words and direction asked for
+        return None
     addresses = emails_in(text)
     if len(addresses) == 1:
         rest = re.sub(re.escape(addresses[0]), " ", text, flags=re.I)     # emails_in gives the address in lower case
-        rest_words = re.findall(r"[A-Za-z]+", rest)
-        if _PERSON_WORDS.search(rest) or len(rest_words) <= 3:
+        rest_words = re.findall(r"[A-Za-z]+(?:['’][a-z]+)?", rest)
+        # "who is x@y", "tell me about x@y", "x@y?": the person's timeline. Only those words: "the ones x@y sent",
+        # "the latest from x@y", "did x@y reply" ask for emails, which PLAN (or the list above) reads
+        if (_PERSON_WORDS.search(rest) or len(rest_words) <= 3) and \
+                all(w.lower().replace("’", "'") in _ABOUT_SOMEONE for w in rest_words):
             return person_plan(addresses[0])
     return None
+
+
+# the words of a question about the person at an address ("what do we know about x@y", "show me the history with
+# x@y", "info on x@y please")
+_ABOUT_SOMEONE = frozenset("""
+who is who's whos was tell me us everything all about what do does we you i know history of with timeline profile
+details detail on for info information please pls kindly show give the a an this that person contact summary
+overview background can could would full whole complete look up lookup and how summarize summarise describe
+""".split())
 
 
 # --------------------------------------------------------------------------------------------- mail lists
 # "How many emails did we send to rhea@bluepeak.com, list them", "emails from Bob about the invoice in March":
 # the emails themselves, counted and listed from their headers (mails.py), with no AI.
-_MAIL_NOUN = r"(?:e-?mails?|mails?|messages?|correspondence|threads?)"
+# ("replies from x@y" asks for emails too: PLAN reads which, never the person's timeline)
+_MAIL_NOUN = r"(?:e-?mails?|mails?|messages?|correspondence|threads?|repl(?:y|ies))"
 _MAILS = re.compile(r"(?i)\b(?:how\s+many|number\s+of|count(?:\s+(?:of|the|all))?|total|list|show|give\s+me|"
                     r"find|get|pull|export|print|all|every)\b[\w\s,'-]{0,40}?\b" + _MAIL_NOUN + r"\b"
-                    r"|\b" + _MAIL_NOUN + r"\s+(?:(?:we|i|you)\s+)?(?:sent|send|received|got|exchanged|from|to|with|"
-                    r"by|between|about|regarding|mentioning)\b"
-                    r"|\b(?:did|have|has)\s+(?:we|i|you|he|she|they|\S+@\S+|[A-Za-z]+)\s+(?:sent|send|"
+                    r"|\b" + _MAIL_NOUN + r"\s+(?:(?:we|i|you|\S+@\S+)\s+)?(?:sent|send|received|got|exchanged|"
+                    r"from|to|with|by|between|about|regarding|mentioning)\b"
+                    r"|\b(?:did|have|has)\s+(?:we|i|you|he|she|they|\S+@\S+|[A-Za-z]+)\s+(?:ever\s+)?(?:sent|send|"
                     r"e-?mail(?:ed)?|mail(?:ed)?|written|wrote)\b")
 # "candidates with their emails", "an email address column": the email address, not emails
 _PEOPLE_NOUN = r"(?:vendors?|recruiters?|candidates?|clients?|contacts?|consultants?|people|employees?|customers?|" \
@@ -276,31 +331,55 @@ _NOT_MAILS = re.compile(r"(?i)\b(?:their|his|her|with(?:\s+their)?|and)\s+e-?mai
 # "write an email to my boss" asks for a new email, which Ask does not write
 _COMPOSE = re.compile(r"(?i)^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:write|draft|compose|reply|forward|"
                       r"answer|respond)\b")
+_US = r"(?:us|me|myself|ourselves)"
+# "sent to Rhea" is ours; "sent to me", "emails to us" are theirs
 _SENT = re.compile(r"(?i)\b(?:we|i|us|our\s+side)\s+(?:have\s+|had\s+|ever\s+)?(?:sent|send|wrote|written|"
-                   r"e-?mail(?:ed)?|mailed|replied|messaged)\b|\b(?:sent|send|wrote|mailed|e-?mailed)\s+to\b|\bto\s+(?=\S+@)|"
-                   r"\b(?:outgoing|outbox|sent\s+items)\b")
+                   r"e-?mail(?:ed)?|mailed|replied|messaged)\b|\b(?:sent|send|wrote|mailed|e-?mailed)\s+to\b"
+                   r"(?!\s+" + _US + r"\b)|\bto\s+(?=\S+@)|\b(?:outgoing|outbox|sent\s+items)\b|"
+                   # "all sent emails": the Sent folder's ("how many emails were sent": by whom? PLAN reads it)
+                   r"\bsent\s+(?:e-?mails?|mails?|messages?)\b")
 _RECEIVED = re.compile(r"(?i)\b(?:received|receive|got|incoming|inbox)\b|\b(?:we|i)\s+(?:ever\s+)?get\b|\b(?:from|by)\s+(?=\S+@)|"
-                       r"\b(?:sent|wrote|e-?mailed)\s+(?:us|me)\b|\bdid\s+(?!we\b|i\b|you\b)\S+\s+(?:send|e-?mail|write)\b")
-_ABOUT = re.compile(r"(?i)\b(?:about|regarding|re:?|mentioning|containing|with\s+(?:the\s+)?(?:subject|words?|"
-                    r"phrase))\s+(?:the\s+)?[\"'“]?(.+?)[\"'”]?(?=\s+(?:from|to|with|by|in|since|before|after|"
-                    r"between|during|on|last|this|sent|received|and\s+(?:list|show|make|give|put|export))\b|"
-                    r"\s*[?.!,;]|$)")
+                       r"\b(?:sent|wrote|written|e-?mailed|mailed|addressed)\s+(?:to\s+)?" + _US + r"\b|"
+                       r"\b" + _MAIL_NOUN + r"\s+(?:addressed\s+)?to\s+" + _US + r"\b|"
+                       # "did ben send", "did rhea@x.test ever email us", "did ben mail the contract": theirs
+                       r"\bdid\s+(?!we\b|i\b|you\b)\S+\s+(?:ever\s+)?(?:send|e-?mail|mail|write)\b|"
+                       # "emails rhea@x.test sent": theirs
+                       r"\S@\S+\s+(?:has\s+|had\s+)?(?:sent|wrote|e-?mailed|forwarded)\b")
+# "emails to and from Rhea", "to/from rhea", "sent and received", "we got and sent", "did we send and receive":
+# both ways
+_SENT_WORD, _GOT_WORD = r"(?:sent|send)", r"(?:received|receive|got|get)"
+_BOTH_WAYS = re.compile(r"(?i)\b(?:" + _SENT_WORD + r"\s*(?:and|or|&|/|plus)\s*" + _GOT_WORD + r"|" + _GOT_WORD +
+                        r"\s*(?:and|or|&|/|plus)\s*" + _SENT_WORD + r"|to\s*(?:and|or|&|/)\s*from|"
+                        r"from\s*(?:and|or|&|/)\s*to|both\s+ways|both\s+directions|either\s+way|in\s+and\s+out)\b")
+_ABOUT = re.compile(r"(?i)\b(?:about|regarding|concerning|re:?|mention(?:s|ed|ing)?|contain(?:s|ing)?|"
+                    r"with\s+(?:the\s+)?(?:subject|words?|phrase))\s+(?:the\s+)?[\"'“]?(.+?)[\"'”]?(?=\s+(?:from|to|"
+                    r"with|by|in|since|before|after|between|during|on|last|this|sent|received|and\s+(?:list|show|"
+                    r"make|give|put|export))\b|\s*[?.!,;]|$)")
 # Who the emails were with, named rather than written as an address: "sent to Rhea Castellan", "from northwind",
 # "did dana send". Up to three words, stopping at a word that is not part of a name.
 _WHO_CUE = re.compile(r"(?i)(?=\b(to|from|with|by|between)\s+((?:[A-Za-z][\w.'&-]*\s*){1,3}))")
-# words that end a name typed before them ("from rhea newest first", "to selma ordered by date", "dana to rhea")
+# words that end a name typed before them ("from rhea newest first", "to selma ordered by date", "dana to rhea",
+# "from rhea except march", "we sent out to rhea", "from ben on friday"). Words that change what is asked stay out
+# of _NOT_NAME, which a follow-up passes over ("except ben" is not "ben").
 _NAME_END = frozenset("""
 to from with by cc bcc newest oldest first latest earliest recent recently ordered sorted sort order date dates
 please only ascending descending asc desc sent received subject subjects listed list since until till during
+older newer most least often frequently top except excluding without besides not unread flagged attached
+replies reply replied forwarded concerning mention mentions mentioned onwards through thru starting beginning
+dated within mine ours out over past previous prior current quarter half second third fourth final
+monday tuesday wednesday thursday friday saturday sunday weekend anything something everything nothing
 """.split())
 # "emails between me and Selma": with Selma, both ways
 _BETWEEN_US = re.compile(r"(?i)\bbetween\s+(?:me|us|myself|ourselves)\s+and\s+([A-Za-z][\w.'-]*(?:\s+[A-Z][\w.'-]*)?)")
 # "emails from me to Rhea", "sent from us": ours
 _FROM_US = re.compile(r"(?i)\b(?:from|by)\s+(?:me|us|myself|our\s+side)\b")
-_DID_WHO = re.compile(r"(?i)\bdid\s+([A-Za-z][\w.'-]+)\s+(?:send|e-?mail|mail|write)\b")
-# "how many times did we email Selma", "have I written to Rhea Castellan": who we wrote to
-_WE_WROTE = re.compile(r"(?i)\b(?:we|i)\s+(?:ever\s+|have\s+|had\s+)?(?:e-?mail(?:ed)?|mail(?:ed)?|messag(?:e|ed)|"
-                       r"(?:wrote|written)\s+to)\s+([A-Za-z][\w.'-]+(?:\s+[A-Z][\w.'-]+){0,2})")
+# "did dana send", "did selma ever email us": who sent them ("did she ever", "did anyone": no one named)
+_DID_WHO = re.compile(r"(?i)\bdid\s+([A-Za-z][\w.'-]+)\s+(?:ever\s+)?(?:send|e-?mail|mail|write)\b")
+# "how many times did we email Selma", "have I written to Rhea Castellan", "how many have we sent rhea": who we
+# wrote to
+_WE_WROTE = re.compile(r"(?i)\b(?:we|i)\s+(?:ever\s+|have\s+|had\s+)?(?P<verb>e-?mail(?:ed)?|mail(?:ed)?|"
+                       r"messag(?:e|ed)|(?:wrote|written)\s+to|sent|send)\s+"
+                       r"(?P<who>[A-Za-z][\w.'-]+(?:\s+[A-Z][\w.'-]+){0,2})")
 # "the messages Rhea sent about Guidewire": who sent them (a capitalised name)
 _THEY_SENT = re.compile(r"(?i:\b" + _MAIL_NOUN + r")\s+(?:that\s+)?([A-Z][\w.'-]*(?:\s+[A-Z][\w.'-]*){0,2})\s+"
                         r"(?:has\s+|had\s+)?(?:sent|wrote|e-?mailed|forwarded)\b")
@@ -309,8 +388,9 @@ _THEY_SENT_LOW = re.compile(r"(?i)\b" + _MAIL_NOUN + r"\s+(?:that\s+)?([a-z][\w.
                             r"(?:sent|wrote|e-?mailed|forwarded)\b")
 _NOT_SENDER = frozenset("were was been being have has had already just ever never also still not who which "
                         "someone they she he".split())
-# "did Ben send the contract": what was sent, searched as words
-_DID_WHAT = re.compile(r"(?i)\bdid\s+\S+\s+(?:ever\s+)?(?:send|e-?mail|mail|write|forward)\s+(?:us\s+|me\s+)?(.{1,120})$")
+# "did Ben send the contract": what was sent, searched as words (from the verb on: who sent it is read apart)
+_DID_WHAT = re.compile(r"(?i)\bdid\s+\S+\s+(?:ever\s+)?(?P<verb>send|e-?mail|mail|write|forward)\s+"
+                       r"(?P<us>(?:us|me)\s+)?(?P<what>.{1,120})$")
 _NOT_NAME = frozenset("""
 the a an us me our we i you them him her his their they it this that these those my your all any every each
 she he hers theirs myself ourselves
@@ -321,14 +401,48 @@ today yesterday week weeks month months year years last this next since before a
 at of for and or but about regarding mentioning containing please list them show give make export pdf excel csv
 word sheet file how many much total count number send sent received got who what when where which why
 """.split())
-_RELATIVE_SPAN = re.compile(r"(?i)\b(today|yesterday|this\s+week(?!\s+of\b)|last\s+week(?!\s+of\b)|"
-                            r"this\s+month(?!\s+of\b)|last\s+month(?!\s+of\b)|"
-                       r"(?:last|past)\s+(\d{1,3})\s+(days?|weeks?|months?))\b")
+# never someone: "emails from others", "emails to the rest" (who is not in the answer above, which only the AI
+# knows). Still words to find in a topic ("about other expenses", "about rest days", "remainder payment").
+_NEVER_SOMEONE = frozenset("others other rest remainder remaining else".split())
+# "about the remaining", "the remaining ones", "about the others", "the rest of them", "anything else": the rows
+# not in the answer above, never a word to find ("about remaining work", "the remaining hours", "about other
+# expenses", "about the rest api" are words to find)
+_REMAINING = re.compile(r"(?i)\bthe\s+(?:remaining|others|rest)\b(?=[\s?.!,;]*$)|\bremaining\s+(?:ones?|rows?|"
+                        r"people|persons?|contacts?|e-?mails?|mails?|messages?|names?|companies|entries|results)\b|"
+                        r"\bthe\s+rest\s+of\b|\belse\b")
+# a word inside a name that never is one: a quarter, a half year or anything with a digit ("q1", "2024-03-05"), or
+# two months joined ("march-may")
+_NOT_NAME_WORD = re.compile(r"(?i)^(?:q[1-4]|h[12])$|\d|^" + _MONTH_WORD + r"\.?[-–/](?:" + _MONTH_WORD + r"|\d)")
 
 
-def mails_request(text: str) -> dict | None:
-    """{"person", "direction", "terms"} when the question asks for emails themselves (counted or listed by who
-    sent them, to whom, when or with what words), else None. Pure text: names are matched later (mails.py)."""
+def _ends_name(word: str) -> bool:
+    low = word.lower()
+    # ("emails to overseas clients": no one named; "emails from Ahead Talent": a name)
+    return not word or low in _NOT_NAME or low in _NEVER_SOMEONE or low in _RULE_STOP or low in _NAME_END \
+        or (word.islower() and low in _ADVERBS) or bool(_YEAR.fullmatch(word)) or bool(re.fullmatch(_MONTH_WORD, low)) \
+        or bool(_NOT_NAME_WORD.search(word))
+
+
+def _adverb(word: str) -> bool:
+    """A word that says when, how or how often ("earlier", "via", "internally", "quickly", "weekly", "daily"),
+    never a name typed in lower case. A short name that ends the same way ("emily", "kelly") is a name; a longer
+    one ("shelly") is read as one only when someone in this mailbox has it (_mail_reading), else PLAN reads it."""
+    low = word.lower()
+    return low in _ADVERBS or (word.islower() and len(low) > 4 and low.endswith("ly")
+                               and (len(low) > 5 or low in _SHORT_LY))
+
+
+# the words of five letters that end in "ly" and say how or when ("emails we sent daily"); any other ("emily",
+# "kelly", "molly") is a name
+_SHORT_LY = frozenset("daily fully truly newly oddly badly sadly madly hotly shyly slyly wryly dryly gaily lowly "
+                      "apply reply".split())
+
+
+def _mail_reading(text: str, known: Callable[[str], bool | None] | None = None) -> dict | None:
+    """What a question for emails asks, read word by word: {"person", "direction", "terms"}, with how the person
+    was named ("cue"), the direction its words say ("said") and where the words to find stand ("span"). None
+    when it does not ask for emails themselves. known(name) (mails.is_known, when the mailbox is open): is it
+    someone here? Without it a lower-case word after "send" is neither someone nor what was sent (PLAN reads it)."""
     text = text or ""
     if not _MAILS.search(text) or _NOT_MAILS.search(text) or _COMPOSE.match(text):
         return None
@@ -337,16 +451,36 @@ def mails_request(text: str) -> dict | None:
         # "list candidates we submitted by email", "Java emails": rows read from what the emails say
         return None
     sent, received = bool(_SENT.search(text)), bool(_RECEIVED.search(text))
-    rest = re.sub(r"\S+@\S+", " ", text)
-    person = addresses[0] if addresses else None
+    said = "sent" if sent and not received else "received" if received and not sent else ""
+    # "emails I sent to myself": ours and theirs at once, which only PLAN can tell apart
+    both = sent and received and not _BOTH_WAYS.search(text)
+    rest = re.sub(r"\S+@\S+", lambda m: " " * len(m.group(0)), text)        # same length: places stay
+    person, cue = (addresses[0], "address") if addresses else (None, "")
     they = None if person else (_THEY_SENT.search(rest) or _THEY_SENT_LOW.search(rest))
-    if they and they.group(1).split()[0].lower() not in _NOT_NAME | _NOT_SENDER \
+    if they and they.group(1).split()[0].lower() not in _NOT_NAME | _NOT_SENDER | _NEVER_SOMEONE \
             and not they.group(1).lower().endswith("ly"):
-        person, sent, received = they.group(1), False, True
+        person, cue, sent, received = they.group(1), "they", False, True
     if not person:
         we = _WE_WROTE.search(rest)
-        if we and we.group(1).split()[0].lower() not in _NOT_NAME:
-            person, sent, received = _name_words(we.group(1)), True, False
+        first = we.group("who").split()[0].strip(".,;:!?'\"") if we else ""
+        # "have we sent so far", "emails we sent as a pdf", "did we send ever", "emails we sent earlier", "we
+        # sent via outlook": no one named. Only a name typed with no "to" is read here ("we sent Rhea", "did we
+        # email marcus", "have we emailed emily"; "we sent to rhea" is read below). In lower case after "send"
+        # ("did we send rhea", "did we send invoices", "have we sent contract") or a longer word in ly ("shelly",
+        # "internally"), it is someone only when this mailbox has them (known); else what was sent, or for PLAN.
+        sending = bool(we) and we.group("verb").lower() in ("sent", "send")
+        if we and not _ends_name(first) and first.lower() not in _MAIL_FILLER and first.lower() not in _ADVERBS:
+            ask = first.islower() and (sending or _adverb(first))
+            # more of the name only when capitalised ("we sent Rhea Castellan"), or when someone here has the whole
+            # of it ("did we email rhea castellan"); "did we send rhea invoices", "did we email selma updates": PLAN
+            # ("have i written to rhea castellan": read below, after "to", as "emails to rhea castellan" is)
+            who = re.match(r"\S+(?:\s+[A-Z][\w.'-]+)*", we.group("who")).group(0)
+            longer = _name_words(we.group("who"))
+            cut = len(longer.split()) > len(_name_words(who).split())
+            if cut and known is not None and known(longer) is True:
+                who, cut = longer, False
+            if not cut and (not ask or (known is not None and known(first) is True)):
+                person, cue, sent, received = _name_words(who), "we", True, False
     if not person:
         person, cue = _named_cue(rest)
         # "emails from Bob", "everything we got by Rhea": theirs; "emails to Selma", "from me to Rhea": ours
@@ -356,13 +490,257 @@ def mails_request(text: str) -> dict | None:
             sent = received = False
         elif person and not (sent or received):
             sent, received = cue == "to", cue in ("from", "by")
+    if _BOTH_WAYS.search(text):
+        sent = received = False
     direction = "sent" if sent and not received else "received" if received and not sent else "any"
     terms: list[str] = []
-    m = _ABOUT.search(rest) or _DID_WHAT.search(rest)
-    if m:
+    span = None
+    m = _ABOUT.search(rest)
+    did = None if m else _DID_WHAT.search(text)     # "did ben@x.test send": the address is who (same places)
+    if m or did:
+        # "about the invoice": from "about"; "did ben ever send the invoice": from "send", so a word between
+        # "did" and it that was not read as the person ("did she", "did anyone") is still read (_understood)
+        start, (g1, g2) = (m.start(), m.span(1)) if m else (did.start("verb"), did.span("what"))
         named = {w.lower() for w in re.findall(r"[\w.'-]+", person or "")}
-        terms = [t for t in _term_words(m.group(1), keep_broad=bool(person)) if t.lower() not in named]
-    return {"person": person, "direction": direction, "terms": terms}
+        # "did we send and receive", "about the invoice as a pdf": list words, never words to find
+        terms = [t for t in _term_words(rest[g1:g2], keep_broad=bool(person))
+                 if t.lower() not in named and t.lower() not in _MAIL_FILLER]
+        if _REMAINING.search(text):
+            terms = [t for t in terms if t.lower() not in _NEVER_SOMEONE]      # "about the rest": the rows
+        span = (start, g1, g2, bool(m))
+    # "did rhea email selma": who it went to, not what was sent ("did ben send the invoice", "did ben email us
+    # the invoice": what was sent)
+    verb = "" if m or not did else did.group("verb").lower().replace("-", "")
+    # "did we send invoices", "did rhea send timesheet": the word right after "send" is what was sent only when no
+    # one in this mailbox is called that (known gives False); "did ben send selma", "did we send tech": PLAN
+    bare = re.match(r"\s*([A-Za-z][\w'-]*)", did.group("what")) if verb == "send" and known is not None else None
+    word_sent = bool(bare) and bare.group(1).islower() and known(bare.group(1)) is False
+    return {"person": person, "direction": direction, "terms": terms, "cue": cue, "said": said, "span": span,
+            "both": both, "verb": verb, "to_us": bool(did and not m and did.group("us")), "word_sent": word_sent}
+
+
+# --------------------------------------------------------------------------------------------- every word understood
+# A question goes onto the no-AI list only when every word of it is read: the one person, the direction, the
+# dates, the words to find, and these list and count words around them. Anything left over ("except", "with
+# attachments", "most", "and selma", "my manager", "last friday") is for PLAN to read.
+_MAIL_FILLER = frozenset("""
+how many much number count counts total totals list lists listing show shows showing give get getting find pull
+export print display see view check tell all every any the a an of in on at for from to by with between and also
+too plus please pls kindly just only exactly can could would will you your i me we us our ours my myself
+ourselves i've we've i'm we're is are was were be been being have has had do does did done ever there that which
+what e-mail e-mails email emails mail mails message messages correspondence sent send sends sending received
+receive receives receiving got gotten incoming inbox outgoing outbox wrote write writes writing written emailed
+e-mailed mailed messaged exchanged exchange out over items them it its those these ones this here times mailbox
+pst make put into as file files pdf excel csv word docx xlsx spreadsheet sheet document table download so far
+altogether overall hi hello hey thanks thank ok okay need want thread threads
+""".split())
+# Words that say when, how often or how ("did ben send the invoice yet", "have we sent so far", "did rhea send the
+# contract back", "emails we sent earlier", "we sent via outlook"): never a person or a word to find. Those that
+# are not list words either ("yet", "back", "again", "earlier") leave the question to PLAN. Words that end in
+# "ly" ("internally", "weekly", "quickly") are read the same way when typed in lower case (_adverb).
+_ADVERBS = frozenset("""
+yet already back over still ever again too so far overall altogether also once twice pls please plus
+earlier later late early soon sooner asap via overseas abroad offshore onshore offsite onsite online offline home
+ahead together anyway instead fast slow quick right away tonight overnight everywhere anywhere somewhere elsewhere
+outside inside wrong alone
+""".split())
+# Words of one direction, understood only when the question was read that way: "how many emails were sent" (by
+# whom?) and "emails received by rhea" (hers, so ours) are for PLAN
+_SENT_WORDS = frozenset("sent send sends sending outgoing outbox wrote write writes writing written emailed "
+                        "e-mailed mailed messaged".split())
+_GOT_WORDS = frozenset("received receive receives receiving got gotten incoming inbox".split())
+_ONE_WAY = {"any": _SENT_WORDS | _GOT_WORDS, "sent": _GOT_WORDS, "received": frozenset({"outgoing", "outbox"})}
+_GOT_BY = re.compile(r"(?i)\b(?:received|receive[sd]?|got|gotten)\s+by\b")
+# "as a pdf", "into excel", "in a table": the file asked for, never words to find
+_FILE_TAIL = re.compile(r"(?i)\b(?:as|in|into|to)\s+(?:an?\s+)?(?:pdf|excel|csv|word|docx|xlsx|spreadsheet|sheet|"
+                        r"table|document|file)(?:\s+(?:file|sheet|document|table|format))?\b")
+# "emails from ben in it", "on that", "to them", "about the same thing": the answer above, which only the AI
+# reads ("in this mailbox" is the mailbox)
+_POINTS_BACK = re.compile(r"(?i)\b(?:in|on|at|about|from|to|for|with|by|regarding|like)\s+(?:it|that|those|these|"
+                          r"them|the\s+same|this(?!\s+(?:mailbox|pst|inbox|file|account|outlook|archive)\b))\b|"
+                          r"\bsame\b")
+# "newest first", "sorted by date": the list's own order
+_LIST_ORDER = re.compile(r"(?i)\b(?:(?:sorted|ordered|order|sort|arranged)\s+(?:by\s+)?(?:date|newest(?:\s+first)?|"
+                         r"latest(?:\s+first)?)|(?:newest|latest|most\s+recent)\s+(?:first|on\s+top|to\s+oldest)|"
+                         r"by\s+date|in\s+date\s+order)\b")
+# What a list of emails from their headers cannot do: leave some out, filter by what the header list does not
+# hold (attachments, unread, flags, the subject alone, replies), rank or pick the newest few, or say who.
+_LEFT_TO_AI = re.compile(
+    r"(?i)\b(?:except|excluding|exclude[sd]?|other\s+than|without|besides|apart\s+from|aside\s+from|instead\s+of|"
+    r"unless|not|never|nor|neither|none|minus|attach\w*|unread|unopened|opened|flag(?:s|ged)?|important|starred|"
+    r"urgent|priority|subjects?|body|bodies|cc|bcc|cc'?d|copied|repl(?:y|ies|ied|ying)|respon(?:d|ds|ded|se|ses)|"
+    r"answered|unanswered|forward(?:s|ed|ing)?|fwd|drafts?|deleted|junk|spam|archived?|folders?|sizes?|larger|"
+    r"bigger|smaller|most|least|often|frequent(?:ly)?|top|bottom|biggest|largest|longest|shortest|average|per|each|"
+    r"recent(?:ly)?|lately|newest|oldest|latest|earliest|older|newer|first|last|who|whom|whose)\b|n['’]t\b")
+# words inside "about the signed contract" that are not searched for and change nothing
+_TERM_GLUE = frozenset("the a an of for on in at and our my your this that these those some any anything "
+                       "something everything".split())
+# Words that may stand among the words to find and change nothing ("about the invoice please", "did ben send the
+# invoice to us", "did ben send any emails", "did we send ever"); any other word there is for PLAN ("about the
+# invoice total", "did ben send the invoice yet")
+_SPAN_OK = _TERM_GLUE | frozenset("to us me please pls kindly just only email emails e-mail e-mails mail mails "
+                                  "message messages ever so far overall altogether all".split())
+_SPAN_END = re.compile(r"(?i)\s*(?:[?!,;]|\.(?!\w))|\s+and\s+(?:list|show|make|give|put|export|count)\b")
+_ADDRESS_SHOWN = re.compile(r"<\s*[\w.+'-]+@[\w-]+(?:\.[\w-]+)+\s*>|\S+@\S+")
+# "now emails from ben", "ok, now emails to selma": typed after an answer, a new question starts. Only at the
+# start: in "emails from 2023 to now" it is a date, which PLAN reads.
+_LEAD_NOW = re.compile(r"(?i)^\s*(?:(?:and|ok(?:ay)?)[\s,]+)?now\b")
+
+
+def _understood(text: str, found: dict) -> bool:
+    """Every word of a question for emails is one the rules read exactly (see _MAIL_FILLER). Pure text: the
+    same answer with or without the mailbox's dates."""
+    if len(text) > 400 or found.get("both"):
+        return False                     # "emails I sent to myself": ours and theirs at once
+    person, cue = found.get("person") or "", found.get("cue") or ""
+    if cue == "with" and person == person.lower() and not _BOTH_WAYS.search(text) \
+            and not re.search(r"(?i)\bexchang(?:e|ed|ing)\s+with\b", text):
+        return False                     # "emails with invoices": a word to find or someone here, PLAN tells
+    plain = {"to": "sent", "from": "received", "by": "received"}.get(cue)
+    if plain and found.get("said") and found["said"] != plain and not _BOTH_WAYS.search(text) \
+            and not _FROM_US.search(text):
+        return False                     # "emails we sent from rhea": two directions at once
+    if _GOT_BY.search(text):
+        return False                     # "emails received by rhea": the ones she got, which are ours
+    dates = _read_dates(text, date.today(), {})
+    if dates is None:
+        return False
+    mask = list(text)
+
+    def blank(start: int, end: int) -> None:
+        mask[start:end] = " " * (end - start)
+
+    lead = _LEAD_NOW.match(text)
+    if lead:
+        blank(*lead.span())
+    for m in _ADDRESS_SHOWN.finditer(text):
+        blank(*m.span())
+        if m.group(0).startswith("<"):   # "Rhea Castellan <rhea@x.test>": the name shown with the address
+            start = m.start()
+            for _ in range(3):
+                w = re.search(r"[\"“]?([A-Za-z][\w.'’-]*)[\"”]?\s*$", text[:start])
+                if not w or not w.group(1)[0].isupper() or _ends_name(w.group(1)) or _LEFT_TO_AI.match(w.group(1)):
+                    break
+                start = w.start()
+            blank(start, m.start())
+    for start, end in dates[2]:
+        blank(start, end)
+    for m in _LIST_ORDER.finditer(text):
+        blank(*m.span())
+    for m in _BOTH_WAYS.finditer(text):
+        blank(*m.span())
+    for m in _FILE_TAIL.finditer(text):
+        blank(*m.span())
+    # what was read stays a word here, so "from <the dates> that mention" is never "from that"
+    marked = "".join("x" if m == " " and c != " " else c for m, c in zip(mask, text))
+    # ("about the rest in 2024", "about the remaining as a pdf": the dates and the file asked for taken out)
+    if _LEFT_TO_AI.search("".join(mask)) or _POINTS_BACK.search(marked) or _REMAINING.search(text) or \
+            _REMAINING.search("".join(mask)):
+        return False
+    if person and cue != "address":
+        words = person.split()
+        at = re.search(r"(?i)(?<![\w'’])" + r"[\s\"'“”.,;:!?]+".join(map(re.escape, words)) + r"(?![\w'’])",
+                       "".join(mask))
+        if not at:
+            return False
+        blank(*at.span())
+    span = found.get("span")
+    if span:
+        start, g1, g2, about = span
+        if not about:
+            # "did ben send the invoice? list them": what was sent ends with the sentence
+            unaddressed = re.sub(r"[\w.+'-]+@[\w-]+(?:\.[\w-]+)+", lambda a: "x" * len(a.group(0)), text)
+            stop = _SPAN_END.search(unaddressed, g1, g2)      # never the dot of an address
+            g2 = stop.start() if stop else g2
+        end = g1 + len(text[g1:g2].rstrip())
+        for s, e in sorted(dates[2]):
+            if s < g2 and g1 < e:
+                # "about the invoice yesterday", "did ben send the invoice in march": a date after what to find
+                # says when; "about the 2023 audit", "about the invoice for march", "did ben send the 2023
+                # invoice": a date in what to find, for PLAN
+                after = re.findall(r"[\w'’.&+#-]+", "".join(mask[e:end]))
+                if (about and (s <= g1 or e < end)) or any(w.strip(".'’-").lower() not in _SPAN_OK for w in after) \
+                        or (s > g1 and re.match(r"(?i)(?:of|for)\b", text[s:e])):
+                    return False
+                g2 = s
+                break
+        if about and not found.get("terms"):
+            return False                 # "about the", "about it": nothing to find
+        terms = {t.lower() for t in found.get("terms") or []}
+        words = [w.strip(".'’-").lower() for w in re.findall(r"[\w'’.&+#-]+", "".join(mask[g1:g2]))]
+        for i, w in enumerate(words):
+            if w and w not in terms and w not in _SPAN_OK:
+                return False             # "about invoices or payments", "the february invoice", "the invoice yet"
+            if w in ("to", "from", "by", "with", "between") and i + 1 < len(words) and words[i + 1] in terms:
+                return False             # "did rhea send the invoice to selma": a second person
+        if not about and found.get("verb") == "send" and words[:1] == ["in"] and len(words) > 2 and \
+                words[1] in ("the", "a", "an", "our", "my", "your") and not set(words[2:]) & _WHEN_WORDS:
+            words = words[1:]            # "did rhea send in the timesheet": sent it ("send in the morning": when)
+        if not _one_thing(words, terms, said_how=not about):
+            return False                 # "did ben send the invoice on time", "... quickly": not one thing sent
+        if not about and terms and not found.get("to_us"):
+            at = [i for i, w in enumerate(words) if w in terms]
+            if found.get("verb") in ("email", "mail", "write") and not (cue == "we" and words[:1] and
+                                                                       words[0] in _SECOND_OBJECT):
+                # "did rhea email selma", "did ben mail the manager", "did rhea email the invoice": who it went
+                # to, or what was sent? PLAN tells ("did we email rhea the invoice": who is read, then what)
+                return False
+            if at and at[0] == 0 and not (cue == "to" or (found.get("word_sent") and len(at) == 1)):
+                # "did rhea send selma", "did we send rhea invoices", "did we send marcus": maybe someone, PLAN
+                # tells ("did we send invoices", "did rhea send timesheet" when no one here is called that, "did
+                # we send invoices to rhea": what was sent)
+                return False
+            if at and any(w in _SECOND_OBJECT for w in words[at[-1] + 1:]):
+                return False             # "did rhea send selma anything", "did ben send the manager the contract"
+        blank(start, g2)
+    left = [w.strip(".'’-").lower() for w in re.findall(r"[A-Za-z0-9][\w'’.&+#-]*", "".join(mask))]
+    # "how many emails were sent", "emails we sent between me and selma": a direction word the reading does not
+    # agree with (both ways said in words is read above; "emails sent between me and selma" is both ways)
+    direction = found.get("direction") or "any"
+    one_way = frozenset() if cue == "between" and not found.get("said") else _ONE_WAY[direction]
+    if any(w in one_way for w in left):
+        return False
+    return all(w in _MAIL_FILLER for w in left)
+
+
+# a word after what was sent that starts a second thing sent: "did rhea send selma anything", "send the manager
+# the contract" (the first is who it went to)
+_SECOND_OBJECT = frozenset("anything something everything the a an any some our my your his her their this that "
+                           "these those it".split())
+# "did rhea send in the morning", "send in the meantime": when it was sent, never "send in" (sent) a thing
+_WHEN_WORDS = frozenset("""
+morning mornings evening evenings afternoon afternoons night nights noon meantime meanwhile past future
+end beginning start middle weekend weekends week weeks day days time times summer winter spring autumn fall
+interim moment hour hours minute minutes month months year years quarter holidays holiday
+monday tuesday wednesday thursday friday saturday sunday
+""".split())
+
+
+def _one_thing(words: list[str], terms: set[str], *, said_how: bool = False) -> bool:
+    """The words to find stand together as one thing ("the signed contract", "any invoices", "the statement of
+    work"), not two ("the invoice on time", "invoices and payments") and not ended by a word that says how ("the
+    invoice quickly"). said_how (what was sent): right after the verb ("did we send to rhea on time", "did ben
+    send quickly")."""
+    at = [i for i, w in enumerate(words) if w in terms]
+    if not at:
+        return True
+    if said_how and any(w in _TIED for w in words[:at[0]]):
+        return False
+    together = all(w in terms or w == "of" for w in words[at[0]:at[-1] + 1])
+    return together and not ((said_how or len(at) > 1) and _adverb(words[at[-1]]))
+
+
+_TIED = frozenset("on in at of for to from by with into about".split())
+
+
+def mails_request(text: str, known: Callable[[str], bool | None] | None = None) -> dict | None:
+    """{"person", "direction", "terms"} when the question asks for emails themselves (counted or listed by who
+    sent them, to whom, when or with what words) and every word of it is understood, else None: PLAN reads it.
+    Pure text unless known (see _mail_reading) is given: names are matched later (mails.py)."""
+    found = _mail_reading(text, known)
+    if found is None or not _understood(text or "", found):
+        return None
+    return {"person": found["person"], "direction": found["direction"], "terms": found["terms"]}
 
 
 def _term_words(text: str, *, keep_broad: bool = False) -> list[str]:
@@ -375,18 +753,25 @@ def _term_words(text: str, *, keep_broad: bool = False) -> list[str]:
     return _sanitised(words, 40, MAX_EXTRA_TERMS)
 
 
-_NOT_TERMS = frozenset("anything something everything nothing ones one those these stuff things".split())
+# never words to find: "about anything", "the same thing" (the answer above), "the invoice yet" (_ADVERBS)
+_NOT_TERMS = frozenset("anything something everything nothing ones one those these stuff things thing same".split()) \
+    | _ADVERBS
 
 
 def _name_words(text: str) -> str:
     words = []
     for w in text.split():
         w = w.strip(".,;:!?'\"")
-        if not w or w.lower() in _NOT_NAME or w.lower() in _RULE_STOP or w.lower() in _NAME_END \
-                or _YEAR.fullmatch(w) or re.fullmatch(_MONTH_WORD, w.lower()):
+        if _ends_name(w) or (words and _not_more_name(w)):
             break
         words.append(w)
     return " ".join(words)[:80] or text.split()[0]
+
+
+def _not_more_name(word: str) -> bool:
+    """A word after a name that is not more of it ("rhea so far", "selma again", "ben as a pdf", "rhea quickly";
+    "Rhea Kelly" is one name)."""
+    return word.lower() in _MAIL_FILLER or _adverb(word)
 
 
 def _named_who(text: str) -> str | None:
@@ -396,18 +781,16 @@ def _named_who(text: str) -> str | None:
 def _named_cue(text: str) -> tuple[str | None, str]:
     """(a name the emails were with, the word before it: to, from, with, by, between; "did" for "did dana send")."""
     m = _DID_WHO.search(text)
-    if m and m.group(1).lower() not in _NOT_NAME:
+    if m and not _ends_name(m.group(1)):
         return m.group(1), "did"
     m = _BETWEEN_US.search(text)
-    if m and m.group(1).split()[0].lower() not in _NOT_NAME:
+    if m and not _ends_name(m.group(1).split()[0]):
         return _name_words(m.group(1)), "between"
     for m in _WHO_CUE.finditer(text):
         words = []
         for w in m.group(2).split():
             w = w.strip(".,;:!?'\"")
-            low = w.lower()
-            if not w or low in _NOT_NAME or low in _RULE_STOP or low in _NAME_END or _YEAR.fullmatch(w) \
-                    or re.fullmatch(_MONTH_WORD, low) or w.isdigit():
+            if _ends_name(w) or (words and _not_more_name(w)):
                 break
             words.append(w)
         if words:
@@ -415,31 +798,270 @@ def _named_cue(text: str) -> tuple[str | None, str]:
     return None, ""
 
 
+# "last month", "past 30 days", "the past week": counted back from today; never "the last 2 weeks of March"
+_COUNT_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+                "ten": 10}
+_COUNT = r"(?:\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten)"
+_RELATIVE_SPAN = re.compile(r"(?i)\b(today|yesterday|(?:this|current|last|past|previous|prior)\s+(?:week|month)"
+                            r"(?!\s+of\b)|"
+                            r"(?:last|past|previous|prior)\s+(" + _COUNT + r")\s+(days?|weeks?|months?|years?)"
+                            r"(?!\s+of\b))\b")
+# "since last month", "until last week": one end left open
+_RELATIVE_LEAD = re.compile(r"(?i)\b(since|after|before|until|till|up\s+to|through|thru)\s+(?:the\s+)?$")
+
+
+def _days(d: date, n: int) -> date:
+    return date.fromordinal(d.toordinal() + n)
+
+
 def relative_dates(text: str, today: date) -> tuple[date | None, date | None]:
-    """"last month", "this week", "past 30 days", "today": dates rule_dates does not read."""
+    """"last month", "this week", "past 30 days", "the past week", "today", "until last month": dates rule_dates
+    does not read. "Last week" and "last month" are the calendar week and month before this one."""
     m = _RELATIVE_SPAN.search(text or "")
     if not m:
         return None, None
-    what = m.group(1).lower()
-    if what == "today":
-        return today, today
-    if what == "yesterday":
-        d = today.fromordinal(today.toordinal() - 1)
-        return d, d
-    if what.endswith("week") and m.group(2) is None:
-        start = today.fromordinal(today.toordinal() - today.weekday())
-        if what.startswith("last"):
-            start = start.fromordinal(start.toordinal() - 7)
-            return start, start.fromordinal(start.toordinal() + 6)
-        return start, today
-    if what.endswith("month") and m.group(2) is None:
-        if what.startswith("last"):
+    what = " ".join(m.group(1).lower().split())
+    if what in ("today", "yesterday"):
+        d1 = d2 = today if what == "today" else _days(today, -1)
+    elif m.group(2) is None:
+        word, unit = what.split()
+        word = "this" if word == "current" else word
+        if word == "past":               # "the past week": the seven days before today
+            d1, d2 = _days(today, -(7 if unit == "week" else 30)), today
+        elif unit == "week":
+            start = _days(today, -today.weekday())
+            d1, d2 = (_days(start, -7), _days(start, -1)) if word != "this" else (start, today)
+        elif word != "this":
             y, mo = (today.year, today.month - 1) if today.month > 1 else (today.year - 1, 12)
-            return date(y, mo, 1), date(y, mo, calendar.monthrange(y, mo)[1])
-        return date(today.year, today.month, 1), today
-    n = int(m.group(2))
-    days = n * (1 if m.group(3).lower().startswith("day") else 7 if m.group(3).lower().startswith("week") else 30)
-    return today.fromordinal(today.toordinal() - min(days, 3660)), today
+            d1, d2 = date(y, mo, 1), date(y, mo, calendar.monthrange(y, mo)[1])
+        else:
+            d1, d2 = date(today.year, today.month, 1), today
+    else:
+        n = _COUNT_WORDS.get(m.group(2).lower()) or int(m.group(2))
+        unit = m.group(3).lower()[0]
+        d1, d2 = _days(today, -min(n * {"d": 1, "w": 7, "m": 30, "y": 365}[unit], 3660)), today
+    lead = _RELATIVE_LEAD.search(text[:m.start()])
+    if lead:
+        word = lead.group(1).lower()
+        if word == "since":
+            return d1, None
+        if word == "after":
+            return _days(d2, 1), None
+        if word == "before":
+            return None, _days(d1, -1)
+        return None, d2
+    return d1, d2
+
+
+# --------------------------------------------------------------------------------------------- exact dates
+# The dates of a question, read only when each date in it is understood exactly: "on March 5 2024", "Q1 2024",
+# "from Dec 2023 to Feb 2024", "March-May 2024", "the last 2 weeks of March", "since last year", "the past week".
+# Anything else ("mid-March", "last Friday", "03/05/2024", "from March 2024": since then, or during it?) is not.
+_YEAR_AFTER = r"(?:,?\s*(?:of\s+)?(?P<y>19[89]\d|20\d\d)|\s+(?:of\s+)?(?P<ry>this|last)\s+year)?"
+_NTH_START = {"fir": 1, "1st": 1, "sec": 8, "2nd": 8, "thi": 15, "3rd": 15, "fou": 22, "4th": 22}
+_NTH_NO = {"fir": 1, "1st": 1, "sec": 2, "2nd": 2, "thi": 3, "3rd": 3, "fou": 4, "4th": 4, "las": 4, "fin": 4}
+
+
+def _date_point(body: str) -> re.Pattern:
+    return re.compile(r"(?i)(?<![\w@/.'’])(?:" + body + r")(?![\w'’@/])")
+
+
+_DATE_POINTS: tuple[tuple[str, re.Pattern], ...] = (
+    ("part", _date_point(r"(?P<nth>first|last|final)\s+(?P<n>" + _COUNT + r")\s+(?P<unit>days?|weeks?)\s+of\s+"
+                         r"(?:the\s+month\s+of\s+)?(?P<m>" + _MONTH_WORD + r")\.?" + _YEAR_AFTER)),
+    ("week", _date_point(r"(?P<nth>first|1st|second|2nd|third|3rd|fourth|4th|last|final)\s+week\s+of\s+"
+                         r"(?:the\s+month\s+of\s+)?(?P<m>" + _MONTH_WORD + r")\.?" + _YEAR_AFTER)),
+    ("quarter", _date_point(r"(?:(?P<nth>first|1st|second|2nd|third|3rd|fourth|4th|last|final)\s+quarter|"
+                            r"q(?P<q>[1-4]))" + _YEAR_AFTER)),
+    ("half", _date_point(r"(?:(?P<nth>first|1st|second|2nd)\s+half|h(?P<h>[12]))" + _YEAR_AFTER)),
+    ("iso", _date_point(r"(?P<y>19[89]\d|20\d\d)-(?P<a>\d{1,2})-(?P<b>\d{1,2})")),
+    ("num", _date_point(r"(?P<a>\d{1,2})/(?P<b>\d{1,2})/(?P<y>19[89]\d|20\d\d)")),
+    ("md", _date_point(r"(?P<m>" + _MONTH_WORD + r")\.?\s+(?P<d>\d{1,2})(?:st|nd|rd|th)?" + _YEAR_AFTER)),
+    ("dm", _date_point(r"(?P<d>\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(?P<m>" + _MONTH_WORD + r")\.?" + _YEAR_AFTER)),
+    ("month", _date_point(r"(?P<m>" + _MONTH_WORD + r")\.?" + _YEAR_AFTER)),
+    ("year", _date_point(r"(?:(?:the\s+)?year\s+)?(?P<y>19[89]\d|20\d\d)")),
+    ("rel", _date_point(r"(?:today|yesterday|(?:this|current|last|past|previous|prior)\s+(?:week|month|year)|"
+                        r"(?:last|past|previous|prior)\s+" + _COUNT + r"\s+(?:days?|weeks?|months?|years?))"
+                        r"(?!\s+of\b)(?:['’]s)?")),
+)
+# the word that says how a date is meant: during it, from it on, up to it, before or after it
+_DATE_LEAD = re.compile(r"(?i)(?:\b(?P<lead>in|on|during|of|for|within|dated|from|since|after|before|until|till|"
+                        r"through|thru|between|up\s+to|prior\s+to|earlier\s+than|later\s+than|as\s+of|"
+                        r"(?:starting|beginning)(?:\s+(?:in|on|from))?)\s+)?(?:\bthe\s+)?$")
+# a word before a date that says something else about it ("emails to March", "sent by March 2024")
+_DATE_ODD_BEFORE = re.compile(r"(?i)\b(?:to|by|with|at|or|than|but|from|between)\s+$")
+# part of a month or year said in words the rules do not read ("mid-March", "end of May", "early 2024")
+_DATE_PART_BEFORE = re.compile(r"(?i)\b(?:mid|early|late|end|start|beginning|middle)(?:\s+of)?(?:\s+the)?[\s-]*$")
+_DATE_ONWARDS = re.compile(r"(?i)\s*(?:onwards?|forward|and\s+(?:later|after)|or\s+later)\b")
+_RANGE_JOIN = re.compile(r"(?i)\s*(?:-|–|to|through|thru|until|till|and)\s*(?:the\s+)?$")
+
+
+def _point_year(m: re.Match, ref_year: int) -> int | None:
+    g = m.groupdict()
+    if g.get("y"):
+        return int(g["y"])
+    if g.get("ry"):
+        return ref_year if g["ry"].lower() == "this" else ref_year - 1
+    return None
+
+
+def _point_span(kind: str, m: re.Match, year: int, today: date) -> tuple[date, date] | None:
+    """The first and last day of one date in the question, in `year` when it names none."""
+    g = {k: (v.lower() if isinstance(v, str) else v) for k, v in m.groupdict().items()}
+    nth = (g.get("nth") or "")[:3]
+    try:
+        if kind in ("iso", "num"):
+            a, b = int(g["a"]), int(g["b"])
+            if kind == "num":
+                if a > 12 >= b:
+                    a, b = b, a              # 25/03/2024
+                elif not (b > 12 >= a or a == b):
+                    return None              # 03/05/2024: the 3rd of May or the 5th of March
+            d = date(int(g["y"]), a, b)
+            return d, d
+        if kind == "year":
+            return date(int(g["y"]), 1, 1), date(int(g["y"]), 12, 31)
+        if kind == "quarter":
+            if nth in ("las", "fin") and not (g.get("y") or g.get("ry")):
+                return None                  # "the last quarter": the one before this one, or Q4?
+            q = int(g["q"]) if g.get("q") else _NTH_NO[nth]
+            return date(year, 3 * q - 2, 1), date(year, 3 * q, calendar.monthrange(year, 3 * q)[1])
+        if kind == "half":
+            first = g.get("h") == "1" or nth in ("fir", "1st")
+            return (date(year, 1, 1), date(year, 6, 30)) if first else (date(year, 7, 1), date(year, 12, 31))
+        if kind == "rel":
+            what = " ".join(re.sub(r"['’]s$", "", m.group(0).lower()).split())
+            if what.endswith(" year") and what.split()[0] in ("this", "current", "last", "previous", "prior"):
+                return None                  # read with the mailbox's years by the caller
+            if what == "past year":
+                return _days(today, -365), today
+            d1, d2 = relative_dates(what, today)
+            return (d1, d2) if d1 and d2 else None
+        mo = _month_no(g["m"])
+        last = calendar.monthrange(year, mo)[1]
+        if kind == "month":
+            return date(year, mo, 1), date(year, mo, last)
+        if kind in ("md", "dm"):
+            d = date(year, mo, int(g["d"]))
+            return d, d
+        if kind == "week":
+            start = _NTH_START.get(nth)
+            return (date(year, mo, last - 6), date(year, mo, last)) if start is None else \
+                (date(year, mo, start), date(year, mo, start + 6))
+        if kind == "part":
+            n = _COUNT_WORDS.get(g["n"]) or int(g["n"])
+            days = n * (7 if g["unit"].startswith("w") else 1)
+            if not 1 <= days <= last:
+                return None
+            return (date(year, mo, 1), date(year, mo, days)) if nth == "fir" else \
+                (date(year, mo, last - days + 1), date(year, mo, last))
+    except (ValueError, KeyError):
+        return None
+    return None
+
+
+def _read_dates(text: str, today: date, stats: dict) -> tuple | None:
+    """(from, to, the spans read, counted from today?, what was read) of the dates a question names, or None when
+    one of them is not read exactly. What was read: "" (no date), "day", "range", or the kind of the one date."""
+    text = text or ""
+    ref_year = _reference_year(today, stats)
+    taken: list[tuple[int, int]] = []
+    points: list[tuple[str, re.Match]] = []
+    for kind, rx in _DATE_POINTS:
+        for m in rx.finditer(text):
+            if any(m.start() < e and s < m.end() for s, e in taken):
+                continue
+            taken.append(m.span())
+            points.append((kind, m))
+    points.sort(key=lambda p: p[1].start())
+    leads = [_DATE_LEAD.search(text, 0, m.start()) for _, m in points]
+    keep = []
+    for i, (kind, m) in enumerate(points):
+        if _DATE_PART_BEFORE.search(text[max(0, m.start() - 40):m.start()]):
+            return None                      # "mid-March", "end of May"
+        joined = (i > 0 and _RANGE_JOIN.fullmatch(text[points[i - 1][1].end():m.start()])) or \
+            (i + 1 < len(points) and _RANGE_JOIN.fullmatch(text[m.end():points[i + 1][1].start()]))
+        if kind == "month" and _point_year(m, ref_year) is None and not leads[i].group("lead") and not joined:
+            continue                         # "may" the verb, "Jan" a first name: not a date
+        keep.append((kind, m, leads[i]))
+    if not keep:
+        return None, None, [], False, ""
+    if len(keep) > 2:
+        return None
+    lead_m = keep[0][2]
+    lead = " ".join((lead_m.group("lead") or "").lower().split())
+    start = lead_m.start()
+    if not lead_m.group("lead") and _DATE_ODD_BEFORE.search(text[:start]):
+        return None
+    if len(keep) == 2:
+        (k1, m1, _), (k2, m2, _) = keep
+        join = _RANGE_JOIN.fullmatch(text[m1.end():m2.start()])
+        if not join or "rel" in (k1, k2) or (("and" in join.group(0).lower()) != (lead == "between")) or \
+                lead not in ("", "from", "between", "in", "during", "for", "dated"):
+            return None                      # "in 2024 and 2023", "since March to May"
+        y1, y2 = _point_year(m1, ref_year), _point_year(m2, ref_year)
+        a1, a2 = y1 or y2 or ref_year, y2 or y1 or ref_year
+        p1, p2 = _point_span(k1, m1, a1, today), _point_span(k2, m2, a2, today)
+        if p1 and p2 and p1[0] > p2[1]:
+            # "Dec to Feb 2024": December 2023; "Nov 2023 to Feb": February 2024
+            if y1 is None:
+                p1 = _point_span(k1, m1, a1 - 1, today)
+            elif y2 is None:
+                p2 = _point_span(k2, m2, a2 + 1, today)
+        if not p1 or not p2 or p1[0] > p2[1]:
+            return None
+        return p1[0], p2[1], [(start, m2.end())], False, "range"
+    kind, m, _ = keep[0]
+    end = m.end()
+    onwards = _DATE_ONWARDS.match(text, end)
+    if onwards:
+        end = onwards.end()
+    year = _point_year(m, ref_year)
+    rel = " ".join(re.sub(r"['’]s$", "", m.group(0).lower()).split())
+    relative = kind == "rel" and not re.fullmatch(r"(?:this|current|last|previous|prior)\s+year", rel)
+    if kind == "rel" and not relative:
+        year = ref_year if rel.split()[0] in ("this", "current") else ref_year - 1
+        span = (date(year, 1, 1), date(year, 12, 31))
+    else:
+        span = _point_span(kind, m, year or ref_year, today)
+    if span is None:
+        return None
+    d1, d2 = span
+    spans = [(start, end)]
+    what = "day" if kind in ("iso", "num", "md", "dm") else kind
+    if onwards:
+        return (d1, None, spans, relative, what) if lead in ("", "from", "since", "starting", "beginning") else None
+    if lead in ("", "in", "on", "during", "of", "for", "within", "dated"):
+        return d1, d2, spans, relative, what
+    if lead == "from":
+        # "emails from last week": during it; "emails from March 2024": since then, or during it? PLAN reads it
+        return (d1, d2, spans, relative, what) if kind == "rel" else None
+    if lead in ("since", "as of") or lead.startswith(("starting", "beginning")):
+        return d1, None, spans, relative, what
+    if lead in ("after", "later than"):
+        return _days(d2, 1), None, spans, relative, what
+    if lead in ("before", "prior to", "earlier than"):
+        return None, _days(d1, -1), spans, relative, what
+    if lead in ("until", "till", "through", "thru", "up to"):
+        return None, d2, spans, relative, what
+    return None                              # "between March" with no other end
+
+
+def mail_dates(text: str, today: date, stats: dict) -> tuple[date | None, date | None]:
+    """The dates of a question for a list of emails: read exactly (_read_dates), then, unless counted from today,
+    moved into the mailbox as the rules do (a month named without a year is the latest such month it holds)."""
+    read = _read_dates(text, today, stats)
+    if read is None:                     # not one mails_request passes; read as before
+        d1, d2 = relative_dates(text, today)
+        if not (d1 or d2):
+            d1, d2 = rule_dates(text, today, stats)
+            d1, d2, _ = fix_dates(d1, d2, text, stats)
+        return d1, d2
+    d1, d2, spans, relative, _ = read
+    if relative or not (d1 or d2):
+        return d1, d2
+    d1, d2, _ = fix_dates(d1, d2, " ".join(text[s:e] for s, e in spans), stats)
+    return d1, d2
 
 
 def answer_plan(request: str, *, source: str = "rules") -> Plan:
@@ -469,10 +1091,7 @@ def mails_plan_for(text: str, found: dict, *, today: date | None = None, stats: 
                    source: str = "quick") -> Plan:
     """A mail-list plan from mails_request's reading of the question, with its dates."""
     today, stats = today or date.today(), stats or {}
-    d1, d2 = relative_dates(text, today)
-    if not (d1 or d2):
-        d1, d2 = rule_dates(text, today, stats)
-        d1, d2, _ = fix_dates(d1, d2, text, stats)
+    d1, d2 = mail_dates(text, today, stats)
     return mails_plan(found.get("person"), direction=found.get("direction") or "any",
                       date_from=d1.isoformat() if d1 else None, date_to=d2.isoformat() if d2 else None,
                       terms=found.get("terms") or [], source=source)
@@ -488,27 +1107,89 @@ one ones those these them emails email mails mail messages message threads threa
 how count number total show list give me us all any of in for to from with by were did does do have has had
 there any get see before after previous prior preceding next following year month ones instead rather again
 """.split())
-_FOLLOW_RECEIVED = re.compile(r"(?i)\b(?:received|receive|got|incoming|inbox|repl(?:y|ies)|"
-                              r"(?:who|wrote|written|sent|send|e-?mailed|mailed|replied)\s+(?:to\s+)?(?:us|me)|"
-                              r"who\s+(?:wrote|sent|e-?mailed|replied)|"
-                              r"(?:she|he|they|it)\s+(?:sent|send|wrote|write|e-?mailed|e-?mail|replied)|"
+# "the ones she sent us" are theirs, "the ones we sent" ours ("her replies", "our replies": which of them are
+# replies, for the AI, _FOLLOW_NOT_READ)
+_FOLLOW_RECEIVED = re.compile(r"(?i)\b(?:received|receive|got|incoming|inbox|"
+                              r"(?:we|i)\s+(?:ever\s+)?get|"
+                              r"(?:who|wrote|written|sent|send|e-?mailed|mailed)\s+(?:to\s+)?(?:us|me)|"
+                              r"who\s+(?:wrote|sent|e-?mailed)|"
+                              r"(?:she|he|they|it)\s+(?:sent|send|wrote|write|e-?mailed|e-?mail)|"
                               r"sent\s+(?:us|me|by)|"
-                              r"(?:from|by)\s+(?:her|him|them)|(?:her|his|their)\s+(?:emails?|mails?|messages?|replies))\b")
+                              r"(?:from|by)\s+(?:her|him|them)|(?:her|his|their)\s+(?:emails?|mails?|messages?))\b")
+# ("the ones for her": hers in place of these, or the ones we sent her? The AI reads it, as "for ben")
 _FOLLOW_SENT = re.compile(r"(?i)\b(?:we|i)\s+(?:sent|send|wrote|e-?mailed|mailed)\b|"
-                          r"\b(?:sent|outgoing|outbox)\b(?!\s+(?:us|me|by)\b)|\b(?:to|for)\s+(?:her|him|them)\b")
+                          r"\b(?:sent|outgoing|outbox)\b(?!\s+(?:us|me|by)\b)|\bto\s+(?:her|him|them)\b")
+# "who is selma?", "what's bluepeak", "tell me about ben": a question about someone, not this list changed
+_FOLLOW_NOT_LIST = re.compile(r"(?i)\b(?:who|what)(?:'s|s\b|\s+(?:is|are|was|were)\b)|\btell\s+me\b|"
+                              r"\b(?:everything|anything)\s+about\b")
+# "the latest ones", "the oldest emails", "who sent the most", "first 5": an order or a count of this list, which
+# the rules cannot apply; never words to find
+_FOLLOW_ORDER = frozenset("""
+latest newest oldest earliest recent recently lately new newer older old most least fewest top bottom first last
+sort sorted order ordered biggest largest smallest longest shortest often frequently
+mine ours yours
+""".split())                             # "only mine": whose, said too loosely for the rules
+# "the ones ben sent", "did selma write?", "ben to us": the person named wrote them (see _wrote_them)
+_WROTE = r"(?:sent|send|sends|wrote|write|writes|written|replied|reply|replies|e-?mailed|e-?mails|mailed|forwarded)"
+_MAIL_THINGS = r"(?:e-?mails?|mails?|messages?|repl(?:y|ies)|threads?|notes?)"
+# a word that says who wrote: when no rule read which way from it ("and did we email marcus", "and the one we
+# mail"), the AI changes the list; this list's own direction is never kept for it
+_FOLLOW_VERB = re.compile(r"(?i)\b(?:send|sends|sent|wrote|write|writes|written|e-?mail|e-?mailed|mail|mailed|"
+                          r"messaged|replied|forwarded|received|receive|got)\b")
 _FOLLOW_ANY = re.compile(r"(?i)\b(?:both\s+ways|both\s+directions|either\s+way|any\s+direction|in\s+and\s+out|"
                          r"between\s+(?:me|us)\s+and|between\s+[\w.@'-]+(?:\s+[\w.@'-]+)?\s+and\s+(?:me|us)\b|"
-                         r"sent\s+(?:and|or|&)\s+received|received\s+(?:and|or|&)\s+sent|both)\b")
-# words that only place a date: dropped before looking for a name, words or a direction
-_DATE_WORDS = re.compile(r"(?i)\b(?:(?:in|on|from|to|since|before|after|between|and|until|till|through|during|of|"
-                         r"the|last|this|past|next)\s+)*(?:" + _MONTH_WORD + r"|19[89]\d|20\d\d|year|month|week|"
-                         r"today|yesterday|\d{1,3}\s+(?:days?|weeks?|months?))\b")
+                         r"to\s*(?:and|or|&|/)\s*from|from\s*(?:and|or|&|/)\s*to|" + _SENT_WORD +
+                         r"\s*(?:and|or|&|/|plus)\s*" + _GOT_WORD + r"|" + _GOT_WORD + r"\s*(?:and|or|&|/|plus)\s*" +
+                         _SENT_WORD + r"|both)\b")
+# A date word left once the dates read exactly are taken out ("and in april or may", "and 2023 too", "the week
+# after"): a date the rules did not read, for the AI
+_FOLLOW_DATE_LEFT = re.compile(r"(?i)\b(?:" + _MONTH_WORD + r"|\d+(?:st|nd|rd|th)?|q[1-4]|h[12]|fy\d*|days?|weeks?|"
+                               r"weekends?|months?|years?|quarters?|today|tonight|yesterday|tomorrow|ago|since|until|"
+                               r"till|during|before|after|previous|prior|preceding|next|following|past|this|"
+                               r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b")
+# What the list of emails before cannot be changed into by the rules: some left out ("and from anyone but rhea",
+# "except ben"), what the header list does not hold ("only unread ones", "with attachments", "her replies"), more
+# added rather than the list changed ("and selma too"), or the answer above pointed at ("the ones in it")
+_FOLLOW_NOT_READ = re.compile(
+    r"(?i)\b(?:except|excluding|exclude[sd]?|other\s+than|besides|apart\s+from|aside\s+from|without|unless|not|"
+    r"never|nor|neither|none|nobody|minus|anyone|anybody|everyone|everybody|someone|somebody|every|each|all\s+but|"
+    r"unread|unopened|opened|flag(?:s|ged)?|important|starred|urgent|priority|attach\w*|subjects?|body|bodies|cc|"
+    r"bcc|cc'?d|copied|repl(?:y|ies|ied|ying)|respon(?:d|ds|ded|se|ses)|answered|unanswered|forward(?:s|ed|ing)?|"
+    r"fwd|drafts?|deleted|junk|spam|archived?|folders?|sizes?|larger|bigger|smaller|average|per|whom|whose|"
+    r"too|also|plus|as\s+well|additionally|in\s+addition|"
+    # "what about the others", "the rest", "the remaining": who is not in this list, which only the AI knows
+    r"others?|rest|remaining|remainder|else|"
+    # "only the ones with pdfs", "the big ones", "the ones in sent items": what is attached, how big, or a folder,
+    # which the header list does not hold
+    r"pdfs?|images?|pictures?|photos?|files?|documents?|docs?|links?|spreadsheets?|big|small|large|huge|tiny|"
+    r"long|longer|short|shorter|items?|"
+    r"(?:in|on|at|about|from|to|for|with|by|of)\s+(?:it|that|this|those|these))\b|n't\b|"
+    # "who did ben email": whom he wrote to ("who wrote to us" is the emails we got)
+    r"\bwho\b(?!\s+" + _WROTE + r"\b)|"
+    # "the ones she sent them": between two others
+    r"\b(?:she|he|they)\s+(?:\w+\s+)?" + _WROTE + r"\s+(?:her|him|them)\b")
+# "everything but ben", "the list but rhea": some left out. "same but for 2023", "same but from ben": the same
+# list with that changed (read on the message as typed, before its dates are taken out)
+_FOLLOW_BUT = re.compile(r"(?i)\w\W+but\b(?!\s+(?:for|from|to|by|with|in|on|during|about|now|only|just|this|"
+                         r"last)\b)")
+# a pronoun with someone named: "what ben sent her", "the ones she sent to selma" (between two others)
+_FOLLOW_PRONOUN = re.compile(r"(?i)\b(?:she|he|they|her|him|them|hers|his|their|theirs)\b")
+# whose, said of someone else: "only her colleagues", "the ones with her manager", "their invoices" ("her emails",
+# "the ones we sent her about the invoice" are hers and to her)
+_FOLLOW_WHOSE = re.compile(r"(?i)\b(?:her|his|their|its)\s+(?!(?:e-?mails?|mails?|messages?|ones?|about|regarding|"
+                           r"mentioning|containing|and|or|in|on|at|from|to|for|with|by|too|again|instead|only|just|"
+                           r"please|then|now|as|that|which|who|so|either|both)\b)[a-z]")
+# words the rules pass over in a follow-up: joining, direction, cue and these ("the bluepeak team", "the ones that
+# were sent to us"); any other word that never names someone ("this", "or", "my", "vendors") is for the AI
+_FOLLOW_OK = frozenset("that who between team teams people company".split())
 _FOLLOW_DIRECTION = frozenset("""
 received receive got incoming inbox replies reply replied sent send wrote written emailed mailed outgoing outbox
 she he they it her him his their theirs we i us me our both ways way either direction directions out write email
 """.split())
 _FOLLOW_CUES = frozenset("to for from by with about".split())
-_TERM_CUE = re.compile(r"(?i)\b(?:about|regarding|mentioning|containing|with\s+(?:the\s+)?words?|that\s+mention|on)\s+(.{1,120})$")
+# ("and from ben on time": "on" is not one of these, so the AI reads it)
+_TERM_CUE = re.compile(r"(?i)\b(?:about|regarding|mentioning|containing|with\s+(?:the\s+)?words?|that\s+mention)\s+"
+                       r"(.{1,120})$")
 # "the year before", "the previous month", "next year": the list's own dates, moved
 _PLAN_SHIFT = re.compile(r"(?i)\b(?:the\s+)?(year|month)\s+(before|after)\b|\b(previous|prior|preceding|next|following)"
                          r"\s+(year|month)\b")
@@ -541,84 +1222,147 @@ def _shift(plan: Plan, unit: str, step: int) -> tuple[date | None, date | None]:
     return move(d1), move(d2)
 
 
-def _follow_dates(t: str, plan: Plan, today: date, stats: dict) -> tuple[date | None, date | None]:
-    """The dates a follow-up names, read against the list before it: "and in March?" after a list of 2023 is
-    March 2023; "before March" keeps the list's start; "the year before" moves the list's own dates."""
+def _follow_dates(t: str, plan: Plan, today: date,
+                  stats: dict) -> tuple[date | None, date | None, list[tuple[int, int]]] | None:
+    """(from, to, where they stand in t) of the dates a follow-up names, read exactly (_read_dates) against the
+    list before it, or None when one is not read exactly ("and in april and may", "and on or after april 5"):
+    "and in March?" after a list of 2023 is March 2023; "before March" keeps the list's start; "the year before"
+    moves the list's own dates; "and last year", "and april last year", "last month" are counted from today."""
     m = _PLAN_SHIFT.search(t)
     if m:
         unit = (m.group(1) or m.group(4)).lower()
         word = (m.group(2) or m.group(3)).lower()
-        return _shift(plan, unit, -1 if word in ("before", "previous", "prior", "preceding") else 1)
-    d1, d2 = relative_dates(t, today)
-    if d1 or d2:
-        return d1, d2
-    d1, d2 = rule_dates(t, today, stats)
-    if not (d1 or d2):
+        d1, d2 = _shift(plan, unit, -1 if word in ("before", "previous", "prior", "preceding") else 1)
+        return (d1, d2, [m.span()]) if d1 and d2 else None
+    read = _read_dates(t, today, stats)
+    if read is None:
+        return None
+    d1, d2, spans, relative, _ = read
+    if not spans:
         bare = _BARE_MONTH.search(t)      # "and march?", "what about march": a month on its own is a date here
-        if bare:
-            d1, d2 = rule_dates(f"in {bare.group(1)}", today, stats)
-    d1, d2, _ = fix_dates(d1, d2, t, stats)
+        read = _read_dates(f"in {bare.group(1)}", today, stats) if bare else None
+        if read is None:
+            return None, None, []
+        d1, d2, _, relative, _ = read
+        spans = [bare.span()]
+    said = " ".join(t[s:e] for s, e in spans)
+    if relative or re.search(r"(?i)\b(?:this|last|current|previous|prior)\s+year\b", said):
+        return d1, d2, spans                # from today, as in a first question, never in the list's year
+    d1, d2, _ = fix_dates(d1, d2, said, stats)
     p1, p2 = _iso(plan.date_from), _iso(plan.date_to)
-    if p1 and p2 and p1.year == p2.year and not _YEAR.search(t) and (d1 or d2):
+    if p1 and p2 and p1.year == p2.year and not _YEAR.search(said) and (d1 or d2):
         # "and in March?", "before June" after a list of 2023: in 2023
         d1, d2 = _in_year(d1, p1.year), _in_year(d2, p1.year)
     if d2 and not d1 and (_BEFORE.search(t) or _UNTIL.search(t)) and p1 and p1 <= d2:
         d1 = p1                             # "before March": from the list's start
     if d1 and not d2 and _AFTER.search(t) and p2 and p2 >= d1:
         d2 = p2
-    return d1, d2
+    return d1, d2, spans
 
 
 def _name_groups(plain: str) -> list[tuple[str | None, list[str]]]:
     """(the cue word before it, the words) of each run of words that are not joining, direction or date words:
-    "and from ben" -> [("from", ["ben"])]; "the invoice ones" -> [(None, ["invoice"])]."""
+    "and from ben" -> [("from", ["ben"])]; "the invoice ones" -> [(None, ["invoice"])]; "and from the bluepeak
+    team" -> [("from", ["bluepeak"])]. A name ends at its "'s": "ben's emails" -> [(None, ["ben"])]; "ben's
+    invoice" -> two runs."""
     groups: list[tuple[str | None, list[str]]] = []
     cue, run, prev = None, [], None
     for w in re.findall(r"[A-Za-z0-9][\w.'&-]*", plain):
-        low = w.lower().strip(".'")
+        w = w.strip(".'")
+        own = len(w) > 2 and w.lower().endswith("'s")
+        if own:
+            w = w[:-2]
+        low = w.lower()
         if low in _FOLLOW_LEAN or low in _FOLLOW_DIRECTION or low in _NOT_NAME:
             if run:
                 groups.append((cue, run))
                 run = []
-            prev = low
+            if not (prev in _FOLLOW_CUES and low in ("the", "our", "my", "a", "an")):
+                prev = low               # "from the bluepeak team": still from
             continue
         if not run:
             cue = prev if prev in _FOLLOW_CUES else None
-        run.append(w.strip(".'"))
+        run.append(w)
         prev = None
+        if own:
+            groups.append((cue, run))
+            run = []
     if run:
         groups.append((cue, run))
     return groups
 
 
+def _wrote_them(text: str, who: str) -> bool:
+    """`who` (a name or an address in the message) wrote the emails asked for: "the ones ben sent", "selma
+    replied", "did selma write?", "what did ben send", "ben to us", "ben's emails", "rhea@bluepeak.test sent"."""
+    w = re.escape(who)
+    return bool(re.search(r"(?i)(?<![\w.@'-])(?:did\s+" + w + r"\s+(?:ever\s+)?"
+                          r"(?:send|write|e-?mail|mail|reply|forward)\b|"
+                          + w + r"\s+(?:(?:has|have|had|ever|just|also|already)\s+)*" + _WROTE + r"\b|"
+                          + w + r"\s+(?:to|for)\s+(?:us|me)\b|" + w + r"'s\s+" + _MAIL_THINGS + r"\b)", text))
+
+
 def mails_follow_up(text: str, plan: Plan, *, today: date | None = None, stats: dict | None = None,
-                    known: Callable[[str], bool] | None = None) -> Plan | None:
+                    known: Callable[[str], bool | None] | None = None) -> Plan | None:
     """The list of emails a short message asks for after `plan` (a mail list): the same list with what the
     message changes (another person, a direction, dates, more words to find). None unless every word of the
-    message is one of those or a joining word ("sort by date", a whole new question: not a follow-up).
-    known(name): is it someone in this mailbox? A word that is not ("with invoice") is a word to find."""
-    t = " ".join((text or "").split())
+    message is one of those or a joining word ("sort by date", a whole new question: not a follow-up), and
+    whenever something in it is not read exactly (a date, "except", "unread", "she sent to selma"): the AI
+    changes the list then. known(name): is it someone in this mailbox? A word that is not ("with invoice") is a
+    word to find; None, a word of longer names ("bench" in "Bench Partner 01"), is for the AI."""
+    t = " ".join((text or "").replace("’", "'").split())
     if not t or len(t) > 200 or plan is None or plan.route != "mails":
         return None
+    if _FOLLOW_NOT_LIST.search(t):
+        return None                      # "who is selma?": its own question
     today, stats = today or date.today(), stats or {}
     addresses = emails_in(t)
     if len(addresses) > 1:
         return None
-    d1, d2 = _follow_dates(t, plan, today, stats)
-    plain = " ".join(_DATE_WORDS.sub(" ", _PLAN_SHIFT.sub(" ", re.sub(r"\S+@\S+", " ", t))).split())
+    dates = _follow_dates(t, plan, today, stats)
+    if dates is None:
+        return None                      # "and in april and may", "and on or after april 5": for the AI
+    d1, d2, spans = dates
+    mask = list(t)
+    for s, e in spans:
+        mask[s:e] = " " * (e - s)
+    plain = " ".join(re.sub(r"\S+@\S+", " ", "".join(mask)).split())
+    # what was read stays a word here, so "to selma@x.test that" is never "to that"
+    marked = re.sub(r"\S+@\S+", "x", "".join("x" if m == " " and c != " " else c for m, c in zip(mask, t)))
+    if _FOLLOW_DATE_LEFT.search(plain) or _FOLLOW_NOT_READ.search(marked) or _FOLLOW_BUT.search(t) or \
+            _FOLLOW_WHOSE.search(plain):
+        return None                      # "and in april or may", "and from anyone but rhea", "only her colleagues"
+    if any(w in _FOLLOW_ORDER for w in re.findall(r"[a-z]+", plain.lower())):
+        return None                      # "the latest ones", "who sent the most": for the AI, never words to find
     terms: list[str] = []
     m = _TERM_CUE.search(plain)
     if m and not re.search(r"(?i)\b(?:what|how)\s*$", plain[:m.start()]):
         terms = _term_words(m.group(1), keep_broad=True)
+        wanted = {w.lower() for w in terms}
+        words = [w.strip(".'-").lower() for w in re.findall(r"[\w'.&+#-]+", m.group(1))]
+        if not terms or any(w not in wanted | _SPAN_OK for w in words) or any(
+                w in ("to", "for") and nxt in wanted for w, nxt in zip(words, words[1:])) or \
+                not _one_thing(words, wanted):
+            return None                  # "and about it", "about the invoice for ben", "about the invoice quickly"
         plain = plain[:m.start()]
+    for w in re.findall(r"[A-Za-z0-9][\w.'&-]*", plain):
+        low = re.sub(r"'s$", "", w.strip(".'").lower())
+        if low in _NOT_NAME and low not in _FOLLOW_LEAN | _FOLLOW_DIRECTION | _FOLLOW_CUES | _FOLLOW_OK:
+            return None                  # "and to all vendors", "from my manager", "this one": not read exactly
     person = addresses[0] if addresses else None
-    cue = None
+    cue, theirs = None, False
     if addresses:
         cue = "from" if re.search(r"(?i)\b(?:from|by)\s+\S+@", t) else "to" if re.search(r"(?i)\bto\s+\S+@", t) \
+            else "with" if re.search(r"(?i)\bwith\s+\S+@", t) else "for" if re.search(r"(?i)\bfor\s+\S+@", t) \
             else None
+        theirs = _wrote_them(t, person)
     groups = _name_groups(plain)
     if len(groups) > 1 or any(len(g[1]) > 3 for g in groups):
         return None                      # more than one thing named: not a short follow-up
+    if cue == "for" or (groups and groups[0][0] == "for"):
+        # "same but for selma", "and for ben": the same list with her in place of rhea, or the ones we sent her?
+        # The AI reads it with the list
+        return None
     if groups:
         cue_word, words = groups[0]
         if any(w.isdigit() for w in words):
@@ -628,24 +1372,41 @@ def mails_follow_up(text: str, plan: Plan, *, today: date | None = None, stats: 
             return None                  # an address and another name
         if known is None and cue_word is None:
             return None                  # no way to tell a name ("and ben") from words ("hide subject")
-        if known is not None and not known(name):
+        theirs = _wrote_them(plain, name)
+        if not theirs and re.search(r"(?i)(?<![\w.@'-])" + re.escape(name) + r"'s\b", plain):
+            return None                  # "and ben's?", "ben's invoice": whose, but not which emails
+        here = known(name) if known is not None else True
+        if here is None:
+            return None                  # "the bench ones", "with sales": a word of longer names, someone or a word
+        if not here:
             # not someone here: words to find only when said so ("with invoice", "only invoice", "the invoice
             # ones"); anything else ("Every Java placement", "from invoice") is for the AI to read
             said = cue_word in ("with", "about") or re.match(r"(?i)\s*(?:and\s+)?(?:only|just)\b", plain) or \
                 re.search(r"(?i)\b" + re.escape(words[-1]) + r"\s+(?:ones?|e-?mails?|mails?|messages?)\b", plain)
-            found = _term_words(name, keep_broad=True) if said else []
-            if not found:
-                return None
+            found = _term_words(name, keep_broad=True) if said and not theirs else []
+            if not found or len(found) != len(words) or any(_adverb(w) for w in words):
+                return None              # "and john's emails", "the ones john sent", "only via outlook", "only
+                #                          quickly": someone, or not only words to find
             terms = list(dict.fromkeys([*terms, *found]))
         else:
             person, cue = name, cue_word
-    direction = "any" if _FOLLOW_ANY.search(plain) else None
+    if person and _FOLLOW_PRONOUN.search(re.sub(r"\S+@\S+", " ", t)):
+        return None                      # "what ben sent her", "the ones she sent to selma": between two others
+    direction = "any" if _FOLLOW_ANY.search(plain) or (person and cue == "with") else None
+    if theirs and cue == "to":
+        return None                      # "our replies to ben's emails": ours or theirs, the AI reads it
     if direction is None and person and cue in ("from", "by"):
         direction = "received"           # "and from ben", "sent by ben", "only from rhea"
-    elif direction is None and person and cue in ("to", "for"):
+    elif direction is None and person and cue == "to":
         direction = "sent"
+    elif direction is None and person and theirs:
+        direction = "received"           # "the ones ben sent", "did selma write?", "ben's emails", "ben to us"
     if direction is None:
         direction = "received" if _FOLLOW_RECEIVED.search(plain) else "sent" if _FOLLOW_SENT.search(plain) else None
+    if direction is None and _FOLLOW_VERB.search(plain):
+        # "and did we email marcus": which way, said in words the rules do not read. Never the words to find,
+        # cut off above ("about the mail server", "only about the write-up")
+        return None
     if not (person or direction or d1 or d2 or terms):
         return None
     out = Plan.from_dict(plan.to_dict())
@@ -1148,13 +1909,29 @@ _AFTER = re.compile(r"(?i)\b(?:after|later\s+than)\s+(?:the\s+end\s+of\s+)?"
 # "the last week of March", "first week of May 2024": seven days of the month named
 _WEEK_OF = re.compile(r"(?i)\b(first|1st|second|2nd|third|3rd|fourth|4th|last|final)\s+week\s+of\s+(?:the\s+month\s+of\s+)?"
                       + _MONTH_WORD + r"\b")
+# "since March", "from 2023", "between Jan and Jun": a date said with two ends or an open one ("emails from rhea
+# before March" has one end: "from" names a person there)
+_TWO_ENDS = re.compile(r"(?i)\b(?:between|since|from)\s+(?:the\s+)?(?:(?:early|mid|late)[\s-]+)?(?:" + _MONTH_WORD +
+                       r"(?![a-z])|(?:fy\s*)?(?:19|20)\d\d|['’]\d\d|\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?" +
+                       _MONTH_WORD + r"|this\b|last\b|next\b|q[1-4]\b|h[12]\b)")
 
 
 def rule_dates(request: str, today: date, stats: dict) -> tuple[date | None, date | None]:
     """Dates named in the request: this/last year, a month range, a month used as a date, or years; "before
-    2024" is everything up to the end of 2023, "after March" everything from April on."""
-    d1, d2 = _named_dates(request, today, stats)
+    2024" is everything up to the end of 2023, "after March" everything from April on. A day, a quarter, the last
+    weeks of a month, or a range with a year ("Dec 2023 to Feb 2024") is read exactly (_read_dates)."""
     text = request or ""
+    exact = _read_dates(text, today, stats)
+    if exact is not None:
+        d1, d2, spans, _, what = exact
+        said = " ".join(text[s:e] for s, e in spans)
+        written = _YEAR.search(said)
+        # "april last year", "march this year": that month, never the whole year
+        year_said = written or re.search(r"(?i)\b(?:this|last)\s+year\b", said)
+        if what in ("part", "quarter", "half") or (what in ("day", "range") and written) or \
+                (what == "month" and year_said):
+            return d1, d2
+    d1, d2 = _named_dates(request, today, stats)
     week = _WEEK_OF.search(text)
     if week and d1 and d2 and d1.day == 1 and _month_end(d2) and (d1.year, d1.month) == (d2.year, d2.month):
         which = week.group(1).lower()[:3]
@@ -1162,7 +1939,7 @@ def rule_dates(request: str, today: date, stats: dict) -> tuple[date | None, dat
         if start is None:                # the last seven days of the month
             return date.fromordinal(d2.toordinal() - 6), d2
         return d1.replace(day=start), d1.replace(day=start + 6)
-    two_ends = re.search(r"(?i)\b(?:between|since|from)\b", text)
+    two_ends = _TWO_ENDS.search(text)
     if d1 and not two_ends and _BEFORE.search(text):
         return None, date.fromordinal(d1.toordinal() - 1)
     if d2 and not two_ends and _UNTIL.search(text):
@@ -1205,7 +1982,9 @@ def _named_dates(request: str, today: date, stats: dict) -> tuple[date | None, d
         opened = len(set(years)) == 1 and re.search(r"(?i)\b(?:since|from)\s+(?:fy\s*)?" + str(years[0]), text)
         return date(min(years), 1, 1), (None if opened else date(max(years), 12, 31))
     if relative:
-        return date(relative, 1, 1), date(relative, 12, 31)
+        # "since last year": from its first day on
+        opened = re.search(r"(?i)\b(?:since|starting(?:\s+(?:in|from))?|as\s+of)\s+(?:this|last)\s+year\b", text)
+        return date(relative, 1, 1), (None if opened else date(relative, 12, 31))
     return None, None
 
 
@@ -1356,6 +2135,12 @@ def rules_plan(request: str, today: date, stats: dict) -> Plan:
     found = mails_request(text)
     if found is not None:
         plan = mails_plan_for(text, found, today=today, stats=stats, source="rules")
+        plan.assumptions = [RULES_ASSUMPTION]
+        return plan
+    if _mail_reading(text) is not None:
+        # emails asked for with words the rules do not read ("except from ben", "with attachments"): answered in
+        # words from the best-matching emails, never as a list that leaves those words out
+        plan = answer_plan(text, source="rules")
         plan.assumptions = [RULES_ASSUMPTION]
         return plan
     families = list(skills.scan(text).keys())

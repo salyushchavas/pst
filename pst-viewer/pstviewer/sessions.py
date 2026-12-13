@@ -829,9 +829,9 @@ class Manager:
         with self.lock:
             self._check_aid(s, aid)
             self._check_enqueue(s, aid)
-            info = s.asks.get(aid)
-            # a list made without the AI stays shown as it is (done) while the AI makes a typed change to it
-            self._enqueue(s, aid, not_before, write=not (info and info.kind in askstore.STATIC_KINDS))
+            # a list made without the AI stays shown as it is (done) while the AI makes a typed change to it,
+            # also one asked as a question ("everyone except acmetalent")
+            self._enqueue(s, aid, not_before, write=not self._is_list(s, aid))
 
     def note_counts(self, sid: str, aid: str, counts: dict) -> None:
         """A change made here (a deleted row, a filter, Undo) changed the table: the progress line and History
@@ -888,6 +888,11 @@ class Manager:
             current = askstore.AskStore.read_state(ask_dir)
             if info.kind in askstore.STATIC_KINDS or current.get("state") in FINAL_STATES:
                 return current.get("state") or "partial"
+            if askjob.settle_list(ask_dir, WHY_STOPPED):
+                # a list waiting to be narrowed: it stays the whole list, and says it was not narrowed
+                self._drop_entry(aid)
+                info.waiting_index = False
+                return "done"
             # Hold first: if ask.db cannot be written the ask stays queued, rather than leaving the queue while
             # its state still says it is waiting.
             self._hold(ask_dir)
@@ -1098,7 +1103,8 @@ class Manager:
             return
         ask_dir = s.dir / "asks" / aid
         if self.ai_broken:
-            self._fail(ask_dir, self.ai_broken, BROKEN_LABELS[self.ai_broken])
+            if not askjob.settle_list(ask_dir, BROKEN_LABELS[self.ai_broken]):
+                self._fail(ask_dir, self.ai_broken, BROKEN_LABELS[self.ai_broken])
             return
         if s.ask_running == aid:
             # Its child is running: it picks new tasks up as it goes, and runs once more if it ends first.
@@ -1116,6 +1122,23 @@ class Manager:
             ahead = self._ahead(aid)
             label = queued_label(ahead)
             self._set_state(ask_dir, "queued", label, kind="queued", ahead=ahead)
+
+    @staticmethod
+    def _is_list(s: Session, aid: str) -> bool:
+        """A list of people or emails made without the AI (built at once, or built and then changed by it)."""
+        info = s.asks.get(aid)
+        if info is not None and info.kind in askstore.STATIC_KINDS:
+            return True
+        try:
+            st = askstore.AskStore(s.dir / "asks" / aid)
+        except (OSError, sqlite3.Error):
+            return False
+        try:
+            return askjob.built_list(st)
+        except sqlite3.Error:
+            return False
+        finally:
+            st.close()
 
     def _drop_entry(self, aid: str) -> None:
         self.ai_queue[:] = [e for e in self.ai_queue if e.aid != aid]
@@ -1358,10 +1381,13 @@ class Manager:
         state, error = st.get("state"), st.get("error")
         log.info("ask %s round ended (exit %s, %s)", _tag(aid), code, state)
         stop_late = self._late_flags(ask_dir)
-        if state == "failed" and error in BROKEN_LABELS:
+        if error in BROKEN_LABELS and state in FINAL_STATES:
+            # failed, or a list that stays done while the AI refused a change to it (askjob.list_changes)
             self._switch_off(error)
         elif stop_late and state in FINAL_STATES:
             pass            # the user's Stop came after the last check: the ask ended anyway; no rerun
+        elif stop_late and state in ("paused", "queued") and askjob.settle_list(ask_dir, WHY_STOPPED):
+            pass            # a list waiting to be narrowed: kept whole, and it says it was not narrowed
         elif stop_late and state in ("paused", "queued"):
             self._hold(ask_dir)          # Stop pressed during its last batch: it waits for Continue, not the queue
             self._set_state(ask_dir, "partial", partial_label(st, WHY_STOPPED), kind="partial")
@@ -1372,8 +1398,8 @@ class Manager:
             self._enqueue(s, aid, 0.0, write=False)
         elif state in FINAL_STATES:
             if entry is not None and (entry.resume or (entry.rerun and self._pending(ask_dir) > 0)):
-                self._enqueue(s, aid)
-        else:
+                self._enqueue(s, aid, write=not self._is_list(s, aid))
+        elif not askjob.settle_list(ask_dir, askjob.NOW_INTERNAL):
             self._fail(ask_dir, "internal", LABEL_INTERNAL)
 
     @staticmethod
@@ -1398,7 +1424,7 @@ class Manager:
         log.warning("Ask is switched off until the server restarts (%s)", code)
         for e in self.ai_queue:
             s = self.sessions.get(e.sid)
-            if s is not None and e.aid in s.asks:
+            if s is not None and e.aid in s.asks and not askjob.settle_list(s.dir / "asks" / e.aid, label):
                 self._fail(s.dir / "asks" / e.aid, code, label)
         self.ai_queue.clear()
         for s in self.sessions.values():
@@ -1426,8 +1452,9 @@ class Manager:
             ask_dir = s.dir / "asks" / e.aid
             deadline = self._deadline(s)
             if now >= deadline - 60:
-                current = askstore.AskStore.read_state(ask_dir)
-                self._set_state(ask_dir, "partial", partial_label(current, WHY_ENDING), kind="partial")
+                if not askjob.settle_list(ask_dir, WHY_ENDING):
+                    current = askstore.AskStore.read_state(ask_dir)
+                    self._set_state(ask_dir, "partial", partial_label(current, WHY_ENDING), kind="partial")
                 continue
             if self._launch_ask(s, e, deadline, now):
                 return
@@ -1436,7 +1463,8 @@ class Manager:
         ask_dir = s.dir / "asks" / e.aid
         ai = llm.provider_settings()
         if ai is None:
-            self._fail(ask_dir, "internal", LABEL_INTERNAL)
+            if not askjob.settle_list(ask_dir, askjob.NOW_INTERNAL):
+                self._fail(ask_dir, "internal", LABEL_INTERNAL)
             return False
         try:
             p = self.ask_launcher(AskLaunch(ask_dir=ask_dir, session_dir=s.dir, ledger=self.ledger_path(),
@@ -1444,7 +1472,8 @@ class Manager:
             p.start()
         except Exception as exc:
             log.warning("ask %s could not start (%s)", _tag(e.aid), type(exc).__name__)
-            self._fail(ask_dir, "internal", LABEL_INTERNAL)
+            if not askjob.settle_list(ask_dir, askjob.NOW_INTERNAL):
+                self._fail(ask_dir, "internal", LABEL_INTERNAL)
             return False
         e.rerun = e.yielded = e.resume = False
         s.ask_proc, s.ask_running, s.ask_started = p, e.aid, now

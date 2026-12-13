@@ -196,7 +196,8 @@ def test_ai_refine_drops_edits_the_user_did_not_type(done_ask, tmp_path):
         assert st.current_v() == base
         events, _ = AskStore.events_after(ask_dir, 0, 1000)
         refined = [e for e in events if e.get("type") == "refined"][-1]
-        assert "could not be applied" in (refined.get("reply") or refined.get("data", {}).get("reply", ""))
+        # the event says how many were dropped, never in words (the reply is kept with the typed message)
+        assert refined["dropped"] == 2 and "reply" not in refined and "label" not in refined
 
 
 def test_ai_refine_bad_output_twice_fails_the_task(done_ask, tmp_path):

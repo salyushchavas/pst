@@ -488,6 +488,15 @@ class AskStore:
         c.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
                       [(k, _dumps(v)) for k, v in values.items()])
 
+    def said(self, label: str) -> str:
+        """A state line as it is said: state.json and events.jsonl hold it with counts only ("3 emails matched,
+        but none was left to read"); the same line naming what was searched for ("3 emails mention Java, ...") is
+        kept here as label_words, used while state.json still holds that line."""
+        words = self.get("label_words")
+        if label and isinstance(words, dict) and words.get("label") == label and words.get("text"):
+            return str(words["text"])
+        return label
+
     def plan(self) -> Plan | None:
         data = self.get("plan")
         return Plan.from_dict(data) if isinstance(data, dict) else None
@@ -965,6 +974,15 @@ class AskStore:
         except (ValueError, TypeError, KeyError):
             out["plan"] = None
         return out
+
+    def chat_of_task(self, task_id: int) -> int | None:
+        """The number of the typed message a task answers (None for work no message asked for)."""
+        try:
+            r = self.conn.execute("SELECT n FROM chat WHERE task_id=? ORDER BY n DESC LIMIT 1",
+                                  (int(task_id),)).fetchone()
+        except sqlite3.OperationalError:          # no table: nothing was typed after the answer
+            return None
+        return int(r[0]) if r else None
 
     def chat_asked(self, n: int, aid: str) -> bool:
         """A "new" message was asked as question `aid`; False when it was asked already (by another tab)."""

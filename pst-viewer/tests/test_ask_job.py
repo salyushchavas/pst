@@ -868,7 +868,8 @@ def test_empty_answer_label_points_to_rows_outside_the_filter(indexed_small, ask
 
 def test_nothing_to_read_label_does_not_say_no_emails_mention(indexed_small, ask_runner, new_ask):
     """Java emails exist, but none falls in the asked dates: the search sets every conversation aside. The label
-    must not claim "No emails mention Java"; it says how many do and what set them aside."""
+    must not claim "No emails mention Java"; it says how many do and what set them aside. state.json holds that
+    line with counts only; the one naming Java is kept in ask.db, which the page and the files show."""
     from conftest import make_plan
     ask_dir, store = new_ask("Java placements in 2030")
     store.save_plan(make_plan(skills=["java"], events=["offer_accepted", "placed", "start"],
@@ -879,9 +880,13 @@ def test_nothing_to_read_label_does_not_say_no_emails_mention(indexed_small, ask
     st = state(ask_dir)
     assert code == askjob.EXIT_DONE and st["state"] == "done" and st["convs"] == 0, st
     assert st["matched"] > 0
-    assert not st["label"].startswith("No emails mention"), st["label"]
-    assert "mention Java, but none was left to read" in st["label"]
+    assert not st["label"].startswith("No emails"), st["label"]
+    assert "matched, but none was left to read" in st["label"] and "Java" not in st["label"], st["label"]
     assert "outside the dates" in st["label"]
+    with AskStore(ask_dir) as s:
+        said = s.said(st["label"])
+        assert said == s.get("empty_label") and said != st["label"]
+    assert "mention Java, but none was left to read" in said and "outside the dates" in said
 
 
 def test_extract_vendor_note_says_who_our_side_is(exact):

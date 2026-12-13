@@ -24,6 +24,13 @@ NOTE = ("Every value in Answer was copied from the email or attachment shown in 
         "are in Needs review. An email that states something false is reported as written; each row shows its "
         "source so you can check it.")
 DIRECTORY_NOTE = "Built from email headers and attachments, no AI."
+# A list built from the headers that the AI then changed (the question's "everyone except acmetalent", or a
+# message typed after it): its rows went to the AI, so the file never says "no AI".
+AI_CHANGED_NOTE = ("Built from email headers and attachments; then changed by the AI as asked, after it was sent "
+                   "the list's columns and first rows.")
+# The AI was sent the list for a change ("now the vendors") but made none to the list in the file: never "changed"
+AI_UNCHANGED_NOTE = ("Built from email headers and attachments. The AI was sent the list's columns and first rows "
+                     "for a change, and did not change this list.")
 ALL = 10 ** 9
 MAX_TZ_MIN = 14 * 60
 SHEETS = ("Answer", "Sources", "Needs review", "How this was made")
@@ -55,10 +62,67 @@ def _directory(store: AskStore) -> bool:
     return is_static(store, store.plan())
 
 
-def _no_ai(store: AskStore) -> bool:
-    """Built with no AI at all (a directory, a list of emails)."""
+def _list(store: AskStore) -> bool:
+    """A list built from the headers with no AI (a directory, a list of emails)."""
     plan = store.plan()
     return (plan is not None and plan.route in ("directory", "mails")) or store.get("kind") in STATIC_KINDS
+
+
+def _ai_used(store: AskStore) -> bool:
+    try:
+        return int((store.usage_totals() or {}).get("requests") or 0) > 0
+    except Exception:
+        return False
+
+
+def _no_ai(store: AskStore) -> bool:
+    """Built with no AI at all (a directory, a list of emails), and never sent to it."""
+    return _list(store) and not _ai_used(store)
+
+
+def ai_changed(store: AskStore, v: int | None = None) -> bool:
+    """A list built with no AI that the AI then narrowed or changed: a version it made (origin "ai") is in the
+    chain of version v (the version shown when None). Sent to the AI with nothing changed is not "changed"."""
+    if not _list(store):
+        return False
+    try:
+        return any(ver.get("origin") == "ai" for ver in store.chain(store.current_v() if v is None else v))
+    except Exception:
+        return False
+
+
+def _how_built(store: AskStore, v: int | None) -> str | None:
+    """How a list was made, for the file's How and Note: no AI, changed by the AI, or sent to it and not changed
+    (None for anything else, which the AI read)."""
+    if not _list(store):
+        return None
+    if not _ai_used(store):
+        return DIRECTORY_NOTE
+    return AI_CHANGED_NOTE if ai_changed(store, v) else AI_UNCHANGED_NOTE
+
+
+def understood(store: AskStore, v: int | None = None) -> list[dict]:
+    """The "What I understood" chips of version v (the one shown when None). A list the AI changed is no longer
+    "no AI", and one only sent to it says the AI did not change it: its "Built from" says which."""
+    chips = [c for c in store.get("understood") or [] if isinstance(c, dict)]
+    how = _how_built(store, v)
+    if how is None or how == DIRECTORY_NOTE:
+        return chips
+    tail = ", then changed by the AI" if how == AI_CHANGED_NOTE else "; the AI was sent the list and did not change it"
+    out = []
+    for c in chips:
+        value = c.get("v")
+        if c.get("k") == "Built from" and isinstance(value, str) and value.endswith(", no AI"):
+            c = {**c, "v": value[:-len(", no AI")] + tail}
+        out.append(c)
+    return out
+
+
+def not_narrowed(store: AskStore, *, file: bool = False) -> str | None:
+    """The question asked for some of the people, but its list could not be narrowed: what the chat (or a file)
+    says about it, kept with the question so later changes keep it."""
+    info = store.get("not_narrowed")
+    return askjob.not_narrowed_file(info) if file else askjob.not_narrowed_note(info)
 
 
 def _progress(store: AskStore) -> dict:
@@ -256,14 +320,17 @@ def _status(store: AskStore) -> str:
         if route == "answer":
             label = str(st.get("label") or "").strip()
             return f"Complete: {label.rstrip('.')}" if label else "Complete"
-        return "Complete: built from the whole mailbox" if route == "directory" else \
+        status = "Complete: built from the whole mailbox" if route == "directory" else \
             "Complete: built from the emails' headers"
+        gap = not_narrowed(store, file=True)
+        return f"{status}. {gap}" if gap else status
     p = _progress(store)
     st = _state(store)
     if not is_partial(store):
         if not int(p["total"] or 0):
-            # nothing was left to read: say why, as the panel does ("7 emails mention Python, but none was ...")
-            label = str(st.get("label") or "").strip()
+            # nothing was left to read: say why, as the panel does ("7 emails mention Python, but none was ...");
+            # state.json holds that line with counts only, ask.db with its words
+            label = store.said(str(st.get("label") or "").strip())
             return f"Complete: {label}" if label else "Complete: no matching conversation was left to read"
         return f"Complete: {askjob.read_all(p['total'])} read"
     state = st.get("state")
@@ -307,16 +374,16 @@ def _how_sheet(store: AskStore, v: int, counts: dict, *, tz_offset_min: int) -> 
     out: list[list] = [["Item", "Detail"], ["Status", _status(store)]]
     out.append(["Question", str(store.get("request") or "")])
     directory = _no_ai(store)
-    if directory:
-        out.append(["How", DIRECTORY_NOTE])
+    how = _how_built(store, v)
+    if how:
+        out.append(["How", how])
     answer = store.get("answer") or {}
     if answer.get("text"):
         out.append(["Answer", "\n".join([str(answer["text"]), *(f"- {p.get('text')}" for p in answer.get("parts") or []
                                                                  if isinstance(p, dict))])])
-    understood = store.get("understood") or []
-    if understood:
-        out.append(["What I understood", "\n".join(f"{c.get('k')}: {c.get('v')}" for c in understood
-                                                  if isinstance(c, dict))])
+    chips = understood(store, v)
+    if chips:
+        out.append(["What I understood", "\n".join(f"{c.get('k')}: {c.get('v')}" for c in chips)])
     plan = store.plan()
     if plan is not None and plan.assumptions:
         out.append(["Assumptions", "\n".join(str(a) for a in plan.assumptions)])
@@ -357,7 +424,9 @@ def _how_sheet(store: AskStore, v: int, counts: dict, *, tz_offset_min: int) -> 
     out.append(["Versions", "\n".join(lines)])
     out.append(["Made at", _now_local(tz_offset_min).isoformat(timespec="seconds")])
     out.append(["Prompt version", getattr(prompts, "PROMPT_VERSION", "")])
-    out.append(["Note", NOTE if not directory else DIRECTORY_NOTE])
+    note = how or NOTE
+    gap = not_narrowed(store, file=True)
+    out.append(["Note", f"{note} {gap}" if gap else note])
     return out
 
 
@@ -454,9 +523,9 @@ def _document(store: AskStore, v: int, *, tz_offset_min: int = 0) -> dict:
     title = str(store.get("shown") or store.get("request") or "Answer").strip()
     made = _now_local(tz_offset_min)
     meta = [f"{_status(store)} · made {_day_text(made.date())} at {made:%H:%M}"]
-    understood = [f"{c.get('k')}: {c.get('v')}" for c in store.get("understood") or [] if isinstance(c, dict)]
-    if understood:
-        meta.append("What I understood: " + "; ".join(understood))
+    chips = [f"{c.get('k')}: {c.get('v')}" for c in understood(store, v)]
+    if chips:
+        meta.append("What I understood: " + "; ".join(chips))
     paragraphs: list[str] = []
     answer = store.get("answer") or {}
     tz = _ask_tz(store)
@@ -484,7 +553,19 @@ def _document(store: AskStore, v: int, *, tz_offset_min: int = 0) -> dict:
             line.append("" if value is None else _day_text(value) if isinstance(value, date) else str(value))
         rows.append(line)
     total = int(page.get("total") or len(rows))
-    changes = [str(ver.get("label") or "").rstrip(".") for ver in store.chain(v) if int(ver.get("v") or 1) > 1]
+    # the question's own narrowing ("everyone except acmetalent") is what it found, not a change after it
+    found_v = int(store.get("found_v") or 1)
+    chain = [ver for ver in store.chain(v) if int(ver.get("v") or 1) > 1]
+
+    def own(ver: dict) -> bool:
+        # made by the AI as the question asked, before anything was typed after it
+        return int(ver.get("v") or 1) <= found_v and ver.get("origin") == "ai"
+
+    narrowed = [str(ver.get("label") or "").rstrip(".") for ver in chain if own(ver)]
+    narrowed = [c for c in narrowed if c]
+    if narrowed:
+        meta.append(f"Narrowed by the AI as the question asks: {_days_in('; '.join(narrowed))}.")
+    changes = [str(ver.get("label") or "").rstrip(".") for ver in chain if not own(ver)]
     changes = [c for c in changes if c]
     if changes:
         # the answer's sentence counts what was found first; the table is the list as changed in the chat

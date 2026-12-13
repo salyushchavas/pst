@@ -21,8 +21,8 @@ from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from . import (askplan, askread, funnel, indexdb, llm, mails, people, prompts, refine, skills, table, textutil, units,
-               verify)
+from . import (askchat, askplan, askread, funnel, indexdb, llm, mails, people, prompts, refine, skills, table, textutil,
+               units, verify)
 from .aitypes import (AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated, ProviderUnavailable,
                       QuotaExhausted, Refused, RequestTooLarge, Stopped, TlsFailed)
 from .askstore import AskStore, JobLimits, Plan, Task, Unit
@@ -52,7 +52,21 @@ LABEL_AUTH = "Ask is switched off: the AI service refused this site's key. Tell 
 LABEL_TLS = "Ask cannot check the AI service's certificate from this computer. Tell whoever runs this site."
 LABEL_INTERNAL = "Something went wrong while answering. Your partial results are kept."
 LABEL_AI_OFF = "Ask is switched off on this server."
+LABEL_NARROWING = "Narrowing the list…"
 NOTE_NOT_NARROWED = "Everyone is listed: the list could not be narrowed the way the question asks."
+# The same fact in a file of the list, true also after later changes ("only people from bluepeak")
+FILE_NOT_NARROWED = ("The list could not be narrowed the way the question asks, so it started from everyone in "
+                     "this mailbox.")
+NOTE_NARROWED_IN_PART = "The list was narrowed only in part: some of what the question asks could not be done."
+KEEP_OPEN_BELOW = " Keep this tab open; results so far are below."
+# Why a typed change to a finished list was not made, when the AI may take it later ("Type it again later.")
+NOW_QUOTA = {"free": "The free AI allowance is used up for now.",
+             "cap": "This site's daily limit on AI use is reached for now.",
+             "service": "The AI service's daily limit is used up for now."}
+NOW_BUSY = "The AI service is busy."
+NOW_INTERNAL = "Something went wrong."
+AGAIN_LATER = "Type it again later."
+AGAIN_SOON = "Type it again in a few minutes."
 LABEL_UNSUPPORTED = ("Not answered: Ask answers only from the emails in this mailbox. Try a question like "
                      "“Java placements in 2024 with client and rate”.")
 LABEL_ANSWERING = "Reading the conversations that match best…"
@@ -184,6 +198,8 @@ class _Job:
         self.answered = False         # the service answered the current task this round (a cut-off answer too)
         self.last_state: str | None = None
         self.noted = False
+        self.narrowing = False        # the question's own narrowing of its list is being made
+        self.broke: str | None = None  # "auth" or "tls": the AI service refused this server during a list change
 
     def close(self) -> None:
         if self.conn is not None:
@@ -347,7 +363,9 @@ class _Job:
         self.limiter = Limiter(self.ledger, tpm=self.limits.tpm, rpd=self.limits.rpd, tpd=self.limits.tpd,
                                clock=self.clock, sleep=getattr(self.clock, "sleep", time.sleep),
                                probe_per_task=True, owner_set=getattr(self.limits, "owner_set", ()))
-        self.checkpoint()
+        if not built_list(self.store):
+            # a finished list is never stopped or cut short as a whole: list_changes closes its typed changes
+            self.checkpoint()
 
     # ------------------------------------------------------------------ step 2: plan
     def plan_step(self) -> None:
@@ -368,25 +386,32 @@ class _Job:
                         self.limiter.release_probe()
             if plan.route == "person":
                 self.resolve(plan, request)
+            # "what did Ben say about the invoice? (follow-up: and the rate?)": never searched for "follow-up"
+            plan.extra_terms = askchat.search_terms(request, plan.extra_terms)
             self.store.save_plan(plan)
             self.checkpoint()
         if plan.route == "unsupported":
             # A plan stored before every question was answered: it is answered in words now.
-            plan = askplan.answer_plan(str(self.store.get("request", "") or ""), source=plan.source)
+            request = str(self.store.get("request", "") or "")
+            plan = askplan.answer_plan(request, source=plan.source)
+            plan.extra_terms = askchat.search_terms(request, plan.extra_terms)
             self.store.save_plan(plan)
         self.plan = plan
         if plan.route in ("directory", "mails"):
             if self.store.get("searched") is None:          # not built yet
                 if plan.route == "directory":
-                    _build_directory(self.store, self.dir, self.conn, self.set_state)
                     request = str(self.store.get("request", "") or "")
-                    if askplan.directory_narrows(request):
-                        if self.provider is None:
-                            AskStore.write_state(self.dir, note=NOTE_NOT_NARROWED)
-                        else:
-                            # "everyone except acmetalent": everyone, then the AI reads which of them as a change
-                            self.store.add_task("refine", [], [], {"text": request, "first": True,
-                                                                   "base_v": self.store.current_v()}, -100)
+                    narrows = askplan.directory_narrows(request)
+                    ai = narrows and self.provider is not None
+                    # "everyone except acmetalent": everyone, then the AI reads which of them as a change. Until
+                    # it has, the list is not shown as done: everyone is not what the question asked for.
+                    _build_directory(self.store, self.dir, self.conn, self.set_state, narrowing=ai)
+                    if ai:
+                        self.store.put("narrowing", True)
+                        self.store.add_task("refine", [], [], {"text": request, "first": True,
+                                                               "base_v": self.store.current_v()}, -100)
+                    elif narrows:
+                        _not_narrowed(self.store, "")
                 else:
                     _build_mails(self.store, self.dir, self.conn, self.set_state, self.today)
             self.list_changes()
@@ -398,33 +423,115 @@ class _Job:
 
     def list_changes(self) -> None:
         """Typed changes to a list made without the AI (people, emails) that the program could not make by
-        itself: one REFINE call each. The list stays as it was built (done), now changed."""
-        if not self.store.tasks(status="pending", kinds=("refine",)):
-            return
-        if self.provider is None:
-            self.end_refines(LABEL_AI_OFF)
-            return
-        before = AskStore.read_state(self.dir)
-        first = any(isinstance(t.payload, dict) and t.payload.get("first")
-                    for t in self.store.tasks(status="pending", kinds=("refine",)))
-        v0 = self.store.current_v()
-        while True:
+        itself, and the question's own narrowing ("everyone except acmetalent"): one REFINE call each. The list
+        always ends done, with its own label and counts. A change the AI cannot make now (the allowance used up,
+        the service busy, the key refused, Stop, the session ending) is closed with the reason in the chat; the
+        whole list is never paused, cut short or failed for it. Only the question's own narrowing waits for the
+        allowance (paused): until it is made, the question is not answered."""
+        pending = self.store.tasks(status="pending", kinds=("refine",))
+        if any(_first(t) for t in pending):
+            self.narrowing = True
+            self.set_state("searching", LABEL_NARROWING, narrowing=True, note=None, why=None, resume_at=None)
+        if pending and self.provider is None:
+            _close_changes(self.store, LABEL_AI_OFF)
+        while self.store.pending_count():
+            why = self.list_stop()
+            if why:
+                _close_changes(self.store, why)
+                break
             task = self.store.next_task()
             if task is None:
                 break
             if task.kind != "refine":
                 self.store.finish_task(task.task_id, "failed", "not for a list")
                 continue
-            self.current = task
+            if not self.list_change(task):
+                break
+        self.list_done()
+
+    def list_change(self, task: Task) -> bool:
+        """One typed change (or the question's narrowing) sent to the AI. False when the AI cannot take more now
+        (the changes left are closed with the reason)."""
+        first, v0 = _first(task), self.store.current_v()
+        self.current, self.answered = task, False
+        try:
             self.dispatch(task)
-            self.current = None
-        counts = table.counts(self.store, self.store.current_v())
-        note = None
-        if first and self.store.current_v() == v0:
-            note = NOTE_NOT_NARROWED
-        AskStore.write_state(self.dir, state="done", label=before.get("label") or "", why=None, resume_at=None,
-                             note=note, error=None, rows=int(counts.get("answer") or 0),
-                             review=int(counts.get("review") or 0), outside=int(counts.get("outside") or 0))
+        except QuotaExhausted as e:
+            resume = float(e.resume_at or 0) or (self.clock() + 600)
+            cause = self.quota_cause(getattr(e, "source", None))
+            if resume >= self.deadline - SAFETY_MARGIN_S:
+                why, again = {"free": WHY_QUOTA, "cap": WHY_CAP, "service": WHY_LIMIT}[cause], ""
+            elif first:
+                raise           # the question is not answered yet: it pauses, and narrows when the allowance returns
+            else:
+                why, again = NOW_QUOTA[cause], AGAIN_LATER
+            return self.list_change_failed(why, again)
+        except ProviderUnavailable as e:
+            resume = float(e.retry_at or 0) or (self.clock() + 600)      # as pause() reads it
+            if first and resume < self.deadline - SAFETY_MARGIN_S:
+                raise           # tried again by itself when the service answers
+            return self.list_change_failed(NOW_BUSY, AGAIN_SOON)
+        except AuthFailed:
+            self.broke = "auth"
+            return self.list_change_failed(LABEL_AUTH)
+        except TlsFailed:
+            self.broke = "tls"
+            return self.list_change_failed(LABEL_TLS)
+        except Stopped:
+            return self.list_change_failed(self.list_stop() or WHY_STOPPED)
+        except Exception as e:
+            log.error("ask %s list change stopped by an internal error: %s", self.tag, type(e).__name__,
+                      exc_info=self.debug)
+            return self.list_change_failed(NOW_INTERNAL, AGAIN_SOON)
+        self.current = None
+        if first:
+            self.narrowed(v0)
+        return True
+
+    def list_change_failed(self, why: str, again: str = "") -> bool:
+        self.current = None
+        _close_changes(self.store, why, again)
+        log.info("ask %s list change not made", self.tag)
+        return False
+
+    def list_stop(self) -> str | None:
+        """Stop or the session's end, seen between the changes to a list: why the rest is not made."""
+        if self._flag("stop.flag").exists():
+            self._flag("stop.flag").unlink(missing_ok=True)
+            return WHY_STOPPED
+        if self.clock() >= self.deadline:
+            return WHY_DEADLINE
+        return None
+
+    def narrowed(self, v0: int) -> None:
+        """The question's own narrowing is made (or the AI found nothing to narrow): that version is what the
+        question found, and the list's label counts its rows."""
+        v = self.store.current_v()
+        if v == v0:
+            _not_narrowed(self.store, "")
+            return
+        self.store.put("found_v", v)
+        self.store.put("narrowing", False)
+        if self.store.get("narrowed_in_part"):       # some of its operations could not be applied
+            self.store.put("not_narrowed", {"why": "", "part": True})
+        try:
+            n = int(table.counts(self.store, v).get("answer") or 0)
+            total = int(table.counts(self.store, 1).get("answer") or 0)
+        except Exception as e:
+            log.info("ask %s narrowed counts unavailable: %s", self.tag, type(e).__name__)
+            return
+        if n < total:
+            self.store.put("list_label", f"{_n(n)} of the {_n(total)} people and companies in this mailbox.")
+
+    def list_done(self) -> None:
+        label, fields = _list_done(self.store)
+        if self.broke:
+            fields["error"] = self.broke      # the Manager switches Ask off; the list itself stays done
+        was = self.last_state
+        self.set_state("done", label, **fields)
+        if was != "done":
+            self.store.event("done", label=label)
+        self.narrowing = False
 
     def resolve(self, plan: Plan, request: str) -> None:
         """Person asks: the first person or candidate the question names; the others become "Also found"."""
@@ -510,7 +617,8 @@ class _Job:
         asked = str(self.store.get("asked_about") or "")
         named = bool(asked or plan.person or plan.company) or any("@" in w for w in funnel.answer_words(plan))
         result = funnel.top_conversations(self.conn, plan, limit=ANSWER_CONVS, fallback=not named,
-                                          exact=frozenset({asked} if asked else ()))
+                                          exact=frozenset({asked} if asked else ()),
+                                          question=str(self.store.get("request", "") or ""))
         total, room = self.answer_room()
         overhead = llm.estimate_tokens(prompts.ANSWER_SYSTEM + json.dumps(prompts.answer_schema())) + \
             llm.estimate_tokens(str(self.store.get("request", "") or "")) + 200
@@ -546,9 +654,9 @@ class _Job:
         chips = askplan.chips(plan, stages=result.stages, piles=[])
         self.store.put("understood", chips)
         self.store.put("searched", {"answer": True, "convs": len(kept)})
-        self.store.event("understood", chips=chips)
+        self.store.event("understood")
         for st in result.stages:
-            self.store.event("stage", n=st["n"], name=st["name"], label=st["label"], count=len(kept))
+            self.store.event("stage", n=st["n"], name=st["name"], count=len(kept))
         log.info("ask %s answer search: %d items, %d conversations sent", self.tag, result.matched, len(kept))
 
     def answer_call(self, sent: list[Unit]) -> None:
@@ -658,19 +766,30 @@ class _Job:
                               also_found=self.store.get("also_found"))
         self.store.put("understood", chips)
         self.store.put("searched", _searched(plan, len(result.ranked)))
-        self.store.event("understood", chips=chips)
+        # the line said next names what was searched for ("3 emails mention Java, but none was left to read"): it
+        # is kept in ask.db before the events that make the page read it; state.json and events.jsonl get the same
+        # line with counts only ("3 emails matched, but none was left to read")
+        if result.ranked:
+            counts = (result.matched, result.set_aside, len(result.ranked), cap)
+            label, said = self.searching_label(*counts, words=False), self.searching_label(*counts)
+        else:
+            label = self.empty_label(result.matched, result.piles, words=False)
+            said = self.empty_label(result.matched, result.piles)
+            self.store.put("empty_label", said)
+        self.store.put("label_words", {"label": label, "text": said})
+        # the chips and stage words ("Words: invoice", "emails mention Java") are the question's: they are kept
+        # in ask.db, which the page reads on this event; events.jsonl says only that they changed (and how many)
+        self.store.event("understood")
         for s in result.stages:
-            self.store.event("stage", n=s["n"], name=s["name"], label=s["label"], count=s["count"])
+            self.store.event("stage", n=s["n"], name=s["name"], count=s["count"])
         log.info("ask %s searched: %d items, %d set aside, %d conversations", self.tag, result.matched,
                  result.set_aside, len(result.ranked))
         if not result.ranked:
             table.rebuild(self.store)
-            label = self.empty_label(result.matched, result.piles)
             self.set_state("done", label, **self.progress())
             self.store.event("done", label=label)
             raise _Exit(EXIT_DONE)
-        self.set_state("searching", self.searching_label(result.matched, result.set_aside, len(result.ranked), cap),
-                       **self.progress())
+        self.set_state("searching", label, **self.progress())
         self.checkpoint()
 
     def save_links(self, links) -> None:
@@ -680,28 +799,34 @@ class _Job:
         self.store.add_facts(verify.code_facts(links, self.round))
         self.store.add_items_meta(units.item_metas(self.conn, [lk.item_id for lk in links]))
 
-    def searching_label(self, matched: int, set_aside: int, convs: int, cap: int) -> str:
-        what = askplan.what_text(self.plan)
+    def searching_label(self, matched: int, set_aside: int, convs: int, cap: int, *, words: bool = True) -> str:
+        """words=False: the same line without what was searched for or whom ("Searching… 95 emails matched ·
+        …"), for state.json and events.jsonl, which hold no word of the question."""
         if self.plan.route == "person":
-            return f"Searching… {_n(matched)} emails with {self.plan.person} · narrowed to {_n(convs)} conversations"
-        label = (f"Searching… {_n(matched)} emails mention {what} · {_n(set_aside)} hotlists and mass emails set "
+            who = self.plan.person if words else "this person"
+            return f"Searching… {_n(matched)} emails with {who} · narrowed to {_n(convs)} conversations"
+        found = f"mention {askplan.what_text(self.plan)}" if words else "matched"
+        label = (f"Searching… {_n(matched)} emails {found} · {_n(set_aside)} hotlists and mass emails set "
                  f"aside · narrowed to {_n(convs)} conversations")
         if convs > cap:
             label += f"; reading the best {_n(cap)}. Add dates or a client to cover the rest."
         return label
 
-    def empty_label(self, matched: int = 0, piles: list[dict] | None = None) -> str:
+    def empty_label(self, matched: int = 0, piles: list[dict] | None = None, *, words: bool = True) -> str:
+        """words=False: the same line without what was searched for or whom ("3 emails matched, but none was left
+        to read: 1 conversation outside the dates."), for state.json and events.jsonl."""
         if self.plan.route == "person":
-            return f"No conversations with {self.plan.person} were found to read."
+            return f"No conversations with {self.plan.person if words else 'this person'} were found to read."
         what = askplan.what_text(self.plan)
         if not matched:
-            return (f"No emails mention {what} (subjects, bodies and attachments searched). "
-                    "Try another word or a client name.")
+            return (f"No emails {f'mention {what}' if words else 'matched'} (subjects, bodies and attachments "
+                    "searched). Try another word or a client name.")
         # Emails did match, but the search set every conversation aside (dates, client, events, mass mail):
         # never "no emails mention" then; say what set them aside, with the counts the chips show.
-        aside = "; ".join(f"{_n(p['count'])} {p['label']}" for p in piles or [] if p.get("count"))
-        label = (f"{_count(matched, 'email')} mention{'s' if int(matched) == 1 else ''} {what}, but none was left "
-                 f"to read{': ' + aside if aside else ''}.")
+        aside = "; ".join(f"{_n(p['count'])} {p['label'] if words else _pile_words(p)}"
+                          for p in piles or [] if p.get("count"))
+        found = f"mention{'s' if int(matched) == 1 else ''} {what}" if words else "matched"
+        label = f"{_count(matched, 'email')} {found}, but none was left to read{': ' + aside if aside else ''}."
         if "submitted" not in self.plan.events and any(p.get("name") == "no_event_words" and p.get("count")
                                                        for p in piles or []):
             label += " Say \"include submissions\" to widen."
@@ -876,11 +1001,16 @@ class _Job:
                 r.status = "queued" if i < room else "over_cap"
             self.store.save_ranked(result.ranked)
             self.save_links(result.links)
+            if result.ranked:
+                # "3 emails mention Guidewire, but none was left to read" was said of the search before: now
+                # there is more to read, so it is no longer true (even if this round stops before reading it)
+                self.store.put("empty_label", None)
+                self.store.put("label_words", None)
             searched = dict(self.store.get("searched") or {})
             self.store.put("searched", _merge_searched(searched, wide, len(result.ranked)))
             label = "more conversations after your change"
             self.store.save_stage(8, "widened", label, len(result.ranked))
-            self.store.event("stage", n=8, name="widened", label=label, count=len(result.ranked))
+            self.store.event("stage", n=8, name="widened", count=len(result.ranked))
         self.store.finish_task(task.task_id, "done")
 
     def read_more(self, task: Task) -> None:
@@ -926,6 +1056,8 @@ class _Job:
         else:
             cause = None
             label = LABEL_PAUSED_BUSY
+        if self.narrowing:              # nothing is shown below until the list is narrowed
+            label = label.replace(KEEP_OPEN_BELOW, " Keep this tab open.")
         self.set_state("paused", label, why=why, cause=cause, resume_at=resume_at, note=None, **self.progress())
         self.store.event("paused", resume_at=resume_at, why=why, label=label)
         log.info("ask %s paused (%s) for %d s", self.tag, why, int(resume_at - self.clock()))
@@ -1087,6 +1219,25 @@ def _searched(plan: Plan, convs: int) -> dict:
             "date_from": plan.date_from, "date_to": plan.date_to, "date_meaning": plan.date_meaning, "convs": convs}
 
 
+# A pile of set-aside conversations in words of its own: its label can name what was searched for ("conversations
+# mention Java but not Northwind Bank"), which state.json and events.jsonl must not hold.
+_PILE_WORDS = {
+    "mass": ("hotlist or mass email", "hotlists and mass emails"),
+    "no_company": ("conversation that does not mention the client", "conversations that do not mention the client"),
+    "outside_dates": ("conversation outside the dates", "conversations outside the dates"),
+    "no_event_words": ("conversation that does not mention the event asked about",
+                       "conversations that do not mention the event asked about"),
+    "event_not_near": ("conversation in the dates with no email about it near it",
+                       "conversations in the dates with no email about it near them"),
+}
+
+
+def _pile_words(pile: dict) -> str:
+    """'1 conversation outside the dates' without its count: the pile's label with no word of the question."""
+    one, many = _PILE_WORDS.get(str(pile.get("name") or ""), ("conversation set aside", "conversations set aside"))
+    return one if int(pile.get("count") or 0) == 1 else many
+
+
 def _merge_searched(old: dict, wide: Plan, added: int) -> dict:
     out = dict(old)
     for key in ("skills", "skill_words", "extra_terms", "events"):
@@ -1145,7 +1296,10 @@ def _widened(plan: Plan, filters: dict) -> Plan:
 
 # --------------------------------------------------------------------------------------------- directory
 
-def _build_directory(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., None] | None = None) -> None:
+def _build_directory(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., None] | None = None, *,
+                     narrowing: bool = False) -> None:
+    """Everyone in the mailbox. narrowing: the AI narrows it next ("everyone except acmetalent"), so it is not
+    shown as done yet (list_changes writes done once it is narrowed)."""
     request = str(store.get("request", "") or "")
     plan = store.plan()
     if plan is None or plan.route != "directory":
@@ -1168,17 +1322,20 @@ def _build_directory(store: AskStore, ask_dir: Path, conn, set_state: Callable[.
     store.put("searched", {"directory": True})
     n = len(rows)
     label = f"Everyone in this mailbox: {_n(n)} people and companies."
+    store.put("list_label", label)
     fields = {"matched": n, "set_aside": 0, "convs": 0, "cap": 0, "cap_hit": False, "done": 0, "total": 0,
               "rows": n, "review": 0, "outside": 0, "unread": 0, "eta_s": 0, "why": None, "resume_at": None,
-              "note": None, "error": None}
-    store.event("understood", chips=chips)
+              "note": None, "error": None, "narrowing": True if narrowing else None}
+    state, shown = ("searching", LABEL_NARROWING) if narrowing else ("done", label)
+    store.event("understood")
     store.event("rows", rows_rev=rev, rows=n, review=0, outside=0)
     if set_state is not None:
-        set_state("done", label, **fields)
+        set_state(state, shown, **fields)
     else:
-        AskStore.write_state(ask_dir, state="done", label=label, **fields)
-        store.event("state", state="done", label=label)
-    store.event("done", label=label)
+        AskStore.write_state(ask_dir, state=state, label=shown, **fields)
+        store.event("state", state=state, label=shown)
+    if not narrowing:
+        store.event("done", label=label)
 
 
 def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., None] | None = None,
@@ -1208,10 +1365,11 @@ def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., 
     store.put("empty_label", None if rows else text)
     n = len(rows)
     label = f"Listed {_count(info['count'], 'email')}." if info["count"] else "No emails matched."
+    store.put("list_label", label)
     fields = {"matched": info["count"], "set_aside": 0, "convs": 0, "cap": 0, "cap_hit": False, "done": 0,
               "total": 0, "rows": n, "review": 0, "outside": 0, "unread": 0, "eta_s": 0, "why": None,
               "resume_at": None, "note": None, "error": None}
-    store.event("understood", chips=chips)
+    store.event("understood")
     store.event("rows", rows_rev=rev, rows=n, review=0, outside=0)
     if set_state is not None:
         set_state("done", label, **fields)
@@ -1219,6 +1377,112 @@ def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., 
         AskStore.write_state(ask_dir, state="done", label=label, **fields)
         store.event("state", state="done", label=label)
     store.event("done", label=label)
+
+
+# --------------------------------------------------------------------------------------------- a list's life
+# A list made without the AI (people, emails) is finished once built. The AI may then change it (the question's
+# own "everyone except acmetalent", or a message typed after it); whatever happens to those changes, the list
+# itself ends done, with its own label and counts.
+
+def built_list(store: AskStore) -> bool:
+    """A list of people or emails, already built."""
+    plan = store.plan()
+    return plan is not None and plan.route in ("directory", "mails") and store.get("searched") is not None
+
+
+def _first(task: Task) -> bool:
+    """The question's own narrowing of its list (no chat message: the question is the change)."""
+    return isinstance(task.payload, dict) and bool(task.payload.get("first"))
+
+
+def _not_narrowed(store: AskStore, why: str) -> None:
+    """The question's narrowing was not made: kept with the question, so its reply and files say so after any
+    later change. The list as it is now is what the question found."""
+    store.put("not_narrowed", {"why": str(why or "").strip()})
+    store.put("found_v", store.current_v())
+    store.put("narrowing", False)
+
+
+def not_narrowed_note(info) -> str | None:
+    """The chat's line for a question whose list could not be narrowed, or only in part (`info`: its stored
+    "not_narrowed")."""
+    if not isinstance(info, dict):
+        return None
+    if info.get("part"):
+        return NOTE_NARROWED_IN_PART
+    return f"{NOTE_NOT_NARROWED} {info.get('why') or ''}".strip()
+
+
+def not_narrowed_file(info) -> str | None:
+    """The same, as a file of the list says it."""
+    if not isinstance(info, dict):
+        return None
+    if info.get("part"):
+        return NOTE_NARROWED_IN_PART
+    return f"{FILE_NOT_NARROWED} {info.get('why') or ''}".strip()
+
+
+def _close_changes(store: AskStore, why: str, again: str = "") -> None:
+    """Changes to a list the AI will not make now: their chat messages say why ("That change was not made. The
+    AI service is busy. Type it again in a few minutes."), and the question's own narrowing is marked not made."""
+    open_ = [t for status in ("pending", "running") for t in store.tasks(status=status, kinds=("refine",))]
+    if any(_first(t) for t in open_):
+        _not_narrowed(store, why)
+    store.end_refines(" ".join(x for x in ("That change was not made.", why, again) if x))
+
+
+def _list_label(store: AskStore) -> str:
+    """The list's own label: as built ("Everyone in this mailbox: 103 people and companies."), or as the
+    question's narrowing left it."""
+    label = str(store.get("list_label") or "")
+    if label:
+        return label
+    plan = store.plan()          # built before the label was kept
+    if plan is not None and plan.route == "mails":
+        n = int((store.get("answer") or {}).get("count") or 0)
+        return f"Listed {_count(n, 'email')}." if n else "No emails matched."
+    return f"Everyone in this mailbox: {_n(len(store.rows()))} people and companies."
+
+
+def _list_done(store: AskStore) -> tuple[str, dict]:
+    """(label, state fields) of a list shown done as it is now."""
+    if store.get("narrowing"):       # its narrowing ended without a word (given up after tries): said so
+        _not_narrowed(store, "")
+    if store.get("stopped"):
+        store.put("stopped", False)
+    counts = table.counts(store, store.current_v())
+    return _list_label(store), {"why": None, "resume_at": None, "cause": None, "error": None, "narrowing": None,
+                                "note": not_narrowed_note(store.get("not_narrowed")),
+                                "rows": int(counts.get("answer") or 0), "review": int(counts.get("review") or 0),
+                                "outside": int(counts.get("outside") or 0)}
+
+
+def settle_list(ask_dir: Path, why: str) -> bool:
+    """For the Manager, on an ask no child holds: a list whose changes (or narrowing) will not be made now (Stop,
+    the session ending, Ask switched off) has them closed with `why` and is shown done as it is. False when the
+    ask is not a built list (the caller stops or fails it as any other)."""
+    ask_dir = Path(ask_dir)
+    try:
+        store = AskStore(ask_dir)
+    except (OSError, sqlite3.Error):
+        return False
+    try:
+        if not built_list(store):
+            return False
+        _close_changes(store, why)
+        label, fields = _list_done(store)
+        was = AskStore.read_state(ask_dir).get("state")
+        AskStore.write_state(ask_dir, state="done", label=label, **fields)
+        if was != "done":
+            store.event("state", state="done", label=label)
+            store.event("done", label=label)
+        log.info("ask %s list kept as it is", _tag(ask_dir))
+        return True
+    except Exception as e:          # the caller then stops or fails it as any other ask
+        log.info("ask %s list not settled: %s", _tag(ask_dir), type(e).__name__)
+        return False
+    finally:
+        store.close()
 
 
 def run_static(ask_dir: Path, session_dir: Path) -> None:

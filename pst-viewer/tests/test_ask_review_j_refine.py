@@ -33,15 +33,19 @@ def test_a_malformed_draft_is_dropped_not_a_crash(done_ask, tmp_path, draft):
     with AskStore(ask_dir) as st:
         base = st.current_v()
         tid = st.add_task("refine", [], [], {"text": "hide the rate column, delete row 3", "base_v": base}, -70)
+        st.add_chat("hide the rate column, delete row 3", "", "working", task_id=tid)
         task = st.next_task()
         prov = ScriptedProvider([BadOutput(draft=draft)])
         refine.run_ai_refine(st, task, prov.chat, st.plan())
         assert prov.calls == 1 and st.task(tid).status == "done"
         assert st.current_v() == base
+        # the reply is kept with the typed message; the event holds only the version and flags
+        (e,) = st.chat()
+        assert "Some changes could not be applied." in e["reply"]
+        assert "{" not in e["reply"]
     events, _ = AskStore.events_after(ask_dir, 0, limit=100000)
     refined = [e for e in events if e.get("type") == "refined"][-1]
-    assert "Some changes could not be applied." in refined["reply"]
-    assert "{" not in refined["reply"]
+    assert refined["dropped"] >= 1 and refined["n"] == e["n"] and "reply" not in refined and "label" not in refined
 
 
 def test_a_good_op_next_to_a_bad_one_is_still_applied(done_ask, tmp_path):

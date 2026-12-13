@@ -2381,6 +2381,12 @@
     }
     return label.replace(/\{time\}/g, clockTime(at)).replace(/\{d\}/g, fmtDuration(left) || "a moment");
   }
+  /** The state line to show: the state holds it with counts only ("95 emails matched · …"); the answer's details
+   *  keep the same line naming what was searched for ("95 emails mention Java · …"), shown in its place. */
+  function askSaid(st, d) {
+    const w = d && d.label_words;
+    return w && w.text && st && st.label && w.label === st.label ? w.text : (st && st.label) || "";
+  }
   /** A cell's value as text, dates in the viewer's format. */
   function askCellText(cell, c) {
     if (!cell) return "";
@@ -3085,7 +3091,8 @@
       if (!info.node || !this.el) return;
       const end = this.atEnd();
       const d = info.d;
-      const sig = JSON.stringify([info.st, d && [d.route, d.kind, d.row_kind, d.summary, d.answer, d.undo_label, d.current_v, d.stopped, d.empty_label],
+      const sig = JSON.stringify([info.st, d && [d.route, d.kind, d.row_kind, d.summary, d.answer, d.undo_label, d.current_v, d.stopped, d.empty_label,
+        d.not_narrowed, d.found, d.found_v, d.label_words],
         this.followList(info).some((f) => f.state === "done"),
         info.preview && [info.preview.v, info.preview.rows, info.preview.total, info.preview.counts, info.preview.columns],
         info.stopping, info.pending > 0, info.error, info.loaded, this.rateText(info),
@@ -3101,7 +3108,7 @@
         if (list[i].state === "done") { lastDone = i; break; }
         if (!["said", "error", "file"].includes(list[i].state)) break;
       }
-      const fsig = JSON.stringify([list, info.askErr, [...info.busyWait], info.preview && info.preview.v, d && d.current_v]);
+      const fsig = JSON.stringify([list, info.askErr, [...info.busyWait], info.preview && info.preview.v, d && d.current_v, this.waitNote(info)]);
       if (fsig !== info.fsig) {
         info.fsig = fsig;
         keepFocus(info.followNode, () => info.followNode.replaceChildren(...list.flatMap((f, i) =>
@@ -3136,7 +3143,7 @@
         if (speed.length) out.push(h("p", { class: "chat-stats" }, speed.join(" · ")));
         out.push(h("p", { class: "chat-stats" }, this.sentText(st)));
       } else {
-        const label = starting ? "Starting…" : askFillTime(st.label || ASK_STATE_WORDS[state] || "", st);
+        const label = starting ? "Starting…" : askFillTime(askSaid(st, d) || ASK_STATE_WORDS[state] || "", st);
         out.push(h("p", { class: "chat-status" }, state === "paused" ? null : crocDots(), plainDates(label)));
         const ahead = state === "queued" ? (st.ahead || 0) : 0;
         if (ahead && !/ahead of yours/.test(label)) out.push(h("p", { class: "chat-stats" }, `Waiting: ${plural(ahead, "question")} ahead of yours.`));
@@ -3146,7 +3153,8 @@
       if (!askPlan(st, this.status).paid && (st.convs || 0) > ASK_FREE_PLAN_CONVS) {
         out.push(h("p", { class: "notice warn" }, icon("info"), h("span", null, ASK_FREE_PLAN)));
       }
-      if (p && p.rows && p.rows.length) out.push(...this.previewNodes(info, "Found so far"));
+      // "everyone except …" before the AI has narrowed it: everyone is not what was asked, so it is not shown
+      if (p && p.rows && p.rows.length && !st.narrowing) out.push(...this.previewNodes(info, "Found so far"));
       out.push(this.actions(info, false));
       return out;
     },
@@ -3203,8 +3211,9 @@
       }
       const want = askWants(info.a.shown || info.a.request);
       if (want && (head.rows || ans) && this.hasTable(info)) out.push(h("p", { class: "chat-answer" }, `Your ${ASK_FILE_NAMES[want]} file is ready.`));
-      // what the question asked that the list could not do ("everyone except …" left as everyone)
-      if (state === "done" && st.note) out.push(h("p", { class: "chat-answer" }, plainDates(st.note)));
+      // what the question asked that the list could not do ("everyone except …" left as everyone); kept with
+      // the question, so a change typed later does not drop it
+      if (d.not_narrowed) out.push(h("p", { class: "chat-answer" }, plainDates(d.not_narrowed)));
       if (state === "partial") {
         const why = askFillTime(st.label || "", st);
         if (why) out.push(h("p", { class: "chat-stats" }, plainDates(why)));
@@ -3220,14 +3229,19 @@
       }
       const facts = [];
       const tokens = st.tokens || (d.usage && d.usage.tokens) || 0;
-      // a list the AI narrowed or changed (it says how many tokens that took) was not made "without the AI"
-      if (d.kind === "directory" || d.route === "directory") facts.push(tokens ? "Made from the emails' senders and recipients" : "Made from the emails' senders and recipients, without the AI");
-      else if (d.route === "mails") facts.push(tokens ? "Listed straight from the mailbox" : "Listed straight from the mailbox, without the AI");
+      // a list the AI narrowed or changed (a version it made) was not made "without the AI"; one only sent to it
+      // ("now the vendors", which it could not do) says the AI did not change it
+      const aiUsed = tokens || (d.usage && d.usage.requests);
+      const how = d.ai_changed ? ", then changed by the AI" : aiUsed ? ", sent to the AI, which did not change it" : ", without the AI";
+      if (d.kind === "directory" || d.route === "directory") facts.push(`Made from the emails' senders and recipients${how}`);
+      else if (d.route === "mails") facts.push(`Listed straight from the mailbox${how}`);
       else if (ans && ans.convs && ans.failed) facts.push(`Sent ${plural(ans.convs, "conversation")} to the AI service, which gave no answer`);
       else if (ans && ans.convs) facts.push(`Read ${plural(ans.convs, "conversation")}`);
       else if (st.total) facts.push(`Read ${num(Math.min(st.done || 0, st.total))} of ${plural(st.total, "matching conversation")}`);
       if (tokens) facts.push(`AI used ${num(tokens)} tokens`);
-      if (d.undo_label && !this.followList(info).length) facts.push(`Last change: ${plainDates(d.undo_label)}`);   // else the chat below says
+      // the question's own narrowing ("everyone except …") is how it was answered, not a change after it
+      const own = d.found_v > 1 && d.current_v === d.found_v;
+      if (d.undo_label && !this.followList(info).length) facts.push(`${own ? "Narrowed by the AI" : "Last change"}: ${plainDates(d.undo_label)}`);   // else the chat below says
       if (facts.length) out.push(h("p", { class: "chat-stats" }, facts.join(" · ")));
       out.push(this.actions(info, true));
       return out;
@@ -3263,9 +3277,10 @@
       const tooMany = (c.answer || 0) + (c.review || 0) + (c.outside || 0) > ASK_MAX_ROWS;
       const partial = st.state !== "done";
       const kids = [];
-      if (hasTable && (final ? (c.answer || c.review || c.outside || answered || st.rows) : true)) {
-        // once changes were typed below, this reply's files are the answer as it was first found (as it says)
-        const firstV = d.found !== null && d.found !== undefined ? 1 : null;
+      if (hasTable && (final || !st.narrowing) && (final ? (c.answer || c.review || c.outside || answered || st.rows) : true)) {
+        // once changes were typed below, this reply's files are the answer as the question found it (as it says):
+        // its own narrowing included ("everyone except …")
+        const firstV = d.found !== null && d.found !== undefined ? (d.found_v || 1) : null;
         kids.push(...this.fileButtons(info, final ? askWants(info.a.shown || info.a.request) : null, "a", tooMany, partial, firstV).childNodes);
       }
       if (!final && !ASK_STATIC.has(d.kind) && !ASK_STATIC.has(d.route)) {
@@ -3298,10 +3313,20 @@
       return h("div", { class: "chat-actions" }, lead, ...[open, ...files].filter((a) => a !== lead));
     },
 
+    /** A wait for the AI service while it makes a change typed after a finished answer ("Waiting 11 s for the
+     *  per-minute limit"): shown with that change, not as part of the answer. */
+    waitNote(info) {
+      const st = info.st || {}, d = info.d || {};
+      return ASK_FINAL.has(st.state) && st.note && st.note !== d.not_narrowed ? st.note : null;
+    },
+
     /** The reply to one message typed after an answer. */
     followNodes(info, f, i, last) {
       const key = `f${f.n || "o" + i}`;
-      if (f.state === "working") return [h("p", { class: "chat-status" }, crocDots(), "Working on it…")];
+      if (f.state === "working") {
+        const wait = this.waitNote(info);
+        return [h("p", { class: "chat-status" }, crocDots(), "Working on it…"), wait ? h("p", { class: "chat-stats" }, plainDates(wait)) : null].filter(Boolean);
+      }
       if (f.state === "new") {
         const err = info.askErr[f.n];
         if (info.busyWait.has(f.n)) return [h("p", { class: "chat-status" }, crocDots(), "Waiting for the question before this one to finish…")];
@@ -3312,6 +3337,8 @@
       }
       if (f.state === "error") return [h("p", { class: "chat-error" }, plainDates(f.reply || "That did not work."))];
       if (f.state === "file") {
+        // while the question still narrows its list, the list is everyone: no file of it yet
+        if ((info.st || {}).narrowing) return [h("p", { class: "chat-status" }, "The list is still being narrowed as your question asks; its files come when it is done.")];
         return [h("p", { class: "chat-answer" }, `Here it is as ${ASK_FILE_A[f.fmt] || "a file"}.`), this.fileButtons(info, f.fmt, key)];
       }
       const rows = f.rows !== null && f.rows !== undefined && f.state === "done" ? ` Now ${plural(f.rows, "row")}.` : "";
@@ -3423,15 +3450,12 @@
       const was = this.st && this.st.state;
       const events = r.events || [];
       this.last = r.last;
-      let detail = false, rows = false;
+      let detail = false, rows = false, refined = null;
       for (const ev of events) {
         if (["understood", "stage", "timeline", "units"].includes(ev.type)) detail = true;
         else if (ev.type === "rows") rows = true;
-        else if (ev.type === "refined") {
-          detail = rows = true;
-          const done = ev.label ? `Done: ${ev.label}` : "";
-          this.say([done, ev.reply && ev.reply !== ev.label ? ev.reply : ""].filter(Boolean).join(" ") || "Done.");
-        } else if (["done", "partial", "error"].includes(ev.type)) detail = rows = true;
+        else if (ev.type === "refined") { detail = rows = true; refined = ev; }     // its words are in the kept chat
+        else if (["done", "partial", "error"].includes(ev.type)) detail = rows = true;
       }
       this.st = r.state || this.st;
       const now = this.st && this.st.state;
@@ -3442,8 +3466,22 @@
       if (ASK_FINAL.has(now) && was && !ASK_FINAL.has(was)) rows = true;
       this.renderProgress();
       if (detail) await this.loadDetail(gen);
+      if (gen !== this.gen) return false;
+      if (refined) this.sayRefined(refined);
       if (rows) await this.newRows(gen);
       return events.length >= 200;
+    },
+
+    /** What a change the AI worked on says. The event holds only its version and flags; the words are the reply
+     *  kept with the typed message (n) in the question's chat, so nothing typed or written is in the events. */
+    sayRefined(ev) {
+      const d = this.d || {};
+      const e = ev.n ? (d.chat || []).find((c) => c.n === ev.n) : null;
+      if (e && e.state === "new") this.say("That is a new question, not a change to this table: it is asked in the chat.");
+      else if (e && e.state !== "working") this.say(e.reply || "Done.", e.state === "error");
+      else if (ev.first) { if (d.not_narrowed || d.undo_label) this.say(d.not_narrowed || `Narrowed by the AI: ${d.undo_label}`); }
+      else if (ev.failed) this.say("I could not work out that change. Try saying it another way.", true);
+      else this.say("Done.");
     },
 
     /** Rows changed: show them, unless the person is further down the table (then offer a refresh instead). */
@@ -3578,7 +3616,7 @@
         const r = await api(`${this.askUrl()}/refine`, { method: "POST", body: { text, base_v: this.baseV() } });
         el.refineIn.value = "";
         if (r.kind === "queued") { this.say(r.reply || "Working on it…"); this.wake(); return; }
-        this.say(r.kind === "undo" ? "Undone." : r.label ? `Done: ${r.label}` : "Done.");
+        this.say(r.kind === "undo" ? (r.reply || "Undone.") : r.label ? `Done: ${r.label}` : "Done.");
         if (r.queued) this.wake();
         await this.reloadAll();
       } catch (e) {
@@ -3853,7 +3891,7 @@
       const starting = this.pending > 0 && ASK_FINAL.has(st.state);
       const state = starting ? "queued" : (st.state || "queued");
       const final = ASK_FINAL.has(state);
-      const text = starting ? "Starting…" : askFillTime(st.label || ASK_STATE_WORDS[state] || "", st);
+      const text = starting ? "Starting…" : askFillTime(askSaid(st, d) || ASK_STATE_WORDS[state] || "", st);
       setText(el.line, plainDates(text));
       // A question Ask does not answer is not an error: the state says so before the details have loaded.
       const unsupported = d.route === "unsupported" || st.error === "unsupported";
@@ -3869,7 +3907,8 @@
       el.ahead.hidden = !ahead || /ahead of yours/.test(text);
       el.freePlan.hidden = final || askPlan(st, null).paid || !((st.convs || 0) > ASK_FREE_PLAN_CONVS);
       const hadFocus = document.activeElement === el.stop || document.activeElement === el.cont;
-      el.stop.hidden = final || d.kind === "directory";
+      // a list of people or emails is never stopped as a whole (as in the chat): its narrowing is one AI request
+      el.stop.hidden = final || ASK_STATIC.has(d.kind) || ASK_STATIC.has(d.route);
       el.stop.disabled = this.stopping;
       el.stop.textContent = this.stopping ? "Stopping…" : "Stop";
       el.cont.hidden = !(state === "partial" && d.stopped);
