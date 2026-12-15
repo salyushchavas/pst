@@ -67,6 +67,7 @@
   /* layers */
   --z-sticky: 10;
   --z-drawer: 20;
+  --z-fab:    30;
   --z-toast:  40;
   --z-tip:    50;
 
@@ -611,19 +612,19 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
    faster. Older messages keep a still picture. Each loop ends where it starts, so the picture never jumps; with
    "reduce motion" on, it stays still. */
 .croc-body { transform-box: fill-box; transform-origin: 25% 95%; }
-:is(.chat-head, .askpage-head) .croc .croc-body,
+:is(.chat-head, .askpage-head, .ask-fab) .croc .croc-body,
 .msg.bot:nth-last-child(-n+2) > .croc .croc-body { animation: croc-breathe 3.6s ease-in-out infinite; }
-:is(.chat-head, .askpage-head) .croc .croc-eyeball,
+:is(.chat-head, .askpage-head, .ask-fab) .croc .croc-eyeball,
 .msg.bot:nth-last-child(-n+2) > .croc .croc-eyeball { transform-box: fill-box; transform-origin: center;
   animation: croc-blink 5.2s ease-in-out infinite; }
-:is(.chat-head, .askpage-head) .croc .croc-pupil,
+:is(.chat-head, .askpage-head, .ask-fab) .croc .croc-pupil,
 .msg.bot:nth-last-child(-n+2) > .croc .croc-pupil { animation: croc-look 9s ease-in-out infinite; }
-:is(.chat-head, .askpage-head) .croc .croc-nostril,
+:is(.chat-head, .askpage-head, .ask-fab) .croc .croc-nostril,
 .msg.bot:nth-last-child(-n+2) > .croc .croc-nostril { transform-box: fill-box; transform-origin: center;
   animation: croc-sniff 6.5s ease-in-out infinite; }
-:is(.chat-head, .askpage-head) .croc .croc-bubble,
+:is(.chat-head, .askpage-head, .ask-fab) .croc .croc-bubble,
 .msg.bot:nth-last-child(-n+2) > .croc .croc-bubble { animation: croc-bubble 8s ease-out infinite; }
-:is(.chat-head, .askpage-head) .croc .croc-bubble-2,
+:is(.chat-head, .askpage-head, .ask-fab) .croc .croc-bubble-2,
 .msg.bot:nth-last-child(-n+2) > .croc .croc-bubble-2 { animation-delay: .6s; }
 /* at work */
 .chat:has(.msg.bot .chat-dots) .chat-head .croc .croc-body,
@@ -660,7 +661,37 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 @keyframes croc-chomp { 0%, 40%, 52%, 100% { transform: none; } 44% { transform: translateY(1.1px); } 48% { transform: translateY(-.2px); } }
 
 /* the chat: over the whole viewer, the conversation in the middle, the box to type in at the bottom */
-.viewer.chatting > :is(.vbar, .banner, .panes) { display: none !important; }
+.viewer.chatting > :is(.vbar, .banner, .panes, .ask-fab) { display: none !important; }
+
+/* the crocodile in the bottom-right corner, always there over the mailbox: it opens the chat */
+.ask-fab {
+  position: fixed; right: 24px; bottom: 24px; z-index: var(--z-fab);
+  display: flex; align-items: center; gap: 10px; padding: 0; border: 0; background: none; cursor: pointer;
+  animation: fab-in .5s cubic-bezier(.22, 1, .36, 1) both;
+}
+.ask-fab .croc-fab {
+  width: 62px; height: 62px; border-radius: 50%;
+  box-shadow: 0 6px 16px oklch(0.25 0.05 155 / .28), 0 0 0 3px var(--surface);
+  transition: transform .2s cubic-bezier(.22, 1, .36, 1), box-shadow .2s cubic-bezier(.22, 1, .36, 1);
+}
+.ask-fab-label {
+  background: var(--surface); color: var(--text); border: 1px solid var(--line-strong); border-radius: 999px;
+  padding: 7px 14px; font-size: 14px; font-weight: 600; white-space: nowrap; box-shadow: 0 2px 8px oklch(0 0 0 / .12);
+  transition: transform .2s cubic-bezier(.22, 1, .36, 1);
+}
+.ask-fab:hover .croc-fab, .ask-fab:focus-visible .croc-fab { transform: translateY(-3px) scale(1.04);
+  box-shadow: 0 10px 22px oklch(0.25 0.05 155 / .34), 0 0 0 3px var(--surface); }
+.ask-fab:hover .ask-fab-label { transform: translateX(-3px); }
+.ask-fab:focus-visible { outline: none; }
+.ask-fab:focus-visible .croc-fab { box-shadow: 0 0 0 3px var(--surface), 0 0 0 6px var(--accent); }
+.ask-fab:active .croc-fab { transform: scale(.97); }
+@keyframes fab-in { from { opacity: 0; transform: translateY(16px) scale(.9); } to { opacity: 1; transform: none; } }
+@media (max-width: 700px) {
+  .ask-fab { right: 16px; bottom: calc(16px + env(safe-area-inset-bottom)); }
+  .ask-fab .croc-fab { width: 56px; height: 56px; }
+  .ask-fab-label { display: none; }
+}
+@media print { .ask-fab { display: none !important; } }
 .chat { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
 .chat-head {
   flex: none; display: flex; align-items: center; gap: 12px; height: 56px; padding: 0 16px 0 8px;

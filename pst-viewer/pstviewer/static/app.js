@@ -1138,8 +1138,12 @@
       // The name stays on the button even when its words are hidden, so screen readers always have it.
       const act = (ic, label, onclick, cls, hint, short) => h("button", { class: "btn" + (cls ? " " + cls : ""), type: "button", onclick, title: hint || label, "aria-label": label },
         icon(ic), h("span", { class: "lbl" }, label), h("span", { class: "lbl-short", "aria-hidden": "true" }, short || label));
-      el.askBtn = App.cfg.ask && App.cfg.ask.enabled
-        ? act("thread", "Ask", () => Chat.open(true), "ask-toggle", "Ask a question about this mailbox, in a chat") : null;
+      // The crocodile floats in the bottom-right corner, as a chat does on any site, and opens the chat. While the
+      // site has no AI key it still shows, and says what is missing.
+      const askOn = !!(App.cfg.ask && App.cfg.ask.enabled);
+      el.askBtn = h("button", { class: "ask-fab ask-toggle", type: "button", "aria-label": "Any help? Ask about this mailbox",
+        title: "Ask a question about this mailbox, in a chat", onclick: () => (askOn ? Chat.open(true) : askOffDialog()) },
+        h("span", { class: "ask-fab-label", "aria-hidden": "true" }, "Any help?"), croc("croc-fab"));
       const vbar = h("header", { class: "vbar" },
         h("a", { class: "vbar-home", href: "#/", title: "Back to your files", "aria-label": "Back to your files" },
           h("img", { src: "/static/icon.svg", alt: "", width: "26", height: "26" })),
@@ -1147,7 +1151,6 @@
         h("div", { class: "searchbox", role: "search" }, icon("search"), el.search,
           h("button", { class: "tips", type: "button", onclick: () => Help.open(), title: "How to search" }, "Tips")),
         h("div", { class: "vbar-actions" },
-          el.askBtn,
           act("chart", "Overview", () => Overview.open(), "", "What is in this file: counts, people, dates"),
           act("download", "Save a copy", () => Exports.open(), "", "Save these emails to your computer as web pages, Outlook email files or a spreadsheet", "Save"),
           act(Removal.icon(), Removal.button(), () => this.deleteNow(), Removal.local() ? "" : "danger", Removal.hint(), Removal.short()),
@@ -1194,8 +1197,8 @@
       if (savedW > 300) el.main.style.setProperty("--list-w", savedW + "px");
       this.setupSplitter();
       el.panes = h("div", { class: "panes" }, el.side, el.main);
-      el.root = h("div", { class: "viewer" }, vbar, el.banner, el.panes);
-      if (el.askBtn) Chat.attach(this.sid, el.askBtn, el.root, this.s.filename);
+      el.root = h("div", { class: "viewer" }, vbar, el.banner, el.panes, el.askBtn);
+      if (askOn) Chat.attach(this.sid, el.askBtn, el.root, this.s.filename);
       this.applyLayout();
       setView(el.root);
       this.listWide = listPane.getBoundingClientRect().width >= LIST_TABLE_MIN;
@@ -2684,6 +2687,13 @@
         // bubbles from the nostril
         svgNode("circle", { class: "croc-bubble", cx: 40.4, cy: 15.2, r: 2.1 }),
         svgNode("circle", { class: "croc-bubble croc-bubble-2", cx: 42.4, cy: 13.2, r: 1.5 })));
+  }
+  /** The floating crocodile on a site whose AI is not switched on: what is missing, in plain words. */
+  function askOffDialog() {
+    openDialog({ title: "Ask is not switched on yet", body: [
+      h("p", null, "Ask answers questions about this mailbox, in a chat. It is switched off on this site because no AI key has been added yet."),
+      h("p", null, "Whoever runs the site adds the key, named GROQ_API_KEY, in the server's settings (on Railway: the service's Variables). After the site restarts, this button opens the chat."),
+    ], foot: h("button", { class: "btn primary", type: "button", onclick: () => dlg.close() }, "OK") });
   }
   const crocDots = () => h("span", { class: "chat-dots", "aria-hidden": "true" }, h("i"), h("i"), h("i"));
 
