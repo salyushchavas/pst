@@ -552,11 +552,12 @@ def test_what_the_rules_decline_goes_to_plan(site, text):
 @pytest.mark.parametrize("text,start", [
     ("did selma ever email us", "24 emails we received from Selma Brightman"),
     ("how many emails did selma ever send us", "24 emails we received from Selma Brightman"),
-    (f"did {RHEA} ever email us", "21 emails we received from Rhea Castellan"),
+    # an address typed is that address only (r.castellan@ sent the other 2)
+    (f"did {RHEA} ever email us", f"19 emails we received from Rhea Castellan <{RHEA}>"),
     ("did ben ever send the invoice", "1 email we received from Ben Achterberg"),
     ("did ben send the invoice", "1 email we received from Ben Achterberg"),
     ("all sent emails", "78 emails we sent."),
-    (f"threads with {RHEA}", "38 emails with Rhea Castellan"),
+    (f"threads with {RHEA}", f"36 emails with Rhea Castellan <{RHEA}>"),
     (f"list all emails we sent to {RHEA}", "17 emails we sent to Rhea Castellan"),
     ("how many have we sent rhea", "17 emails we sent to Rhea Castellan"),
 ])

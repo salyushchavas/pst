@@ -80,11 +80,21 @@ def _locked(lock_path: Path) -> Iterator[None]:
             os.close(fd)
 
 
+LEDGER_VERSION = 3
+BUCKET = 60.0               # requests are counted per minute: one [t, requests, tokens] per model and minute
+
+
 class Ledger:
     """Per-model counts of the AI requests of the last 24 hours, shared by every process through one file.
 
-    File: {"v": 2, "models": {model: {"entries": [[t, requests, tokens], ...], "cpt": 3.2, "probe_at": t|null,
-    "limits": {"tpm": n|null, "rpd": n|null, "at": t}}}}; "limits" are the ones Groq last stated, when it has."""
+    File: {"v": 3, "spent": {"requests": n, "tokens": n}, "models": {model: {"entries": [[t, requests, tokens],
+    ...], "cpt": 3.2, "probe_at": t|null, "limits": {"tpm": n|null, "rpd": n|null, "at": t}}},
+    "users": {key: [[t, requests, tokens], ...]}}.
+    "limits" are the ones Groq last stated, when it has. Entries are per-minute buckets: t is the time of the
+    bucket's latest request (so a bucket ages out no earlier than its last request). "spent" only ever grows: the
+    server reads how much one ask's child spent from it. "users" holds the same buckets per browser and network
+    address (hashed keys, never a cookie or an address), for each one's share of the day (charge, used).
+    An older file (v2: one entry per request) is migrated, never reset: a version change keeps the day's counts."""
 
     def __init__(self, path: Path, model: str):
         self.path = Path(path)
@@ -92,13 +102,29 @@ class Ledger:
         self._lock_path = self.path.with_name(self.path.name + ".lock")
 
     # ---- file access
-    def _read(self) -> dict:
+    def _parse(self) -> dict:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = None
-        if not isinstance(data, dict) or data.get("v") != 2 or not isinstance(data.get("models"), dict):
-            data = {"v": 2, "models": {}}
+            return _migrate(json.loads(self.path.read_text(encoding="utf-8")))
+        except Exception:                # unreadable, or JSON with values no ledger holds: start again empty
+            return _migrate(None)
+
+    def _read(self) -> dict:
+        """The file as it is now, parsed at most once per change of the file (shared by every Ledger of this
+        process: the panel's status poll makes a new one each time). Read only: _update parses its own copy."""
+        try:
+            st = os.stat(self.path)
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            sig = None
+        key = str(self.path)
+        hit = _CACHE.get(key)
+        if sig is not None and hit is not None and hit[0] == sig:
+            return hit[1]
+        data = self._parse()
+        if sig is not None:
+            if len(_CACHE) > 16:
+                _CACHE.clear()
+            _CACHE[key] = (sig, data)
         return data
 
     def _model(self, data: dict) -> dict:
@@ -111,6 +137,11 @@ class Ledger:
         entry.setdefault("probe_at", None)
         return entry
 
+    def _peek(self) -> dict:
+        """The model's entry for reading (the cached parse is never changed)."""
+        entry = self._read()["models"].get(self.model)
+        return entry if isinstance(entry, dict) else {}
+
     def _write(self, data: dict) -> None:
         tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -119,26 +150,59 @@ class Ledger:
         os.replace(tmp, self.path)
 
     @contextmanager
-    def _update(self) -> Iterator[dict]:
-        """Read, change and write the model's entry under the lock. Old entries are dropped on every write."""
+    def _update_all(self) -> Iterator[dict]:
+        """Read, change and write the whole file under the lock. Old entries are dropped on every write."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with _locked(self._lock_path):
-            data = self._read()
-            entry = self._model(data)
-            yield entry
+            data = self._parse()
+            yield data
             _prune(data)
             self._write(data)
 
+    @contextmanager
+    def _update(self) -> Iterator[dict]:
+        """Read, change and write the model's entry under the lock."""
+        with self._update_all() as data:
+            yield self._model(data)
+
     def _entries(self, since: float) -> list[list]:
-        entries = self._model(self._read())["entries"]
+        entries = self._peek().get("entries")
+        entries = entries if isinstance(entries, list) else []
         return sorted((e for e in entries if _entry_ok(e) and e[0] > since), key=lambda e: e[0])
 
     # ---- public
     def record(self, *, prompt: int, cached: int, completion: int, requests: int = 1, t: float | None = None) -> None:
         tokens = max(0, int(prompt) - int(cached)) + max(0, int(completion))
         when = time.time() if t is None else float(t)
-        with self._update() as entry:
-            entry["entries"].append([round(when, 3), int(requests), tokens])
+        with self._update_all() as data:
+            _add(self._model(data)["entries"], when, int(requests), tokens)
+            spent = data["spent"]
+            spent["requests"] = int(spent.get("requests") or 0) + int(requests)
+            spent["tokens"] = int(spent.get("tokens") or 0) + tokens
+
+    def spent(self) -> tuple[int, int]:
+        """(requests, tokens) counted since the file began, by every model. Only ever grows."""
+        spent = self._read().get("spent") or {}
+        return int(spent.get("requests") or 0), int(spent.get("tokens") or 0)
+
+    def charge(self, keys: list[str], *, requests: int, tokens: int, t: float) -> None:
+        """Counts what one ask spent against its browser's and its network address's share of the day."""
+        if not keys or (requests <= 0 and tokens <= 0):
+            return
+        with self._update_all() as data:
+            users = data["users"]
+            for key in keys:
+                buckets = users.get(key)
+                if not isinstance(buckets, list):
+                    buckets = users[key] = []
+                _add(buckets, float(t), max(0, int(requests)), max(0, int(tokens)))
+
+    def used(self, key: str, now: float) -> list[list]:
+        """The buckets [t, requests, tokens] charged to one key in the last 24 hours, oldest first."""
+        buckets = self._read()["users"].get(key)
+        if not isinstance(buckets, list):
+            return []
+        return sorted((e for e in buckets if _entry_ok(e) and e[0] > now - DAY), key=lambda e: e[0])
 
     def window(self, now: float) -> dict:
         entries = self._entries(now - DAY)
@@ -167,7 +231,7 @@ class Ledger:
 
     def chars_per_token(self) -> float:
         try:
-            cpt = float(self._model(self._read()).get("cpt") or CPT_DEFAULT)
+            cpt = float(self._peek().get("cpt") or CPT_DEFAULT)
         except (TypeError, ValueError):
             cpt = CPT_DEFAULT
         return min(CPT_MAX, max(CPT_MIN, cpt))
@@ -186,7 +250,7 @@ class Ledger:
     def stated_limits(self, now: float) -> dict | None:
         """{"tpm", "rpd", "at"} as Groq last stated them for this model (either may be None), or None when it
         never has, or not in the last LIMITS_MAX_AGE."""
-        value = self._model(self._read()).get("limits")
+        value = self._peek().get("limits")
         if not isinstance(value, dict):
             return None
         at = value.get("at")
@@ -203,7 +267,7 @@ class Ledger:
                                "rpd": _positive(rpd) or _positive(old.get("rpd")), "at": round(float(t), 3)}
 
     def probe_at(self) -> float | None:
-        value = self._model(self._read()).get("probe_at")
+        value = self._peek().get("probe_at")
         return float(value) if isinstance(value, (int, float)) else None
 
     def set_probe(self, t: float) -> None:
@@ -219,8 +283,55 @@ def _positive(value) -> int | None:
 
 
 def _entry_ok(e) -> bool:
-    return (isinstance(e, list) and len(e) == 3 and all(isinstance(x, (int, float)) for x in e)
-            and math.isfinite(e[0]))
+    return (isinstance(e, list) and len(e) == 3
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in e))
+
+
+_CACHE: dict[str, tuple[tuple, dict]] = {}     # ledger path -> (file signature, parsed file)
+
+
+def _add(buckets: list, t: float, requests: int, tokens: int) -> None:
+    """Adds one request's counts to the bucket of its minute (the last one, when t is in its minute)."""
+    t = round(float(t), 3)
+    last = buckets[-1] if buckets and _entry_ok(buckets[-1]) else None
+    if last is not None and math.floor(last[0] / BUCKET) == math.floor(t / BUCKET):
+        last[0] = max(last[0], t)
+        last[1] = int(last[1]) + requests
+        last[2] = int(last[2]) + tokens
+    else:
+        buckets.append([t, requests, tokens])
+
+
+def _aggregate(entries: list) -> list[list]:
+    """Entries (one per request, or buckets already) merged into per-minute buckets, oldest first."""
+    out: list[list] = []
+    for e in sorted((e for e in entries if _entry_ok(e)), key=lambda e: e[0]):
+        _add(out, e[0], int(e[1]), int(e[2]))
+    return out
+
+
+def _migrate(data) -> dict:
+    """Any earlier ledger as the current one. A v2 file (one entry per request, no "users" or "spent") keeps its
+    counts, merged into per-minute buckets; only an unreadable file starts again empty."""
+    if not isinstance(data, dict) or not isinstance(data.get("models"), dict):
+        return {"v": LEDGER_VERSION, "spent": {"requests": 0, "tokens": 0}, "models": {}, "users": {}}
+    if data.get("v") != LEDGER_VERSION:
+        for m in data["models"].values():
+            if isinstance(m, dict) and isinstance(m.get("entries"), list):
+                m["entries"] = _aggregate(m["entries"])
+        data["v"] = LEDGER_VERSION
+    if not isinstance(data.get("users"), dict):
+        data["users"] = {}
+    spent = data.get("spent") if isinstance(data.get("spent"), dict) else {}
+    data["spent"] = {k: _whole(spent.get(k)) for k in ("requests", "tokens")}
+    return data
+
+
+def _whole(value) -> int:
+    """A count read from the file: a finite, non-negative whole number, else 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return 0
+    return max(0, int(value))
 
 
 def _prune(data: dict) -> None:
@@ -229,17 +340,28 @@ def _prune(data: dict) -> None:
     models = [m for m in data["models"].values() if isinstance(m, dict) and isinstance(m.get("entries"), list)]
     for m in models:
         m["entries"] = [e for e in m["entries"] if _entry_ok(e)]
-    newest = max((e[0] for m in models for e in m["entries"]), default=None)
+    users = data.get("users") if isinstance(data.get("users"), dict) else {}
+    for key in list(users):
+        if isinstance(users[key], list):
+            users[key] = [e for e in users[key] if _entry_ok(e)]
+        else:
+            del users[key]
+    newest = max([e[0] for m in models for e in m["entries"]] + [e[0] for b in users.values() for e in b],
+                 default=None)
     if newest is not None:
         for m in models:
             m["entries"] = [e for e in m["entries"] if e[0] > newest - DAY]
+        for key in list(users):
+            users[key] = [e for e in users[key] if e[0] > newest - DAY]
+            if not users[key]:
+                del users[key]
 
 
 def _quietly(fn: Callable, *args, **kwargs) -> None:
     """Ledger writes never stop an ask: the ledger is a soft limit, and Groq's own 429 still protects."""
     try:
         fn(*args, **kwargs)
-    except OSError as e:
+    except (OSError, ValueError, TypeError, OverflowError) as e:
         log.warning("ai ledger write failed (%s)", type(e).__name__)
 
 
@@ -443,7 +565,8 @@ class Limiter:
         return retry + 1.0
 
     def allowance(self) -> dict:
-        """{"requests_left", "tokens_left", "resume_at", "plan", "daily_cap"} for the panel; resume_at is None
+        """{"requests_left", "tokens_left", "resume_at", "plan", "daily_cap", "tokens_per_day", "requests_per_day",
+        "frees_at"} for the panel; resume_at is None
         unless paused, tokens_left None when there is no daily token limit (a paid plan without the owner's cap)."""
         now = self.clock()
         used = self.ledger.window(now)
@@ -460,5 +583,14 @@ class Limiter:
                 resume_at = self.ledger.age_out_at(now, need_tokens=NOMINAL_REQUEST, tpd=self.tpd, rpd=self.rpd)
         except QuotaExhausted as e:
             resume_at = e.resume_at
+        # the day's totals and when the oldest use in the 24-hour window ages out, for the chat's usage bar
+        try:
+            oldest = self.ledger._entries(now - DAY)
+            frees_at = float(oldest[0][0]) + DAY if oldest else None
+        except Exception:
+            frees_at = None
         return {"requests_left": requests_left, "tokens_left": tokens_left, "resume_at": resume_at,
-                "plan": self.plan(), "daily_cap": self.daily_cap}
+                "plan": self.plan(), "daily_cap": self.daily_cap,
+                "tokens_per_day": None if self.tpd is None else int(self.tpd),
+                "requests_per_day": int(self.rpd) if self.rpd and self.rpd != float("inf") else None,
+                "frees_at": frees_at}

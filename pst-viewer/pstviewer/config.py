@@ -183,6 +183,9 @@ ASK_RESUME_TOKENS = _bounded(_int("PSTV_ASK_RESUME_TOKENS", 700), 100, ASK_UNIT_
 ASK_MAX_ASKS_PER_SESSION = _bounded(_int("PSTV_ASK_MAX_ASKS_PER_SESSION", 20), 1, 200)
 AI_CONCURRENCY = 1                     # PSTV_AI_CONCURRENCY: only 1 is supported in this version
 AI_QUEUE_MAX = _bounded(_int("PSTV_AI_QUEUE_MAX", 10), 1, 100)
+# On the office site, one browser, or one network address, may use at most this share of the day's AI allowance
+# (tokens and requests, over a rolling 24 hours), so one person cannot use it up for everyone. 1 = no limit.
+ASK_USER_SHARE = _bounded(_float("PSTV_ASK_USER_SHARE", 0.4), 0.01, 1.0)
 AI_SLICE_SECONDS = _bounded(_int("PSTV_AI_SLICE_SECONDS", 300), 30, 3600)
 ASK_MIN_MINUTES = _bounded(_int("PSTV_ASK_MIN_MINUTES", 5), 0, 600)
 

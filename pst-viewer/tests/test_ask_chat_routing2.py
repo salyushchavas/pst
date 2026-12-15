@@ -344,25 +344,29 @@ def test_while_narrowing_the_table_buttons_change_nothing_and_it_ends_narrowed(s
 def test_the_page_offers_no_file_of_a_list_still_being_narrowed():
     js = APP_JS.read_text(encoding="utf-8")
     i = js.index('if (f.state === "file") {')
-    block = js[i:js.index("}", js.index("fileButtons(info, f.fmt, key)", i))]
+    block = js[i:js.index("}", js.index("fileButtons(info, f.fmt, key", i))]
     assert "(info.st || {}).narrowing" in block
-    assert block.index("(info.st || {}).narrowing") < block.index("this.fileButtons(info, f.fmt, key)")
+    assert block.index("(info.st || {}).narrowing") < block.index("this.fileButtons(info, f.fmt, key")
 
 
 # ------------------------------------------------------- 20: "changed by the AI" only when the AI changed it
 def test_a_list_the_ai_was_sent_but_did_not_change_never_says_changed_by_the_ai(site):
+    """Updated (fixes3, item 2): the list keeps its own "made without the AI" fact; what was sent to the AI for the
+    message typed after it is a separate, dated fact of that turn (it used to rewrite the list's provenance)."""
     s = site()
     aid = _list(s, "Everyone in this mailbox", "directory")
-    j = _type(s, aid, "now the vendors")              # the AI: "I could not change the table that way."
+    j = _type(s, aid, "now the vendors")              # the AI changes nothing: asked as a new question
     assert j["kind"] == "queued"
     a = _settled(s, aid)
     assert a["current_v"] == 1 and a["usage"]["requests"] == 1 and a["ai_changed"] is False, a
     built = next(c["v"] for c in a["understood"] if c["k"] == "Built from")
-    assert "changed by the AI" not in built and "the AI was sent the list and did not change it" in built
+    assert "changed by the AI" not in built and built.endswith(", no AI")
+    assert a["chat"][-1]["ai_sent"]["sent_rows"] <= 5 and a["chat"][-1]["ai_sent"]["at"]
     how = _how(s, aid)
-    assert how["How"] == how["Note"] == askexport.AI_UNCHANGED_NOTE
+    assert how["How"] == how["Note"] == askexport.DIRECTORY_NOTE
+    assert "the column names and 5 sample rows" in how["Sent to the AI later"]
     doc = _docx_text(s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"}).content)
-    assert "changed by the AI" not in doc and "no AI" not in doc
+    assert "changed by the AI" not in doc and "the column names and 5 sample rows" in doc
 
 
 def test_a_question_that_could_not_be_narrowed_does_not_say_changed_by_the_ai(site):
@@ -384,12 +388,16 @@ def test_a_list_the_ai_changed_says_so(site):
     r = s.post(aid, "/undo", {"base_v": 2})
     assert r.json()["v"] == 1
     a = s.get(aid)
-    assert a["ai_changed"] is False and _how(s, aid)["How"] == askexport.AI_UNCHANGED_NOTE
+    # updated (fixes3, item 2): back to the list made without the AI, with the narrowing's send kept beside it
+    how = _how(s, aid)
+    assert a["ai_changed"] is False and how["How"] == askexport.DIRECTORY_NOTE
+    assert "to narrow it as the question asks" in how["Sent to the AI later"]
 
 
 def test_the_page_says_changed_by_the_ai_only_from_the_answer_s_own_word():
     js = APP_JS.read_text(encoding="utf-8")
-    assert 'const how = d.ai_changed ? ", then changed by the AI"' in js
+    # the list's own line keeps "without the AI"; the AI's change is a dated line of its own, from d.ai_changed only
+    assert "const line = d.ai_changed\n            ? [`Changed by the AI" in js
     assert 'aiUsed ? "Made from the emails\' senders and recipients, then changed by the AI"' not in js
 
 

@@ -98,8 +98,8 @@
     return i === 0 ? `${v} bytes` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ${u[i]}`;
   }
   const dShort = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric" });
-  // The reading pane names the time zone, so nobody wonders whether a time is the sender's or their own.
-  const dLong = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZoneName: "short" });
+  // Times are shown in the viewer's own time zone, so no zone is written after them ("GMT+5:30" only adds noise).
+  const dLong = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
   const dTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
   const dTable = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
   function fmtDateTime(iso) { const d = parseDate(iso); return d ? dTable.format(d) : ""; }
@@ -310,6 +310,8 @@
   }
 
   async function route() {
+    // Back or Forward between the list and an opened email (phones) stays in the open mailbox.
+    if (Viewer.followHash()) return;
     if (App.cleanup) { try { App.cleanup(); } catch (e) { /* ignore */ } App.cleanup = null; }
     if (dlg.open) dlg.close();
     if (!App.cfg.access_ok) return renderGate();
@@ -990,7 +992,7 @@
       this.selected = parseInt(hashParams.get("item") || "", 10) || null;
       this.items = []; this.total = 0; this.detail = null; this.folders = []; this.fmap = new Map();
       this.showAllFacets = new Set();
-      App.cleanup = () => this.close();
+      App.cleanup = this.cleanupFn = () => this.close();
       setView(h("div", { class: "boot" }, "Opening…"));
       let s;
       try { s = await api(`/api/sessions/${sid}`); } catch (e) { return this.gone(e.message); }
@@ -998,8 +1000,17 @@
       if (s.state === "ready" || (s.state === "processing" && s.progress && s.progress.done > 0)) {
         this.partial = s.state !== "ready";
         this.build();
+        if (App.openChat === sid) { App.openChat = null; Chat.open(true); }
         await Promise.all([this.loadFolders(), this.reload(true)]);
-        if (this.selected) this.select(this.selected, { keepHash: true });
+        if (this.selected) {
+          this.select(this.selected, { keepHash: true });
+          // Opened on a phone straight at an email (a reload): Back still goes to the list first.
+          if (this.narrow() && !history.state) {
+            const url = location.hash;
+            history.replaceState(null, "", url.replace(/([?&])item=\d+&?/, "$1").replace(/[?&]$/, ""));
+            history.pushState({ pstvRead: sid }, "", url);
+          }
+        }
       } else {
         this.waitScreen(s);
       }
@@ -1012,6 +1023,7 @@
       this.timers.forEach(clearInterval);
       this.timers = [];
       document.removeEventListener("keydown", this.onKey);
+      window.removeEventListener("popstate", this.onPop);
       if (this.mql) this.mql.removeEventListener("change", this.onWidth);
       if (this.ro) { this.ro.disconnect(); this.ro = null; }
       this.tbody = null;
@@ -1146,12 +1158,19 @@
 
       el.sideTabs = h("div", { class: "side-tabs", role: "tablist", "aria-label": "Folders or filters" });
       el.sideBody = h("div", { class: "side-body", role: "tabpanel" });
-      el.side = h("nav", { class: "pane side", id: "side-panel", "aria-label": "Folders and filters" }, el.sideTabs, el.sideBody);
+      // On phones the sort choice lives in this panel, so the list header keeps to one line.
+      el.sideSort = h("div", { class: "side-sort only-narrow" });
+      el.side = h("nav", { class: "pane side", id: "side-panel", "aria-label": "Folders and filters" }, el.sideTabs, el.sideBody, el.sideSort);
       this.sideTab = "folders";
       el.crumb = h("div", { class: "crumb" });
       el.total = h("div", { class: "total", role: "status" }, "Loading…");
       el.layoutBtn = h("button", { class: "btn small ghost icon-only layout-btn", type: "button", onclick: () => this.toggleLayout() });
-      el.sort = h("select", { "aria-label": "Sort by", onchange: () => { this.params.sort = el.sort.value; this.changed({ keepFacets: true }); } });
+      el.sort = h("select", { "aria-label": "Sort by", onchange: () => {
+        this.params.sort = el.sort.value;
+        this.changed({ keepFacets: true });
+        if (this.narrow()) this.closeDrawer(el.sideBtn);
+      } });
+      el.sortLabel = h("label", { class: "sort-label" }, h("span", { class: "sort-word" }, "Sort"), el.sort);
       el.chips = h("div", { class: "chips", hidden: true });
       el.rows = h("div", { class: "rows", "aria-label": "Items", tabindex: "-1" });
       el.rows.addEventListener("scroll", () => {
@@ -1163,7 +1182,7 @@
       const listPane = h("section", { class: "pane list-pane", "aria-label": "Item list" },
         h("div", { class: "list-head" },
           el.sideBtn,
-          el.crumb, el.total, h("label", { class: "sort-label" }, h("span", { class: "sort-word" }, "Sort"), el.sort), el.layoutBtn),
+          h("div", { class: "list-title" }, el.crumb, el.total), el.sortLabel, el.layoutBtn),
         el.chips, el.rows);
       el.read = h("section", { class: "pane read-pane", "aria-label": "Reading pane" });
       el.splitter = h("div", { class: "splitter", role: "separator", "aria-orientation": "vertical", "aria-label": "Drag to resize the list", tabindex: "0" });
@@ -1188,9 +1207,18 @@
       });
       this.ro.observe(listPane);
       document.addEventListener("keydown", this.onKey);
+      window.addEventListener("popstate", this.onPop);
       this.mql = window.matchMedia("(max-width: 860px)");
-      this.onWidth = () => { if (!this.narrow()) this.closeDrawer(null); this.renderRows(true); };
+      this.onWidth = () => { if (!this.narrow()) this.closeDrawer(null); this.placeSort(); this.renderRows(true); };
+      this.placeSort();
       this.mql.addEventListener("change", this.onWidth);
+    },
+
+    /** The sort choice: in the list header, or in the "Folders & filters" panel on phones. */
+    placeSort() {
+      const el = this.el;
+      if (this.narrow()) { if (el.sortLabel.parentNode !== el.sideSort) el.sideSort.append(el.sortLabel); }
+      else if (el.sortLabel.parentNode !== el.layoutBtn.parentNode) el.layoutBtn.before(el.sortLabel);
     },
 
     applyLayout() {
@@ -1274,12 +1302,37 @@
       if (i > this.items.length - 10) this.loadMore();
     },
 
-    writeHash() {
+    /** The address follows the list and the email. On phones, opening an email from the list is its own step in
+     *  the browser's history (push), so Back returns to the list instead of leaving the mailbox. */
+    writeHash(push = false) {
       const qs = new URLSearchParams();
       for (const k of PARAM_KEYS) if (this.params[k]) qs.set(k, this.params[k]);
       if (this.selected) qs.set("item", this.selected);
       const s = qs.toString();
-      history.replaceState(null, "", `#/f/${this.sid}${s ? "?" + s : ""}`);
+      const url = `#/f/${this.sid}${s ? "?" + s : ""}`;
+      if (push) history.pushState({ pstvRead: this.sid }, "", url);
+      else history.replaceState(this.readStep() ? history.state : null, "", url);
+    },
+    readStep() { return !!(history.state && history.state.pstvRead && history.state.pstvRead === this.sid); },
+
+    /** Back or Forward changed the address within this mailbox (only the email differs): follow it here instead
+     *  of opening the mailbox again. True when handled. */
+    followHash() {
+      if (!this.sid || !this.el.root || !this.el.root.isConnected || App.cleanup !== this.cleanupFn) return false;
+      const { path, params } = parseHash();
+      const m = path.match(/^\/f\/([A-Za-z0-9_-]{20,64})$/);
+      if (!m || m[1] !== this.sid) return false;
+      for (const k of PARAM_KEYS) if ((params.get(k) || "") !== (this.params[k] || "")) return false;
+      const item = parseInt(params.get("item") || "", 10) || null;
+      if (this.readStep() && item) this.select(item, { keepHash: true });
+      else if (this.narrow()) this.backToList(true);
+      else if (item && item !== this.selected) this.select(item, { keepHash: true });
+      return true;
+    },
+    onPop: () => {
+      // the address may be the same on both steps (no hashchange then): the list comes back all the same
+      const v = Viewer;
+      if (v.sid && v.el.root && v.narrow() && !v.readStep() && v.el.root.classList.contains("reading")) v.backToList(true);
     },
 
     changed(opts = {}) {
@@ -1900,7 +1953,7 @@
       } else this.ensureTabStop();
       // On phones the message replaces the list, so the reader's heading takes the focus.
       this.focusReader = this.narrow();
-      if (!keepHash) this.writeHash();
+      if (!keepHash) this.writeHash(this.narrow() && !this.el.root.classList.contains("reading") && !this.readStep());
       this.el.root.classList.add("reading");
       const seq = ++this.readSeq || (this.readSeq = 1);
       let d;
@@ -1919,7 +1972,10 @@
       }
     },
 
-    backToList() {
+    backToList(fromHistory = false) {
+      // The email was opened as its own step in the history (phones): going back is that step back.
+      if (!fromHistory && this.readStep()) { history.back(); return; }
+      if (!this.el.root.classList.contains("reading")) return;
       this.el.root.classList.remove("reading");
       const r = this.el.rows.querySelector(`[data-id="${this.selected}"]`) || this.el.rows.querySelector("[data-id]");
       if (r) { r.scrollIntoView({ block: "nearest" }); r.focus({ preventScroll: true }); } else this.el.rows.focus();
@@ -2349,7 +2405,7 @@
     candidate: ["candidate", "candidates"], event: ["event", "events"], requirement: ["job opening", "job openings"],
     person_event: ["fact", "facts"], mail: ["email", "emails"],
   };
-  const ASK_STATIC = new Set(["directory", "mails"]);   // built at once from the mailbox, without the AI
+  const ASK_STATIC = new Set(["directory", "mails", "files"]);   // built at once from the mailbox, without the AI
   // Measured live (gpt-oss-120b, test mailbox): 24 conversations took about 15 minutes and 70,000 tokens, so the
   // daily allowance (about 200,000 tokens) covers roughly 65 to 90 conversations (spec 7.5).
   const ASK_FREE_PLAN_CONVS = 65;
@@ -2397,8 +2453,194 @@
     const iso = ASK_DATE_FIELDS.has(c.field) && flag !== "edited" && /^\d{4}-\d{2}-\d{2}$/.test(norm) && v === norm;
     return iso ? fmtDay(`${norm}T00:00:00Z`) : v;
   }
+  // ---------------------------------------------------------------- an answer's rows per month, as a bar chart
+  const ASK_CHART_MAX = 5000;        // rows counted for a chart; past this it says "the first N rows"
+  // The downloaded picture is for documents and slides, so it always uses the light colours.
+  const CHART_PAPER = { bg: "#ffffff", bar: "#257de0", grid: "#e3e6eb", axis: "#c9ced6", text: "#5d6572", title: "#252b36" };
+  function niceStep(raw) {
+    const p = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1))));
+    const f = raw / p;
+    return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p;
+  }
+  /** Months between the first and the last (empty ones too, so gaps show); by year past six years. */
+  function chartPoints(months) {
+    const counts = new Map(months);
+    let [y, m] = months[0][0].split("-").map(Number);
+    const [ye, me] = months[months.length - 1][0].split("-").map(Number);
+    const points = [];
+    while (y < ye || (y === ye && m <= me)) {
+      const k = `${y}-${String(m).padStart(2, "0")}`;
+      points.push({ key: k, label: fmtMonth(k), value: counts.get(k) || 0 });
+      m += 1; if (m > 12) { m = 1; y += 1; }
+    }
+    if (points.length <= 72) return { unit: "month", points };
+    const years = new Map();
+    for (const pt of points) years.set(pt.key.slice(0, 4), (years.get(pt.key.slice(0, 4)) || 0) + pt.value);
+    return { unit: "year", points: [...years.entries()].map(([k, v]) => ({ key: k, label: k, value: v })) };
+  }
+  /** The chart as SVG. On screen its colours come from the page's tokens (light and dark); `paper` gives fixed
+   *  colours, a background and a title for the downloaded picture. */
+  function chartSvg(points, title, paper) {
+    const n = points.length;
+    // each bar is its slot less a 2px gap; a few months get wider slots so the chart is not a sliver
+    const slot = n <= 36 ? Math.max(22, Math.min(36, Math.floor(480 / n))) : n <= 72 ? 12 : 10;
+    const top = paper ? 40 : 12, left = 40, right = 30, bottom = 26, plotH = 180;
+    const W = left + n * slot + right, H = top + plotH + bottom;
+    const max = Math.max(1, ...points.map((p) => p.value));
+    const step = niceStep(max / 4);
+    const yMax = Math.ceil(max / step) * step;
+    const y = (v) => top + plotH - (v / yMax) * plotH;
+    const svg = svgNode("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}`, class: "ac-svg", "aria-hidden": "true",
+      "font-family": "Segoe UI, -apple-system, Helvetica Neue, Roboto, Arial, sans-serif" });
+    const paint = (node, key) => { if (paper) node.setAttribute(key === "bar" ? "fill" : key === "grid" || key === "axis" ? "stroke" : "fill", paper[key]); return node; };
+    if (paper) {
+      svg.append(svgNode("rect", { x: 0, y: 0, width: W, height: H, fill: paper.bg }),
+        paint(svgNode("text", { x: left, y: 22, "font-size": 14, "font-weight": 600 }, title), "title"));
+    }
+    for (let v = 0; v <= yMax; v += step) {
+      if (v) svg.append(paint(svgNode("line", { class: "ac-grid", x1: left, x2: W - right, y1: y(v), y2: y(v) }), "grid"));
+      svg.append(paint(svgNode("text", { class: "ac-label", x: left - 8, y: y(v) + 4, "text-anchor": "end", "font-size": 11 }, num(v)), "text"));
+    }
+    const every = Math.max(1, Math.ceil(58 / slot));
+    const bars = [];
+    points.forEach((p, i) => {
+      const x = left + i * slot;
+      const bh = (p.value / yMax) * plotH;
+      const bar = paint(svgNode("rect", { class: "ac-bar", x: x + 1, y: top + plotH - bh, width: slot - 2, height: bh, rx: Math.min(2, (slot - 2) / 4) }), "bar");
+      bars.push(bar);
+      svg.append(bar);
+      if (i % every === 0) svg.append(paint(svgNode("text", { class: "ac-label", x: x + slot / 2, y: H - 8, "text-anchor": "middle", "font-size": 11 }, p.label), "text"));
+    });
+    svg.append(paint(svgNode("line", { class: "ac-axis", x1: left, x2: W - right, y1: top + plotH + 0.5, y2: top + plotH + 0.5 }), "axis"));
+    return { svg, bars, W, H, slot, left, top, plotH, y };
+  }
+  function saveBlob(blob, name) {
+    const a = h("a", { href: URL.createObjectURL(blob), download: name, hidden: true });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+  /** The chart as a PNG file (drawn on a canvas, twice the size for sharpness); as SVG if the browser cannot. */
+  function saveChart(points, title) {
+    const { svg, W, H } = chartSvg(points, title, CHART_PAPER);
+    svg.setAttribute("xmlns", SVGNS);
+    const xml = new XMLSerializer().serializeToString(svg);
+    const base = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "chart";
+    const asSvg = () => saveBlob(new Blob([xml], { type: "image/svg+xml" }), `${base}.svg`);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const c = document.createElement("canvas");
+        c.width = W * 2; c.height = H * 2;
+        const g = c.getContext("2d");
+        g.scale(2, 2);
+        g.drawImage(img, 0, 0, W, H);
+        c.toBlob((b) => (b ? saveBlob(b, `${base}.png`) : asSvg()), "image/png");
+      } catch (e) { asSvg(); }
+    };
+    img.onerror = asSvg;
+    img.src = "data:image/svg+xml;base64," + btoa(unescape(encodeURIComponent(xml)));
+  }
+  /** Rows per month as thin bars of one colour, with the month and count on hover, focus or the arrow keys. */
+  function askBarChart(months, title, noun) {
+    const { unit, points } = chartPoints(months);
+    const heading = unit === "year" ? title.replace(/per month/, "per year") : title;
+    const c = chartSvg(points, heading, null);
+    const tip = h("div", { class: "chart-tip", hidden: true, role: "status" });
+    const busiest = points.reduce((a, b) => (b.value > a.value ? b : a), points[0]);
+    const say = (p) => `${p.label}: ${plural(p.value, noun[0], noun[1])}`;
+    let cur = -1;
+    const show = (i) => {
+      if (cur >= 0) c.bars[cur].classList.remove("on");
+      cur = i;
+      if (i < 0) { tip.hidden = true; return; }
+      c.bars[i].classList.add("on");
+      tip.textContent = say(points[i]);
+      tip.hidden = false;
+      tip.style.top = `${Math.max(0, c.y(points[i].value) - 6)}px`;
+      place();
+    };
+    // over its bar, but never cut off by the edges of the part of the chart in view
+    const place = () => {
+      if (cur < 0) return;
+      const x = c.left + cur * c.slot + c.slot / 2, half = tip.offsetWidth / 2;
+      const min = box.scrollLeft + half + 2, max = box.scrollLeft + box.clientWidth - half - 2;
+      tip.style.left = `${max < min ? x : Math.min(max, Math.max(min, x))}px`;
+    };
+    // scrolls just enough to show the bar with its tooltip and month; near the start, the axis's numbers too
+    const reveal = (i) => {
+      const w = box.clientWidth;
+      if (!w) return;
+      const x = c.left + i * c.slot + c.slot / 2, half = Math.max(c.slot, tip.offsetWidth, 64) / 2 + 4;
+      let lo = x - half;
+      const hi = x + half;
+      if (lo <= c.left + c.slot) lo = 0;
+      if (lo < box.scrollLeft) box.scrollLeft = lo;
+      else if (hi > box.scrollLeft + w) box.scrollLeft = Math.min(lo, hi - w);
+    };
+    const box = h("div", { class: "ac-scroll", tabindex: "0", role: "group",
+      "aria-label": `${heading}, ${points[0].label} to ${points[points.length - 1].label}. Busiest ${unit}: ${say(busiest)}. Use the left and right arrow keys to read each ${unit}.`,
+      onkeydown: (e) => {
+        const next = { ArrowRight: cur + 1, ArrowLeft: cur - 1, Home: 0, End: points.length - 1 }[e.key];
+        if (next === undefined) return;
+        e.preventDefault();
+        show(Math.max(0, Math.min(points.length - 1, cur < 0 && e.key === "ArrowLeft" ? 0 : next)));
+        reveal(cur);
+        place();
+      },
+      onscroll: () => place(),
+      onblur: () => show(-1) }, c.svg, tip);
+    // hovering anywhere in a month's column (not only on its bar) shows it
+    c.svg.addEventListener("mousemove", (e) => {
+      const r = c.svg.getBoundingClientRect();
+      const i = Math.floor((e.clientX - r.left - c.left) / c.slot);
+      show(i >= 0 && i < points.length ? i : -1);
+    });
+    c.svg.addEventListener("mouseleave", () => show(-1));
+    const save = h("button", { class: "btn small", type: "button", onclick: () => saveChart(points, heading) }, icon("download"), "Download chart (PNG)");
+    return h("figure", { class: "ac" },
+      h("figcaption", { class: "ac-head" }, h("span", { class: "ac-title" }, heading),
+        h("span", { class: "small muted" }, `Busiest ${unit}: ${busiest.label}, ${plural(busiest.value, noun[0], noun[1])}`), save),
+      box);
+  }
+
   /** "Done: hid Rate." from a change's label, with its dates in the viewer's format. */
   const askDoneText = (label) => (label ? `Done: ${plainDates(label).replace(/[.\s]+$/, "")}.` : "Done.");
+
+  // ---------------------------------------------------------------- the day's AI allowance, in plain words
+  const ASK_SHARES = [[1 / 2, "about half"], [1 / 3, "about a third"], [1 / 4, "about a quarter"], [1 / 5, "about a fifth"], [1 / 10, "about a tenth"]];
+  /** "about a third", "about 4%", "less than 1%": a part of the day's allowance; null when the day has no limit. */
+  function askShareWords(tokens, perDay) {
+    if (!(tokens > 0) || !(perDay > 0)) return null;
+    const f = tokens / perDay;
+    if (f >= 1) return "more than all";
+    if (f < 0.01) return "less than 1%";
+    for (const [x, words] of ASK_SHARES) if (Math.abs(f - x) / x < 0.12) return words;
+    return `about ${Math.round(f * 100)}%`;
+  }
+  /** What one answer used: "Used about a third of today's AI allowance", the exact numbers in its title. */
+  function askUsedNode(tokens, allowance, sofar) {
+    const words = askShareWords(tokens, allowance && allowance.tokens_per_day);
+    const tail = sofar ? " so far" : "";
+    const text = words ? `Used ${words} of today's AI allowance${tail}` : `Used the AI${tail}`;
+    return h("span", { class: "chat-used", title: `${num(tokens)} tokens${allowance && allowance.tokens_per_day ? ` of ${num(allowance.tokens_per_day)} a day` : ""}` }, text);
+  }
+  /** The usage bar's numbers: share used (0 to 1) and when some frees up, or null when unknown. */
+  function askUsage(a) {
+    if (!a) return null;
+    let used = null;
+    if (a.tokens_per_day > 0 && a.tokens_left !== null && a.tokens_left !== undefined) used = 1 - a.tokens_left / a.tokens_per_day;
+    else if (a.requests_per_day > 0 && a.requests_left !== null && a.requests_left !== undefined) used = 1 - a.requests_left / a.requests_per_day;
+    if (used === null) return null;
+    if (a.resume_at) used = 1;
+    return { used: Math.max(0, Math.min(1, used)), at: a.resume_at || a.frees_at || null, paused: !!a.resume_at };
+  }
+  /** "5:30 PM", or "tomorrow 5:30 PM" when that is not today. */
+  function askWhen(ts) {
+    const d = new Date(ts * 1000), now = new Date();
+    return (d.toDateString() === now.toDateString() ? "" : "tomorrow ") + clockTime(ts);
+  }
 
   // ---------------------------------------------------------------- the crocodile (the assistant's picture)
   let crocSeq = 0;
@@ -2408,31 +2650,40 @@
     e.append(...kids);
     return e;
   }
-  /** A round badge with a crocodile's head, drawn from plain shapes; colours come from the --croc-* tokens. */
+  /** A round badge with a crocodile's head, drawn from plain shapes; colours come from the --croc-* tokens. Its
+   *  parts are grouped so the stylesheet can move them: it breathes, blinks, looks around, sniffs and blows a
+   *  bubble now and then, and while a question is being worked on it reads, nods and snaps its jaw. */
   function croc(cls) {
     const clip = `croc-clip-${++crocSeq}`;
     return svgNode("svg", { viewBox: "0 0 48 48", class: "croc" + (cls ? " " + cls : ""), "aria-hidden": "true", focusable: "false" },
       svgNode("defs", null, svgNode("clipPath", { id: clip }, svgNode("circle", { cx: 24, cy: 24, r: 24 }))),
       svgNode("g", { "clip-path": `url(#${clip})` },
         svgNode("circle", { class: "croc-bg", cx: 24, cy: 24, r: 24 }),
-        // neck and head, facing right, the snout's tip inside the badge
-        svgNode("path", { class: "croc-skin", d: "M1 48C2 39 4.5 31 9 26.5C9.5 19 13 13.5 18.5 13.5C22.5 13.5 25 15.8 26 18.6L36.8 18.6C38 17.1 40.6 17 41.8 19C43.7 19.6 44.6 21.4 44.6 23.4C44.6 26.6 42.7 28.8 39.4 28.8L24.5 30C20.6 30.4 18.4 33.4 18.6 37.4L19.4 48Z" }),
-        // the lower jaw and throat, a lighter green
-        svgNode("path", { class: "croc-belly", d: "M24.5 30L39.4 28.8C41.3 28.8 42.8 28 43.7 26.6C41 27.6 33 27.8 24 27.9C19.5 28 16.5 31 15.8 35.5L15.4 48H19.4L18.6 37.4C18.4 33.4 20.6 30.4 24.5 30Z" }),
-        // scales along the back
-        svgNode("circle", { class: "croc-scale", cx: 10.6, cy: 29.2, r: 1.9 }),
-        svgNode("circle", { class: "croc-scale", cx: 8.4, cy: 35, r: 1.9 }),
-        svgNode("circle", { class: "croc-scale", cx: 6.8, cy: 41, r: 1.9 }),
-        // the mouth, with three teeth
-        svgNode("path", { class: "croc-line", d: "M22 25.6C28.5 26.3 35.5 26 42.6 24.6" }),
-        svgNode("path", { class: "croc-tooth", d: "M26.2 26.1L27.4 28.3L28.6 26.2Z" }),
-        svgNode("path", { class: "croc-tooth", d: "M31.4 26.2L32.6 28.3L33.8 26.1Z" }),
-        svgNode("path", { class: "croc-tooth", d: "M36.5 25.9L37.6 27.9L38.8 25.6Z" }),
-        // nostril and eye
-        svgNode("ellipse", { class: "croc-ink", cx: 40.6, cy: 20.4, rx: 1.15, ry: 0.85 }),
-        svgNode("circle", { class: "croc-eye", cx: 18.8, cy: 18.2, r: 4.3 }),
-        svgNode("ellipse", { class: "croc-ink", cx: 19.7, cy: 18.4, rx: 1.35, ry: 2.9 }),
-        svgNode("circle", { class: "croc-eye", cx: 18.6, cy: 16.8, r: 0.9 })));
+        svgNode("g", { class: "croc-body" },
+          // neck and head, facing right, the snout's tip inside the badge
+          svgNode("path", { class: "croc-skin", d: "M1 48C2 39 4.5 31 9 26.5C9.5 19 13 13.5 18.5 13.5C22.5 13.5 25 15.8 26 18.6L36.8 18.6C38 17.1 40.6 17 41.8 19C43.7 19.6 44.6 21.4 44.6 23.4C44.6 26.6 42.7 28.8 39.4 28.8L24.5 30C20.6 30.4 18.4 33.4 18.6 37.4L19.4 48Z" }),
+          // the lower jaw and throat, a lighter green
+          svgNode("path", { class: "croc-belly", d: "M24.5 30L39.4 28.8C41.3 28.8 42.8 28 43.7 26.6C41 27.6 33 27.8 24 27.9C19.5 28 16.5 31 15.8 35.5L15.4 48H19.4L18.6 37.4C18.4 33.4 20.6 30.4 24.5 30Z" }),
+          // scales along the back
+          svgNode("circle", { class: "croc-scale", cx: 10.6, cy: 29.2, r: 1.9 }),
+          svgNode("circle", { class: "croc-scale", cx: 8.4, cy: 35, r: 1.9 }),
+          svgNode("circle", { class: "croc-scale", cx: 6.8, cy: 41, r: 1.9 }),
+          // the mouth, with three teeth
+          svgNode("g", { class: "croc-jaw" },
+            svgNode("path", { class: "croc-line", d: "M22 25.6C28.5 26.3 35.5 26 42.6 24.6" }),
+            svgNode("path", { class: "croc-tooth", d: "M26.2 26.1L27.4 28.3L28.6 26.2Z" }),
+            svgNode("path", { class: "croc-tooth", d: "M31.4 26.2L32.6 28.3L33.8 26.1Z" }),
+            svgNode("path", { class: "croc-tooth", d: "M36.5 25.9L37.6 27.9L38.8 25.6Z" })),
+          // nostril and eye (the pupil and its shine move together)
+          svgNode("ellipse", { class: "croc-ink croc-nostril", cx: 40.6, cy: 20.4, rx: 1.15, ry: 0.85 }),
+          svgNode("g", { class: "croc-eyeball" },
+            svgNode("circle", { class: "croc-eye", cx: 18.8, cy: 18.2, r: 4.3 }),
+            svgNode("g", { class: "croc-pupil" },
+              svgNode("ellipse", { class: "croc-ink", cx: 19.7, cy: 18.4, rx: 1.35, ry: 2.9 }),
+              svgNode("circle", { class: "croc-eye", cx: 18.6, cy: 16.8, r: 0.9 })))),
+        // bubbles from the nostril
+        svgNode("circle", { class: "croc-bubble", cx: 40.4, cy: 15.2, r: 2.1 }),
+        svgNode("circle", { class: "croc-bubble croc-bubble-2", cx: 42.4, cy: 13.2, r: 1.5 })));
   }
   const crocDots = () => h("span", { class: "chat-dots", "aria-hidden": "true" }, h("i"), h("i"), h("i"));
 
@@ -2440,20 +2691,63 @@
   // One box. A message after an answer goes to that answer first: the server makes it a change to the table, a
   // file of it ("in PDF"), or a question of its own, and keeps it, so the chat looks the same after a reload.
 
-  // The file a question asks for ("… as an Excel sheet", "make a pdf"): its answer offers that file first.
-  // The same words as the server's askchat.wants.
+  // The file a question asks for ("… as an Excel sheet", "make a pdf", "as json", "download the attachments"): its
+  // answer offers that file first. The same words as the server's askchat.wants; "zip" alone is the files of a
+  // list of attachments, else the emails behind the answer (askWantFor).
+  const ASK_KIND_AFTER = String.raw`(?!\s+(?:files|attachments?|documents|docs)\b)`;
+  const ASK_WANTS = [
+    ["emails", new RegExp(String.raw`\b(?:\.?eml|outlook\s+(?:email\s+)?files?)\b|\b(?:zip|archive)\s+(?:file\s+)?(?:of|with)\s+(?:all\s+)?(?:the\s+|those\s+|these\s+)?(?:original\s+|source\s+)?e-?mails\b|\b(?:the\s+)?(?:original|source|actual)\s+e-?mails\b|\be-?mails\s+as\s+(?:a\s+)?(?:zip|files)\b`, "i")],
+    ["attachments", new RegExp(String.raw`\b(?:zip|archive)\s+(?:file\s+)?(?:of|with)\s+(?:all\s+)?(?:the\s+|those\s+|these\s+)?(?:attachments?|files|documents|resumes|cvs)\b|\b(?:attachments|files|documents|resumes|cvs)\s+(?:as|in)\s+(?:a\s+|one\s+)?zip\b|\b(?:download|save|get|send|give)\s+(?:me\s+|us\s+)?(?:all\s+)?(?:of\s+)?(?:the\s+|those\s+|these\s+|its\s+|their\s+)?(?:actual\s+)?attachments\b(?!\s+(?:list|as|in|column))`, "i")],
+    ["json", /\bjson\b/i],
+    ["md", /\bmarkdown\b|\bmd\s+file\b|\.md\b/i],
+    ["html", /\bhtml?\b|\bweb\s*page\b/i],
+    ["txt", /\btxt\b|\bplain[\s-]+text\b|\btext\s+file\b|\bnotepad\b|\b(?:as|in|into)\s+(?:plain\s+)?text\b/i],
+    ["csv", new RegExp(String.raw`\bcsv\b` + ASK_KIND_AFTER, "i")],
+    ["pdf", new RegExp(String.raw`\bpdf\b` + ASK_KIND_AFTER, "i")],
+    ["docx", new RegExp(String.raw`\b(?:docx?|word\s+(?:doc(?:ument)?|file|format)|ms\s*word)\b` + ASK_KIND_AFTER + String.raw`|\b(?:as|in|into|to)\s+(?:a\s+|an\s+)?word\b` + ASK_KIND_AFTER + String.raw`|\bword\s*$`, "i")],
+    ["xlsx", new RegExp(String.raw`\b(?:excel|xlsx|xls|spreadsheet|work\s?book|sheet)\b` + ASK_KIND_AFTER, "i")],
+    ["zip", /\bzip(?:ped)?\b/i],
+  ];
   function askWants(text) {
     const t = String(text || "");
-    if (/\bcsv\b/i.test(t)) return "csv";
-    if (/\bpdf\b/i.test(t)) return "pdf";
-    if (/\b(?:docx?|word\s+(?:doc(?:ument)?|file|format)|ms\s*word)\b|\b(?:as|in|into|to)\s+(?:a\s+|an\s+)?word\b|\bword\s*$/i.test(t)) return "docx";
-    if (/\b(?:excel|xlsx|xls|spreadsheet|work\s?book|sheet)\b/i.test(t)) return "xlsx";
+    for (const [fmt, rx] of ASK_WANTS) if (rx.test(t)) return fmt;
     return null;
   }
+  // In a question for attachments, "excel files we sent to ben" names a kind of file, never the answer's format:
+  // there a format is one said as a format ("as excel", "in a zip"), or a zip of the emails or files (askchat.wants_for)
+  const ASK_AS_FORMAT = /\b(?:as|in|into|to)\s+(?:an?\s+|one\s+)?(?:pdf|excel|csv|word|docx?|xlsx?|spreadsheet|sheet|json|txt|plain\s+text|text|html?|web\s*page|markdown|md|zip)\b|\bzipped\b/i;
+  /** askWants of an answer's question, "zip" read for that answer. */
+  function askWantFor(info) {
+    const text = info.a.shown || info.a.request;
+    const w = askWants(text);
+    const d = info.d || {};
+    const files = d.route === "files" || d.kind === "files";
+    if (files && w && w !== "emails" && w !== "attachments" && !ASK_AS_FORMAT.test(String(text || ""))) return null;
+    return w === "zip" ? (files ? "attachments" : "emails") : w;
+  }
+  // The four every answer shows as buttons, then the rest under "More formats"
   const ASK_FILES = [["xlsx", "Excel"], ["csv", "CSV"], ["pdf", "PDF"], ["docx", "Word"]];
-  const ASK_FILE_NAMES = Object.fromEntries(ASK_FILES);
-  const ASK_FILE_A = { xlsx: "an Excel file", csv: "a CSV file", pdf: "a PDF", docx: "a Word document" };
+  const ASK_MORE_FILES = [["json", "JSON"], ["txt", "Text"], ["html", "Web page"], ["md", "Markdown"],
+    ["emails", "Emails (.zip)"], ["attachments", "Attachments (.zip)"]];
+  const ASK_FILE_NAMES = Object.fromEntries([...ASK_FILES, ...ASK_MORE_FILES]);
+  const ASK_FILE_A = { xlsx: "an Excel file", csv: "a CSV file", pdf: "a PDF", docx: "a Word document", json: "a JSON file",
+    txt: "a text file", html: "a web page", md: "a Markdown file", emails: "a zip of its emails", attachments: "a zip of its attachments" };
+  const askAttHref = (sid, att) => `/api/sessions/${sid}/attachments/${att}`;
   const ASK_BULLET = /^(?:[-*•]|\d{1,2}[.)])\s+/;
+  const ASK_PREVIEW_COLS = 4;        // columns of an answer shown in the chat; the rest are in the full table
+  /** "Rhea Kapoor <rhea@x.test>, Ben <ben@y.test>" as "Rhea Kapoor, Ben": names only where there are names. */
+  function askNameOnly(t) {
+    const r = String(t || "").replace(/"?([^",<>]+?)"?\s*<[^<>\s]+@[^<>\s]+>/g, "$1").trim();
+    return r || String(t || "");
+  }
+  /** A chat entry's time ("2026-12-14T10:32:00Z" or seconds) as "14 Dec 2026, 10:32". */
+  function askAt(t) {
+    if (t === null || t === undefined || t === "") return "";
+    return fmtDateTime(typeof t === "number" ? new Date(t * 1000).toISOString() : String(t));
+  }
+  // a reply saying the change could not be made: offered as a question of its own instead
+  const ASK_REFUSED = /\b(?:could\s*n[o']t|cannot|can[’']t|unable to|not able to|did\s*n[o']t understand)\b/i;
+  const ASK_KEEP_SEEN = "pstv-chat-keep-seen";
 
   /** A written answer as text nodes: paragraphs, lists ("- x" lines), and each point with numbered links to the
    *  emails it came from (each opens in a new tab). Never HTML. */
@@ -2480,7 +2774,7 @@
 
   const Chat = {
     sid: null, btn: null, host: null, filename: "", el: null, isOpen: false, status: null, off: false, gen: 0,
-    timer: null, errors: 0, info: new Map(), sending: false, backFocus: false,
+    timer: null, errors: 0, info: new Map(), sending: false, backFocus: false, forceNew: false, stick: false,
 
     base() { return `/api/sessions/${this.sid}`; },
     askUrl(aid) { return askUrlOf(this.sid, aid); },
@@ -2490,6 +2784,7 @@
       Object.assign(this, { sid, btn, host, filename: filename || "" });
       window.addEventListener("popstate", this.onPop);
       document.addEventListener("visibilitychange", this.onVisible);
+      document.addEventListener("keydown", this.onKey);
       // Reloaded while the chat was open: it opens again.
       if (history.state && history.state.pstvChat === sid) setTimeout(() => { if (this.sid === sid) this.open(true, true); }, 0);
     },
@@ -2499,19 +2794,32 @@
       this.stopPolling();
       window.removeEventListener("popstate", this.onPop);
       document.removeEventListener("visibilitychange", this.onVisible);
+      document.removeEventListener("keydown", this.onKey);
       if (this.el) this.el.root.remove();
       if (this.host) this.host.classList.remove("chatting");
       Object.assign(this, { sid: null, btn: null, host: null, el: null, isOpen: false, status: null, off: false,
-        info: new Map(), sending: false });
+        info: new Map(), sending: false, forceNew: false, stick: false });
     },
 
     onPop: () => {
       const c = Chat;
-      if (c.isOpen && !(history.state && history.state.pstvChat === c.sid)) c.close(c.backFocus, true);
+      const onChat = !!(history.state && history.state.pstvChat === c.sid);
+      if (c.isOpen && !onChat) c.close(c.backFocus, true);
+      // Forward onto the chat's step: the chat opens again.
+      else if (!c.isOpen && onChat) c.open(true, true);
     },
     onVisible: () => {
       // Coming back from an answer's table tab: changes made there show here too.
       if (Chat.isOpen && document.visibilityState === "visible") Chat.refresh(false);
+    },
+    /** "/" goes to the box to type in, unless someone is typing somewhere already. */
+    onKey: (e) => {
+      const c = Chat;
+      if (!c.isOpen || !c.el || dlg.open || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.key !== "/") return;
+      const t = e.target, tag = (t.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "select" || tag === "textarea" || t.isContentEditable || c.el.form.hidden) return;
+      e.preventDefault();
+      c.el.input.focus();
     },
 
     /** Over the whole viewer. It has its own browser history step, so the browser's Back button closes it. */
@@ -2521,7 +2829,8 @@
       this.isOpen = true;
       this.el.root.hidden = false;
       this.host.classList.add("chatting");
-      if (!restoring) history.pushState({ pstvChat: this.sid }, "", location.href);
+      // Already on the chat's own step (Forward, or opened again from it): no second step, so one Back closes it.
+      if (!restoring && !(history.state && history.state.pstvChat === this.sid)) history.pushState({ pstvChat: this.sid }, "", location.href);
       if (focus) this.el.input.focus({ preventScroll: true });
       this.refresh(true);
     },
@@ -2547,7 +2856,7 @@
       if (!info) {
         info = { aid: a.id, a, st: { state: a.state, label: a.label }, d: null, preview: null, last: 0, loaded: false,
           loading: false, pending: 0, stopping: false, samples: [], outbox: [], asked: new Set(), askErr: {}, busyWait: new Set(), sig: "", fsig: "",
-          previewAt: 0, previewDue: false };
+          previewAt: 0, previewDue: false, downloaded: new Set(), help: new Set() };
         this.info.set(a.id, info);
       } else info.a = Object.assign({}, info.a, a);
       return info;
@@ -2649,7 +2958,7 @@
       for (const ev of events) {
         if (["understood", "stage", "timeline", "units"].includes(ev.type)) detail = true;
         else if (ev.type === "rows") rows = true;
-        else if (ev.type === "refined") detail = rows = true;      // its reply is in the kept chat
+        else if (ev.type === "refined") { detail = rows = true; this.guard(this.loadStatus()); }   // its reply is in the kept chat; the AI was used
         else if (["done", "partial", "error"].includes(ev.type)) detail = rows = true;
       }
       info.st = r.state || info.st;
@@ -2672,8 +2981,20 @@
       if (finished) {
         this.guard(this.loadStatus());
         this.say(this.headline(info).text || "The answer is ready.");
+        this.autoFile(info);
       }
       return events.length >= 200;
+    },
+
+    /** "… as a PDF", "… as markdown": the one file a question asked for starts downloading by itself once its
+     *  answer is there; a list that found nothing has nothing to download. */
+    autoFile(info) {
+      const want = askWantFor(info);
+      if (!want || info.downloaded.has("q")) return;
+      const c = (info.preview && info.preview.counts) || {};
+      const listed = info.d && (ASK_STATIC.has(info.d.route) || ASK_STATIC.has(info.d.kind));
+      const found = listed ? Number((info.d.answer || {}).count) > 0 : !!(info.d && info.d.answer);
+      if ((this.hasTable(info) && c.answer) || (found && (listed || this.hasTable(info)))) this.download(info, want, null);
     },
 
     /** Conversations read at this moment, kept for the last 3 minutes, to show how many are read a minute. */
@@ -2814,6 +3135,27 @@
       t.style.height = "auto";
       t.style.height = `${Math.min(t.scrollHeight, 200)}px`;
       el.send.disabled = this.sending || !t.value.trim();
+      if (this.forceNew && !t.value.trim() && !this.sending) this.forceNew = false;
+      el.newNote.hidden = !this.forceNew || !this.target();
+    },
+
+    /** Sends a ready-made message (a starter, a next step) as if typed. asNew: always a question of its own. */
+    sendText(text, asNew = false) {
+      if (this.sending || !this.el || this.el.form.hidden) return;
+      this.el.input.value = text;
+      this.forceNew = asNew;
+      this.onInput();
+      this.send();
+    },
+
+    /** Puts a question back in the box, to be asked again in other words as a question of its own. */
+    rephrase(text) {
+      const t = this.el.input;
+      t.value = text;
+      this.forceNew = true;
+      this.onInput();
+      t.focus();
+      t.setSelectionRange(t.value.length, t.value.length);
     },
 
     /** Like any chat: the first message is a question; later ones go to the latest answer, and the server says
@@ -2821,14 +3163,21 @@
     async send() {
       const el = this.el, text = el.input.value.trim();
       if (!text || this.sending) return;
-      el.error.textContent = "";
-      const target = this.target();
-      this.sending = true;
+      const target = this.forceNew ? null : this.target();
+      this.forceNew = false;
       el.input.value = "";
+      await this.sendWith(text, () => (target ? this.follow(target, text) : this.ask(text)));
+    },
+
+    /** One message on its way: the box waits meanwhile; if it fails, the message is back in the box. */
+    async sendWith(text, job) {
+      const el = this.el;
+      el.error.textContent = "";
+      this.sending = true;
+      this.stick = true;            // the newest turn stays in view while its answer comes
       this.onInput();
       try {
-        if (target) await this.follow(target, text);
-        else await this.ask(text);
+        await job();
       } catch (e) {
         if (!this.handle(e)) {
           el.error.textContent = e.message;
@@ -2837,7 +3186,15 @@
       } finally {
         this.sending = false;
         this.onInput();
-      }
+        }
+    },
+
+    /** "Try again" under a change that failed: the same message once more, to the same answer. */
+    retryFollow(info, f) {
+      if (this.sending || !this.el || this.el.form.hidden) return;
+      info.outbox = info.outbox.filter((x) => x !== f);
+      if (this.el.input.value.trim() === f.text) this.el.input.value = "";
+      this.sendWith(f.text, () => this.follow(info, f.text));
     },
 
     /** A new question. shown: what the person typed, when the question asked is that message written out whole;
@@ -2857,6 +3214,8 @@
         this.renderTurns();
         this.scrollEnd();
         await this.load(info);
+        // a list built at once is done already: never seen turning done, so its file starts here
+        if (ASK_FINAL.has(r.state) && info.d) this.autoFile(info);
       }
       this.guard(this.loadStatus());
       this.schedule(0);
@@ -2882,6 +3241,7 @@
         if (r.kind === "queued" || r.queued) info.pending = 5;
         await this.reload(info);
         drop();
+        if (r.kind === "file" || r.download) this.download(info, (r.download && r.download.format) || r.fmt, r.download && r.download.url, r.n);
         if (r.kind === "new") await this.askFrom(info, { n: r.n, text, reply: r.question });
         this.schedule(0);
       } catch (e) {
@@ -2895,6 +3255,9 @@
         try { await this.reload(info); } catch (_) { /* the error below says enough */ }
         if (lastN() > before) drop();         // the server kept the message with its reply
         else Object.assign(out, { state: "error", reply: e.message });
+        // like a failed question: the message is back in the box, to send again or change
+        const box = this.el && this.el.input;
+        if (box && !box.value.trim()) { box.value = text; this.onInput(); }
       }
       this.renderInfo(info);
       this.scrollEnd();
@@ -2923,6 +3286,25 @@
     },
 
     hasTable(info) { return !!(info.preview && info.preview.columns && info.preview.columns.length); },
+
+    /** Starts the download of the one file a message asked for ("make it a pdf"), at once; the reply says so and
+     *  keeps the buttons in case the browser stopped it. n: the message (null: the question itself). */
+    download(info, fmt, url, n = null) {
+      if (!fmt || !ASK_FILE_NAMES[fmt]) return;
+      const c = (info.preview && info.preview.counts) || {};
+      if ((c.answer || 0) + (c.review || 0) + (c.outside || 0) > ASK_MAX_ROWS) return;   // the server refuses those
+      // the server's address of the file has no time zone: the file is named in this computer's time, as the buttons' are
+      const href = url ? (/[?&]tz=/.test(url) ? url : `${url}&tz=${-new Date().getTimezoneOffset()}`)
+        : askDownloadHref(this.sid, info.aid, fmt, this.baseV(info));
+      const a = h("a", { href, download: "", hidden: true });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      info.downloaded.add(n === null ? "q" : n);
+      info.fsig = info.sig = "";
+      this.renderInfo(info);
+      this.say(`Downloading the ${ASK_FILE_NAMES[fmt]}.`);
+    },
 
     async stop(info) {
       info.stopping = true;
@@ -2994,7 +3376,9 @@
 
       const privacy = (App.cfg.ask && App.cfg.ask.privacy) || "";
       const intro = this.botMsg([h("p", { class: "chat-answer chat-hello" }, "What do you need from this mailbox?"),
-        privacy ? h("p", { class: "small muted chat-privacy" }, privacy) : null], "chat-intro");
+        h("p", { class: "small muted chat-privacy" }, "Only the emails that match your question go to an outside AI service, with ID numbers hidden."),
+        privacy ? h("details", { class: "ask-details chat-privacy-more" }, h("summary", null, "What is sent to the AI?"),
+          h("p", { class: "small muted chat-privacy" }, privacy)) : null], "chat-intro");
 
       // what stops questions for now: Ask turned off, a code to enter, the mailbox still being prepared
       el.off = this.botMsg([h("p", { class: "chat-answer" }, "Ask is not available on this server.")]);
@@ -3013,19 +3397,32 @@
       for (const n of [el.off, el.access, el.brokenMsg, el.index]) n.hidden = true;
       el.turns = h("div", { class: "chat-turns" });
       el.thread = h("div", { class: "chat-thread" }, intro, el.off, el.access, el.brokenMsg, el.index, el.turns);
-      el.scroll = h("div", { class: "chat-scroll", tabindex: "-1" }, el.thread);
+      el.scroll = h("div", { class: "chat-scroll", tabindex: "-1", onwheel: (e) => { if (e.deltaY < 0) this.stick = false; },
+        ontouchmove: () => { this.stick = false; } }, el.thread);
 
       el.input = h("textarea", { rows: "1", maxlength: "1000", "aria-label": "Your message", "aria-describedby": "chat-hint",
         placeholder: "Ask anything about this mailbox…", oninput: () => this.onInput(),
         onkeydown: (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); this.send(); } } });
       el.send = h("button", { class: "chat-send", type: "submit", "aria-label": "Send", title: "Send", disabled: true }, icon("arrowUp"));
       el.error = h("p", { class: "small chat-error", role: "alert" });
+      el.keepX = h("button", { class: "chat-link", type: "button", onclick: () => { this.keepSeen(true); this.renderDock(); this.el.input.focus(); } }, "Got it");
       el.keep = h("p", { class: "chat-keep small", hidden: true }, icon("info"),
-        h("span", null, `Keep this tab open and the computer awake. If it is closed for ${App.cfg.idle_minutes} minutes, the file and its answers are deleted.`));
+        h("span", null, `Keep this tab open and the computer awake. If it is closed for ${App.cfg.idle_minutes} minutes, the file and its answers are deleted. `, el.keepX));
+      // the day's AI allowance, shared by everyone on the site: a quiet bar, explained on hover or tap
+      el.usageFill = h("i");
+      el.usageTrack = h("span", { class: "chat-usage-track", "aria-hidden": "true" }, el.usageFill);
+      el.usageText = h("span", { class: "chat-usage-text" });
+      el.usageWhy = h("span", { class: "chat-usage-why", id: "chat-usage-why" });
+      el.usage = h("button", { class: "chat-usage", type: "button", "aria-expanded": "false", "aria-describedby": "chat-usage-why",
+        onclick: () => { const open = !el.usageBox.classList.contains("open"); el.usageBox.classList.toggle("open", open); el.usage.setAttribute("aria-expanded", String(open)); } },
+      h("span", { class: "chat-usage-label" }, "AI use today:"), el.usageTrack, el.usageText);
+      el.usageBox = h("div", { class: "chat-usage-box small", hidden: true }, el.usage, el.usageWhy);
+      el.newNote = h("p", { class: "chat-new-note small", hidden: true }, "This will be asked as a new question. ",
+        h("button", { class: "chat-link", type: "button", onclick: () => { this.forceNew = false; this.onInput(); this.el.input.focus(); } }, "Send it as a reply instead"));
       el.form = h("form", { class: "chat-composer", hidden: true, onsubmit: (e) => { e.preventDefault(); this.send(); } },
         h("div", { class: "chat-input-row" }, el.input, el.send));
-      el.hint = h("p", { class: "chat-hint small", id: "chat-hint" }, "Enter sends · Shift + Enter starts a new line");
-      const dock = h("div", { class: "chat-dock" }, h("div", { class: "chat-dock-in" }, el.keep, el.form, el.error, el.hint));
+      el.hint = h("p", { class: "chat-hint small", id: "chat-hint" }, "Enter sends · Shift + Enter starts a new line · / goes to this box");
+      const dock = h("div", { class: "chat-dock" }, h("div", { class: "chat-dock-in" }, el.keep, el.usageBox, el.newNote, el.form, el.error, el.hint));
       el.live = h("p", { class: "sr-only", role: "status" });
       el.root = h("section", { class: "chat", "aria-label": "Ask this mailbox", hidden: true }, head, el.scroll, dock, el.live);
       this.host.append(el.root);
@@ -3059,12 +3456,40 @@
       el.form.hidden = !usable || ix.state === "failed";
       el.hint.hidden = el.form.hidden;
       if (wasHidden && !el.form.hidden && this.isOpen && document.activeElement === document.body) el.input.focus({ preventScroll: true });
-      el.keep.hidden = !usable || !this.anyActive();
+      this.renderUsage();
+      this.renderDock();
     },
 
+    /** The warning to keep the tab open: from the start until "Got it", and always while a question runs. */
+    keepSeen(set) {
+      try {
+        if (set) sessionStorage.setItem(ASK_KEEP_SEEN, "1");
+        return sessionStorage.getItem(ASK_KEEP_SEEN) === "1";
+      } catch (e) { return !!set; }
+    },
     renderDock() {
       const el = this.el;
-      if (el) el.keep.hidden = el.form.hidden || !this.anyActive();
+      if (!el) return;
+      const active = this.anyActive();
+      el.keep.hidden = el.form.hidden || (!active && this.keepSeen(false));
+      el.keepX.hidden = active;
+      el.newNote.hidden = !this.forceNew || !this.target();
+    },
+
+    /** "AI use today: [bar] 36% · frees up from 5:30 PM", amber from 80%. */
+    renderUsage() {
+      const el = this.el, x = this.status || {};
+      const u = !el.form.hidden && askUsage(x.allowance);
+      el.usageBox.hidden = !u;
+      if (!u) return;
+      const pct = Math.round(u.used * 100);
+      el.usageFill.style.width = `${Math.max(pct ? 2 : 0, pct)}%`;
+      el.usageBox.classList.toggle("warn", u.used >= 0.8);
+      const when = u.at ? (u.paused ? ` · back at ${askWhen(u.at)}` : u.used > 0 ? ` · frees up from ${askWhen(u.at)}` : "") : "";
+      setText(el.usageText, (u.paused ? "used up" : u.used > 0 && pct < 1 ? "under 1%" : `${pct}%`) + when);
+      setText(el.usageWhy, u.used >= 0.8
+        ? `The AI reads a set amount each day, shared by everyone on this site. It is ${u.paused || u.used >= 1 ? "used up" : "nearly used up"}: lists straight from the mailbox still work.`
+        : "The AI reads a set amount each day, shared by everyone on this site. Lists straight from the mailbox use none of it.");
     },
 
     /** One turn per question, oldest first: the question, the answer, then the changes typed to it. */
@@ -3086,6 +3511,16 @@
 
     atEnd() { const s = this.el.scroll; return s.scrollHeight - s.scrollTop - s.clientHeight < 120; },
     scrollEnd() { const s = this.el.scroll; s.scrollTop = s.scrollHeight; },
+    /** After sending: the newest message and as much of its reply as fits, never under the box to type in. A
+     *  long reply keeps the message at the top; scrolling up stops this until the next message. */
+    scrollNewest() {
+      const s = this.el.scroll;
+      const mine = s.querySelectorAll(".msg.user");
+      const last = mine[mine.length - 1];
+      if (!last) { this.scrollEnd(); return; }
+      const top = last.getBoundingClientRect().top - s.getBoundingClientRect().top + s.scrollTop - 16;
+      s.scrollTop = Math.min(s.scrollHeight - s.clientHeight, Math.max(0, top));
+    },
 
     renderInfo(info) {
       if (!info.node || !this.el) return;
@@ -3095,7 +3530,10 @@
         d.not_narrowed, d.found, d.found_v, d.label_words],
         this.followList(info).some((f) => f.state === "done"),
         info.preview && [info.preview.v, info.preview.rows, info.preview.total, info.preview.counts, info.preview.columns],
-        info.stopping, info.pending > 0, info.error, info.loaded, this.rateText(info),
+        info.stopping, info.pending > 0, info.error, info.loaded, this.rateText(info), [...info.downloaded],
+        info.srcFull && [info.srcFull.v, info.srcFull.total],
+        d && [d.understood, d.ai_changed, d.ai_change, d.ai_changed_at, d.facts, d.usage],
+        this.status && this.status.allowance && this.status.allowance.tokens_per_day,
         info.st && info.st.state === "paused" ? Math.floor(Date.now() / 30000) : 0]);
       if (sig !== info.sig) {
         info.sig = sig;
@@ -3108,14 +3546,16 @@
         if (list[i].state === "done") { lastDone = i; break; }
         if (!["said", "error", "file"].includes(list[i].state)) break;
       }
-      const fsig = JSON.stringify([list, info.askErr, [...info.busyWait], info.preview && info.preview.v, d && d.current_v, this.waitNote(info)]);
+      const fsig = JSON.stringify([list, info.askErr, [...info.busyWait], info.preview && info.preview.v, d && d.current_v, this.waitNote(info),
+        [...info.help], [...info.downloaded], this.status && this.status.allowance && this.status.allowance.tokens_per_day]);
       if (fsig !== info.fsig) {
         info.fsig = fsig;
         keepFocus(info.followNode, () => info.followNode.replaceChildren(...list.flatMap((f, i) =>
           [this.userMsg(f.text), this.botMsg(this.followNodes(info, f, i, i === lastDone))])), () => this.el.input);
       }
-      if (end) this.scrollEnd();
-      this.el.keep.hidden = this.el.form.hidden || !this.anyActive();
+      if (this.stick) this.scrollNewest();
+      else if (end) this.scrollEnd();
+      this.renderDock();
     },
 
     answerNodes(info) {
@@ -3130,7 +3570,7 @@
     /** While the question is being answered: what is happening, and while reading how far and how fast. */
     workingNodes(info, state, starting) {
       const st = info.st || {}, d = info.d || {}, p = info.preview;
-      const out = [];
+      const out = [this.readAsNode(info)];
       if (state === "reading" && st.total > 0) {
         const done = Math.min(st.done || 0, st.total);
         out.push(h("p", { class: "chat-status" }, "Reading the matching conversations: ",
@@ -3161,11 +3601,76 @@
 
     /** What has gone to the AI: only the matching conversations, picked from the emails the search found. */
     sentText(st) {
-      const parts = [`Going to the AI: ${plural(st.total, "conversation")}`];
-      if (st.matched) parts[0] += `, picked from ${plural(st.matched, "matching email")}`;
-      if (st.tokens) parts.push(`${num(st.tokens)} tokens used so far`);
-      return parts.join(" · ");
+      let first = `Going to the AI: ${plural(st.total, "conversation")}`;
+      if (st.matched) first += `, picked from ${plural(st.matched, "matching email")}`;
+      return st.tokens ? [first, " · ", askUsedNode(st.tokens, (this.status || {}).allowance, true)] : first;
     },
+
+    /** "I read this as: searched for … · one row is …", from what the server understood, with a way to ask again
+     *  in other words. Only for questions the AI answers; lists straight from the mailbox say what they are. */
+    readAsNode(info) {
+      const d = info.d || {};
+      if (!d.route || d.route === "unsupported" || ASK_STATIC.has(d.route) || ASK_STATIC.has(d.kind)) return null;
+      const skip = new Set(["Built from", "Answered from", "Set aside", "Also found", "Also searched"]);
+      const parts = (d.understood || []).filter((c) => c && c.k && typeof c.v === "string" && c.v.trim() && !skip.has(c.k) && !/means$/i.test(c.k))
+        .slice(0, 3).map((c) => (/(?:for|about|is)$/i.test(c.k) ? `${c.k.toLowerCase()} ${c.v}` : `${c.k.toLowerCase()}: ${c.v}`));
+      if (!parts.length) return null;
+      const q = info.a.shown || info.a.request;
+      return h("p", { class: "chat-readas" }, h("span", { class: "chat-readas-k" }, "I read this as: "),
+        plainDates(parts.join(" · ")), ". ",
+        h("button", { class: "chat-link", type: "button", dataset: { key: `again-${info.aid}` }, onclick: () => this.rephrase(q) },
+          "Not what you meant? Ask it another way"));
+    },
+
+    /** The emails an answer used (its points' sources, or those of the rows shown), collapsed; each opens. */
+    sourcesNode(info) {
+      const d = info.d || {}, p = info.preview, seen = new Map();
+      const add = (x) => { if (x && x.item_id !== null && x.item_id !== undefined && !seen.has(x.item_id)) seen.set(x.item_id, x); };
+      for (const pt of (d.answer && d.answer.parts) || []) (pt.src || []).forEach(add);
+      for (const line of d.summary || []) (line.src || []).forEach(add);
+      const fromRows = !seen.size && p && p.rows;
+      const full = fromRows && info.srcFull && info.srcFull.v === d.current_v ? info.srcFull : null;
+      if (full) full.sources.forEach(add);
+      else if (fromRows) {
+        for (const r of p.rows.slice(0, ASK_PREVIEW)) {
+          (r.src || []).forEach(add);
+          for (const c of Object.values(r.cells || {})) ((c && c.src) || []).forEach(add);
+        }
+      }
+      if (!seen.size) return null;
+      const list = [...seen.values()].sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+      const det = h("details", { class: "ask-details chat-sources", dataset: { key: `src-${info.aid}` },
+        ontoggle: () => { info.srcOpen = det.open; if (det.open && fromRows && !full) this.loadSources(info); } },
+      h("summary", null, `Sources (${plural(full ? full.total : list.length, "email")}${fromRows && !full ? " in the first rows" : ""})`),
+      fromRows ? h("p", { class: "small muted" }, full
+        ? (full.total > list.length || full.rows < full.all_rows
+          ? `The newest ${num(Math.min(list.length, 60))} of the emails behind the answer's rows. The Excel file's Sources sheet lists every one.`
+          : "Every email behind the answer's rows. The full table shows where each value comes from.")
+        : "The emails behind the rows shown here. Loading the rest…") : null,
+      h("ul", { class: "chat-src-list" }, list.slice(0, 60).map((x) => h("li", null,
+        h("a", { href: `${this.base()}/items/${encodeURIComponent(x.item_id)}/print`, target: "_blank", rel: "noopener",
+          title: "Open this email in a new tab" },
+        h("span", { class: "chat-src-date" }, fmtDate(x.date) || ""),
+        h("span", { class: "chat-src-from" }, askNameOnly(x.sender) || "Unknown sender"),
+        h("span", { class: "chat-src-subj" }, x.subject || "(no subject)"))))));
+      det.open = !!info.srcOpen;
+      return det;
+    },
+
+    /** Every email behind the answer's rows (not only the preview's), fetched once the Sources list is opened. */
+    async loadSources(info) {
+      const v = (info.d || {}).current_v;
+      if (info.srcLoading === v) return;
+      info.srcLoading = v;
+      try {
+        const r = await api(`${this.askUrl(info.aid)}/sources${v ? `?v=${v}` : ""}`);
+        info.srcFull = { v, sources: r.sources || [], total: r.total || 0, rows: r.rows || 0, all_rows: r.all_rows || 0 };
+        this.renderInfo(info);
+      } catch (e) {
+        info.srcLoading = null;
+      }
+    },
+
 
     /** The one-line answer: what was found, and how many rows still need a person's check. */
     headline(info) {
@@ -3201,16 +3706,36 @@
         return out;
       }
       const head = this.headline(info);
-      if (ans) out.push(...askAnswerNodes(ans, this.base()));
-      else {
+      const leftOut = (ans && ans.left_out) || d.left_out || "";
+      out.push(this.readAsNode(info));
+      if (ans) {
+        out.push(...askAnswerNodes(ans, this.base()));
+        // how much of what matches the answer read; the rest is one click away
+        if (ans.read_note) out.push(h("p", { class: "chat-stats" }, plainDates(ans.read_note)));
+        // what the conversations read left out: emails of long ones, files that could not be read
+        if (leftOut) out.push(h("p", { class: "chat-stats" }, leftOut));
+        const more = Number(ans.read_more || d.read_more || 0);
+        if (more > 0 && state === "done") {
+          out.push(h("div", { class: "chat-actions" }, h("button", { class: "btn small", type: "button", dataset: { key: `readmore-${info.aid}` },
+            onclick: () => this.sendText("read more") }, `Read the next ones (${plural(more, "more conversation")})`)));
+        }
+      } else {
         const noun = head.noun;
         out.push(h("p", { class: "chat-answer" }, noun && head.rows
           ? ["I found ", h("strong", null, `${num(head.rows)} ${head.rows === 1 ? noun[0] : noun[1]}`), ".",
             head.review ? ` ${num(head.review)} more ${head.review === 1 ? "needs" : "need"} a quick check; ${head.review === 1 ? "it is" : "they are"} in the full table.` : ""]
           : head.text));
+        if (leftOut) out.push(h("p", { class: "chat-stats" }, leftOut));
       }
-      const want = askWants(info.a.shown || info.a.request);
-      if (want && (head.rows || ans) && this.hasTable(info)) out.push(h("p", { class: "chat-answer" }, `Your ${ASK_FILE_NAMES[want]} file is ready.`));
+      const want = askWantFor(info);
+      // a list that found nothing has no file to give: never "ready" under "No attachments … were found"
+      const listed = ASK_STATIC.has(d.route) || ASK_STATIC.has(d.kind);
+      if (want && (head.rows || (ans && !listed)) && this.hasTable(info)) {
+        const what = ASK_FILE_A[want] || "the file";
+        out.push(h("p", { class: "chat-answer" }, info.downloaded.has("q")
+          ? `Downloading ${what} of “${info.a.shown || info.a.request}”. If it does not start, use the button below.`
+          : `${what.charAt(0).toUpperCase()}${what.slice(1)} is ready.`));
+      }
       // what the question asked that the list could not do ("everyone except …" left as everyone); kept with
       // the question, so a change typed later does not drop it
       if (d.not_narrowed) out.push(h("p", { class: "chat-answer" }, plainDates(d.not_narrowed)));
@@ -3227,43 +3752,98 @@
       } else if (p && p.rows && p.rows.length && !changed) {
         out.push(...this.previewNodes(info));
       }
-      const facts = [];
-      const tokens = st.tokens || (d.usage && d.usage.tokens) || 0;
-      // a list the AI narrowed or changed (a version it made) was not made "without the AI"; one only sent to it
-      // ("now the vendors", which it could not do) says the AI did not change it
-      const aiUsed = tokens || (d.usage && d.usage.requests);
-      const how = d.ai_changed ? ", then changed by the AI" : aiUsed ? ", sent to the AI, which did not change it" : ", without the AI";
-      if (d.kind === "directory" || d.route === "directory") facts.push(`Made from the emails' senders and recipients${how}`);
-      else if (d.route === "mails") facts.push(`Listed straight from the mailbox${how}`);
-      else if (ans && ans.convs && ans.failed) facts.push(`Sent ${plural(ans.convs, "conversation")} to the AI service, which gave no answer`);
-      else if (ans && ans.convs) facts.push(`Read ${plural(ans.convs, "conversation")}`);
-      else if (st.total) facts.push(`Read ${num(Math.min(st.done || 0, st.total))} of ${plural(st.total, "matching conversation")}`);
-      if (tokens) facts.push(`AI used ${num(tokens)} tokens`);
-      // the question's own narrowing ("everyone except …") is how it was answered, not a change after it
-      const own = d.found_v > 1 && d.current_v === d.found_v;
-      if (d.undo_label && !this.followList(info).length) facts.push(`${own ? "Narrowed by the AI" : "Last change"}: ${plainDates(d.undo_label)}`);   // else the chat below says
-      if (facts.length) out.push(h("p", { class: "chat-stats" }, facts.join(" · ")));
+      out.push(...this.factNodes(info, ans));
+      out.push(this.sourcesNode(info));
       out.push(this.actions(info, true));
       return out;
     },
 
-    /** The first rows with every column shown in the answer (the box scrolls sideways when they are many). */
+    /** How the answer was made, each on its own line: how it was built (as it was, without the AI when it
+     *  was), then a later change by the AI with its date, how much of the day's AI allowance it used, and the
+     *  last change. Fact lines the server adds ({text, at} or text) show as they come. */
+    factNodes(info, ans) {
+      const st = info.st || {}, d = info.d || {};
+      const lines = [];
+      const tokens = st.tokens || (d.usage && d.usage.tokens) || 0;
+      const aiUsed = tokens || (d.usage && d.usage.requests);
+      const listed = d.kind === "directory" || d.route === "directory" || d.route === "mails";
+      const first = [];
+      if (d.kind === "directory" || d.route === "directory") first.push("Made from the emails' senders and recipients, without the AI");
+      else if (d.route === "mails") first.push("Listed straight from the mailbox, without the AI");
+      else if (ans && ans.convs && ans.failed) first.push(`Sent ${plural(ans.convs, "conversation")} to the AI service, which gave no answer`);
+      else if (ans && ans.convs) first.push(`Read ${plural(ans.convs, "conversation")}`);
+      else if (st.total) first.push(`Read ${num(Math.min(st.done || 0, st.total))} of ${plural(st.total, "matching conversation")}`);
+      if (tokens && !listed) first.push(" · ", askUsedNode(tokens, (this.status || {}).allowance));
+      if (first.length) lines.push(first);
+      const own = d.found_v > 1 && d.current_v === d.found_v;
+      if (listed && aiUsed) {
+        // a list made without the AI keeps saying so; what the AI did after is a line of its own, dated
+        const change = d.ai_change && typeof d.ai_change === "object" ? d.ai_change : {};
+        const done = this.followList(info).filter((f) => f.state === "done");
+        const at = askAt(change.at || d.ai_changed_at || (done.length ? done[done.length - 1].created : null) || (own ? info.a.created : null));
+        const what = change.label || d.ai_changed_label || (own && d.undo_label ? plainDates(d.undo_label) : "");
+        // sent to the AI by a message typed later that changed nothing: that message's own turn says so, dated
+        const dated = ((d.chat || [])).some((e) => e && e.ai_sent);
+        if (d.ai_changed || !dated) {
+          const line = d.ai_changed
+            ? [`Changed by the AI${at ? ` on ${at}` : ""}${what ? `: ${String(what).replace(/[.\s]+$/, "")}` : ""}`]
+            : ["Sent to the AI, which did not change it"];
+          if (tokens) line.push(" · ", askUsedNode(tokens, (this.status || {}).allowance));
+          lines.push(line);
+        }
+      }
+      for (const f of Array.isArray(d.facts) ? d.facts : []) {
+        const text = typeof f === "string" ? f : f && f.text;
+        if (text) lines.push([plainDates(text) + (f.at ? ` (${askAt(f.at)})` : "")]);
+      }
+      // the question's own narrowing ("everyone except …") is how it was answered, not a change after it
+      if (d.undo_label && !this.followList(info).length && !(listed && own && d.ai_changed)) {
+        lines.push([`${own ? "Narrowed by the AI" : "Last change"}: ${plainDates(d.undo_label)}`]);   // else the chat below says
+      }
+      return lines.map((l) => h("p", { class: "chat-stats" }, l));
+    },
+
+    /** The first rows of the answer, in at most 4 columns: names without their addresses, a column that says the
+     *  same on every row left out. The rest are a link away, in the full table. */
     previewNodes(info, title) {
       const p = info.preview;
-      const cols = (p.columns || []).filter((c) => !c.hidden);
+      const all = (p.columns || []).filter((c) => !c.hidden);
       const rows = p.rows.slice(0, ASK_PREVIEW);
+      const text = (r, c) => askNameOnly(askCellText((r.cells || {})[c.key], c));
+      // a column with the same value in every row says nothing here; never a list's files, which download
+      const same = (c) => rows.length > 1 && rows.every((r) => text(r, c) === text(rows[0], c)) &&
+        !rows.some((r) => Number.isInteger(((r.cells || {})[c.key] || {}).att));
+      let cols = all.filter((c) => !same(c));
+      if (!cols.length) cols = all;
+      // after the first column, those the question names ("… and their rates") come first
+      const asked = String(info.a.shown || info.a.request || "").toLowerCase();
+      const named = (c) => String(c.label || "").toLowerCase().split(/[^a-z]+/).some((w) => w.length >= 3 && asked.includes(w.slice(0, 4)));
+      cols = cols.slice(0, 1).concat(cols.slice(1).filter(named), cols.slice(1).filter((c) => !named(c)));
+      cols = cols.slice(0, ASK_PREVIEW_COLS).sort((x, y) => all.indexOf(x) - all.indexOf(y));   // in the table's order
+      const extra = all.length - cols.length;
       const table = h("table", { class: "chat-table" },
-        h("caption", { class: "sr-only" }, `${title || "The answer"}: the first ${plural(rows.length, "row")} of ${num(p.total || 0)}`),
+        h("caption", { class: "sr-only" }, `${title || "The answer"}: the first ${plural(rows.length, "row")} of ${num(p.total || 0)}, ${plural(cols.length, "column")} of ${num(all.length)}`),
         h("thead", null, h("tr", null, cols.map((c) => h("th", { scope: "col" }, c.label)))),
         h("tbody", null, rows.map((r) => h("tr", null, cols.map((c) => {
           const cell = (r.cells || {})[c.key];
-          const t = askCellText(cell, c);
+          const full = askCellText(cell, c), t = askNameOnly(full);
           const dim = !cell || cell.flag === "missing" || cell.flag === "pending";
-          return h("td", { class: dim ? "dim" : null, title: t.length > 40 ? t : null }, t);
+          // a file of a list of attachments: its name downloads it
+          const body = cell && Number.isInteger(cell.att)
+            ? h("a", { class: "chat-file-link", href: askAttHref(this.sid, cell.att), download: "", title: `Download ${full}` }, icon("download"), t)
+            : t;
+          return h("td", { class: dim ? "dim" : null, title: full.length > 40 || full !== t ? full : null }, body);
         })))));
       const more = Math.max(0, (p.total || 0) - rows.length);
-      const out = [h("div", { class: "chat-table-wrap", tabindex: "0", role: "region", "aria-label": title || "The first rows of the answer" }, table)];
-      if (more) out.push(h("p", { class: "small muted chat-more" }, `${plural(more, "more row")} in the full table and the files.`));
+      const out = [h("div", { class: "chat-table-box" + (extra ? " more" : "") },
+        h("div", { class: "chat-table-wrap", tabindex: "0", role: "region", "aria-label": title || "The first rows of the answer" }, table))];
+      const notes = [];
+      if (more) notes.push(`${plural(more, "more row")} in the full table and the files.`);
+      if (extra) {
+        notes.push(h("a", { class: "chat-more-cols", href: askTableHref(this.sid, info.aid), onclick: () => { App.chatBack = this.sid; },
+          dataset: { key: `cols-${info.aid}-${title || ""}` }, title: "Open the whole table" }, `+${plural(extra, "more column")}`));
+      }
+      if (notes.length) out.push(h("p", { class: "small muted chat-more" }, notes));
       return out;
     },
 
@@ -3271,7 +3851,8 @@
     actions(info, final) {
       const d = info.d || {}, p = info.preview, st = info.st || {};
       const k = (x) => ({ key: `${x}-${info.aid}` });
-      const answered = !!(d.answer && d.answer.text);
+      // an answer in words that is only "nothing was found" (no rows): no file or table of it is worth opening
+      const answered = !!(d.answer && d.answer.text) && d.answer.count !== 0 && d.answer.text !== d.empty_label;
       const hasTable = !!(p && p.columns && p.columns.length) && (final ? true : (p.rows || []).length > 0);
       const c = (p && p.counts) || {};
       const tooMany = (c.answer || 0) + (c.review || 0) + (c.outside || 0) > ASK_MAX_ROWS;
@@ -3281,7 +3862,7 @@
         // once changes were typed below, this reply's files are the answer as the question found it (as it says):
         // its own narrowing included ("everyone except …")
         const firstV = d.found !== null && d.found !== undefined ? (d.found_v || 1) : null;
-        kids.push(...this.fileButtons(info, final ? askWants(info.a.shown || info.a.request) : null, "a", tooMany, partial, firstV).childNodes);
+        kids.push(...this.fileButtons(info, final ? askWantFor(info) : null, "a", tooMany, partial, firstV).childNodes);
       }
       if (!final && !ASK_STATIC.has(d.kind) && !ASK_STATIC.has(d.route)) {
         kids.push(h("button", { class: "btn small", type: "button", dataset: k("stop"), disabled: info.stopping,
@@ -3297,20 +3878,32 @@
       return h("div", { class: "chat-actions" }, kids);
     },
 
-    /** Open table (a new tab), then Excel, CSV, PDF and Word; the one asked for comes first and stands out. */
+    /** Open table (on this page, "Back to chat" returns), then Excel, CSV, PDF and Word; the one asked for comes first. */
     fileButtons(info, want, key, tooMany = false, partial = false, atV = null) {
       const v = atV || this.baseV(info);
-      const open = h("a", { class: "btn small", href: askTableHref(this.sid, info.aid), target: "_blank", rel: "noopener",
-        dataset: { key: `${key}-open-${info.aid}` }, title: "The whole answer in a new tab: sort, filter, see where each value comes from" },
+      const open = h("a", { class: "btn small", href: askTableHref(this.sid, info.aid),
+        onclick: () => { App.chatBack = this.sid; },
+        dataset: { key: `${key}-open-${info.aid}` }, title: "The whole answer: sort, filter, see where each value comes from. “Back to chat” brings you back here." },
       icon("open"), "Open table");
-      const files = tooMany ? [] : ASK_FILES.map(([fmt, name]) =>
-        h("a", { class: "btn small", href: askDownloadHref(this.sid, info.aid, fmt, v), download: "", dataset: { key: `${key}-${fmt}-${info.aid}`, fmt },
-          "aria-label": partial ? `Download what was found so far as ${name}` : `Download as ${name}` }, icon("download"), name));
-      const first = files.find((a) => a.dataset.fmt === want);
+      const d = info.d || {};
+      const isFiles = d.route === "files" || d.kind === "files";
+      const btn = ([fmt, name]) => h("a", { class: "btn small", href: askDownloadHref(this.sid, info.aid, fmt, v), download: "",
+        dataset: { key: `${key}-${fmt}-${info.aid}`, fmt },
+        "aria-label": partial ? `Download what was found so far as ${name}` : `Download as ${name}` }, icon("download"), name);
+      // a list of attachments: the files themselves, in one zip, come with the four
+      const main = isFiles ? [["attachments", "All files (.zip)"], ...ASK_FILES] : ASK_FILES;
+      const rest = ASK_MORE_FILES.filter(([fmt]) => !main.some(([m]) => m === fmt));
+      const files = tooMany ? [] : main.map(btn);
+      const more = tooMany ? [] : rest.map(btn);
+      const first = files.find((a) => a.dataset.fmt === want) || more.find((a) => a.dataset.fmt === want);
+      if (first && more.includes(first)) more.splice(more.indexOf(first), 1);
       const lead = first || open;
       lead.classList.add("primary");
       if (first) first.lastChild.textContent = `Download ${ASK_FILE_NAMES[want]}`;
-      return h("div", { class: "chat-actions" }, lead, ...[open, ...files].filter((a) => a !== lead));
+      const menu = more.length ? h("details", { class: "chat-more-fmt" },
+        h("summary", { class: "btn small", dataset: { key: `${key}-more-${info.aid}` } }, "More formats"),
+        h("div", { class: "chat-actions" }, more)) : null;
+      return h("div", { class: "chat-actions" }, lead, ...[open, ...files].filter((a) => a !== lead), menu);
     },
 
     /** A wait for the AI service while it makes a change typed after a finished answer ("Waiting 11 s for the
@@ -3318,6 +3911,24 @@
     waitNote(info) {
       const st = info.st || {}, d = info.d || {};
       return ASK_FINAL.has(st.state) && st.note && st.note !== d.not_narrowed ? st.note : null;
+    },
+
+    /** A change that could not be made: ask it as a question of its own, or see what can be changed here. */
+    refusedNodes(info, f, key) {
+      if (info.help.has(`asked-${key}`)) return [h("p", { class: "chat-stats" }, "Asked below as a new question.")];
+      const out = [h("div", { class: "chat-actions" },
+        h("button", { class: "btn small primary", type: "button", dataset: { key: `new-${key}` },
+          onclick: () => { if (this.sending) return; info.help.add(`asked-${key}`); info.fsig = ""; this.sendText(f.text, true); } }, "Ask it as a new question"),
+        this.hasTable(info) ? h("button", { class: "btn small", type: "button", dataset: { key: `can-${key}` }, "aria-expanded": String(info.help.has(key)),
+          onclick: () => { if (info.help.has(key)) info.help.delete(key); else info.help.add(key); info.fsig = ""; this.renderInfo(info); } }, "What can I change?") : null)];
+      if (info.help.has(key) && this.hasTable(info)) {
+        const p = info.preview;
+        const cols = (p.columns || []).filter((c) => !c.hidden);
+        out.push(h("div", { class: "chat-help" },
+          h("p", null, "This table has these columns: ", h("strong", null, cols.map((c) => c.label).join(", ")), "."),
+          h("p", null, "You can hide, show, sort, filter, rename or add columns, or ask for it in another format.")));
+      }
+      return out;
     },
 
     /** The reply to one message typed after an answer. */
@@ -3335,14 +3946,33 @@
           h("button", { class: "btn small", type: "button", dataset: { key: `retry-${info.aid}-${f.n}` },
             onclick: () => { info.asked.delete(f.n); this.askFrom(info, f); } }, "Try again"))];
       }
-      if (f.state === "error") return [h("p", { class: "chat-error" }, plainDates(f.reply || "That did not work."))];
+      if (f.state === "error") {
+        // the newest message only (an older one was followed by others): sent once more as it was
+        const list = this.followList(info);
+        const again = list[list.length - 1] === f && f.text;
+        return [h("p", { class: "chat-error" }, plainDates(f.reply || "That did not work.")), again ? h("div", { class: "chat-actions" },
+          h("button", { class: "btn small", type: "button", dataset: { key: `retry-${info.aid}-${key}` },
+            onclick: () => this.retryFollow(info, f) }, "Try again")) : null].filter(Boolean);
+      }
       if (f.state === "file") {
         // while the question still narrows its list, the list is everyone: no file of it yet
         if ((info.st || {}).narrowing) return [h("p", { class: "chat-status" }, "The list is still being narrowed as your question asks; its files come when it is done.")];
-        return [h("p", { class: "chat-answer" }, `Here it is as ${ASK_FILE_A[f.fmt] || "a file"}.`), this.fileButtons(info, f.fmt, key)];
+        const started = info.downloaded.has(f.n);
+        // the turn's own version: a later change never turns its buttons into a file of another table
+        return [h("p", { class: "chat-answer" }, started
+          ? `Downloading the ${ASK_FILE_NAMES[f.fmt] || "file"} of “${info.a.shown || info.a.request}”. If it does not start, use the button below.`
+          : `Here it is as ${ASK_FILE_A[f.fmt] || "a file"}.`), this.fileButtons(info, f.fmt, key, false, false, (f.download && f.download.v) || null)];
       }
       const rows = f.rows !== null && f.rows !== undefined && f.state === "done" ? ` Now ${plural(f.rows, "row")}.` : "";
       const out = [h("p", { class: "chat-answer" }, plainDates(f.reply || "Done."), rows)];
+      if (f.note) out.push(h("p", { class: "chat-stats" }, plainDates(f.note)));
+      const sent = f.ai_sent && typeof f.ai_sent === "object" ? f.ai_sent : null;
+      if (sent) {
+        const at = askAt(sent.at);
+        out.push(h("p", { class: "chat-stats" }, `Sent to the AI${at ? ` on ${at}` : ""}: the column names` +
+          (sent.sent_rows ? ` and ${plural(sent.sent_rows, "sample row")}` : "") + ", not the whole list."));
+      }
+      if (f.state === "said" && ASK_REFUSED.test(f.reply || "")) out.push(...this.refusedNodes(info, f, key));
       if (last && f.state === "done" && this.hasTable(info)) {
         const p = info.preview;
         if (p && p.rows && p.rows.length) out.push(...this.previewNodes(info, "The changed answer"));
@@ -3356,6 +3986,7 @@
   const AskPage = {
     sid: null, aid: null, el: null, isOpen: false, gen: 0, d: null, st: null, last: 0, tab: "answer", page: null, shown: 0,
     timer: null, errors: 0, pending: 0, stopping: false, detailSig: "", pop: null, lastAnchor: null, pingT: null, title: "",
+    view: "table", chartData: null, chartKey: "",
 
     base() { return `/api/sessions/${this.sid}`; },
     askUrl() { return askUrlOf(this.sid, this.aid); },
@@ -3382,7 +4013,7 @@
       document.removeEventListener("visibilitychange", this.onVisible);
       if (this.title) document.title = this.title;
       Object.assign(this, { sid: null, aid: null, el: null, isOpen: false, d: null, st: null, page: null, pop: null,
-        pingT: null, detailSig: "", title: "" });
+        pingT: null, detailSig: "", title: "", view: "table", chartData: null, chartKey: "" });
     },
 
     async ping() {
@@ -3402,6 +4033,14 @@
       const p = AskPage.pop;
       if (p && !p.node.contains(e.target) && !(p.anchor && p.anchor.contains(e.target))) AskPage.closePop(false);
     },
+    /** Back to the chat this table was opened from: one step back keeps the chat as it was. Opened some other way
+     *  (a link, a reload), the mailbox opens with its chat. */
+    backToChat() {
+      if (App.chatBack === this.sid) { App.chatBack = null; history.back(); return; }
+      App.openChat = this.sid;
+      location.hash = `#/f/${this.sid}`;
+    },
+
     onVisible: () => {
       // Back from the chat tab: changes typed there show here too.
       const a = AskPage;
@@ -3827,8 +4466,15 @@
       el.csv = h("a", { class: "btn small", download: "" }, icon("download"), "CSV");
       el.pdf = h("a", { class: "btn small", download: "" }, icon("download"), "PDF");
       el.docx = h("a", { class: "btn small", download: "" }, icon("download"), "Word");
-      el.dl = h("div", { class: "ask-row ask-dl", hidden: true }, el.dlText, el.xlsx, el.csv, el.pdf, el.docx);
-      const head = h("header", { class: "vbar askpage-head" }, croc("croc-head"),
+      el.files = h("a", { class: "btn small", download: "", hidden: true }, icon("download"), "All files (.zip)");
+      el.fmts = ASK_MORE_FILES.map(([fmt, name]) => [h("a", { class: "btn small", download: "" }, icon("download"), name), fmt, name]);
+      el.moreBox = h("details", { class: "chat-more-fmt ask-more-fmt" }, h("summary", { class: "btn small" }, "More formats"),
+        h("div", { class: "chat-actions" }, el.fmts.map(([a]) => a)));
+      el.dl = h("div", { class: "ask-row ask-dl", hidden: true }, el.dlText, el.files, el.xlsx, el.csv, el.pdf, el.docx, el.moreBox);
+      const head = h("header", { class: "vbar askpage-head" },
+        h("button", { class: "btn small askpage-back", type: "button", onclick: () => this.backToChat(), title: "Back to the chat, as you left it" },
+          icon("back"), h("span", null, "Back to chat")),
+        croc("croc-head"),
         h("div", { class: "askpage-title" }, el.curQ, el.file), el.dl);
 
       el.curKind = h("p", { class: "small muted ask-kind", hidden: true });
@@ -3865,17 +4511,23 @@
       el.tableWrap = h("div", { class: "ask-table-wrap", hidden: true });
       el.more = h("button", { class: "btn small", type: "button", hidden: true, dataset: { key: "more" }, onclick: () => this.guard(this.loadTable(false)) }, "Show more");
       el.hiddenCols = h("div", { class: "ask-hidden-cols small", hidden: true });
+      // "The 17 emails": the table under it is exactly what the answer counted, so the number can be checked.
+      el.countHead = h("h2", { class: "ask-count-head", id: "ask-count-head" });
+      el.chartBtn = h("button", { class: "btn small", type: "button", hidden: true, "aria-pressed": "false", onclick: () => this.toggleChart() });
+      el.countRow = h("div", { class: "ask-count-row", hidden: true }, el.countHead, el.chartBtn);
+      el.srcHint = h("p", { class: "small muted ask-src-hint", hidden: true }, "Click or tap a value to see the email it comes from.");
+      el.chart = h("div", { class: "ask-chart", hidden: true });
       el.tabPanel = h("div", { class: "ask-tabpanel", role: "tabpanel", id: "ask-tabpanel" },
-        el.fresh, el.readNext, el.empty, el.tableNote, el.tableWrap, el.more, el.hiddenCols);
+        el.countRow, el.fresh, el.readNext, el.empty, el.tableNote, el.srcHint, el.chart, el.tableWrap, el.more, el.hiddenCols);
 
       el.refineIn = h("input", { type: "text", maxlength: "500", "aria-label": "Change the table",
-        placeholder: "For example: only 2025, hide rate, add visa column" });
+        placeholder: "Type a change to this table" });
       el.refineBtn = h("button", { class: "btn", type: "submit" }, "Change");
       el.refineMsg = h("p", { class: "small ask-msg", role: "status" });
       el.undo = h("button", { class: "btn", type: "button", disabled: true, onclick: () => this.undo() }, "Undo");
       el.results = h("section", { class: "ask-section", "aria-label": "The answer", hidden: true },
         el.tabs, el.tabPanel,
-        h("form", { class: "ask-refine", onsubmit: (e) => { e.preventDefault(); this.refine(); } },
+        el.refineForm = h("form", { class: "ask-refine", onsubmit: (e) => { e.preventDefault(); this.refine(); } },
           h("div", { class: "ask-row" }, el.refineIn, el.refineBtn, el.undo), el.refineMsg));
 
       el.body = h("div", { class: "askpage-body" },
@@ -3893,6 +4545,8 @@
       const final = ASK_FINAL.has(state);
       const text = starting ? "Starting…" : askFillTime(askSaid(st, d) || ASK_STATE_WORDS[state] || "", st);
       setText(el.line, plainDates(text));
+      // finished with an answer in words ("17 emails we sent to…"): the status line would only say it again
+      el.line.hidden = state === "done" && !!(d.answer && d.answer.text);
       // A question Ask does not answer is not an error: the state says so before the details have loaded.
       const unsupported = d.route === "unsupported" || st.error === "unsupported";
       el.line.classList.toggle("ask-error", state === "failed" && !unsupported);
@@ -3928,8 +4582,7 @@
       const pr = d.progress || {};
       const nothing = d.state === "failed" && !(pr.rows || pr.review || pr.outside || pr.unread);
       el.results.hidden = !d.route || d.route === "unsupported" || nothing;
-      el.refineIn.placeholder = d.kind === "directory" ? "For example: hide Phone, sort by Last seen"
-        : "For example: only 2025, hide rate, add visa column";
+      el.refineIn.placeholder = "Type a change to this table";
       const sig = JSON.stringify([d.understood, d.stages, d.piles, d.assumptions, d.summary, d.answer, d.timeline, d.undo_label, d.current_v]);
       if (sig === this.detailSig) return;
       this.detailSig = sig;
@@ -3989,10 +4642,14 @@
       const counts = (this.page && this.page.counts) || {};
       const st = this.st || {};
       const fallback = { answer: st.rows, review: st.review, outside: st.outside, unread: st.unread };
-      const ids = ASK_TABS.map(([id]) => id);
-      keepFocus(el.tabs, () => el.tabs.replaceChildren(...ASK_TABS.map(([id, label]) => {
+      const count = (id) => (counts[id] !== undefined ? counts[id] : fallback[id]) || 0;
+      // a tab with nothing in it is left out; the answer is always there
+      const shown = ASK_TABS.filter(([id]) => id === "answer" || id === this.tab || count(id) > 0);
+      const ids = shown.map(([id]) => id);
+      el.tabs.hidden = shown.length < 2;
+      keepFocus(el.tabs, () => el.tabs.replaceChildren(...shown.map(([id, label]) => {
         const on = id === this.tab;
-        const n = counts[id] !== undefined ? counts[id] : fallback[id];
+        const n = count(id);
         return h("button", { class: "ask-tab", type: "button", role: "tab", id: `ask-tab-${id}`, "aria-selected": on ? "true" : "false",
           "aria-controls": "ask-tabpanel", tabindex: on ? "0" : "-1", dataset: { key: `tab-${id}` },
           onclick: () => this.pickTab(id),
@@ -4007,7 +4664,7 @@
           } },
           label, h("span", { class: "ask-count" }, `(${num(n || 0)})`));
       })));
-      el.tabPanel.setAttribute("aria-labelledby", `ask-tab-${this.tab}`);
+      el.tabPanel.setAttribute("aria-labelledby", el.tabs.hidden ? "ask-count-head" : `ask-tab-${this.tab}`);
     },
 
     emptyText() {
@@ -4016,7 +4673,8 @@
       switch (this.tab) {
         case "review": return "Nothing needs review.";
         case "outside": return "No rows were set aside by your filter.";
-        case "unread": return running ? "Conversations waiting to be read appear here." : "Every matching conversation has been read.";
+        case "unread": return running ? "Conversations waiting to be read appear here."
+          : ["Every matching conversation has been read.", this.d && this.d.left_out].filter(Boolean).join(" ");
         default:
           if (running) return "Nothing yet. Rows appear here as emails are read.";
           if (this.d && this.d.empty_label) return this.d.empty_label;
@@ -4038,22 +4696,112 @@
       keepFocus(el.tabPanel, () => {
         el.empty.hidden = rows.length > 0;
         el.empty.textContent = this.emptyText();
-        el.tableNote.hidden = !p.note;
-        el.tableNote.textContent = p.note || "";
+        // the Not read tab also says what the conversations read left out ("12 emails in long conversations…")
+        const leftOut = this.tab === "unread" && rows.length && this.d && this.d.left_out ? this.d.left_out : "";
+        const note = [p.note, leftOut].filter(Boolean).join(" ");
+        el.tableNote.hidden = !note;
+        el.tableNote.textContent = note;
         el.tableWrap.replaceChildren(...(table ? [table] : []));
-        el.tableWrap.hidden = !table;
+        // the answer's count, over the rows it counted
+        const answerTab = this.tab === "answer";
+        const final = ASK_FINAL.has((this.st && this.st.state) || (this.d && this.d.state));
+        const noun = this.rowNoun();
+        el.countRow.hidden = !answerTab || !rows.length;
+        el.countHead.textContent = `The ${plural(p.total || 0, noun[0], noun[1])}${final ? "" : " found so far"}`;
+        const col = answerTab && rows.length ? this.chartColumn() : null;
+        if (!col && this.view === "chart") this.view = "table";
+        const charting = this.view === "chart";
+        el.chartBtn.hidden = !col;
+        el.chartBtn.setAttribute("aria-pressed", charting ? "true" : "false");
+        el.chartBtn.replaceChildren(icon(charting ? "table" : "chart"), charting ? "View as table" : "Chart");
+        el.chartBtn.title = charting ? "Show the rows again" : `${capitalise(noun[1])} per month, as a bar chart`;
+        el.chart.hidden = !charting;
+        el.srcHint.hidden = charting || !table || !table.querySelector(".ask-cell[aria-haspopup]");
+        el.tableWrap.hidden = !table || charting;
+        if (charting) this.guard(this.showChart());
         const left = (p.total || 0) - rows.length;
-        el.more.hidden = left <= 0;
+        el.more.hidden = left <= 0 || charting;
         el.more.textContent = `Show more (${num(left)} more)`;
         // "read more" reads conversations past the limit, or what a Stop left; not those that failed
         const readable = !!(this.d && ((this.d.progress && this.d.progress.cap_hit) || this.d.stopped));
         el.readNext.hidden = this.tab !== "unread" || !rows.length || !readable;
         const hidden = this.tab === "answer" || this.tab === "outside" ? cols.filter((c) => c.hidden) : [];
-        el.hiddenCols.hidden = !hidden.length;
+        el.hiddenCols.hidden = !hidden.length || !rows.length || this.view === "chart";
+        // a finished answer with no rows at all has nothing to change (Undo stays while a change can be undone)
+        const c = p.counts || {};
+        el.refineForm.hidden = final && !rows.length && !((c.answer || 0) + (c.review || 0) + (c.outside || 0)) && !(this.d && this.d.undo_label);
         el.hiddenCols.replaceChildren(h("span", { class: "muted" }, "Hidden columns:"),
           ...hidden.map((c) => h("button", { class: "ask-chip", type: "button", dataset: { key: `show-${c.key}` }, "aria-label": `Show the ${c.label} column`,
             onclick: () => this.ops([{ op: "show_column", column: c.key }]) }, `+ ${c.label}`)));
       }, () => (el.more.hidden ? null : el.more) || el.tabs.querySelector('[aria-selected="true"]'));
+    },
+
+    /** What one row of the answer is: [one, many]. */
+    rowNoun() {
+      const d = this.d || {};
+      if (d.route === "mails") return ["email", "emails"];
+      if (d.kind === "directory" || d.route === "directory") return ["person", "people"];
+      return ["row", "rows"];
+    },
+
+    // ---------------------------------------------------------------- the chart (rows per month)
+    /** The date column the chart counts by: the email's date first, else the first date column shown. */
+    chartColumn() {
+      const cols = (this.page && this.page.columns) || [];
+      const dated = cols.filter((c) => ASK_DATE_FIELDS.has(c.field));
+      return dated.find((c) => c.field === "email_date") || dated.find((c) => !c.hidden) || null;
+    },
+
+    toggleChart() {
+      this.view = this.view === "chart" ? "table" : "chart";
+      this.renderTable();
+      this.el.chartBtn.focus({ preventScroll: true });
+    },
+
+    /** Every row of the answer (pages of 200, at most ASK_CHART_MAX), counted from the table the server sends. */
+    async chartRows() {
+      const p = this.page;
+      const key = `${p.v}:${p.rows_rev}:${p.total}`;
+      if (this.chartData && this.chartKey === key) return this.chartData;
+      let rows = p.rows.slice();
+      const want = Math.min(p.total || 0, ASK_CHART_MAX);
+      const gen = this.gen;
+      while (rows.length < want) {
+        const r = await api(`${this.askUrl()}/table?tab=answer&v=${p.v}&offset=${rows.length}&limit=200`);
+        if (gen !== this.gen) return null;
+        if (!(r.rows || []).length) break;
+        rows = rows.concat(r.rows);
+      }
+      this.chartKey = key;
+      this.chartData = { rows: rows.slice(0, want), total: p.total || 0 };
+      return this.chartData;
+    },
+
+    async showChart() {
+      const el = this.el;
+      const col = this.chartColumn();
+      if (!col) return;
+      if (!el.chart.firstChild) el.chart.replaceChildren(h("p", { class: "small muted" }, "Drawing the chart…"));
+      const data = await this.chartRows();
+      if (!data || !this.el || this.view !== "chart") return;
+      const byMonth = new Map();
+      let undated = 0;
+      for (const r of data.rows) {
+        const cell = (r.cells || {})[col.key] || {};
+        const m = /^(\d{4})-(\d{2})/.exec(String(cell.norm || cell.v || ""));
+        if (!m || cell.flag === "missing" || cell.flag === "pending") { undated++; continue; }
+        const k = `${m[1]}-${m[2]}`;
+        byMonth.set(k, (byMonth.get(k) || 0) + 1);
+      }
+      const noun = this.rowNoun();
+      const notes = [];
+      if (data.rows.length < data.total) notes.push(`Chart of the first ${num(data.rows.length)} of ${plural(data.total, noun[0], noun[1])}.`);
+      if (undated) notes.push(`${plural(undated, noun[0], noun[1])} with no ${col.label.toLowerCase()} ${undated === 1 ? "is" : "are"} not in the chart.`);
+      const months = [...byMonth.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+      const title = col.field === "email_date" ? `${capitalise(noun[1])} per month` : `${capitalise(noun[1])} per month, by ${col.label.toLowerCase()}`;
+      keepFocus(el.chart, () => el.chart.replaceChildren(...(months.length
+        ? [askBarChart(months, title, noun), ...notes.map((t) => h("p", { class: "small muted" }, t))]
+        : [h("p", { class: "small muted" }, `No ${noun[1]} with a ${col.label.toLowerCase()} to chart.`)])));
     },
 
     caption(rows) {
@@ -4091,10 +4839,14 @@
       else if (flag === "included") kids.push(h("span", { class: "ask-tag" }, "included by you"));
       const dim = flag === "missing" || flag === "pending";
       const has = (cell.src && cell.src.length) || (cell.also && cell.also.length) || flag === "edited";
-      if (!has) return h("span", { class: "ask-plain" + (dim ? " ask-dim" : ""), title: v.length > 24 ? v : null }, kids);
-      return h("button", { class: "cell ask-cell" + (dim ? " ask-dim" : ""), type: "button", "aria-haspopup": "dialog",
-        dataset: { key: `c-${r.id}-${c.key}` }, title: v.length > 24 ? v : "Where this comes from",
-        onclick: (e) => this.sourcesPop(`${c.label}: where it comes from`, cell, e.currentTarget) }, kids);
+      const node = !has ? h("span", { class: "ask-plain" + (dim ? " ask-dim" : ""), title: v.length > 24 ? v : null }, kids)
+        : h("button", { class: "cell ask-cell" + (dim ? " ask-dim" : ""), type: "button", "aria-haspopup": "dialog",
+          dataset: { key: `c-${r.id}-${c.key}` }, title: v.length > 24 ? v : "Where this comes from",
+          onclick: (e) => this.sourcesPop(`${c.label}: where it comes from`, cell, e.currentTarget) }, kids);
+      if (!Number.isInteger(cell.att)) return node;
+      // a file of a list of attachments: downloaded from the mailbox as it is
+      return h("span", { class: "ask-file" }, h("a", { class: "btn ghost small icon-only", href: askAttHref(this.sid, cell.att), download: "",
+        title: `Download ${v}`, "aria-label": `Download ${v}`, dataset: { key: `dl-${r.id}` } }, icon("download")), node);
     },
 
     reviewTable(rows, cols) {
@@ -4127,20 +4879,30 @@
     renderDownloads() {
       const el = this.el, d = this.d, p = this.page;
       if (!el) return;
-      const ok = !!(d && d.route && p && p.columns && p.columns.length) && !el.results.hidden;
+      const state = (this.st && this.st.state) || (d && d.state);
+      const c = (p && p.counts) || {};
+      // finished with no rows, and words that only say nothing was found: no file of it (as in the chat)
+      const ans = d && d.answer;
+      const empty = ASK_FINAL.has(state) && !((c.answer || 0) + (c.review || 0) + (c.outside || 0)) &&
+        !(ans && ans.text && ans.count !== 0 && ans.text !== d.empty_label);
+      const ok = !!(d && d.route && p && p.columns && p.columns.length) && !el.results.hidden && !empty;
       el.dl.hidden = !ok;
       if (!ok) return;
-      const state = (this.st && this.st.state) || d.state;
       const partial = state !== "done";
-      const c = p.counts || {};
       const tooMany = (c.answer || 0) + (c.review || 0) + (c.outside || 0) > ASK_MAX_ROWS;
       el.dlText.textContent = tooMany ? `More than ${num(ASK_MAX_ROWS)} rows: too many for one file. Narrow the answer first.`
         : partial ? "Found so far:" : "";
-      for (const [a, fmt, name] of [[el.xlsx, "xlsx", "Excel"], [el.csv, "csv", "CSV"], [el.pdf, "pdf", "PDF"], [el.docx, "docx", "Word"]]) {
-        a.hidden = tooMany;
+      const isFiles = (this.d || {}).route === "files" || (this.d || {}).kind === "files";
+      const all = [[el.xlsx, "xlsx", "Excel"], [el.csv, "csv", "CSV"], [el.pdf, "pdf", "PDF"], [el.docx, "docx", "Word"],
+        ...el.fmts, [el.files, "attachments", "All files (.zip)"]];
+      for (const [a, fmt, name] of all) {
+        a.hidden = tooMany || (a === el.files && !isFiles);
         a.href = askDownloadHref(this.sid, this.aid, fmt, p.v);
         a.setAttribute("aria-label", partial ? `Download what was found so far as ${name} (partial)` : `Download as ${name}`);
       }
+      el.moreBox.hidden = tooMany;
+      // a list of attachments has its zip as the first button: the same file is not offered twice
+      for (const [a, fmt] of el.fmts) if (fmt === "attachments") a.hidden = a.hidden || isFiles;
     },
   };
 

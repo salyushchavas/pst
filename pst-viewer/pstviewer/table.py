@@ -1966,6 +1966,8 @@ def validate_ops(ops: list[dict], columns: list[dict]) -> list[dict]:
             raise OpError("One of the changes is not something the table can do.")
         name = op["op"]
         clean: dict = {"op": name}
+        if any(op.get(k) is not None and not isinstance(op.get(k), str) for k in ("column", "field")):
+            raise OpError("That column is not in this table.")      # a list or object is no column name
         anywhere = name == "filter_rows" and op.get("column") == ANY_COLUMN
         if name in ("filter_rows", "sort", "hide_column", "show_column", "rename_column", "edit_cell"):
             if op.get("column") not in keys and not anywhere:

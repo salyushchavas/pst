@@ -51,6 +51,9 @@ _STYLES = (
     '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>'
     '<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:qFormat/>'
     '<w:pPr><w:spacing w:after="120"/></w:pPr><w:rPr><w:b/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr></w:style>'
+    '<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/>'
+    '<w:qFormat/><w:pPr><w:keepNext/><w:spacing w:after="80"/><w:outlineLvl w:val="0"/></w:pPr>'
+    '<w:rPr><w:b/><w:sz w:val="26"/><w:szCs w:val="26"/></w:rPr></w:style>'
     '</w:styles>')
 _W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 
@@ -87,8 +90,10 @@ def _widths(columns: list[str], rows: list[list[str]], total: int) -> list[int]:
 
 
 def build(title: str, meta: list[str] | None = None, columns: list[str] | None = None,
-          rows: list[list[str]] | None = None, paragraphs: list[str] | None = None) -> bytes:
-    """The .docx as bytes. `rows` are lists of cell texts in the order of `columns`."""
+          rows: list[list[str]] | None = None, paragraphs: list[str] | None = None,
+          appendix: list[str] | None = None, appendix_title: str = "Sources") -> bytes:
+    """The .docx as bytes. `rows` are lists of cell texts in the order of `columns`; `appendix`: lines listed
+    after the table under the heading `appendix_title` (the source emails)."""
     meta, columns, rows, paragraphs = meta or [], columns or [], rows or [], paragraphs or []
     body = [_para(title or "Answer", ppr='<w:pStyle w:val="Title"/>')]
     body += [_para(m, '<w:color w:val="595959"/><w:sz w:val="18"/>') for m in meta]
@@ -124,6 +129,9 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
                               "every row.", '<w:i/><w:color w:val="595959"/>', '<w:spacing w:before="120"/>'))
         else:
             body.append(_para(""))          # Word needs a paragraph after a table that ends the document
+    if appendix:
+        body.append(_para(appendix_title, "<w:b/>", '<w:pStyle w:val="Heading1"/><w:spacing w:before="240"/>'))
+        body += [_para(x, '<w:sz w:val="17"/><w:szCs w:val="17"/>', '<w:spacing w:after="0"/>') for x in appendix]
     sect = (f'<w:sectPr><w:pgSz w:w="{PAGE_W}" w:h="{PAGE_H}" w:orient="landscape"/>'
             f'<w:pgMar w:top="{MARGIN}" w:right="{MARGIN}" w:bottom="{MARGIN}" w:left="{MARGIN}" w:header="360" '
             'w:footer="360" w:gutter="0"/></w:sectPr>')

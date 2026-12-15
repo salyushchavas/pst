@@ -82,7 +82,7 @@ _SENTENCE_END = re.compile(r"([A-Za-z]+)?[.!?](?=\s+[A-Z0-9(])")
 _BLOCK_ID = re.compile(r"^([EA]\d+)\.B(\d+)$")
 _MASKED = re.compile(r"\[(?:SSN|DOB|PASSPORT|DL|BANK|CARD|ITIN|A_NUMBER|I94|VISA_NO)\]")
 _IN_EMAIL = re.compile(r"\(in (E\d+)\)")
-_HEADER_PERSON = re.compile(r'(?:"([^"]*)"|([^<>,|"]*?))\s*<([^<>\s]+@[^<>\s]+)>')
+_HEADER_ADDR = re.compile(r"<([^<>\s]+@[^<>\s]+)>")
 _NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
 _HOURLY = re.compile(r"(?i)(?:/\s*h(?:ou)?r\b|\bper\s*h(?:ou)?r\b|\bhourly\b|\bp/?h\b|\bhr\b|\bhour\b)")
 _ANNUAL = re.compile(r"(?i)(?:\d\s*k\b|\bk\b|\bannum\b|\bannual(?:ly)?\b|\bper\s*year\b|/\s*y(?:ea)?r\b|"
@@ -1694,15 +1694,27 @@ def _names_other(where: Block, row: _RawRow, batch: _Batch, people: dict[str, _W
 # Header facts (origin header) and code facts (origin resume/subject)
 
 def _header_people(text: str, label: str) -> list[tuple[str, str]]:
-    """(display name, address) pairs of one header part ("From", "To" or "Cc") of a B0 block."""
+    """(display name, address) pairs of one header part ("From", "To" or "Cc") of a B0 block. Read in one pass
+    (each "<address>", then the name before it): a pattern that let a name and the spaces after it both match
+    took hours on a name with a long run of spaces and no address."""
     out: list[tuple[str, str]] = []
     for part in (text or "").split(" | "):
         if not part.startswith(label + ":"):
             continue
-        for m in _HEADER_PERSON.finditer(part[len(label) + 1:]):
-            name = (m.group(1) if m.group(1) is not None else m.group(2) or "").strip().strip("'\"")
-            addr = m.group(3).strip().lower()
-            out.append((name, addr))
+        body = part[len(label) + 1:]
+        start = 0
+        for m in _HEADER_ADDR.finditer(body):
+            seg = body[start:m.start()]
+            start = m.end()
+            if seg.rstrip().endswith('"') and seg.count('"') >= 2:
+                q = seg.rstrip()[:-1]
+                name = q[q.rindex('"') + 1:]                  # "Doe, Jane" <jane@x>: the quoted name, commas too
+            else:
+                name = seg.rsplit(",", 1)[-1]
+                if any(c in name for c in '<>|"'):
+                    name = name[max(name.rfind(c) for c in '<>|"') + 1:]
+            name = name.strip().strip("'\"")
+            out.append((name, m.group(1).strip().lower()))
     return out
 
 

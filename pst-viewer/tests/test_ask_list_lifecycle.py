@@ -247,7 +247,8 @@ def test_the_first_reply_counts_and_downloads_what_the_question_found(site):
                                 "open": True})
     assert r.json()["kind"] == "queued", r.text
     a = _wait(s, aid)
-    assert [e["state"] for e in a["chat"]] == ["file", "said"], a["chat"]
+    # the AI changed nothing: asked as a new question, never a dead end (test_ask_chat_fixes3)
+    assert [e["state"] for e in a["chat"]] == ["file", "new"], a["chat"]
     assert a["found"] is None and a["current_v"] == 2
     # a change typed after it: the first reply still says, and downloads, the 102 the question found
     r = s.post(aid, "/refine", {"text": "leave out the bluepeak ones", "base_v": a["current_v"], "open": True})

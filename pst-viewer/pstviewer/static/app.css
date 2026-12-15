@@ -361,6 +361,7 @@ details.app-help { margin-top: 14px; font-size: 13.5px; }
 .crumb .sep { color: var(--text-3); margin: 0 7px; font-weight: 400; }
 .crumb .part { color: var(--text-2); font-weight: 500; }
 .crumb .last { color: var(--text); font-weight: 650; }
+.list-title { display: contents; }
 .list-head .total { color: var(--text-2); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .list-head select { height: 30px; font-size: 13px; }
 .sort-label { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-2); }
@@ -602,6 +603,61 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .croc-eye { fill: var(--croc-eye); }
 .croc-tooth { fill: var(--croc-eye); }
 .croc-line { fill: none; stroke: var(--croc-ink); stroke-width: 1.5; stroke-linecap: round; }
+.croc-bubble { fill: var(--croc-eye); fill-opacity: .55; stroke: var(--croc-skin); stroke-width: 1; opacity: 0; }
+
+/* The crocodile is always doing something: the one in the chat's header, the newest answer's and the table page's
+   breathe, blink, look around, sniff and blow a bubble now and then; while a question is being worked on (its
+   message shows the moving dots) it reads, its eyes going along the lines, nods, snaps its jaw and blows bubbles
+   faster. Older messages keep a still picture. Each loop ends where it starts, so the picture never jumps; with
+   "reduce motion" on, it stays still. */
+.croc-body { transform-box: fill-box; transform-origin: 25% 95%; }
+:is(.chat-head, .askpage-head) .croc .croc-body,
+.msg.bot:nth-last-child(-n+2) > .croc .croc-body { animation: croc-breathe 3.6s ease-in-out infinite; }
+:is(.chat-head, .askpage-head) .croc .croc-eyeball,
+.msg.bot:nth-last-child(-n+2) > .croc .croc-eyeball { transform-box: fill-box; transform-origin: center;
+  animation: croc-blink 5.2s ease-in-out infinite; }
+:is(.chat-head, .askpage-head) .croc .croc-pupil,
+.msg.bot:nth-last-child(-n+2) > .croc .croc-pupil { animation: croc-look 9s ease-in-out infinite; }
+:is(.chat-head, .askpage-head) .croc .croc-nostril,
+.msg.bot:nth-last-child(-n+2) > .croc .croc-nostril { transform-box: fill-box; transform-origin: center;
+  animation: croc-sniff 6.5s ease-in-out infinite; }
+:is(.chat-head, .askpage-head) .croc .croc-bubble,
+.msg.bot:nth-last-child(-n+2) > .croc .croc-bubble { animation: croc-bubble 8s ease-out infinite; }
+:is(.chat-head, .askpage-head) .croc .croc-bubble-2,
+.msg.bot:nth-last-child(-n+2) > .croc .croc-bubble-2 { animation-delay: .6s; }
+/* at work */
+.chat:has(.msg.bot .chat-dots) .chat-head .croc .croc-body,
+.msg.bot:has(.chat-dots) > .croc .croc-body { animation: croc-nod 1.8s ease-in-out infinite; }
+.chat:has(.msg.bot .chat-dots) .chat-head .croc .croc-pupil,
+.msg.bot:has(.chat-dots) > .croc .croc-pupil { animation: croc-read 1.8s ease-in-out infinite; }
+.chat:has(.msg.bot .chat-dots) .chat-head .croc .croc-jaw,
+.msg.bot:has(.chat-dots) > .croc .croc-jaw { animation: croc-chomp 3.6s ease-in-out infinite; }
+.chat:has(.msg.bot .chat-dots) .chat-head .croc .croc-bubble,
+.msg.bot:has(.chat-dots) > .croc .croc-bubble { animation: croc-bubble 2.4s ease-out infinite; }
+.chat:has(.msg.bot .chat-dots) .chat-head .croc .croc-bubble-2,
+.msg.bot:has(.chat-dots) > .croc .croc-bubble-2 { animation-delay: 1.1s; }
+@keyframes croc-breathe { 0%, 100% { transform: none; } 50% { transform: translateY(-.7px); } }
+@keyframes croc-blink { 0%, 90%, 100% { transform: none; } 93% { transform: scaleY(.12); } 96% { transform: none; } }
+@keyframes croc-look {
+  0%, 22%, 100% { transform: none; }
+  30%, 44% { transform: translate(-1.3px, .2px); }
+  54%, 70% { transform: translate(.9px, -.3px); }
+  80% { transform: none; }
+}
+@keyframes croc-sniff { 0%, 68%, 80%, 100% { transform: none; } 72% { transform: scale(1.45); } 76% { transform: scale(1.1); } }
+@keyframes croc-bubble {
+  0%, 62% { opacity: 0; transform: none; }
+  68% { opacity: .9; transform: translateY(-1px); }
+  100% { opacity: 0; transform: translate(-.6px, -8px); }
+}
+@keyframes croc-nod { 0%, 100% { transform: none; } 40% { transform: translateY(.9px) rotate(1.2deg); } }
+@keyframes croc-read {
+  0%, 100% { transform: translate(-1.2px, -.5px); }
+  40% { transform: translate(1px, -.5px); }
+  50% { transform: translate(-1.2px, .6px); }
+  90% { transform: translate(1px, .6px); }
+}
+@keyframes croc-chomp { 0%, 40%, 52%, 100% { transform: none; } 44% { transform: translateY(1.1px); } 48% { transform: translateY(-.2px); } }
 
 /* the chat: over the whole viewer, the conversation in the middle, the box to type in at the bottom */
 .viewer.chatting > :is(.vbar, .banner, .panes) { display: none !important; }
@@ -673,8 +729,73 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-table tbody tr:first-child td { border-top: 0; }
 .chat-table td.dim { color: var(--text-3); }
 .msg-body > .chat-more { margin-top: 6px; }
+/* more columns than shown: the right edge fades, and a link opens the whole table */
+.chat-table-box { position: relative; }
+.chat-table-box.more::after {
+  content: ""; position: absolute; top: 1px; right: 1px; bottom: 1px; width: 56px; pointer-events: none;
+  border-radius: 0 var(--radius) var(--radius) 0; background: linear-gradient(to right, transparent, var(--surface));
+}
+.chat-more { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.chat-more-cols { color: var(--accent-ink); font-weight: 600; text-decoration: none; }
+.chat-more-cols:hover { text-decoration: underline; }
+
+/* text buttons inside a line: "Got it", "Ask it another way" */
+.chat-link {
+  border: 0; background: none; padding: 0; font: inherit; color: var(--accent-ink); cursor: pointer;
+  text-decoration: underline; text-underline-offset: 2px; text-decoration-color: var(--soft-line);
+}
+.chat-link:hover { text-decoration-color: currentColor; }
+.chat-link[hidden] { display: none; }
+
+/* what the question was read as, above its answer */
+.chat-readas { font-size: 13px; color: var(--text-2); max-width: 68ch; overflow-wrap: anywhere; }
+.chat-readas-k { font-weight: 600; color: var(--text); }
+
+/* tappable suggestions: questions to start with, next steps, examples */
+.chat-privacy-more { margin-top: 4px !important; }
+.chat-privacy-more > .chat-privacy { margin-top: 6px; }
+
+/* the emails an answer used */
+.chat-sources > .small { margin: 6px 0 0; }
+.chat-src-list { list-style: none; padding: 0; margin: 6px 0 0; display: flex; flex-direction: column; gap: 2px; max-width: 68ch; }
+.chat-src-list a {
+  display: grid; grid-template-columns: 7.5em minmax(0, 11em) minmax(0, 1fr); gap: 10px; padding: 5px 8px; border-radius: var(--radius-s);
+  color: var(--text); text-decoration: none;
+}
+.chat-src-list a:hover { background: var(--hover); }
+.chat-src-list span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-src-date { color: var(--text-3); font-variant-numeric: tabular-nums; }
+.chat-src-from { color: var(--text-2); }
+
+/* "What can I change?" */
+.chat-help { padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); max-width: 68ch; font-size: 14px; }
+.chat-help > * + * { margin-top: 8px; }
+.chat-help p { margin: 0; }
 .chat-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .chat-actions:empty { display: none; }
+/* "More formats": opens in place under the buttons, never as a floating menu a scroll box would clip */
+.chat-more-fmt { display: block; }
+.chat-more-fmt[open] { flex-basis: 100%; }
+.chat-more-fmt > summary { list-style: none; cursor: pointer; display: inline-flex; width: max-content; }
+.chat-more-fmt > summary::-webkit-details-marker { display: none; }
+.chat-more-fmt > summary::after { content: "▾"; margin-left: 6px; font-size: 11px; }
+.chat-more-fmt[open] > summary::after { content: "▴"; }
+.chat-more-fmt > .chat-actions { margin-top: 8px; }
+.chat-more-fmt[hidden] { display: none; }
+/* on the table page the formats drop down under their button, over the page, never pushing the top bar apart */
+.ask-more-fmt { position: relative; }
+.ask-more-fmt[open] { flex-basis: auto; }
+.ask-more-fmt > .chat-actions {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; margin: 0; width: max-content; max-width: min(90vw, 340px);
+  flex-direction: column; align-items: stretch; padding: 8px; background: var(--surface); border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: 0 6px 8px rgb(0 0 0 / 0.08);
+}
+/* a file in a list of attachments: its name downloads it */
+.chat-file-link { display: inline-flex; align-items: center; gap: 6px; color: var(--accent-ink); text-decoration: none; }
+.chat-file-link:hover { text-decoration: underline; }
+.chat-file-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.chat-file-link svg { flex: none; width: 14px; height: 14px; }
+.ask-file { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
 .chat-del { margin-left: auto; color: var(--text-3); }
 .chat-del:hover { color: var(--danger); }
 
@@ -683,6 +804,24 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-dock-in { max-width: 800px; margin: 0 auto; padding-left: 46px; }
 .chat-keep { display: flex; gap: 6px; align-items: flex-start; margin: 0 0 8px; color: var(--text-2); }
 .chat-keep svg { width: 14px; height: 14px; flex: none; margin-top: 2px; }
+.chat-keep[hidden], .chat-new-note[hidden], .chat-usage-box[hidden] { display: none; }
+.chat-new-note { margin: 0 0 8px; color: var(--text-2); }
+/* the day's AI allowance: quiet until it is nearly used up */
+.chat-usage-box { margin: 0 0 8px; color: var(--text-2); }
+.chat-usage {
+  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; text-align: left; border: 0; background: none; padding: 2px 0; font: inherit;
+  color: inherit; cursor: help; font-variant-numeric: tabular-nums;
+}
+.chat-usage-label { white-space: nowrap; }
+.chat-usage-track { width: 88px; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; flex: none; }
+.chat-usage-track i { display: block; height: 100%; width: 0; border-radius: 3px; background: var(--text-3); transition: width .3s var(--ease); }
+.chat-usage-box.warn { color: var(--warn-ink); }
+.chat-usage-box.warn .chat-usage-track i { background: oklch(0.72 0.15 70); }
+.chat-usage-why { display: none; margin-top: 2px; color: var(--text-2); }
+.chat-usage-box:hover .chat-usage-why, .chat-usage-box.open .chat-usage-why { display: block; }
+.chat-usage:focus-visible, .chat-link:focus-visible, .chat-more-cols:focus-visible, .chat-src-list a:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
 .chat-composer {
   background: var(--surface); border: 1px solid var(--input-line); border-radius: 20px; padding: 8px 8px 8px 16px;
   transition: border-color .15s var(--ease), box-shadow .15s var(--ease);
@@ -713,10 +852,16 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
   .chat-back span { display: none; }
   .chat-file { max-width: 30ch; }
   .chat-hint { display: none; }
+  .chat-usage-track { width: 56px; }
+  .chat-src-list { gap: 4px; }
+  /* the date whole ("May 14, 2024"), the sender beside it, the subject under both */
+  .chat-src-list a { grid-template-columns: minmax(7.5em, max-content) minmax(0, 1fr); gap: 0 10px; }
+  .chat-src-subj { grid-column: 1 / -1; }
 }
 
 /* an answer's whole table, in its own tab */
 .askpage-head { gap: 12px; }
+.askpage-back { flex: none; }
 .askpage-title { flex: 1; min-width: 0; line-height: 1.3; }
 .askpage-q { margin: 0; font-size: 15px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; outline: none; }
 .askpage-file { display: block; font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -734,6 +879,10 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 @media (max-width: 860px) {
   .askpage-in { padding: 12px 12px 32px; }
   .askpage-head .ask-dl-text { display: none; }
+  .askpage-head { flex-wrap: wrap; }
+  .askpage-head .ask-dl { flex-wrap: wrap; }
+  .askpage-head .croc-head { display: none; }
+  .askpage-title { flex: 1 1 calc(100% - 140px); }
 }
 
 .ask-section { margin-top: 14px; }
@@ -798,6 +947,25 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .ask-tab:hover { color: var(--text); }
 .ask-tab[aria-selected="true"] { background: var(--surface); color: var(--text); font-weight: 600; box-shadow: var(--segment-shadow); }
 .ask-count { font-variant-numeric: tabular-nums; }
+.ask-count-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ask-count-head { margin: 0; font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums; flex: 1; min-width: 0; }
+.ask-tabs + .ask-tabpanel .ask-count-row { margin-top: 4px; }
+
+/* rows per month (inline SVG): one hue, thin bars, a quiet axis */
+.ac { margin: 0; border: 1px solid var(--line); border-radius: var(--radius-s); padding: 12px 14px 8px; background: var(--surface); }
+.ac-head { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; margin-bottom: 6px; }
+.ac-title { font-weight: 600; font-size: 13.5px; }
+.ac-head .btn { margin-left: auto; }
+/* room above the bars for the tooltip, under the heading (not over it: the heading's button may wrap onto a line of its own) */
+.ac-scroll { position: relative; overflow-x: auto; overflow-y: hidden; padding-top: 22px; border-radius: var(--radius-s); }
+.ac-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ac-svg { display: block; }
+.ac-bar { fill: var(--series-1); }
+.ac-bar.on { fill: var(--series-1-strong); }
+.ac-grid { stroke: var(--line); stroke-width: 1; }
+.ac-axis { stroke: var(--line-strong); stroke-width: 1; }
+.ac-label { fill: var(--text-3); font-variant-numeric: tabular-nums; }
+.ac .chart-tip { margin-top: 22px; }
 .ask-tabpanel { margin-top: 8px; }
 .ask-tabpanel > * + * { margin-top: 8px; }
 .ask-tabpanel p { margin-block: 0; }
@@ -813,7 +981,9 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 }
 .ask-grid .cell { border: 0; background: none; font: inherit; color: inherit; cursor: pointer; outline-offset: -2px; }
 .ask-grid .cell:hover { background: var(--hover); }
-.ask-grid .cell .ask-v { text-decoration: underline dotted var(--text-3); text-underline-offset: 3px; }
+/* a value with a source is a button: marked only under the pointer or the keyboard, so the table does not read as links */
+.ask-grid .cell .ask-v { text-decoration: none; text-underline-offset: 3px; }
+.ask-grid .cell:hover .ask-v, .ask-grid .cell:focus-visible .ask-v { text-decoration: underline dotted var(--text-3); }
 .ask-grid .ask-why { max-width: 260px; }
 .ask-grid .ask-why .ask-plain { white-space: normal; color: var(--text-2); }
 .ask-grid .ask-act { width: 40px; padding: 2px; text-align: center; }
@@ -907,6 +1077,19 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
   .ov-grid { grid-template-columns: 1fr; }
   .list-head { padding: 0 10px; }
   .sort-label .sort-word { display: none; }
+  /* the file's name gets a line of its own; the tools sit below it, spread across the width */
+  .vbar .title { flex: 1 1 calc(100% - 52px); }
+  .vbar .title .file-name { font-size: 15px; }
+  .vbar-actions { flex: 1 1 100%; margin-left: 0; justify-content: space-between; }
+  /* the list header: where you are, with the count under it, then the panel button; sorting is in the panel */
+  .list-head { flex-wrap: nowrap; }
+  .list-title { display: flex; flex-direction: column; flex: 1; min-width: 0; order: -1; line-height: 1.3; }
+  .list-title .crumb { flex: none; }
+  .list-head .total { font-size: 12.5px; }
+  .side-sort { display: flex !important; flex: none; padding: 10px 12px; border-top: 1px solid var(--line); background: var(--surface); }
+  .side-sort .sort-label { flex: 1; gap: 10px; font-size: 14px; color: var(--text); }
+  .side-sort .sort-label .sort-word { display: inline; font-weight: 600; }
+  .side-sort select { flex: 1; min-width: 0; }
 }
 @media (pointer: coarse) {
   .btn, .btn.small { min-height: 44px; }
@@ -927,6 +1110,7 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+  .croc * { animation: none !important; }
   .progress.indeterminate > div { width: 100%; opacity: .45; }
 }
 @media print {

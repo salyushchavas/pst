@@ -45,9 +45,16 @@ How it works:
 
 Everything in the table shows where it came from: click a cell to see the email and the sentence, and "Open
 email" to read it. Changes such as "hide rate", "sort by start date", "only 2025" or "remove duplicates" happen at
-once, with no AI; "Undo" steps back. "Excel" and "CSV" download the table; a download made before reading has
-finished says "partial" in its file name and on its "How this was made" sheet. "Everyone in this mailbox" (the directory) is built
-from email headers and attachments only, with no AI.
+once, with no AI; "Undo" steps back. Every answer downloads as Excel, CSV, PDF or Word, and under "More formats" as
+JSON, plain text, a web page, Markdown, a zip of the emails behind it (`.eml` files) or a zip of their attachments;
+typing "as json" or "make it a text file" in the chat gives just that file. A download made before reading has
+finished says "partial" in its file name and on its "How this was made" sheet. "Everyone in this mailbox" (the
+directory) is built from email headers and attachments only, with no AI.
+
+Attachments can be asked for too: "resumes we received from Rhea in 2024", "all PDFs", "attachments named
+invoice", "files that mention Java" or "Priya Sharma's resume" list the files themselves, one row per attachment
+with the email it came in, each with its own download and all of them in one zip, with no AI. A zip says in
+`_index.csv` which email each file came from, and in `_left-out.txt` anything that did not fit.
 
 ### What is sent, and to whom
 
@@ -308,6 +315,7 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_ASK_MAX_ASKS_PER_SESSION` | 20 | questions kept per open mailbox |
 | `PSTV_ASK_MIN_MINUTES` | 5 | no new question this close to a mailbox's 12-hour deletion |
 | `PSTV_AI_QUEUE_MAX` | 10 | questions that can wait for the AI at once |
+| `PSTV_ASK_USER_SHARE` | 0.4 | office site: the largest share of the day's AI allowance one browser, or one network address, may use over 24 hours (1 = no limit) |
 | `PSTV_AI_SLICE_SECONDS` | 300 | when others are waiting, a question takes turns after this long |
 | `PSTV_AI_CONCURRENCY` | 1 | questions read at once on the server; only 1 is supported |
 | `PSTV_PREINDEX_PARALLEL` | 1 | mailboxes prepared for Ask at the same time (never ahead of a file being read) |

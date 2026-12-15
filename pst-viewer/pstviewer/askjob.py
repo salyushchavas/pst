@@ -10,6 +10,7 @@ log gets only state names, counts and codes.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
@@ -21,7 +22,7 @@ from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from . import (askchat, askplan, askread, funnel, indexdb, llm, mails, people, prompts, refine, skills, table, textutil,
+from . import (askchat, askplan, askread, files, funnel, indexdb, llm, mails, people, prompts, refine, skills, table, textutil,
                units, verify)
 from .aitypes import (AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated, ProviderUnavailable,
                       QuotaExhausted, Refused, RequestTooLarge, Stopped, TlsFailed)
@@ -67,8 +68,7 @@ NOW_BUSY = "The AI service is busy."
 NOW_INTERNAL = "Something went wrong."
 AGAIN_LATER = "Type it again later."
 AGAIN_SOON = "Type it again in a few minutes."
-LABEL_UNSUPPORTED = ("Not answered: Ask answers only from the emails in this mailbox. Try a question like "
-                     "“Java placements in 2024 with client and rate”.")
+LABEL_UNSUPPORTED = "Not answered: Ask answers only from the emails in this mailbox."
 LABEL_ANSWERING = "Reading the conversations that match best…"
 ANSWER_CONVS = 12             # conversations a written answer may read (as many as fit in one request)
 ANSWER_PAID_REQUEST = 16_000  # one answer request's tokens on a paid plan (the free plan's request size otherwise)
@@ -219,6 +219,8 @@ class _Job:
 
     def partial(self, why: str) -> None:
         cp, rc = self.store.conv_progress(), self.store.ranked_counts()
+        # what was left out of the conversations read is told with the answer (left_out), not here: this label
+        # ends with why the reading stopped
         label = f"Read {_n(cp['read'])} of {_count(rc['all'], 'matching conversation')}. {why}"
         self.set_state("partial", label, why=None, resume_at=None, note=None, **self.progress())
         self.store.event("partial", label=label)
@@ -377,6 +379,8 @@ class _Job:
                 plan = askplan.directory_plan(request)
             elif self.store.get("kind") == "mails":
                 plan = mails.plan_for(request, self.conn, self.today) or askplan.mails_plan(None)
+            elif self.store.get("kind") == "files":
+                plan = _files_plan_for(request, self.conn, self.today)
             else:
                 plan = askplan.quick_route(request, today=self.today, stats=mails.mailbox_dates(self.conn))
                 if plan is None:
@@ -397,7 +401,7 @@ class _Job:
             plan.extra_terms = askchat.search_terms(request, plan.extra_terms)
             self.store.save_plan(plan)
         self.plan = plan
-        if plan.route in ("directory", "mails"):
+        if plan.route in ("directory", "mails", "files"):
             if self.store.get("searched") is None:          # not built yet
                 if plan.route == "directory":
                     request = str(self.store.get("request", "") or "")
@@ -412,6 +416,8 @@ class _Job:
                                                                "base_v": self.store.current_v()}, -100)
                     elif narrows:
                         _not_narrowed(self.store, "")
+                elif plan.route == "files":
+                    _build_files(self.store, self.dir, self.conn, self.set_state, self.today)
                 else:
                     _build_mails(self.store, self.dir, self.conn, self.set_state, self.today)
             self.list_changes()
@@ -588,19 +594,130 @@ class _Job:
             else:
                 self.set_state("reading", LABEL_ANSWERING, **self.progress())
                 self.answer_call(sent)
+        while True:             # "read more" typed after the answer: the next conversations, merged into it
+            task = self.store.next_task()
+            if task is None:
+                break
+            if task.kind != "read_more":
+                self.store.finish_task(task.task_id, "failed", "not for a written answer")
+                continue
+            self.current = task
+            self.answer_more(task)
+            self.current = None
         answer = self.store.get("answer") or {}
         rev = int(self.store.get("rows_rev", 0) or 0)
         n = int(answer.get("convs") or 0)
         label = f"Answered from {_count(n, 'conversation')}." if n else "Answered: no emails matched."
+        total, read = self.answer_counts()
+        if n and total > read:
+            label = f"Answered: {read_note(read, total, self.newest())} Say “read more” to read the next ones."
         if answer.get("failed"):
             label = f"Not answered: the AI service gave no answer from {_count(n, 'conversation')}."
         if not answer.get("parts") and not n:
             self.store.put("empty_label", answer.get("text") or label)
+        label = _with_left_out(self.store, label)
         prog = self.progress()
         self.store.event("rows", rows_rev=rev, rows=prog["rows"], review=prog["review"], outside=prog["outside"])
-        self.set_state("done", label, why=None, resume_at=None, note=None, **prog)
+        self.set_state("done", label, why=None, resume_at=None, note=None, read_more=max(0, total - read), **prog)
         self.store.event("done", label=label)
         return EXIT_DONE
+
+    def newest(self) -> bool:
+        """No email held the words of the question: the newest conversations were read in their place."""
+        return bool(self.store.get(NEWEST))
+
+    def answer_counts(self) -> tuple[int, int]:
+        """(matching conversations, conversations read) of a written answer."""
+        total = int(self.store.get("answer_total") or 0)
+        read = len({u.conv for u in self.store.units("read")})
+        return max(total, read), read
+
+    def answer_budget(self) -> int:
+        total, room = self.answer_room()
+        overhead = llm.estimate_tokens(prompts.ANSWER_SYSTEM + json.dumps(prompts.answer_schema())) + \
+            llm.estimate_tokens(str(self.store.get("request", "") or "")) + 200
+        return max(600, total - room - overhead)
+
+    def answer_units(self, ranked: list, budget: int, used: int = 0) -> list:
+        """Cut these conversations into units, best first, as many as fit in `budget` tokens (`used` already
+        taken); keeps the units and returns the conversations kept."""
+        plan = self.plan
+        kept = []
+        for r in ranked:
+            ids = self.store.next_ids()
+            left: dict = {}
+            new_units, blocks, metas = units.build_units(
+                self.conn, self.session_dir / "blobs", [r], plan, self.masker,
+                unit_tokens=self.limits.unit_tokens, resume_tokens=self.limits.resume_tokens,
+                cpt=self.ledger.chars_per_token(), start_unit=ids["unit"], start_e=ids["e"], start_a=ids["a"],
+                sent=set(), left_out=left)
+            size = sum(u.est_tokens for u in new_units)
+            if not new_units or ((kept or used) and used + size > budget):
+                continue
+            if not kept and not used and size > budget:    # the best conversation alone is too long: its first parts
+                cut = new_units
+                new_units = _first_units(new_units, budget)
+                keep_ids = {u.unit_id for u in new_units}
+                blocks = [b for b in blocks if b.unit_id in keep_ids]
+                # the emails only in the parts left out are not read: counted with the conversation's first unit
+                sent_items = {i for u in new_units for i in u.item_ids}
+                gone = {i for u in cut if u.unit_id not in keep_ids for i in u.item_ids} - sent_items
+                if gone:
+                    first = left.setdefault(new_units[0].unit_id, {})
+                    first["emails"] = int(first.get("emails") or 0) + len(gone)
+            r.status = "unit"
+            kept.append(r)
+            used += sum(u.est_tokens for u in new_units)
+            self.store.add_units(new_units, blocks, metas)
+            keep_left_out(self.store, left, [u.unit_id for u in new_units])
+            if used >= budget:
+                break
+        return kept
+
+    def answer_more(self, task: Task) -> None:
+        """"read more" after a written answer: the next most relevant conversations (the search again, less those
+        already tried), as many as fit in one request, read with the answer so far, which the AI merges with."""
+        plan = self.plan
+        before = dict(self.store.get("answer") or {})
+        tried = {r.conv for r in self.store.ranked()}
+        for u in self.store.units("failed"):          # cut from an earlier request to fit: read now
+            self.store.set_unit_status(u.unit_id, "unread")
+        asked = str(self.store.get("asked_about") or "")
+        named = bool(asked or plan.person or plan.company) or any("@" in w for w in funnel.answer_words(plan))
+        result = funnel.top_conversations(self.conn, plan, limit=len(tried) + ANSWER_CONVS, fallback=not named,
+                                          exact=frozenset({asked} if asked else ()),
+                                          question=str(self.store.get("request", "") or ""))
+        self.store.put("answer_total", max(len(result.ranked), int(self.store.get("answer_total") or 0)))
+        self.store.put(NEWEST, bool(self.store.get(NEWEST)) and _stand_ins(result.ranked))
+        rest = [r for r in result.ranked if r.conv not in tried][:ANSWER_CONVS]
+        used = sum(u.est_tokens for u in self.store.units("unread"))
+        kept = self.answer_units(rest, self.answer_budget(), used)
+        self.store.save_ranked(kept)
+        sent = self.store.units("unread")
+        total = int(self.store.get("answer_total") or 0)
+        if not sent:
+            _, read = self.answer_counts()
+            note = read_note(read, total, self.newest())
+            self.store.finish_chat(task.task_id, f"There was nothing more to read: {note}", "said")
+            self.store.finish_task(task.task_id, "done")
+            return
+        self.set_state("reading", LABEL_ANSWERING, **self.progress())
+        self.answer_call(sent, earlier=before)
+        after = self.store.get("answer") or {}
+        _, read = self.answer_counts()
+        if after.get("failed_more"):
+            nxt = _count(len({u.conv for u in sent}), "conversation")
+            reply = (f"The AI service gave no answer from the next {nxt}; the answer is as before. Say “read more” "
+                     "to try again.")
+            state = "error"
+        else:
+            reply = f"Read {_count(len(kept), 'more conversation')}: {read_note(read, total, self.newest())}"
+            left = max(0, total - read)
+            reply += f" {_n(left)} left; say “read more” again for the next ones." if left else " That is all of them."
+            state = "done"
+        self.store.finish_chat(task.task_id, reply, state)
+        self.store.finish_task(task.task_id, "done")
+        self.store.event("refined", v=self.store.current_v(), more=True)
 
     def answer_room(self) -> tuple[int, int]:
         """(tokens one answer request may hold, its answer room): bigger on a paid plan."""
@@ -619,32 +736,12 @@ class _Job:
         result = funnel.top_conversations(self.conn, plan, limit=ANSWER_CONVS, fallback=not named,
                                           exact=frozenset({asked} if asked else ()),
                                           question=str(self.store.get("request", "") or ""))
-        total, room = self.answer_room()
-        overhead = llm.estimate_tokens(prompts.ANSWER_SYSTEM + json.dumps(prompts.answer_schema())) + \
-            llm.estimate_tokens(str(self.store.get("request", "") or "")) + 200
-        budget = max(600, total - room - overhead)
-        kept, used = [], 0
+        kept = []
+        # every matching conversation is counted, so the answer says how many it read of how many ("read more")
+        self.store.put("answer_total", len(result.ranked))
+        self.store.put(NEWEST, _stand_ins(result.ranked))
         if not self.store.units():      # a search cut short after its units were kept keeps them
-            for r in result.ranked[:ANSWER_CONVS]:
-                ids = self.store.next_ids()
-                new_units, blocks, metas = units.build_units(
-                    self.conn, self.session_dir / "blobs", [r], plan, self.masker,
-                    unit_tokens=self.limits.unit_tokens, resume_tokens=self.limits.resume_tokens,
-                    cpt=self.ledger.chars_per_token(), start_unit=ids["unit"], start_e=ids["e"], start_a=ids["a"],
-                    sent=set())
-                size = sum(u.est_tokens for u in new_units)
-                if not new_units or (kept and used + size > budget):
-                    continue
-                if not kept and size > budget:        # the best conversation alone is too long: its first parts
-                    new_units = _first_units(new_units, budget)
-                    keep_ids = {u.unit_id for u in new_units}
-                    blocks = [b for b in blocks if b.unit_id in keep_ids]
-                r.status = "unit"
-                kept.append(r)
-                used += sum(u.est_tokens for u in new_units)
-                self.store.add_units(new_units, blocks, metas)
-                if used >= budget:
-                    break
+            kept = self.answer_units(result.ranked[:ANSWER_CONVS], self.answer_budget())
             self.store.save_ranked(kept)
         for st in result.stages:
             self.store.save_stage(st["n"], st["name"], st["label"], len(kept) or st["count"])
@@ -659,17 +756,20 @@ class _Job:
             self.store.event("stage", n=st["n"], name=st["name"], count=len(kept))
         log.info("ask %s answer search: %d items, %d conversations sent", self.tag, result.matched, len(kept))
 
-    def answer_call(self, sent: list[Unit]) -> None:
-        """One ANSWER call over these units; the answer, its quoted emails (as rows) and the units' status."""
+    def answer_call(self, sent: list[Unit], earlier: dict | None = None) -> None:
+        """One ANSWER call over these units; the answer, its quoted emails (as rows) and the units' status.
+        earlier: the answer so far ("read more"), which the AI is given and the new answer is merged with."""
         request = str(self.store.get("request", "") or "")
+        earlier = earlier if isinstance(earlier, dict) and earlier.get("text") and not earlier.get("failed") else None
         owner = indexdb.owner(self.conn).get("email") or ""
         _, room = self.answer_room()
         data: dict | None = None
         todo = list(sent)
         for _ in range(3):
             unit_dicts = [askread._unit_dict(self.store, u) for u in todo]
-            system, user, schema = prompts.ANSWER_SYSTEM, prompts.answer_user(request, self.today, unit_dicts, owner), \
-                prompts.answer_schema()
+            system, schema = prompts.ANSWER_SYSTEM, prompts.answer_schema()
+            user = prompts.answer_user(request, self.today, unit_dicts, owner,
+                                       earlier=str(earlier.get("text") or "") if earlier else "")
             req = ChatRequest(purpose="answer", system=system, user=user, schema_name="answer", schema=schema,
                               max_output_tokens=room, effort="low",
                               est_input_tokens=llm.estimate_tokens(system + user + json.dumps(schema)))
@@ -707,6 +807,16 @@ class _Job:
             parts.append({"text": " ".join(p["text"].split())[:300], "src": [{"item_id": i} for i in ids[:10]]})
             cited += ids
         shown = list(dict.fromkeys(cited)) or sorted({i for i in sent_ids.values() if i is not None})
+        if not cited and self.newest():
+            # the newest conversations stood in for words no email holds: none of their emails is shown as
+            # the answer's, unless the AI quoted it
+            shown = []
+        if earlier is not None:
+            if failed:          # the next conversations gave no answer: the answer stays as it was
+                text, parts = str(earlier["text"]), list(earlier.get("parts") or [])
+            else:
+                parts = (list(earlier.get("parts") or []) + parts)[:2 * prompts.MAX_POINTS]
+            shown = list(dict.fromkeys([*(earlier.get("items") or _part_items(earlier)), *shown]))
         rows, metas = mails.rows_for_items(self.conn, shown, tz_min=textutil.tz_minutes(self.store.get("tz_min")))
         for r, rid in zip(rows, self.store.row_ids_for([[r.row_key] for r in rows]), strict=True):
             r.row_id = rid
@@ -716,12 +826,20 @@ class _Job:
         read = {t.unit_id for t in todo}
         for u in self.store.units():
             if u.unit_id in read:
-                self.store.set_unit_status(u.unit_id, "read")
+                # the next conversations of "read more" that gave no answer are not read: tried again next time
+                self.store.set_unit_status(u.unit_id, "failed" if earlier is not None and failed else "read")
             elif u.status == "unread":            # dropped to fit the request: not read, and said so
                 self.store.set_unit_status(u.unit_id, "failed")
         emails = len({i for i in sent_ids.values() if i is not None})
-        self.store.put("answer", {"text": text, "parts": parts, "convs": len({u.conv for u in todo}),
-                                  "emails": emails, "quoted": len(set(cited)), "failed": failed})
+        convs = len({u.conv for u in todo})
+        answer = {"text": text, "parts": parts, "convs": convs, "emails": emails, "quoted": len(set(cited)),
+                  "failed": failed, "items": shown}
+        if earlier is not None:
+            answer.update(convs=int(earlier.get("convs") or 0) + (0 if failed else convs),
+                          emails=int(earlier.get("emails") or 0) + (0 if failed else emails),
+                          quoted=int(earlier.get("quoted") or 0) + (0 if failed else len(set(cited))),
+                          failed=False, failed_more=failed)
+        self.store.put("answer", answer)
 
     # ------------------------------------------------------------------ step 3: person timeline
     def timeline_step(self) -> None:
@@ -820,7 +938,7 @@ class _Job:
         what = askplan.what_text(self.plan)
         if not matched:
             return (f"No emails {f'mention {what}' if words else 'matched'} (subjects, bodies and attachments "
-                    "searched). Try another word or a client name.")
+                    "searched).")
         # Emails did match, but the search set every conversation aside (dates, client, events, mass mail):
         # never "no emails mention" then; say what set them aside, with the counts the chips show.
         aside = "; ".join(f"{_n(p['count'])} {p['label'] if words else _pile_words(p)}"
@@ -845,12 +963,14 @@ class _Job:
         if self.sent is None:
             self.sent = units.sent_keys_from_blocks(self.store.blocks_of_kind(("att_header", "tracker_row")))
         ids = self.store.next_ids()
+        left: dict = {}
         new_units, blocks, metas = units.build_units(
             self.conn, self.session_dir / "blobs", queued, self.plan, self.masker,
             unit_tokens=self.limits.unit_tokens, resume_tokens=self.limits.resume_tokens,
             cpt=self.ledger.chars_per_token(), start_unit=ids["unit"], start_e=ids["e"], start_a=ids["a"],
-            sent=self.sent)
+            sent=self.sent, left_out=left)
         self.store.add_units(new_units, blocks, metas)
+        keep_left_out(self.store, left, [u.unit_id for u in new_units])
         self.note_namesakes(new_units)
         self.store.set_ranked_status([r.conv for r in queued], "unit")
         self.queue_extracts(new_units)
@@ -1071,7 +1191,7 @@ class _Job:
             return EXIT_DONE
         rc, uc, cp = self.store.ranked_counts(), self.store.unit_counts(), self.store.conv_progress()
         if rc["queued"] == 0 and rc["over_cap"] == 0 and uc["unread"] == 0 and uc["failed"] == 0:
-            label = done_label(rc["all"], prog["rows"], prog["review"])
+            label = _with_left_out(self.store, done_label(rc["all"], prog["rows"], prog["review"]))
             empty = None
             if not prog["rows"] and prog["outside"]:
                 # Something was found, but your filter (dates, client, skill or event) set it aside: say so,
@@ -1345,9 +1465,16 @@ def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., 
     plan = store.plan()
     if plan is None or plan.route != "mails":
         plan = mails.plan_for(request, conn, today or date.today()) or askplan.mails_plan(None)
-    info = mails.mail_rows(conn, plan, tz_min=textutil.tz_minutes(store.get("tz_min")))
-    if info.get("who"):
+    within = store.get("within_items")
+    info = mails.mail_rows(conn, plan, tz_min=textutil.tz_minutes(store.get("tz_min")),
+                           within=within if isinstance(within, list) else None)
+    if len(info.get("namesakes") or []) > 1 or info.get("several"):
+        # everyone by that name, or every address of one person, as listed: kept by name, as "Name <address>"
+        # (and a question built from it) is that address only
+        plan.person = info["who"].get("name") or plan.person
+    elif info.get("who"):
         plan.person = mails.who_text(info, plan)
+    # nobody found: plan.person stays as typed, never shown as someone found ("With: Priya Sharma <...>")
     store.save_plan(plan)
     rows = info["rows"]
     for r, rid in zip(rows, store.row_ids_for([[r.row_key] for r in rows]), strict=True):
@@ -1356,7 +1483,14 @@ def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., 
     store.add_items_meta(info["metas"])
     store.put("columns", plan.columns)
     store.put("also_found", info.get("also_found") or [])
-    chips = askplan.chips(plan, stages=[], piles=[], also_found=info.get("also_found"))
+    # the chips say what was listed: no "With" for someone not found (the words searched instead), and no start
+    # date the question did not ask
+    d1, d2 = mails.shown_dates(plan, info.get("first_day") or "")
+    view = dataclasses.replace(plan, date_from=d1, date_to=d2, extra_terms=list(plan.extra_terms or []))
+    if info.get("not_found"):
+        view.person = None
+        view.extra_terms += [info["as_word"]] if info.get("as_word") else []
+    chips = askplan.chips(view, stages=[], piles=[], also_found=info.get("also_found"))
     store.put("understood", chips)
     store.put("searched", {"mails": True})
     store.put("mailbox_dates", mails.mailbox_dates(conn))   # what "in March" means in a message typed after it
@@ -1379,6 +1513,61 @@ def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., 
     store.event("done", label=label)
 
 
+def _files_plan_for(request: str, conn, today: date) -> Plan:
+    """The files plan of a question, its dates and names read against this mailbox."""
+    known = lambda name: mails.is_known(conn, name)      # noqa: E731
+    found = askplan.files_request(request, known, today=today, stats=mails.mailbox_dates(conn)) or {}
+    return askplan.files_plan_for(request, found, today=today, stats=mails.mailbox_dates(conn))
+
+
+def _build_files(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., None] | None = None,
+                 today: date | None = None) -> None:
+    """A list of attachments (route "files"), found and listed from the mailbox with no AI."""
+    request = str(store.get("request", "") or "")
+    plan = store.plan()
+    if plan is None or plan.route != "files":
+        plan = _files_plan_for(request, conn, today or date.today())
+    info = files.file_rows(conn, plan, tz_min=textutil.tz_minutes(store.get("tz_min")))
+    if info.get("who"):
+        plan.person = mails.who_text(info, plan)
+    store.save_plan(plan)
+    rows = info["rows"]
+    for r, rid in zip(rows, store.row_ids_for([[r.row_key] for r in rows]), strict=True):
+        r.row_id = rid
+    rev = store.replace_rows(rows, [])
+    store.add_items_meta(info["metas"])
+    columns = plan.columns
+    if any((r.info["cells"].get("found") or {}).get("v") not in (None, "", "Not stated") for r in rows):
+        columns = [dict(c, hidden=False) if c["key"] == "found" else c for c in columns]
+    store.put("columns", columns)
+    store.put("also_found", info.get("also_found") or [])
+    d1, d2 = mails.shown_dates(plan, info.get("first_day") or "")
+    view = dataclasses.replace(plan, date_from=d1, date_to=d2, extra_terms=list(plan.extra_terms or []))
+    if info.get("not_found"):
+        view.person = None
+        view.extra_terms += [info["as_word"]] if info.get("as_word") else []
+    store.put("understood", askplan.chips(view, stages=[], piles=[], also_found=info.get("also_found")))
+    store.put("searched", {"files": True})
+    store.put("mailbox_dates", mails.mailbox_dates(conn))
+    text = files.headline(info, plan)
+    store.put("answer", {"text": text, "parts": [], "count": info["count"]})
+    store.put("empty_label", None if rows else text)
+    n = len(rows)
+    label = f"Listed {_count(info['count'], 'attachment')}." if info["count"] else "No attachments matched."
+    store.put("list_label", label)
+    fields = {"matched": info["count"], "set_aside": 0, "convs": 0, "cap": 0, "cap_hit": False, "done": 0,
+              "total": 0, "rows": n, "review": 0, "outside": 0, "unread": 0, "eta_s": 0, "why": None,
+              "resume_at": None, "note": None, "error": None}
+    store.event("understood")
+    store.event("rows", rows_rev=rev, rows=n, review=0, outside=0)
+    if set_state is not None:
+        set_state("done", label, **fields)
+    else:
+        AskStore.write_state(ask_dir, state="done", label=label, **fields)
+        store.event("state", state="done", label=label)
+    store.event("done", label=label)
+
+
 # --------------------------------------------------------------------------------------------- a list's life
 # A list made without the AI (people, emails) is finished once built. The AI may then change it (the question's
 # own "everyone except acmetalent", or a message typed after it); whatever happens to those changes, the list
@@ -1387,7 +1576,7 @@ def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., 
 def built_list(store: AskStore) -> bool:
     """A list of people or emails, already built."""
     plan = store.plan()
-    return plan is not None and plan.route in ("directory", "mails") and store.get("searched") is not None
+    return plan is not None and plan.route in ("directory", "mails", "files") and store.get("searched") is not None
 
 
 def _first(task: Task) -> bool:
@@ -1434,14 +1623,36 @@ def _close_changes(store: AskStore, why: str, again: str = "") -> None:
 def _list_label(store: AskStore) -> str:
     """The list's own label: as built ("Everyone in this mailbox: 103 people and companies."), or as the
     question's narrowing left it."""
+    plan = store.plan()
+    if plan is not None and plan.route in ("mails", "files"):
+        return mails_list_label(store)
     label = str(store.get("list_label") or "")
     if label:
         return label
-    plan = store.plan()          # built before the label was kept
-    if plan is not None and plan.route == "mails":
-        n = int((store.get("answer") or {}).get("count") or 0)
-        return f"Listed {_count(n, 'email')}." if n else "No emails matched."
     return f"Everyone in this mailbox: {_n(len(store.rows()))} people and companies."
+
+
+def mails_list_label(store: AskStore, v: int | None = None, counts: dict | None = None) -> str:
+    """A list of emails' label as its table is now: "Listed 24 emails." as built, "Showing 3 of the 24 emails
+    listed." or "None of the 24 emails listed are left." after a change (a filter, a deleted row)."""
+    n = int((store.get("answer") or {}).get("count") or 0)
+    plan = store.plan()
+    noun = "attachment" if plan is not None and plan.route == "files" else "email"
+    built = str(store.get("list_label") or "") or (f"Listed {_count(n, noun)}." if n else f"No {noun}s matched.")
+    if not n:
+        return built
+    try:
+        v = store.current_v() if v is None else v
+        now = int((counts if counts is not None else table.counts(store, v)).get("answer") or 0)
+        first = int(table.counts(store, 1).get("answer") or 0)
+    except Exception as e:          # the label as built: only the words lag behind
+        log.info("mail list counts unavailable: %s", type(e).__name__)
+        return built
+    if now == first:
+        return built
+    if not now:
+        return f"None of the {_count(n, noun)} listed are left."
+    return f"Showing {_n(now)} of the {_count(n, noun)} listed."
 
 
 def _list_done(store: AskStore) -> tuple[str, dict]:
@@ -1501,6 +1712,8 @@ def run_static(ask_dir: Path, session_dir: Path) -> None:
             return
         if store.get("kind") == "mails":
             _build_mails(store, ask_dir, conn)
+        elif store.get("kind") == "files":
+            _build_files(store, ask_dir, conn)
         else:
             _build_directory(store, ask_dir, conn)
         log.info("ask %s built without AI", tag)
@@ -1521,6 +1734,113 @@ def run_static(ask_dir: Path, session_dir: Path) -> None:
 
 
 run_directory = run_static      # the name the directory had before mail lists joined it
+
+
+NEWEST = "answer_newest"     # meta key: no email held the question's words; the newest conversations stood in
+
+
+def read_note(read: int, total: int, newest: bool = False) -> str:
+    """"Read the 9 most relevant of 143 matching conversations." (or all of them). newest: no email held the
+    words of the question and the newest conversations were read instead: never called matching then."""
+    read, total = int(read or 0), max(int(total or 0), int(read or 0))
+    if newest:
+        return (f"No email held the words of your question, so the {_n(read)} newest "
+                f"{'conversation was' if read == 1 else 'conversations were'} read instead.")
+    if read >= total:
+        return f"Read {read_all(total)}."
+    return f"Read the {_n(read)} most relevant of {_count(total, 'matching conversation')}."
+
+
+# "read more", "read the rest", "keep reading", "read the next ones", "more conversations please"
+_MORE = re.compile(r"(?i)^\s*(?:(?:please|ok(?:ay)?|now|and|then)[\s,]+)*(?:read|go\s+through|look\s+at|check)\s+"
+                   r"(?:the\s+)?(?:more|rest|others|remaining|next(?:\s+(?:ones|batch|\d+))?|all(?:\s+of\s+them)?)"
+                   r"(?:\s+(?:ones|conversations?|emails?|of\s+them|too|as\s+well))?(?:\s+please)?\s*[.!?]*\s*$|"
+                   r"^\s*(?:keep|continue)\s+reading(?:\s+please)?\s*[.!?]*\s*$|"
+                   r"^\s*(?:read\s+)?more\s+(?:conversations|emails)(?:\s+please)?\s*[.!?]*\s*$")
+
+
+def wants_more(text: str) -> bool:
+    """A message asking a written answer to read the next conversations ("read more", "read the rest")."""
+    return bool(_MORE.match(text or ""))
+
+
+def _part_items(answer: dict) -> list[int]:
+    """The emails an answer stored before it kept its "items" cites (its points' sources)."""
+    out: list[int] = []
+    for p in answer.get("parts") or []:
+        for s in (p.get("src") if isinstance(p, dict) else None) or []:
+            if isinstance(s, dict) and isinstance(s.get("item_id"), int):
+                out.append(s["item_id"])
+    return out
+
+
+def _stand_ins(ranked: list) -> bool:
+    """These conversations are funnel.top_conversations' stand-ins (no email held the words): the newest."""
+    return bool(ranked) and all(r.match == "newest" for r in ranked)
+
+
+LEFT_OUT = "left_out"     # meta key: {unit_id: {"emails", "tracker_rows": counts, "atts", "part": file blobs}}
+
+
+def _with_left_out(store: AskStore, label: str) -> str:
+    """A state label, with what the conversations read left out (counts only: state.json holds no words)."""
+    try:
+        note = left_out_note(left_out(store))
+    except Exception as e:          # the label is still right without it
+        log.info("left-out counts skipped: %s", type(e).__name__)
+        note = None
+    return f"{label.rstrip()} {note}" if note else label
+
+
+def keep_left_out(store: AskStore, left: dict, unit_ids: list[str]) -> None:
+    """Keeps what units.build_units left out of these units (stored units only): counts and file blobs, no
+    words of any email."""
+    mine = {u: left[u] for u in unit_ids if left.get(u)}
+    if mine:
+        store.put(LEFT_OUT, {**(store.get(LEFT_OUT) or {}), **mine})
+
+
+def left_out(store: AskStore) -> dict:
+    """What the conversations read left out, added up: {"emails": emails of long conversations not read,
+    "tracker_rows": matching tracker rows not sent, "atts": attachments that could not be read, "part":
+    attachments read only in part}. Counts only."""
+    by_unit = store.get(LEFT_OUT) or {}
+    out = {"emails": 0, "tracker_rows": 0, "atts": 0, "part": 0}
+    if not isinstance(by_unit, dict) or not by_unit:
+        return out
+    read = {u.unit_id for u in store.units("read")}
+    atts: set[str] = set()
+    part: set[str] = set()
+    for uid, x in by_unit.items():
+        if uid not in read or not isinstance(x, dict):
+            continue
+        out["emails"] += int(x.get("emails") or 0)
+        out["tracker_rows"] += int(x.get("tracker_rows") or 0)
+        atts.update(x.get("atts") or [])
+        part.update(x.get("part") or [])
+    out["atts"], out["part"] = len(atts), len(part - atts)
+    return out
+
+
+def left_out_note(counts: dict | None) -> str | None:
+    """"12 emails in long conversations were not read. 3 attachments could not be read (too large, scanned or
+    locked). 1 attachment was read only in part (its first pages)." None when nothing was left out."""
+    c = counts or {}
+
+    def were(n) -> str:
+        return "was" if int(n) == 1 else "were"
+
+    out = []
+    if c.get("emails"):
+        out.append(f"{_count(c['emails'], 'email')} in long conversations {were(c['emails'])} not read.")
+    if c.get("tracker_rows"):
+        out.append(f"{_count(c['tracker_rows'], 'matching row')} of long tracker files {were(c['tracker_rows'])} "
+                   "not read.")
+    if c.get("atts"):
+        out.append(f"{_count(c['atts'], 'attachment')} could not be read (too large, scanned or locked).")
+    if c.get("part"):
+        out.append(f"{_count(c['part'], 'attachment')} {were(c['part'])} read only in part (the first pages).")
+    return " ".join(out) or None
 
 
 def _first_units(us: list[Unit], budget: int) -> list[Unit]:

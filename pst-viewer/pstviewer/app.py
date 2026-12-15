@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import csv
 import html
+import io
 import ipaddress
 import json
 import logging
@@ -24,14 +26,15 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from . import (__version__, askchat, askexport, askplan, askstore, config, emlbuild, export, indexdb, mails, picker,
-               ratelimit, refine, search, store, table, textutil, triage, workfolder)
+from . import (__version__, askchat, askexport, askjob, askplan, askstore, config, emlbuild, export, files, indexdb,
+               mails, picker, ratelimit, refine, search, store, table, textutil, triage, workfolder)
 from .sessions import (ASK_GONE, BROKEN_LABELS, FINAL_STATES, NOT_PST, Session, SessionError, index_failed_label,
                        index_label, index_stage_words, manager)
 from .worker import read_json
@@ -299,8 +302,14 @@ async def _json(request: Request) -> dict:
             raise SessionError("This request is too large.", 413)
     try:
         data = json.loads(buf or b"{}")
+    except RecursionError:              # nested too deep to read
+        raise SessionError(BAD_REQUEST, 400, "bad_request") from None
     except ValueError:
         return {}
+    try:                                # a lone UTF-16 surrogate ("\\ud800") is valid JSON but no UTF-8 text
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
+    except (UnicodeEncodeError, RecursionError):
+        raise SessionError(BAD_REQUEST, 400, "bad_request") from None
     return data if isinstance(data, dict) else {}
 
 
@@ -355,12 +364,86 @@ def _status(s: Session, full: bool = False) -> dict:
 
 @app.exception_handler(SessionError)
 async def _session_error(_request: Request, exc: SessionError):
-    return _err(str(exc), exc.status, code=exc.code or None)
+    resp = _err(str(exc), exc.status, code=exc.code or None)
+    if exc.extra:
+        resp = JSONResponse({**exc.extra, **json.loads(resp.body)}, status_code=exc.status)
+    return resp
 
 
 @app.exception_handler(search.SearchError)
 async def _search_error(_request: Request, exc: search.SearchError):
     return _err(str(exc), 400)
+
+
+# Every other error answers in the same {"error", "code"} shape, never FastAPI's {"detail"} or a plain-text 500.
+# Only the error's type is logged: its message could hold a value from the request or a mailbox.
+BAD_REQUEST = "This request is not valid. Reload the page and try again."
+BUSY = "The server is busy right now. Please try again in a moment."
+INTERNAL = "Something went wrong on the server. Please try again."
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(_request: Request, _exc: RequestValidationError):
+    return _err(BAD_REQUEST, 400, code="bad_request")
+
+
+@app.exception_handler(OverflowError)
+async def _overflow(_request: Request, _exc: OverflowError):
+    """A number past SQLite's 64-bit range in a path, query or body (an id, offset or version): no such thing."""
+    return _err(BAD_REQUEST, 400, code="bad_request")
+
+
+@app.exception_handler(sqlite3.OperationalError)
+async def _db_busy(request: Request, exc: sqlite3.OperationalError):
+    log.warning("%s %s: database busy (%s)", request.method, _route_of(request), type(exc).__name__)
+    return _err(BUSY, 503, headers={"Retry-After": "2"}, code="busy")
+
+
+def _route_of(request: Request) -> str:
+    """The route's pattern (/api/sessions/{sid}/...), not the path: no ids in the log."""
+    route = request.scope.get("route")
+    return getattr(route, "path", None) or "?"
+
+
+async def _unexpected(request: Request, exc: Exception):
+    """The last resort, for an error in a middleware itself (Starlette then raises it again to the server)."""
+    log.error("%s %s: unexpected error (%s)", request.method, _route_of(request), type(exc).__name__)
+    return _secure_headers(request, _err(INTERNAL, 500, code="internal"))
+
+
+app.add_exception_handler(Exception, _unexpected)
+
+
+class CatchAll:
+    """Any other error in a route answers {"error", "code": "internal"} with status 500. It is caught here, inside
+    the guard middleware (which adds its headers), rather than by an Exception handler: Starlette raises such an
+    error again to the server, which would log its message, and the message may hold a value from a mailbox."""
+
+    def __init__(self, app_):
+        self.app = app_
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def sender(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, sender)
+        except Exception as exc:
+            route = getattr(scope.get("route"), "path", None) or "?"
+            log.error("%s %s: unexpected error (%s)", scope.get("method"), route, type(exc).__name__)
+            if not started:            # else the answer is already on its way: it just ends here
+                await _err(INTERNAL, 500, code="internal")(scope, receive, send)
+
+
+app.add_middleware(CatchAll)        # added before the guard, so it runs inside it
 
 
 def _secure_headers(request: Request, response: Response) -> Response:
@@ -454,13 +537,11 @@ async def healthz():
     it says whether disk space is low but not how much the server has."""
     free = manager.free_bytes()
     reserve = int(config.DISK_RESERVE_GB * config.GB)
-    with manager.lock:
-        states = [s.state for s in manager.sessions.values()]
-        queue = len(manager.queue)
+    counts = manager.health_counts()        # no manager lock: answers even while a request holds it
     ok = free >= reserve or config.MODE == "local"
     body = {"ok": ok, "app": "pst-viewer", "version": __version__, "instance": config.INSTANCE_ID,
-            "mode": config.MODE, "draining": manager.draining(), "files_open": len(states),
-            "busy": sum(1 for st in states if st in ("uploading", "queued", "processing")), "queue": queue,
+            "mode": config.MODE, "draining": manager.draining(), "files_open": counts["files_open"],
+            "busy": counts["busy"], "queue": counts["queue"],
             "low_disk": free < reserve}
     if free < reserve:
         body["problem"] = "Free disk space is below PSTV_DISK_RESERVE_GB."
@@ -1137,6 +1218,15 @@ def attachment(request: Request, sid: str, aid: int, inline: int = 0):
         a = db.execute("SELECT * FROM attachments WHERE id=?", (aid,)).fetchone()
     if a is None:
         return _err("This attachment was not found.", 404)
+    if a["embedded_item_id"] and not a["blob"]:
+        # an attached email: the email itself, as an .eml file that any mail program opens
+        with _db(s) as db:
+            data = emlbuild.build_eml(db, s.dir / "blobs", a["embedded_item_id"])
+        stem = (a["filename"] or "attached email").rsplit(".", 1)
+        base = stem[0] if len(stem) == 2 and stem[1].lower() in ("msg", "eml") else (a["filename"] or "attached email")
+        return Response(data, media_type="message/rfc822",
+                        headers={"Content-Disposition": _disposition("attachment", export.safe_name(f"{base}.eml")),
+                                 "Cache-Control": "private, no-store"})
     path = emlbuild.blob_path(s.dir / "blobs", a["blob"])
     if path is None:
         return _err("This attachment is not stored inside the mailbox.", 404)
@@ -1259,8 +1349,8 @@ ASK_TABS = ("answer", "review", "outside", "unread")
 NOT_READY = "Please wait until the first results appear, then try again."
 NO_AI_HERE = ("This list is built from the mailbox without AI, so it cannot read more emails or add new kinds of "
               "information. Ask a new question for that.")
-NOT_UNDERSTOOD = ("I did not understand that change. Try for example: hide Phone, sort by Last seen, or only rows "
-                  "where Company contains acme.")
+NOT_UNDERSTOOD = ("I did not understand that change. It can hide, show, sort, filter, rename or add columns; "
+                  "say which column and how.")
 # "everyone except acmetalent" while the AI is still narrowing it: a change or a file now would be of everyone
 NARROWING = "The list is still being narrowed as your question asks; type this again when it is done."
 NARROWING_OPS = "The list is still being narrowed as your question asks; try this again when it is done."
@@ -1268,8 +1358,17 @@ NOTHING_TO_UNDO = "Nothing to undo: this is the answer as it was found."
 BEFORE_NARROWED = "Nothing to undo: this is the whole list, before it was narrowed as your question asks."
 DOWNLOADS = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
              "csv": "text/csv; charset=utf-8", "pdf": "application/pdf",
-             "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
+             "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+             "json": "application/json; charset=utf-8", "txt": "text/plain; charset=utf-8",
+             "html": "text/html; charset=utf-8", "md": "text/markdown; charset=utf-8",
+             "emails": "application/zip", "attachments": "application/zip"}
+DOWNLOAD_NAMES = {"xlsx": "an Excel file", "csv": "a CSV file", "pdf": "a PDF", "docx": "a Word file",
+                  "json": "a JSON file", "txt": "a text file", "html": "a web page", "md": "a Markdown file",
+                  "emails": "a zip of its emails (.eml files)", "attachments": "a zip of its attachments"}
+ZIPS = ("emails", "attachments")
 MAX_DOWNLOAD_ROWS = 50_000
+MAX_ZIP_FILES = 5_000                 # emails or attachments in one zip; the rest are named in _left-out.txt
+MAX_ZIP_BYTES = 1024 ** 3             # bytes of attachments in one zip (before it is compressed)
 _ask_locks = [threading.Lock() for _ in range(64)]
 
 
@@ -1426,6 +1525,8 @@ class _Sources:
                "also_total": len(also)}
         if also:
             out["also"] = self.also(also)
+        if isinstance(c.get("att"), int) and not isinstance(c.get("att"), bool):
+            out["att"] = c["att"]        # a list of attachments: this file, to download
         return out
 
     def rows(self, rows: list[dict]) -> list[dict]:
@@ -1466,8 +1567,17 @@ def _answer(st: askstore.AskStore) -> dict | None:
         if isinstance(p, dict) and p.get("text"):
             refs = p.get("src") if isinstance(p.get("src"), list) else []
             parts.append({"text": str(p["text"]), "src": src.many(refs[:5]), "src_total": len(refs)})
-    return {"text": str(raw["text"]), "parts": parts, "convs": int(raw.get("convs") or 0),
-            "emails": int(raw.get("emails") or 0), "count": raw.get("count"), "failed": bool(raw.get("failed"))}
+    out = {"text": str(raw["text"]), "parts": parts, "convs": int(raw.get("convs") or 0),
+           "emails": int(raw.get("emails") or 0), "count": raw.get("count"), "failed": bool(raw.get("failed"))}
+    if st.get("answer_total") is not None:
+        # "Read the 9 most relevant of 143 matching conversations." and how many are left (read_more)
+        more = _answer_more(st)
+        out.update(read_note=askjob.read_note(more["read"], more["total"], bool(st.get(askjob.NEWEST))),
+                   matched_convs=more["total"],
+                   read_convs=more["read"], read_more=more["read_more"])
+    # what the conversations read left out (emails of long ones, files that could not be read): counts only
+    out["left_out"] = askexport.left_out_note(st)
+    return out
 
 
 def _has_table(st: askstore.AskStore) -> bool:
@@ -1560,7 +1670,12 @@ def _narrowing(st: askstore.AskStore, sid: str, aid: str) -> bool:
 def _note_counts(sid: str, aid: str, st: askstore.AskStore, v: int) -> None:
     """After a change made here, the progress line and History count the rows of the table shown now."""
     try:
-        manager.note_counts(sid, aid, table.counts(st, v))
+        counts = table.counts(st, v)
+        plan = st.plan()
+        # a list of emails: its label says how many are shown now ("Showing 3 of the 24 emails listed.")
+        label = askjob.mails_list_label(st, v, counts) if plan is not None and plan.route in ("mails", "files") and \
+            askjob.built_list(st) else None
+        manager.note_counts(sid, aid, counts, label=label)
     except Exception as exc:        # the change itself is made; only the counts shown lag behind
         log.info("ask counts not refreshed (%s)", type(exc).__name__)
 
@@ -1632,8 +1747,9 @@ async def create_ask(request: Request, sid: str):
     from_n = origin.get("n") if origin and isinstance(origin.get("n"), int) and not isinstance(origin.get("n"), bool) \
         else None
 
-    def start(given=None) -> tuple[str, str]:
-        """given: the plan a chat message was already read as (a changed list of emails)."""
+    def start(given=None, within: list[int] | None = None) -> tuple[str, str]:
+        """given: the plan a chat message was already read as (a changed list of emails); within: only these
+        emails, the ones the list it was typed after showed."""
         k = kind
         if given is not None and given.route in askstore.STATIC_KINDS:
             k = given.route
@@ -1647,6 +1763,8 @@ async def create_ask(request: Request, sid: str):
         if given is not None and k in askstore.STATIC_KINDS:
             with _ask_lock(aid), _ask_store(sid, aid) as b:
                 b.save_plan(given)
+                if within is not None and given.route == "mails":
+                    b.put("within_items", within)
         if k in askstore.STATIC_KINDS and state == "searching":
             state = manager.build_static(sid, aid)
         return aid, state
@@ -1661,7 +1779,7 @@ async def create_ask(request: Request, sid: str):
                     raise SessionError("That message is not a question to ask.", 400, "bad_request")
                 if entry["state"] == "asked" and entry.get("ask"):
                     return entry["ask"], manager.ask_state(sid, entry["ask"]).get("state") or "queued", False
-            aid, state = start(entry.get("plan"))       # takes the new ask's lock: not inside the other one
+            aid, state = start(entry.get("plan"), entry.get("within"))   # takes the new ask's lock, not the other
             with _ask_lock(from_aid), _ask_store(sid, from_aid) as a:
                 a.chat_asked(from_n, aid)
             return aid, state, True
@@ -1712,7 +1830,12 @@ def get_ask(request: Request, sid: str, aid: str):
             "current_v": v, "parent_v": version.get("parent"),
             "undo_label": version.get("label") if v > 1 else None, "rows_rev": a.get("rows_rev") or 0,
             "found": _found(a, v), "found_v": _found_v(a),
-            "summary": _summary(a), "answer": _answer(a), "chat": chat, "timeline": a.get("timeline"),
+            "summary": _summary(a), "answer": _answer(a), "chat": _chat_view(a, chat, sid, aid),
+            # "12 emails in long conversations were not read." (counts of what the conversations read left out)
+            "left_out": askexport.left_out_note(a),
+            "timeline": a.get("timeline"),
+            # a written answer: how many conversations matched, were read, and are left to read ("read more")
+            "read_more": _answer_more(a)["read_more"] if plan is not None and plan.route == "answer" else 0,
             "also_found": a.get("also_found"),
             "partial": st.get("state") != "done", "stopped": bool(a.get("stopped")),
             "empty_label": a.get("empty_label"),
@@ -1778,6 +1901,39 @@ def ask_table(request: Request, sid: str, aid: str, v: int = 0, tab: str = "answ
                 "filters": _jsonable(page.get("filters")), "counts": table.counts(a, v), "note": page.get("note")}
 
 
+ASK_SOURCES_ROWS = 5_000      # rows read for the Sources list of an answer
+ASK_SOURCES_MAX = 300         # source emails listed (the Excel file's Sources sheet has every one)
+
+
+@app.get("/api/sessions/{sid}/asks/{aid}/sources")
+def ask_sources(request: Request, sid: str, aid: str, v: int = 0):
+    """Every email the rows of the answer come from (newest first), for the chat's Sources list."""
+    _ask_session(request, sid)
+    with _ask_store(sid, aid) as a:
+        v = v or a.current_v()
+        if a.version(v) is None:
+            return _err("This version of the answer no longer exists.", 404)
+        if not _has_table(a):
+            return {"sources": [], "total": 0, "rows": 0, "v": v}
+        page = table.materialize(a, v, "answer", offset=0, limit=ASK_SOURCES_ROWS)
+        rows = page.get("rows") or []
+        refs: list[dict] = []
+        for r in rows:
+            refs += [x for x in r.get("src") or [] if isinstance(x, dict)]
+            for cell in (r.get("cells") or {}).values():
+                if isinstance(cell, dict):
+                    refs += [x for x in cell.get("src") or [] if isinstance(x, dict)]
+        seen: dict[int, dict] = {}
+        for src in table.sources(a, refs, limit=None):
+            item = src.get("item_id")
+            if isinstance(item, int) and item not in seen:
+                seen[item] = {"item_id": item, "date": src.get("date") or "", "sender": src.get("sender") or "",
+                              "subject": src.get("subject") or ""}
+        found = sorted(seen.values(), key=lambda x: str(x["date"]), reverse=True)
+        return {"sources": found[:ASK_SOURCES_MAX], "total": len(found), "v": v,
+                "rows": len(rows), "all_rows": int(page.get("total") or 0)}
+
+
 @app.post("/api/sessions/{sid}/asks/{aid}/ops")
 async def ask_ops(request: Request, sid: str, aid: str):
     _ask_session(request, sid)
@@ -1797,6 +1953,13 @@ async def ask_ops(request: Request, sid: str, aid: str):
         return _enqueue_after(sid, aid, result) if tasks else result
 
     return await run_in_threadpool(work)
+
+
+# "how many?", "how many are there", "count them", "what's the total": the rows shown, counted with no AI
+_HOW_MANY = re.compile(
+    r"(?i)\s*(?:(?:and\s+|so\s+)?how\s+many(?:\s+(?:are\s+there|is\s+that|are\s+they|of\s+them|of\s+those|"
+    r"in\s+total|total|rows|emails|people|is\s+it|now))?|count(?:\s+them|\s+those|\s+the\s+rows)?|"
+    r"what(?:'|\u2019)?s\s+the\s+(?:total|count)|total)\s*[?.!]*\s*")
 
 
 @app.post("/api/sessions/{sid}/asks/{aid}/refine")
@@ -1833,15 +1996,41 @@ async def ask_refine(request: Request, sid: str, aid: str):
 
             if open_:
                 fmt = askchat.file_only(text)
+                if fmt == "zip":
+                    # "as a zip": the files of a list of attachments, else the emails behind the answer
+                    fmt = "attachments" if plan.route == "files" else "emails"
                 if fmt:
                     not_while_narrowing()
                     n = a.add_chat(text, "", "file", fmt=fmt)
-                    return {"kind": "file", "fmt": fmt, "n": n}
+                    refine.note_chat(a, n, v=cur)
+                    offer = _download_offer(sid, aid, a, fmt, cur)
+                    return {"kind": "file", "fmt": fmt, "n": n, "download": offer, "reply": offer["reply"]}
+                if plan.route == "answer" and askjob.wants_more(text):
+                    # "read more", "read the rest": the next most relevant conversations, merged into this answer
+                    return _read_more(sid, aid, a, text=text)
+                if plan.route != "answer" and _HOW_MANY.fullmatch(text):
+                    # "how many?", "how many are there?": the rows shown now, counted here with no AI
+                    v = cur or a.current_v()
+                    n_rows = rows_now(a, v)
+                    if n_rows is not None:
+                        noun = {"mails": ("email", "emails"), "directory": ("person", "people"),
+                                "files": ("attachment", "attachments")}.get(
+                            plan.route, ("row", "rows"))
+                        reply = (f"{n_rows:,} {noun[0] if n_rows == 1 else noun[1]} in this list now"
+                                 + (", so far: the question is still being answered." if narrowing else "."))
+                        n = a.add_chat(text, reply, "said")
+                        return {"kind": "said", "reply": reply, "n": n}
             static = askstore.is_static(a, plan)
             # "include offers" adds to the filters of the version shown, not to the plan's first ones
             filters = table.effective_filters(a, cur) if not static else None
             companies = table.company_names(a) if not static else None
             ops = refine.parse_local(text, _columns(a, cur), plan, filters=filters, companies=companies)
+            if ops and all(o.get("op") == "read_more" for o in ops):
+                # "read more" with nothing left to read: said so, never "Done: Reading 50 more conversations."
+                nothing = _nothing_more(a, plan, static)
+                if nothing:
+                    n = a.add_chat(text, nothing, "said")
+                    return {"kind": "said", "reply": nothing, "n": n}
             # "and in 2023?", "emails from her", "what about selma?": it leans on this answer
             leans = bool(_LEANS.match(text) or _BACK_REFERENCE.search(text))
             # "emails from anyone but rhea", "emails sent to me or selma": a whole question for emails that leans
@@ -1858,11 +2047,24 @@ async def ask_refine(request: Request, sid: str, aid: str):
                 # other ones" or "emails with other people" (read as emails that mention "other"): the AI below
                 merged = None if askchat.NOT_IN_IT.search(text) else \
                     _mail_follow_up(s, text, plan, a.get("mailbox_dates") or {})
+                shown = _mails_shown(a, cur) if merged is not None else None
+                if merged is not None and shown is not None:
+                    # the list shown was changed ("only those with attachments", "remove the ones from x@y"):
+                    # "how many of those are from 2024" counts the emails shown, never the list the question
+                    # alone makes; another list ("and in 2023?") is for the AI, with the list
+                    merged = merged if shown != "cut" and askplan.follow_up_narrows(text) else None
                 if merged is not None:
-                    return _new_question(a, text, askplan.mails_question(merged), plan=merged)
+                    return _new_question(a, text, askplan.mails_question(merged), plan=merged,
+                                         within=shown if isinstance(shown, list) else None)
                 # "and the ones she replied to?", "for selma@larkspurtech.test": more than the rules read, about
                 # this list: the AI reads it with the list (and says when it is another question), never asked alone
                 to_ai = leans or cued
+            if ops is None and open_ and static:
+                # "only vendors": what someone is, never a word to look for in the rows. A role column filters it;
+                # with none, the AI reads it below (parse_mention never takes a role word)
+                role = refine.parse_role(text, _columns(a, cur))
+                if role:
+                    ops = [role]
             if ops is None and open_ and static:
                 # "only people from bluepeak", "remove ben": the rows of this list that mention it (as a whole
                 # word); when no row does, the AI reads the message below
@@ -1890,6 +2092,10 @@ async def ask_refine(request: Request, sid: str, aid: str):
             elif not ops:
                 not_while_narrowing()
                 v, reply = _typed_undo(a, cur)
+                if reply in (NOTHING_TO_UNDO, BEFORE_NARROWED):
+                    # nothing changed: a reply, never kept as a change ("Now 103 rows", "The changed answer")
+                    a.add_chat(text, reply, "said", rows=rows_now(a, v))
+                    return {"kind": "undo", "v": v, "reply": reply}
                 _note_counts(sid, aid, a, v)
                 a.add_chat(text, reply, "done", rows=rows_now(a, v))
                 return {"kind": "undo", "v": v, "reply": reply}
@@ -2007,11 +2213,147 @@ def _mail_follow_up(s: Session, text: str, plan, stats: dict):
     return askplan.mails_follow_up(text, plan, stats=stats)
 
 
-def _new_question(a: askstore.AskStore, text: str, question: str, plan=None) -> dict:
+def _mails_shown(a: askstore.AskStore, v: int) -> list[int] | str | None:
+    """The emails (ids) a list of emails shows in version v when they are not all the emails its question
+    gave (a row filtered out or deleted, or a list itself made of the emails shown in another); None when they
+    are, "cut" when the list holds only the newest of more emails than it keeps (the rest are not known here)."""
+    try:
+        rows = a.rows()
+        keys = {r.row_id: r.row_key for r in rows}
+        shown = []
+        for row in table._composed(a, v)["answer"]:
+            key = keys.get(row.get("id")) or ""
+            if not key.startswith("mail:"):
+                return None
+            shown.append(int(key[5:]))
+    except (ValueError, TypeError, KeyError, sqlite3.Error):
+        return None
+    within = a.get("within_items")
+    if within is None and len(set(shown)) == len(rows):
+        return None
+    count = int((a.get("answer") or {}).get("count") or 0)
+    return "cut" if count > len(rows) else sorted(set(shown))
+
+
+def _new_question(a: askstore.AskStore, text: str, question: str, plan=None, within: list[int] | None = None) -> dict:
     """A chat message that is another question: kept in this answer's chat, for the browser to ask. plan: the
-    list of emails it was read as, which the new question is built from (no reading again, no AI)."""
-    n = a.add_chat(text, question[:1000], "new", plan=plan)
+    list of emails it was read as, which the new question is built from (no reading again, no AI). within: only
+    these emails (the ones of the changed list shown)."""
+    n = a.add_chat(text, question[:1000], "new", plan=plan, within=within)
     return {"kind": "new", "n": n, "question": question[:1000]}
+
+
+ASKED_NEW = "Asked as a new question."
+ALL_READ = "All {n} matching conversations were read already: there is nothing more to read for this answer."
+NOTHING_MORE_LIST = "There is nothing more to read: this list has every {what} already."
+_LIST_HAS = {"directory": "person and company found in this mailbox", "mails": "email that matches your question",
+             "files": "attachment that matches your question"}
+
+
+def _nothing_more(a: askstore.AskStore, plan, static: bool) -> str | None:
+    """Why a typed "read more" reads nothing: a list made without the AI has everything already, and a table
+    whose matching conversations were all taken for reading has none left. None: there is more to read."""
+    if static:
+        route = plan.route if plan is not None and plan.route in _LIST_HAS else str(a.get("kind") or "")
+        return NOTHING_MORE_LIST.format(what=_LIST_HAS.get(route, "row found for your question"))
+    rc = a.ranked_counts()
+    if rc["over_cap"]:
+        return None
+    if not rc["all"]:
+        return "No conversations matched this question, so there is nothing more to read."
+    if rc["all"] == 1:
+        return "The one matching conversation was read already: there is nothing more to read."
+    return ALL_READ.format(n=f"{rc['all']:,}").replace(" for this answer.", ".")
+
+
+def _download_offer(sid: str, aid: str, a: askstore.AskStore, fmt: str, v: int) -> dict:
+    """The one file a message asked for ("make it a pdf"), for the page to start at once: its format, its
+    address (the page adds its time zone as &tz=) and the answer it is of (its question and version)."""
+    question = str(a.get("shown") or a.get("request") or "").strip()
+    name = DOWNLOAD_NAMES.get(fmt, "a file")
+    offer = {"format": fmt, "url": f"/api/sessions/{sid}/asks/{aid}/download?format={fmt}&v={v}&tab=answer",
+             "ask": aid, "v": v, "of": question[:200]}
+    try:
+        counts = table.counts(a, v)
+        too_many = sum(int(counts.get(k) or 0) for k in ("answer", "review", "outside")) > MAX_DOWNLOAD_ROWS
+    except Exception:
+        too_many = False
+    if too_many:
+        offer.update(url=None, too_many=True)
+        offer["reply"] = (f"The answer to “{question[:120]}” has more than {MAX_DOWNLOAD_ROWS:,} rows, too many for "
+                          "one file. Narrow it first, for example to one year or one client.")
+    else:
+        offer["reply"] = f"Here is the answer to “{question[:120]}” as {name}."
+    return offer
+
+
+def _answer_more(a: askstore.AskStore) -> dict:
+    """A written answer's reading: matching conversations, those read, and how many are left (read_more)."""
+    total = int(a.get("answer_total") or 0)
+    read = len({u.conv for u in a.units("read")})
+    return {"total": total, "read": read, "read_more": max(0, total - read) if total else 0}
+
+
+def _read_more(sid: str, aid: str, a: askstore.AskStore, *, text: str | None) -> dict:
+    """The next most relevant conversations of a written answer, merged into it by the ask's child. text: the
+    chat message that asked for it (None from the API). The caller holds the ask's lock."""
+    more = _answer_more(a)
+    if not more["read_more"]:
+        reply = ALL_READ.format(n=more["total"] or more["read"])
+        n = a.add_chat(text, reply, "said") if text else None
+        return {"kind": "said", "reply": reply, "n": n, "read_more": 0}
+    _ai_ready()
+    _can_queue(a, sid, aid, refine_task=True)
+    if a.tasks(status="pending", kinds=("read_more",)) or a.tasks(status="running", kinds=("read_more",)):
+        raise SessionError(STILL_WORKING, 409, "busy")
+    task_id = a.add_task("read_more", [], [], {"answer": True}, -100)
+    if text:
+        a.add_chat(text, "", "working", task_id=task_id)
+    try:
+        manager.enqueue_ask(sid, aid)
+    except SessionError as e:
+        a.finish_task(task_id, "failed", "not queued")
+        if text:
+            a.finish_chat(task_id, str(e), "error")
+        raise
+    return {"kind": "queued", "reply": "Working on it…", "read_more": more["read_more"]}
+
+
+def _chat_view(a: askstore.AskStore, chat: list[dict], sid: str, aid: str) -> list[dict]:
+    """The chat with each turn's own facts: "note" (a message asked as a new question says so), "ai_sent" (what
+    went to the AI for it, dated: {"sent_rows", "columns", "at"}) and, for a file, "download" (the one file)."""
+    notes = refine.chat_notes(a)
+    out = []
+    for e in chat:
+        e = dict(e)
+        facts = notes.get(str(e.get("n"))) or {}
+        if facts.get("asked_new") and e.get("state") in ("new", "asked"):
+            e["note"] = ASKED_NEW
+        if isinstance(facts.get("ai_sent"), dict):
+            e["ai_sent"] = facts["ai_sent"]
+        if e.get("state") == "file" and e.get("fmt"):
+            v = int(facts.get("v") or a.current_v())
+            offer = _download_offer(sid, aid, a, e["fmt"], v)
+            e["download"] = {k: x for k, x in offer.items() if k != "reply"}
+        out.append(e)
+    return out
+
+
+@app.post("/api/sessions/{sid}/asks/{aid}/read-more")
+async def ask_read_more(request: Request, sid: str, aid: str):
+    """A written answer: read the next most relevant conversations and merge them into it."""
+    _ask_session(request, sid)
+    base_v = _int_arg(await _json(request), "base_v")
+
+    def work() -> dict:
+        with _ask_lock(aid), _ask_store(sid, aid) as a:
+            _check_base(a, base_v)
+            plan = _plan_of(a)
+            if plan is None or plan.route != "answer" or a.get("answer") is None:
+                raise SessionError("Only a finished answer in words can read more conversations.", 400, "bad_request")
+            return _read_more(sid, aid, a, text=None)
+
+    return await run_in_threadpool(work)
 
 
 @app.post("/api/sessions/{sid}/asks/{aid}/undo")
@@ -2044,11 +2386,181 @@ async def ask_continue(request: Request, sid: str, aid: str):
     return {"state": await run_in_threadpool(manager.continue_ask, sid, aid)}
 
 
+def _answer_items(a: askstore.AskStore, rows: list[dict], v: int | None = None) -> list[int]:
+    """The emails behind an answer: its written points' sources (the answer as it is now: an older version's
+    rows only), then its rows', in order, each once."""
+    seen: dict[int, None] = {}
+    answer = (a.get("answer") or {}) if v is None or v == a.current_v() else {}
+    for part in answer.get("parts") or [] if isinstance(answer, dict) else []:
+        for src in (part.get("src") or []) if isinstance(part, dict) else []:
+            if isinstance(src, dict) and isinstance(src.get("item_id"), int):
+                seen.setdefault(src["item_id"], None)
+    for iid in files.items_of(rows):
+        seen.setdefault(iid, None)
+    return list(seen)
+
+
+def _zip_name(used: set[str], name: str) -> str:
+    stem, dot, ext = name.rpartition(".")
+    unique, n = name, 2
+    while unique.lower() in used:
+        unique = f"{stem} ({n}).{ext}" if dot else f"{name} ({n})"
+        n += 1
+    used.add(unique.lower())
+    return unique
+
+
+def _index_csv(header: list[str], lines: list[list]) -> bytes:
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\r\n")
+    w.writerow([export.csv_cell(x) for x in header])
+    for line in lines:
+        w.writerow([export.csv_cell(x) for x in line])
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
+def _room_for(size: int) -> bool:
+    """On the office site, is there room to write this many more bytes and still keep the disk's reserve?"""
+    if config.MODE != "server":
+        return True
+    return manager.free_bytes() - size >= int(config.DISK_RESERVE_GB * config.GB)
+
+
+def _ask_zip(s: Session, what: str, items: list[int], atts: list[int] | None,
+             missing: list[str] | None = None) -> Path:
+    """A zip of an answer's emails (.eml, or .ics/.vcf for calendar items and contacts) or of their attachments
+    (atts: exactly these, for a list of attachments; missing: the names of the listed files that are not stored
+    in the mailbox), with _index.csv saying which email each file came from, and _left-out.txt naming whatever
+    is not in it. Written to a temporary file in the session folder."""
+    tmp = s.dir / f"ask-{what}-{secrets.token_hex(6)}.zip"
+    used: set[str] = {"_index.csv", "_left-out.txt"}       # the zip's own files: never a mailbox file's name
+    index: list[list] = []
+    left: list[str] = [f"{m}: not stored inside the mailbox, so it cannot be downloaded." for m in missing or []]
+    added = 0
+    total = 0
+    try:
+        with _db(s) as db, zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+            def meta(iid: int):
+                return db.execute("SELECT i.date, i.sender_name, i.sender_email, i.to_text, i.subject, f.path "
+                                  "FROM items i LEFT JOIN folders f ON f.id = i.folder_id WHERE i.id = ?",
+                                  (iid,)).fetchone()
+            if what == "emails":
+                for n, iid in enumerate(items):
+                    if n >= MAX_ZIP_FILES:
+                        left.append(f"{len(items) - n:,} more emails: a zip holds at most {MAX_ZIP_FILES:,}.")
+                        break
+                    try:
+                        r = _item_row(db, iid)
+                    except SessionError:
+                        left.append(f"Email {iid}: no longer in this mailbox.")
+                        continue
+                    stem = export.safe_name(f"{(r['date'] or '')[:10]} {r['subject'] or 'no subject'}".strip(), 100)
+                    if r["item_type"] == "appointment":
+                        data, ext = emlbuild.build_ics(r), "ics"
+                    elif r["item_type"] == "contact":
+                        data, ext = emlbuild.build_vcf(r), "vcf"
+                    else:
+                        data, ext = emlbuild.build_eml(db, s.dir / "blobs", iid), "eml"
+                    label = f"{(r['date'] or '')[:10]} {r['subject'] or '(no subject)'}".strip()
+                    if total + len(data) > MAX_ZIP_BYTES:
+                        left.append(f"{label}: the zip would be larger than {MAX_ZIP_BYTES // 1024 ** 2:,} MB; "
+                                    "download it from the mailbox.")
+                        continue
+                    if not _room_for(len(data)):
+                        left.append(f"{label}: the server is short of disk space; download it from the mailbox.")
+                        continue
+                    total += len(data)
+                    name = _zip_name(used, f"{stem}.{ext}")
+                    z.writestr(name, data)
+                    m = meta(iid)
+                    index.append([name, (m["date"] or "")[:16].replace("T", " ") if m else "",
+                                  people_addr(m["sender_name"], m["sender_email"]) if m else "",
+                                  (m["to_text"] or "")[:500] if m else "", (m["subject"] or "") if m else "",
+                                  (m["path"] or "") if m else ""])
+                    added += 1
+                header = ["File", "Date", "From", "To", "Subject", "Folder"]
+            else:
+                if atts is None:
+                    rows = []
+                    for i in range(0, len(items), 500):
+                        chunk = items[i:i + 500]
+                        marks = ",".join("?" * len(chunk))
+                        rows += db.execute(f"SELECT * FROM attachments WHERE inline = 0 AND item_id IN ({marks})",
+                                           chunk).fetchall()
+                    order = {iid: k for k, iid in enumerate(items)}
+                    rows.sort(key=lambda r: (order.get(r["item_id"], 0), r["position"]))
+                else:
+                    by_id = {}
+                    for i in range(0, len(atts), 500):
+                        chunk = atts[i:i + 500]
+                        marks = ",".join("?" * len(chunk))
+                        for r in db.execute(f"SELECT * FROM attachments WHERE id IN ({marks})", chunk):
+                            by_id[r["id"]] = r
+                    rows = [by_id[x] for x in atts if x in by_id]
+                for r in rows:
+                    label = r["filename"] or f"attachment {r['position'] + 1}"
+                    if added >= MAX_ZIP_FILES:
+                        left.append(f"{label}: a zip holds at most {MAX_ZIP_FILES:,} files.")
+                        continue
+                    if r["embedded_item_id"]:
+                        stem = (r["filename"] or "attached email").rsplit(".", 1)
+                        base = stem[0] if len(stem) == 2 and stem[1].lower() in ("msg", "eml") else \
+                            (r["filename"] or "attached email")
+                        name, data, path = export.safe_name(f"{base}.eml"), \
+                            emlbuild.build_eml(db, s.dir / "blobs", r["embedded_item_id"]), None
+                        size = len(data)
+                    else:
+                        path = emlbuild.blob_path(s.dir / "blobs", r["blob"])
+                        if path is None:
+                            left.append(f"{label}: not stored inside the mailbox, so it cannot be downloaded.")
+                            continue
+                        name, data, size = export.safe_name(label), None, int(r["size"] or 0)
+                    if total + size > MAX_ZIP_BYTES:
+                        left.append(f"{label}: the zip would be larger than {MAX_ZIP_BYTES // 1024 ** 2:,} MB; "
+                                    "download it from its email.")
+                        continue
+                    if not _room_for(size):
+                        left.append(f"{label}: the server is short of disk space; download it from its email.")
+                        continue
+                    total += size
+                    name = _zip_name(used, name)
+                    if data is not None:
+                        z.writestr(name, data)
+                    else:
+                        z.write(path, name)
+                    m = meta(r["item_id"])
+                    index.append([name, label, (m["date"] or "")[:16].replace("T", " ") if m else "",
+                                  people_addr(m["sender_name"], m["sender_email"]) if m else "",
+                                  (m["subject"] or "") if m else ""])
+                    added += 1
+                header = ["File in this zip", "Original name", "Email date", "From", "Email subject"]
+            if added:
+                z.writestr("_index.csv", _index_csv(header, index))
+            if left:
+                z.writestr("_left-out.txt", ("Not in this zip:\r\n" + "\r\n".join(left) + "\r\n").encode("utf-8"))
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    if not added:
+        tmp.unlink(missing_ok=True)
+        if left:
+            raise SessionError("Nothing could be put in the zip: " + left[0], 404, "nothing_to_zip")
+        raise SessionError("This answer has no emails to download." if what == "emails" else
+                           "The emails behind this answer have no attachments that can be downloaded.", 404,
+                           "nothing_to_zip")
+    return tmp
+
+
+def people_addr(name: str | None, email: str | None) -> str:
+    name, email = (name or "").strip(), (email or "").strip()
+    return f"{name} <{email}>" if name and email and name.lower() != email.lower() else (name or email)
+
+
 @app.get("/api/sessions/{sid}/asks/{aid}/download")
 def ask_download(request: Request, sid: str, aid: str, fmt: str = Query("xlsx", alias="format"), v: int = 0,
                  tab: str = "answer", tz: int = 0):
-    _ask_session(request, sid)
-    if fmt not in DOWNLOADS or tab not in ASK_TABS:
+    s = _ask_session(request, sid)
+    if fmt not in DOWNLOADS and fmt != "zip" or tab not in ASK_TABS:
         return _err("Unknown download format.", 400)
     tz = max(-14 * 60, min(14 * 60, tz))
     with _ask_store(sid, aid) as a:
@@ -2061,16 +2573,37 @@ def ask_download(request: Request, sid: str, aid: str, fmt: str = Query("xlsx", 
         if sum(int(counts.get(k) or 0) for k in ("answer", "review", "outside")) > MAX_DOWNLOAD_ROWS:
             return _err(f"This answer has more than {MAX_DOWNLOAD_ROWS:,} rows, too many for one file. Narrow it "
                         "first, for example to one year or one client.", 413, code="too_many_rows")
-        if fmt == "xlsx":
+        if fmt == "zip":
+            # "as a zip": the files themselves for a list of attachments, else the emails (as the chat reads it)
+            plan = a.plan()
+            fmt = "attachments" if plan is not None and plan.route == "files" else "emails"
+        if fmt in ZIPS:
+            rows = table.materialize(a, v, "answer", limit=MAX_DOWNLOAD_ROWS)["rows"]
+            plan = a.plan()
+            items = _answer_items(a, rows, v)
+            listed = fmt == "attachments" and plan is not None and plan.route == "files"
+            atts = files.atts_of(rows) if listed else None
+            missing = files.missing_of(rows) if listed else []
+            name = askexport.file_name(a, fmt, tz_offset_min=tz)
+        elif fmt == "xlsx":
             data = askexport.build_xlsx(a, v, tz_offset_min=tz)
         elif fmt == "pdf":
             data = askexport.build_pdf(a, v, tz_offset_min=tz)
         elif fmt == "docx":
             data = askexport.build_docx(a, v, tz_offset_min=tz)
+        elif fmt in askexport.BUILDERS:
+            data = askexport.BUILDERS[fmt](a, v, tz_offset_min=tz)
         else:
             data = askexport.build_csv(a, v, tab)
         ctype = DOWNLOADS[fmt]
-        name = askexport.file_name(a, fmt, tz_offset_min=tz)
+        if fmt not in ZIPS:
+            name = askexport.file_name(a, fmt, tz_offset_min=tz)
+    if fmt in ZIPS:
+        # read from the mailbox outside the ask's lock: a big zip never holds up the chat
+        path = _ask_zip(s, fmt, items, atts, missing)
+        return FileResponse(path, media_type="application/zip",
+                            headers={"Content-Disposition": _disposition("attachment", name), "Cache-Control": "no-store"},
+                            background=BackgroundTask(path.unlink, missing_ok=True))
     return Response(data, media_type=ctype, headers={"Content-Disposition": _disposition("attachment", name),
                                                      "Cache-Control": "no-store"})
 

@@ -15,6 +15,7 @@ pytest.importorskip("httpx")
 import fake_ai  # noqa: E402
 import synth  # noqa: E402
 from fake_ai import OracleProvider, ScriptedProvider  # noqa: E402
+from pstviewer import app as web  # noqa: E402
 from pstviewer import askchat, askexport, askjob, askplan, docxdoc, refine  # noqa: E402
 from pstviewer.aitypes import AuthFailed, Refused  # noqa: E402
 from pstviewer.askstore import AskStore  # noqa: E402
@@ -235,7 +236,9 @@ def test_only_people_from_a_company_narrows_a_list_of_people(site):
     r = s.post(aid, "/refine", {"text": "only people from qqzzyx", "base_v": _v(s, aid), "open": True})
     assert r.status_code == 200 and r.json()["kind"] == "queued", r.text     # no row says it: the AI reads it
     e = _settled(s, aid)
-    assert e["state"] in ("said", "done", "error") and e["reply"]
+    # the AI changed nothing: never a dead end ("I could not change the table that way"), it is asked as a new
+    # question (test_ask_chat_fixes3)
+    assert e["state"] == "new" and e["reply"] and e["note"] == web.ASKED_NEW
     assert s.get(aid)["state"] == "done"                                    # the list is not rebuilt or failed
     assert s.table(aid, tab="answer", offset=0, limit=1)["total"] == page["total"]
 

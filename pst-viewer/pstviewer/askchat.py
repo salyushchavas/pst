@@ -6,16 +6,35 @@ from __future__ import annotations
 
 import re
 
-FORMATS = ("xlsx", "csv", "pdf", "docx")
-FORMAT_NAMES = {"xlsx": "Excel", "csv": "CSV", "pdf": "PDF", "docx": "Word"}
+FORMATS = ("xlsx", "csv", "pdf", "docx", "json", "txt", "html", "md", "emails", "attachments")
+FORMAT_NAMES = {"xlsx": "Excel", "csv": "CSV", "pdf": "PDF", "docx": "Word", "json": "JSON", "txt": "Text",
+                "html": "Web page", "md": "Markdown", "emails": "Emails (.zip)", "attachments": "Attachments (.zip)"}
+# "pdf files", "word documents", "excel attachments": files of that kind (a list of attachments), never the format
+_KIND_AFTER = r"(?!\s+(?:files|attachments?|documents|docs)\b)"
 _WANTS = (
-    ("csv", re.compile(r"(?i)\bcsv\b")),
-    ("pdf", re.compile(r"(?i)\bpdf\b")),
-    ("docx", re.compile(r"(?i)\b(?:docx?|word\s+(?:doc(?:ument)?|file|format)|ms\s*word)\b|"
-                        r"\b(?:as|in|into|to)\s+(?:a\s+|an\s+)?word\b|\bword\s*$")),
-    ("xlsx", re.compile(r"(?i)\b(?:excel|xlsx|xls|spreadsheet|work\s?book|sheet)\b")),
+    ("emails", re.compile(r"(?i)\b(?:\.?eml|outlook\s+(?:email\s+)?files?)\b|"
+                          r"\b(?:zip|archive)\s+(?:file\s+)?(?:of|with)\s+(?:all\s+)?(?:the\s+|those\s+|these\s+)?"
+                          r"(?:original\s+|source\s+)?e-?mails\b|"
+                          r"\b(?:the\s+)?(?:original|source|actual)\s+e-?mails\b|\be-?mails\s+as\s+(?:a\s+)?(?:zip|files)\b")),
+    ("attachments", re.compile(r"(?i)\b(?:zip|archive)\s+(?:file\s+)?(?:of|with)\s+(?:all\s+)?(?:the\s+|those\s+|these\s+)?"
+                               r"(?:attachments?|files|documents|resumes|cvs)\b|"
+                               r"\b(?:attachments|files|documents|resumes|cvs)\s+(?:as|in)\s+(?:a\s+|one\s+)?zip\b|"
+                               r"\b(?:download|save|get|send|give)\s+(?:me\s+|us\s+)?(?:all\s+)?(?:of\s+)?(?:the\s+|those\s+|"
+                               r"these\s+|its\s+|their\s+)?(?:actual\s+)?attachments\b(?!\s+(?:list|as|in|column))")),
+    ("json", re.compile(r"(?i)\bjson\b")),
+    ("md", re.compile(r"(?i)\bmarkdown\b|\bmd\s+file\b|\.md\b")),
+    ("html", re.compile(r"(?i)\bhtml?\b|\bweb\s*page\b")),
+    ("txt", re.compile(r"(?i)\btxt\b|\bplain[\s-]+text\b|\btext\s+file\b|\bnotepad\b|\b(?:as|in|into)\s+(?:plain\s+)?text\b")),
+    ("csv", re.compile(r"(?i)\bcsv\b" + _KIND_AFTER)),
+    ("pdf", re.compile(r"(?i)\bpdf\b" + _KIND_AFTER)),
+    ("docx", re.compile(r"(?i)\b(?:docx?|word\s+(?:doc(?:ument)?|file|format)|ms\s*word)\b" + _KIND_AFTER + "|"
+                        r"\b(?:as|in|into|to)\s+(?:a\s+|an\s+)?word\b" + _KIND_AFTER + r"|\bword\s*$")),
+    ("xlsx", re.compile(r"(?i)\b(?:excel|xlsx|xls|spreadsheet|work\s?book|sheet)\b" + _KIND_AFTER)),
+    ("zip", re.compile(r"(?i)\bzip(?:ped)?\b")),
 )
-_FILE_WORD = re.compile(r"(?i)^(?:excel|xlsx|xls|spreadsheet|workbook|sheet|csv|pdf|docx?|word|document|ms)$")
+_FILE_WORD = re.compile(r"(?i)^(?:excel|xlsx|xls|spreadsheet|workbook|sheet|csv|pdf|docx?|word|document|ms|json|txt|"
+                        r"text|plain|html?|web|webpage|page|markdown|md|zip|zipped|archive|eml|outlook|original|"
+                        r"source|actual|emails?|attachments?|files)$")
 _FILLER = frozenset("""
 give me send download export save get make put turn convert it this that these those the answer table list results
 result rows row data as an a in to into file format please pls plz can could you i want need would like now also of
@@ -63,11 +82,28 @@ FOLLOW_UP = " (follow-up: "
 
 
 def wants(text: str) -> str | None:
-    """The file format a message asks for (xlsx, csv, pdf, docx), or None."""
+    """The file format a message asks for (FORMATS), "zip" for a zip of no stated kind (the emails, or the files
+    of a list of attachments), or None."""
     for fmt, pattern in _WANTS:
         if pattern.search(text or ""):
             return fmt
     return None
+
+
+_AS_FORMAT = re.compile(r"(?i)\b(?:as|in|into|to)\s+(?:an?\s+|one\s+)?(?:pdf|excel|csv|word|docx?|xlsx?|spreadsheet|"
+                        r"sheet|json|txt|plain\s+text|text|html?|web\s*page|markdown|md|zip)\b|\bzipped\b")
+
+
+def wants_for(text: str, route: str | None) -> str | None:
+    """The file a question's answer is downloaded as, once it is ready (the page's askWantFor): wants(), except
+    that in a question for attachments a format word is a kind of file ("excel files we sent to ben") unless it
+    is said as a format ("as excel", "in a zip"). "zip": the files of a list of attachments, else the emails."""
+    fmt = wants(text)
+    if route == "files" and fmt and fmt not in ("emails", "attachments") and not _AS_FORMAT.search(text or ""):
+        return None
+    if fmt == "zip":
+        return "attachments" if route == "files" else "emails"
+    return fmt
 
 
 def file_only(text: str) -> str | None:

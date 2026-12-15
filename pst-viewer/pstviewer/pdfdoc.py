@@ -135,8 +135,10 @@ def column_widths(columns: list[str], rows: list[list[str]], total: float) -> li
 
 
 def build(title: str, meta: list[str] | None = None, columns: list[str] | None = None,
-          rows: list[list[str]] | None = None, paragraphs: list[str] | None = None) -> bytes:
-    """The PDF as bytes. `rows` are lists of cell texts in the order of `columns`."""
+          rows: list[list[str]] | None = None, paragraphs: list[str] | None = None,
+          appendix: list[str] | None = None, appendix_title: str = "Sources") -> bytes:
+    """The PDF as bytes. `rows` are lists of cell texts in the order of `columns`; `appendix`: lines listed after
+    the table under `appendix_title` (the source emails)."""
     meta, columns, rows, paragraphs = meta or [], columns or [], rows or [], paragraphs or []
     pages: list[_Page] = []
     width = PAGE_W - 2 * MARGIN
@@ -202,6 +204,26 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
             page.line(MARGIN, y, MARGIN + width, y)
         if not rows:
             page.text(MARGIN, y - 16, "No rows.", "F1", TEXT_SIZE, 0.35)
+            y -= 16
+    if appendix and not cut:
+        y -= 18
+        if y - 2 * TITLE_SIZE * LEADING < bottom:
+            page, y = new_page()
+        y -= TITLE_SIZE * LEADING
+        page.text(MARGIN, y, appendix_title, "F2", TITLE_SIZE)
+        y -= 4
+        for item in appendix:
+            for ln in wrap(item, width, "F1", BODY_SIZE):
+                if y - BODY_SIZE * LEADING < bottom:
+                    if len(pages) >= MAX_PAGES:
+                        cut = True
+                        break
+                    page, y = new_page()
+                y -= BODY_SIZE * LEADING
+                page.text(MARGIN, y, ln, "F1", BODY_SIZE)
+            if cut:
+                break
+            y -= 2
     total = len(pages)
     for n, p in enumerate(pages, 1):
         foot = f"Page {n} of {total}" + ("  (the rest did not fit; download Excel for every row)" if cut and n == total else "")

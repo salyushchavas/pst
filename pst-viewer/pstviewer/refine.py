@@ -15,10 +15,12 @@ import difflib
 import json
 import logging
 import re
+import time
 from typing import Callable
 
-from . import askread, cues, llm, prompts, skills, table, textutil
+from . import askchat, askread, cues, llm, prompts, skills, table, textutil
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
+from .mask import Masker
 from .askstore import STATIC_ROUTES, AskStore, Filters, Plan, Task, VersionConflict
 
 log = logging.getLogger("pstviewer.ask")
@@ -386,6 +388,14 @@ def _parse_columns(t: str, columns: list[dict], plan: Plan) -> list[dict] | None
         col = _match_column(m.group(1), columns)
         label = m.group(2).strip(" '\"")
         return [{"op": "rename_column", "column": col["key"], "label": label}] if col and label else None
+    # a list of emails: "oldest first", "sort by oldest first", "newest first", "ordered by newest first": by its
+    # one date column (never "the oldest ones", "oldest 5": which of them, for the AI)
+    m = re.fullmatch(r"(?:(?:sort(?:ed)?|order(?:ed)?)\s+(?:it\s+|them\s+|rows\s+|the\s+(?:list|e-?mails)\s+)?"
+                     r"(?:by\s+)?)?(oldest|earliest|newest|latest|most recent)\s+first", t, flags=re.I)
+    if m and plan.route in ("mails", "files"):
+        col = next((c for c in columns if c.get("key") == "date"), None)
+        desc = m.group(1).casefold() in ("newest", "latest", "most recent")
+        return [{"op": "sort", "column": "date", "order": "desc" if desc else "asc"}] if col else None
     m = re.fullmatch(r"sort(?:ed)?\s+(?:it\s+|them\s+|rows\s+)?by\s+(.+?)"
                      r"(?:,?\s+(newest|latest|most recent|oldest|earliest|asc|ascending|desc|descending|"
                      r"highest|lowest|a to z|z to a)(?:\s+first)?)?", t, flags=re.I)
@@ -466,9 +476,87 @@ def parse_mention(text: str) -> dict | None:
                 continue
             value = re.sub(r"^(?:the|a|an)\s+", "", m.group(1).strip(" '\"“”‘’"), flags=re.I)
             value = re.sub(r"\s+(?:please|ones|people|only)$", "", value, flags=re.I).strip(" '\"“”‘’")
-            if _plain_value(value):
+            if _plain_value(value) and not role_word(value):
                 return {"match": match, "value": value}
     return None
+
+
+# What someone is to this mailbox ("only vendors", "remove the recruiters"): a kind of person, never a word to look
+# for in the rows ("vendor" would keep 30 "Vendor Desk" rows and drop real vendor contacts). The AI reads it, or a
+# role column when the table has one.
+ROLE_WORDS = frozenset("""
+vendor vendors client clients candidate candidates recruiter recruiters customer customers supplier suppliers
+partner partners contractor contractors consultant consultants employer employers employee employees agency
+agencies prime primes integrator integrators colleague colleagues coworker coworkers manager managers
+""".split())
+ROLE_COLUMNS = ("role", "type", "kind", "category", "relationship")
+
+
+def role_word(value: str) -> str | None:
+    """The role a short phrase names ("vendors", "the clients", "hiring managers"), else None."""
+    words = [w.casefold().strip(".'\"") for w in re.findall(r"[A-Za-z.'\"]+", value or "")]
+    words = [w for w in words if w not in ("the", "a", "an", "our", "my", "hiring", "staffing", "end", "all")]
+    return words[0] if len(words) == 1 and words[0] in ROLE_WORDS else None
+
+
+def parse_role(text: str, columns: list[dict]) -> dict | None:
+    """"only vendors" on a table with a role column: a filter of that column (singular word, contains). None when
+    the message names no role or the table has no such column (the AI reads it then)."""
+    t = _clean_text(text)
+    if not t or len(t) > 200:
+        return None
+    for match, patterns in (("contains", _KEEP_MENTION), ("not_contains", _DROP_MENTION)):
+        for rx in patterns:
+            m = rx.fullmatch(t)
+            if not m:
+                continue
+            role = role_word(m.group(1))
+            if not role:
+                continue
+            col = next((c for c in columns if _norm_label(c.get("label", "")) in ROLE_COLUMNS
+                        or _norm_label(c.get("field", "")) in ROLE_COLUMNS), None)
+            if col is None:
+                return None
+            stem = re.sub(r"(?:ies)$", "y", role) if role.endswith("ies") else role.rstrip("s")
+            return {"op": "filter_rows", "column": col["key"], "match": match, "value": stem}
+    return None
+
+
+# Words that make a message a change to the table's own shape (not a question about the mailbox): "sort by date",
+# "hide the phone column", "rename Company to Firm", "delete row 3", "remove duplicates".
+_TABLE_EDIT = re.compile(
+    r"(?i)\b(?:columns?|rows?|sort(?:ed)?|order\s+by|rename|hide|unhide|dedupe|de-?duplicate|duplicates?|"
+    r"merge|cells?|ascending|descending|alphabetical(?:ly)?|table)\b")
+
+
+# Words of a change to a list ("only vendors", "now the ones from 2024", "remove ben", "everyone but acme").
+_LIST_CHANGE = re.compile(
+    r"(?i)\b(?:only|just|now|except|but|without|excluding|exclude|remove|drop|delete|keep|filter|narrow|show|"
+    r"hide|sort|add|include|including|those|them|these|ones|rest|others|same|instead|also|more|fewer|less|"
+    r"top|first|last|latest|newest|oldest|not|no)\b")
+
+
+def list_change(text: str, columns: list[dict]) -> bool:
+    """A message that may be a change to the list shown: a word of a change, a table word, or a column named.
+    Only then do sample rows of a list go to the AI with it; otherwise the column names are enough."""
+    return bool(_LIST_CHANGE.search(text or "")) or table_edit(text, columns)
+
+
+def table_edit(text: str, columns: list[dict]) -> bool:
+    """A message that is clearly a change to this table: it uses a table word (column, row, sort, hide, rename,
+    duplicates) or names one of its columns after a table verb ("remove phone")."""
+    if _TABLE_EDIT.search(text or ""):
+        return True
+    m = re.match(r"(?i)\s*(?:show|remove|drop|delete|add|edit|change)\s+(?:the\s+)?(.+?)\s*[.!]?\s*$", text or "")
+    return bool(m and _match_column(m.group(1), columns))
+
+
+def cannot_change(reply: str, columns: list[dict]) -> str:
+    """Why a clear table change was not made, and what can be changed: a few of the table's columns."""
+    names = [str(c.get("label") or c.get("key")) for c in columns if not c.get("hidden")][:6]
+    why = (reply or "").strip().rstrip(".") or "I could not make that change to this table"
+    cols = ", ".join(names)
+    return (f"{why}. You can sort, filter, hide or rename these columns: {cols}." if cols else f"{why}.")[:600]
 
 
 # Words that make "only X" more than one word to look for ("more than 10 emails", "not from acme", "the top 10",
@@ -702,9 +790,18 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
     cols = table.columns(store, base_v)
     filters = table.effective_filters(store, base_v)
     visible = {c["key"] for c in cols if not c.get("hidden")}
-    page = table.materialize(store, base_v, "answer", limit=5)["rows"]
-    sample = [{"id": r["id"], "cells": {k: str(c.get("v") or "")[:200] for k, c in r["cells"].items() if k in visible}}
+    # what goes to the AI: the instruction, the column names and at most MAX_SAMPLE_ROWS rows, never the whole list
+    # a list made without the AI and a message with no word of a change to it ("which candidates did we
+    # submit?", "who is the most frequent sender?"): the column names are enough, no row of it is sent
+    fixed_list = plan.route in STATIC_ROUTES
+    n_sample = prompts.MAX_SAMPLE_ROWS if not fixed_list or list_change(text, cols) else 0
+    page = table.materialize(store, base_v, "answer", limit=max(1, n_sample))["rows"][:n_sample]
+    # cells are email text (a subject, a file name): ID numbers masked as in every other request
+    masker = Masker()
+    sample = [{"id": r["id"], "cells": {k: masker.mask(str(c.get("v") or ""))[:200] for k, c in r["cells"].items()
+                                        if k in visible}}
               for r in page]
+    _note_sent(store, task, len(sample), len(cols))
     system = prompts.REFINE_SYSTEM
     fixed = plan.route in STATIC_ROUTES      # a list of people or emails: no search to change, no fields to read
     user = prompts.refine_user(text, cols, sample, _filters_dict(filters), str(store.get("request") or ""),
@@ -759,6 +856,7 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
     if question and not ops:
         # Another question, not a change: the browser asks it (the question goes in the chat, never an event).
         _chat(store, task, question, "new")
+        _note_chat(store, task, asked_new=True)
         _refined(store, task, base_v, new=True)
         store.finish_task(task.task_id, "done")
         log.info("refine became a new question", extra={"task": task.task_id})
@@ -790,7 +888,22 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
         if payload.get("first") and label:
             # the question's own narrowing, made only in part (it has no chat message): the list says so
             store.put("narrowed_in_part", True)
-    for spec in ([] if fixed else followup(valid, plan, store.get("searched") or {})):
+    specs = [] if fixed else followup(valid, plan, store.get("searched") or {})
+    if not label and not specs and not dropped and not payload.get("first"):
+        # Nothing changed: never a dead end ("I could not change the table that way"). A clear change to the table
+        # says why and what can be changed; anything else is asked as a new question (no second REFINE call).
+        if table_edit(text, table.columns(store, v)):
+            _chat(store, task, cannot_change(reply, table.columns(store, v)), "said")
+            _refined(store, task, v)
+        else:
+            question = askchat.with_context(text, str(store.get("request") or "")) if askchat.leans(text) else text
+            _chat(store, task, question[:prompts.MAX_REQUEST_CHARS], "new")
+            _note_chat(store, task, asked_new=True)
+            _refined(store, task, v, new=True)
+            log.info("refine changed nothing: asked as a new question", extra={"task": task.task_id})
+        store.finish_task(task.task_id, "done")
+        return
+    for spec in specs:
         store.add_task(spec["kind"], [], [], spec["payload"], spec["priority"])
     said = " ".join(x for x in (f"Done: {label.rstrip('.')}." if label else "", reply if reply != label else "") if x)
     try:
@@ -823,6 +936,49 @@ def _refined(store: AskStore, task: Task, v: int, **flags) -> None:
     if payload.get("first"):
         data["first"] = True
     store.event("refined", v=v, **data)
+
+
+CHAT_NOTES = "chat_notes"        # meta key: {n: {...}} facts about a typed message's turn (no words of it)
+AI_SENT = "ai_sent"              # meta key: [{"n", "sent_rows", "columns", "at"}], each time a list went to the AI
+
+
+def chat_notes(store: AskStore) -> dict:
+    notes = store.get(CHAT_NOTES)
+    return notes if isinstance(notes, dict) else {}
+
+
+def note_chat(store: AskStore, n: int | None, **facts) -> None:
+    """Facts kept with message n's turn (counts, flags, a version): never the message or reply words."""
+    if n is None:
+        return
+    notes = chat_notes(store)
+    notes[str(int(n))] = {**(notes.get(str(int(n))) or {}), **facts}
+    if len(notes) > 400:
+        notes = dict(sorted(notes.items(), key=lambda kv: int(kv[0]))[-400:])
+    store.put(CHAT_NOTES, notes)
+
+
+def _note_chat(store: AskStore, task: Task, **facts) -> None:
+    try:
+        note_chat(store, store.chat_of_task(task.task_id), **facts)
+    except Exception as e:          # a record; the change itself is what matters
+        log.info("refine note not kept: %s", type(e).__name__)
+
+
+def _note_sent(store: AskStore, task: Task, rows: int, columns: int) -> None:
+    """A dated fact of what this REFINE call sends the AI (the turn's, or the question's own narrowing): the
+    answer's own "made without the AI" stays as it was; this is kept beside it."""
+    try:
+        n = store.chat_of_task(task.task_id)
+        fact = {"sent_rows": int(rows), "columns": int(columns),
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        sent = store.get(AI_SENT)
+        sent = list(sent) if isinstance(sent, list) else []
+        sent.append({"n": n, **fact})
+        store.put(AI_SENT, sent[-200:])
+        note_chat(store, n, ai_sent=fact)
+    except Exception as e:
+        log.info("refine sent note not kept: %s", type(e).__name__)
 
 
 def _chat(store: AskStore, task: Task, reply: str, state: str, *, rows: int | None = None) -> None:

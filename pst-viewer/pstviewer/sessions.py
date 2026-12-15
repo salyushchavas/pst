@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import multiprocessing
 import re
@@ -19,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Protocol
 
-from . import askjob, askstore, config, indexdb, llm, preindex, textutil, worker, workfolder
+from . import askjob, askstore, config, indexdb, llm, preindex, ratelimit, textutil, worker, workfolder
 from .worker import DISK_FULL, export_main, ingest_main, read_json, write_json
 
 log = logging.getLogger("pstviewer.sessions")
@@ -40,11 +41,19 @@ DRAINING = ("The viewer is about to be restarted for maintenance, so it is not t
 SIZE_STEP = 256 * 1024 * 1024   # website space checks round file sizes up to this step
 
 
+def _state_int(value) -> int:
+    """A count read from an ask's state.json: a finite whole number, else 0 (a damaged file never stops a page)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return 0
+    return int(value)
+
+
 class SessionError(Exception):
-    def __init__(self, message: str, status: int = 400, code: str = ""):
+    def __init__(self, message: str, status: int = 400, code: str = "", extra: dict | None = None):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.extra = extra or {}          # more fields of the JSON answer (counts and times only)
 
 
 class _NotOpenable(Exception):
@@ -86,6 +95,7 @@ class AiEntry:
     not_before: float = 0.0
     rerun: bool = False               # new tasks arrived while its child was running: run it again afterwards
     yielded: bool = False             # yield.flag already touched in this round
+    yielded_at: float = 0.0           # when; a child still running long after it is stopped (stuck in one step)
     resume: bool = False              # Continue was pressed while its stopped child was still exiting
 
 
@@ -101,6 +111,8 @@ class AskInfo:
 
 
 EXIT_YIELD = askjob.EXIT_YIELD
+# how long a child asked to stop after its batch may take to do so; one AI call with its retries and waits fits
+YIELD_GRACE_S = max(300.0, 4 * config.AI_TIMEOUT_SECONDS + 120)
 ACTIVE_STATES = frozenset({"queued_index", "queued", "planning", "searching", "reading", "paused"})
 FINAL_STATES = frozenset({"done", "partial", "failed"})
 RERUN_TASKS = ("refine", "ops", "replan", "read_more", "extract")
@@ -112,12 +124,39 @@ LABEL_INTERNAL = "Something went wrong while answering. Your partial results are
 BROKEN_LABELS = {"auth": LABEL_AUTH, "tls": LABEL_TLS}
 LABEL_DIRECTORY = "Listing everyone in this mailbox…"
 LABEL_MAILS = "Listing the emails…"
-_STATIC_LABELS = {"directory": LABEL_DIRECTORY, "mails": LABEL_MAILS}
+LABEL_FILES = "Listing the attachments…"
+_STATIC_LABELS = {"directory": LABEL_DIRECTORY, "mails": LABEL_MAILS, "files": LABEL_FILES}
 WHY_STOPPED = "Stopped by you."
 WHY_ENDING = "This mailbox session is ending."
 ONE_ACTIVE_ASK = ("You already have a question being answered, perhaps in another file you have open. Stop it "
                   "there, or wait for it to finish.")
 QUEUE_FULL = "Too many questions are waiting for the AI service right now. Please try again in a few minutes."
+STATIC_BUSY = "A list is still being made for you. Please wait until it is ready, then try again."
+SHARE_LABEL = "Paused: you have used your share of today's AI allowance on this site."
+
+
+def _in_words(seconds: float) -> str:
+    """"in about 3 hours", "in about 20 minutes": when a share of the allowance is free again."""
+    minutes = max(1, int(round(seconds / 60)))
+    if minutes < 90:
+        return f"in about {minutes} minute{'s' if minutes != 1 else ''}"
+    hours = int(round(minutes / 60))
+    return f"in about {hours} hour{'s' if hours != 1 else ''}"
+
+
+def share_message(reset_at: float, now: float) -> str:
+    return ("You have used your share of today's AI allowance on this site, which everyone here shares. You can "
+            f"ask the AI again {_in_words(reset_at - now)}. Lists of emails and people still work.")
+
+
+def _user_keys(owner: str, client: str) -> list[str]:
+    """The ledger keys of one browser and one network address: hashed, so the ledger holds neither."""
+    keys = ["o:" + hashlib.sha256(owner.encode()).hexdigest()[:24]] if owner else []
+    if client and client != "?":
+        keys.append("ip:" + hashlib.sha256(client.encode()).hexdigest()[:24])
+    return keys
+
+
 ASK_GONE = "This question is no longer available. It may have been deleted."
 
 def index_stage_words(stage: object) -> str:
@@ -297,6 +336,8 @@ class Manager:
         self.ask_launcher: Callable[[AskLaunch], ProcLike] = _launch_ask
         self.preindex_launcher: Callable[[Path, dict, bool], ProcLike] = _launch_preindex
         self._ai_entry: AiEntry | None = None    # the entry whose child is running
+        self._spent_seen: tuple[int, int] | None = None   # the ledger's spent counter, last charged to an ask
+        self._static_builds: dict[str, str] = {}   # owner -> the ask whose list is being made for that browser
 
     # ------------------------------------------------------------------ lifecycle
     @property
@@ -350,6 +391,20 @@ class Manager:
     def draining(self) -> bool:
         flag = workfolder.drain_flag(self.app_dir)
         return flag is not None and flag.exists()
+
+    def health_counts(self) -> dict:
+        """Counts for /healthz, read without self.lock (a request holding it must not stall the health check).
+        A copy of the sessions is taken at once; a change made meanwhile only makes it try again."""
+        for _ in range(5):
+            try:
+                states = [s.state for s in tuple(self.sessions.values())]
+                break
+            except RuntimeError:          # the dict changed size while it was copied
+                continue
+        else:
+            states = []
+        return {"files_open": len(states), "queue": len(self.queue),
+                "busy": sum(1 for st in states if st in ("uploading", "queued", "processing"))}
 
     # ------------------------------------------------------------------ capacity
     def free_bytes(self) -> int:
@@ -735,6 +790,26 @@ class Manager:
                 self._release_ready_indexes()
             self._start_ask(now)
             self._take_turns(now)
+            if self._ai_entry is not None:
+                self._charge_ai(now)
+                if watch:
+                    self._yield_over_share(now)
+
+    def _yield_over_share(self, now: float) -> None:
+        """The running ask's browser or address used up its share: its child stops after its batch and the ask
+        waits, paused, until the share is free again (_start_ask)."""
+        e = self._ai_entry
+        s = self.sessions.get(e.sid) if e is not None else None
+        if e is None or e.yielded or s is None or s.ask_proc is None:
+            return
+        if self.share_reset_at(e.owner, s.client, now) is None:
+            return
+        try:
+            (s.dir / "asks" / e.aid / "yield.flag").touch()
+            e.yielded, e.yielded_at = True, now
+            log.info("ask %s used its share of the allowance: asked to stop for now", _tag(e.aid))
+        except OSError:
+            pass
 
     def start_export(self, s: Session, fmt: str, params: dict) -> str:
         if s.state not in ("ready",):
@@ -783,17 +858,29 @@ class Manager:
         with self.lock:
             now = time.time()
             self._check_new_ask(s, owner, kind, now)
-            aid = secrets.token_urlsafe(12)
-            ask_dir = s.dir / "asks" / aid
+        # ask.db is made outside self.lock: every request and the scheduler take that lock, and a slow disk must
+        # not hold them all up. The checks are made again when the ask is registered.
+        aid = secrets.token_urlsafe(12)
+        ask_dir = s.dir / "asks" / aid
+        try:
+            ask_dir.parent.mkdir(mode=0o700, exist_ok=True)
+            ask_dir.mkdir(mode=0o700)
+            self._create_store(ask_dir, request, kind, now, tz_min, shown)
+        except (OSError, sqlite3.Error) as exc:
+            shutil.rmtree(ask_dir, ignore_errors=True)
+            self._check_still_open(s)
+            log.warning("session %s ask not created (%s)", s.id[:6], type(exc).__name__)
+            raise SessionError("The question could not be started. The server may be out of disk space.",
+                               507) from None
+        with self.lock:
             try:
-                ask_dir.parent.mkdir(mode=0o700, exist_ok=True)
-                ask_dir.mkdir(mode=0o700)
-                self._create_store(ask_dir, request, kind, now, tz_min, shown)
-            except (OSError, sqlite3.Error) as exc:
+                self._check_still_open(s)
+                now = time.time()
+                self._check_new_ask(s, owner, kind, now)   # another ask may have been registered meanwhile
+            except SessionError:
                 shutil.rmtree(ask_dir, ignore_errors=True)
-                log.warning("session %s ask not created (%s)", s.id[:6], type(exc).__name__)
-                raise SessionError("The question could not be started. The server may be out of disk space.",
-                                   507) from None
+                self._remove_if_gone(s)
+                raise
             s.asks[aid] = AskInfo(kind=kind, request=request, created=now, shown=shown)
             s.index_wanted = True
             if not self._index_ready(s):
@@ -807,19 +894,38 @@ class Manager:
         log.info("session %s ask %s created (%s)", s.id[:6], _tag(aid), kind)
         return aid, state
 
-    def build_static(self, sid: str, aid: str) -> str:
+    def build_static(self, sid: str, aid: str, *, wait: bool = False) -> str:
         """Build an ask that needs no AI (a directory or a list of emails) now. The calling thread is the ask's
-        holder until it returns."""
+        holder until it returns. One list is made at a time per browser (each reads the whole mailbox, in the web
+        process): while another is being made, this ask is taken back and SessionError "busy" (429) raised, or,
+        with wait (an ask released by its pre-index, which nobody waits on), its turn is waited for."""
         s = self._ask_session(sid)
-        with self.lock:
-            ask_dir = self._check_aid(s, aid)
+        while True:
+            with self.lock:
+                ask_dir = self._check_aid(s, aid)
+                if s.owner not in self._static_builds:
+                    self._static_builds[s.owner] = aid
+                    break
+                if not wait:
+                    s.asks.pop(aid, None)            # never started: nothing of it is left behind
+            if not wait:
+                shutil.rmtree(ask_dir, ignore_errors=True)
+                log.info("ask %s refused: another list is being made for this browser", _tag(aid))
+                raise SessionError(STATIC_BUSY, 429, "busy")
+            if self._stop.wait(0.2):
+                return "failed"
         try:
-            askjob.run_static(ask_dir, s.dir)
-        except Exception as exc:
-            log.warning("ask %s build without AI failed (%s)", _tag(aid), type(exc).__name__)
-            if ask_dir.is_dir():
-                self._fail(ask_dir, "internal", LABEL_INTERNAL)
-        return askstore.AskStore.read_state(ask_dir).get("state") or "failed"
+            try:
+                askjob.run_static(ask_dir, s.dir)
+            except Exception as exc:
+                log.warning("ask %s build without AI failed (%s)", _tag(aid), type(exc).__name__)
+                if ask_dir.is_dir():
+                    self._fail(ask_dir, "internal", LABEL_INTERNAL)
+            return askstore.AskStore.read_state(ask_dir).get("state") or "failed"
+        finally:
+            with self.lock:
+                if self._static_builds.get(s.owner) == aid:
+                    del self._static_builds[s.owner]
 
     build_directory = build_static
 
@@ -833,7 +939,7 @@ class Manager:
             # also one asked as a question ("everyone except acmetalent")
             self._enqueue(s, aid, not_before, write=not self._is_list(s, aid))
 
-    def note_counts(self, sid: str, aid: str, counts: dict) -> None:
+    def note_counts(self, sid: str, aid: str, counts: dict, label: str | None = None) -> None:
         """A change made here (a deleted row, a filter, Undo) changed the table: the progress line and History
         show its current row counts. Only for a finished ask that no child holds (a child writes its own)."""
         s = self._ask_session(sid)
@@ -848,7 +954,9 @@ class Manager:
             rows, review = int(counts.get("answer") or 0), int(counts.get("review") or 0)
             fields: dict = {"rows": rows, "review": review, "outside": int(counts.get("outside") or 0)}
             if st.get("state") == "done" and str(st.get("label") or "").startswith("Done: read "):
-                fields["label"] = askjob.done_label(int(st.get("convs") or 0), rows, review)
+                fields["label"] = askjob.done_label(_state_int(st.get("convs")), rows, review)
+            elif st.get("state") == "done" and label:
+                fields["label"] = label           # a list of emails, as its table is now
             askstore.AskStore.write_state(ask_dir, **fields)
 
     def check_enqueue(self, sid: str, aid: str) -> bool:
@@ -867,6 +975,7 @@ class Manager:
         info = s.asks.get(aid)
         if s.ask_running == aid or any(e.aid == aid for e in self.ai_queue) or (info and info.waiting_index):
             return True
+        self._check_share(s.owner, s.client, time.time())
         if self._owner_busy(s.owner, except_aid=aid):
             raise SessionError(ONE_ACTIVE_ASK, 409, "busy")
         if len(self.ai_queue) >= config.AI_QUEUE_MAX:
@@ -914,6 +1023,7 @@ class Manager:
                 if not st.get("stopped"):
                     raise SessionError("Only a question you stopped can be continued.", 409, "not_stopped")
                 self._check_time_left(s, time.time())
+                self._check_share(s.owner, s.client, time.time())
                 if self._owner_busy(s.owner, except_aid=aid):
                     raise SessionError(ONE_ACTIVE_ASK, 409, "busy")
                 st.put("stopped", False)
@@ -983,9 +1093,11 @@ class Manager:
         out = []
         for aid, info in items:
             st = askstore.AskStore.read_state(s.dir / "asks" / aid)
+            state, label = st.get("state"), st.get("label")
             out.append({"id": aid, "request": info.request, "shown": info.shown, "kind": info.kind,
-                        "state": st.get("state") or "queued", "label": st.get("label") or "",
-                        "created": info.created, "rows": int(st.get("rows") or 0)})
+                        "state": state if isinstance(state, str) and state else "queued",
+                        "label": label if isinstance(label, str) else "",
+                        "created": info.created, "rows": _state_int(st.get("rows"))})
         return out
 
     def ai_status(self, aid: str | None = None) -> dict:
@@ -1029,6 +1141,7 @@ class Manager:
             raise SessionError(BROKEN_LABELS[self.ai_broken], 503, "ai_broken")
         self._check_time_left(s, now)
         if kind == "question":
+            self._check_share(owner, s.client, now)
             if self._owner_busy(owner):
                 raise SessionError(ONE_ACTIVE_ASK, 409, "busy")
             if len(self.ai_queue) >= config.AI_QUEUE_MAX:
@@ -1051,6 +1164,102 @@ class Manager:
                 if s.ask_running == aid and not self._only_exiting(s, aid):
                     return True
         return False
+
+    def _remove_if_gone(self, s: Session) -> None:
+        """The session ended while its ask was being made, perhaps while its folder was being deleted: delete what
+        is left of it (only ever a session folder of this run)."""
+        if self.sessions.get(s.id) is None and self.run is not None and s.dir.parent == self.run.path:
+            shutil.rmtree(s.dir, ignore_errors=True)
+
+    def _check_still_open(self, s: Session) -> None:
+        """The session was deleted (or expired) while its ask was being made: say so."""
+        if self.sessions.get(s.id) is not s:
+            raise SessionError("This file is no longer available. It may have been deleted automatically.", 404)
+
+    # ---- each browser's and network address's share of the day's AI allowance (server mode)
+    def _share_limits(self) -> tuple[ratelimit.Ledger, int | None, int] | None:
+        """(ledger, tokens, requests) one browser or address may use in 24 hours; None when there is no limit."""
+        if config.MODE != "server" or config.ASK_USER_SHARE >= 1.0:
+            return None
+        ledger = ratelimit.Ledger(self.ledger_path(), config.GROQ_MODEL)
+        lim = ratelimit.Limiter(ledger, tpm=config.GROQ_TOKENS_PER_MINUTE, rpd=config.GROQ_REQUESTS_PER_DAY,
+                                tpd=config.GROQ_TOKENS_PER_DAY, owner_set=config.GROQ_LIMITS_SET)
+        share = config.ASK_USER_SHARE
+        tokens = None if lim.tpd is None else max(1, int(share * lim.tpd))
+        return ledger, tokens, max(1, int(share * lim.rpd))
+
+    def share_reset_at(self, owner: str, client: str, now: float) -> float | None:
+        """When this browser or address used up its share: the time it may use the AI again, else None."""
+        try:
+            limits = self._share_limits()
+        except (OSError, ValueError) as exc:
+            log.warning("ai share not checked (%s)", type(exc).__name__)
+            return None
+        if limits is None:
+            return None
+        ledger, cap_tokens, cap_requests = limits
+        try:
+            return self._share_reset(ledger, cap_tokens, cap_requests, owner, client, now)
+        except (TypeError, ValueError, OverflowError) as exc:      # a ledger with numbers it cannot count
+            log.warning("ai share not checked (%s)", type(exc).__name__)
+            return None
+
+    @staticmethod
+    def _share_reset(ledger, cap_tokens, cap_requests, owner: str, client: str, now: float) -> float | None:
+        reset = None
+        for key in _user_keys(owner, client):
+            buckets = ledger.used(key, now)
+            requests, tokens = sum(int(b[1]) for b in buckets), sum(int(b[2]) for b in buckets)
+            at = None
+            for t, n, tok in buckets:
+                if requests < cap_requests and (cap_tokens is None or tokens < cap_tokens):
+                    break
+                requests, tokens = requests - int(n), tokens - int(tok)
+                at = float(t) + ratelimit.DAY + 1.0
+            if at is not None and at > now:
+                reset = at if reset is None else max(reset, at)
+        return reset
+
+    def _check_share(self, owner: str, client: str, now: float) -> None:
+        reset = self.share_reset_at(owner, client, now)
+        if reset is not None:
+            raise SessionError(share_message(reset, now), 429, "share_used", {"resume_at": round(reset)})
+
+    def _charge_ai(self, now: float) -> None:
+        """Counts what the running ask's child spent since the last look against its browser's and network
+        address's share. One AI child runs at a time on the whole server, so everything the ledger's spent counter
+        grew by is that child's. Under self.lock."""
+        try:
+            ledger = ratelimit.Ledger(self.ledger_path(), config.GROQ_MODEL)
+            spent = ledger.spent()
+            seen, self._spent_seen = self._spent_seen, spent
+            e = self._ai_entry
+            if e is None or seen is None or config.MODE != "server":
+                return
+            requests, tokens = spent[0] - seen[0], spent[1] - seen[1]
+            if requests <= 0 and tokens <= 0:
+                return
+            s = self.sessions.get(e.sid)
+            ledger.charge(_user_keys(e.owner, s.client if s is not None else ""), requests=requests,
+                          tokens=tokens, t=now)
+        except (OSError, ValueError, SessionError) as exc:
+            log.warning("ai share not counted (%s)", type(exc).__name__)
+
+    def _share_pause(self, s: Session, e: AiEntry, now: float) -> bool:
+        """A queued ask whose browser or address used up its share waits until the share is free again (shown
+        as paused). True when it was held back."""
+        reset = self.share_reset_at(e.owner, s.client, now)
+        if reset is None:
+            return False
+        ask_dir = s.dir / "asks" / e.aid
+        if askjob.settle_list(ask_dir, share_message(reset, now)):
+            # a list made without the AI stays shown as it is: its typed change is closed with the reason
+            self._drop_entry(e.aid)
+            return True
+        e.not_before = reset
+        self._set_state(ask_dir, "paused", SHARE_LABEL, resume_at=reset, why="share")
+        log.info("ask %s waits for its share of the allowance", _tag(e.aid))
+        return True
 
     def _only_exiting(self, s: Session, aid: str) -> bool:
         """Its child already wrote a final state and will not be run again (it is collected on the next tick)."""
@@ -1360,7 +1569,8 @@ class Manager:
             info.waiting_index = False
             if info.kind in askstore.STATIC_KINDS:
                 self._set_state(s.dir / "asks" / aid, "searching", _STATIC_LABELS[info.kind])
-                threading.Thread(target=self.build_static, args=(s.id, aid), name="pstv-static",
+                threading.Thread(target=self.build_static, args=(s.id, aid), kwargs={"wait": True},
+                                 name="pstv-static",
                                  daemon=True).start()
             else:
                 self._enqueue(s, aid)
@@ -1370,6 +1580,7 @@ class Manager:
         p = s.ask_proc
         p.join(0)
         code = p.exitcode
+        self._charge_ai(time.time())  # its last requests, before the entry is let go
         aid, entry = s.ask_running, self._ai_entry
         s.ask_proc, s.ask_running, s.ask_started = None, None, 0.0
         if entry is not None and entry.aid == aid:
@@ -1448,6 +1659,8 @@ class Manager:
                 continue
             if not self._could_start(e, now):
                 continue
+            if self._share_pause(s, e, now):
+                continue
             self.ai_queue.remove(e)
             ask_dir = s.dir / "asks" / e.aid
             deadline = self._deadline(s)
@@ -1466,6 +1679,7 @@ class Manager:
             if not askjob.settle_list(ask_dir, askjob.NOW_INTERNAL):
                 self._fail(ask_dir, "internal", LABEL_INTERNAL)
             return False
+        self._charge_ai(now)          # the baseline: what the ledger counts from now on is this ask's
         try:
             p = self.ask_launcher(AskLaunch(ask_dir=ask_dir, session_dir=s.dir, ledger=self.ledger_path(),
                                             deadline=deadline, ai=ai, debug=_debug()))
@@ -1476,15 +1690,30 @@ class Manager:
                 self._fail(ask_dir, "internal", LABEL_INTERNAL)
             return False
         e.rerun = e.yielded = e.resume = False
+        e.yielded_at = 0.0
         s.ask_proc, s.ask_running, s.ask_started = p, e.aid, now
         self._ai_entry = e
         log.info("ask %s round started", _tag(e.aid))
         return True
 
     def _take_turns(self, now: float) -> None:
-        """After a full slice, the running child yields to a waiting question (it continues later)."""
+        """After a full slice, the running child yields to a waiting question (it continues later). A child asked
+        to yield that is still running YIELD_GRACE_S later is stuck inside one step (no batch ends): it is stopped,
+        so one question never holds the AI for everyone."""
         e = self._ai_entry
-        if e is None or e.yielded:
+        if e is not None and e.yielded:
+            s = self.sessions.get(e.sid)
+            p = s.ask_proc if s is not None else None
+            if p is not None and e.yielded_at and now - e.yielded_at > YIELD_GRACE_S and p.is_alive():
+                log.warning("ask %s did not stop when asked: stopped", _tag(e.aid))
+                e.yielded_at = 0.0
+                p.terminate()
+                p.join(3)
+                if p.is_alive():
+                    p.kill()
+                    p.join(2)
+            return
+        if e is None:
             return
         s = self.sessions.get(e.sid)
         if s is None or s.ask_proc is None or now - s.ask_started < config.AI_SLICE_SECONDS:
@@ -1493,7 +1722,7 @@ class Manager:
             return
         try:
             (s.dir / "asks" / e.aid / "yield.flag").touch()
-            e.yielded = True
+            e.yielded, e.yielded_at = True, now
             log.info("ask %s asked to take turns", _tag(e.aid))
         except OSError:
             pass

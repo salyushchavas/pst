@@ -197,9 +197,12 @@ def build(params: dict, *, has_index: bool = False) -> Query:
     if params.get("folder"):
         query.where.append("i.folder_id = ?")
         try:
-            query.params.append(int(params["folder"]))
+            folder = int(params["folder"])
         except (TypeError, ValueError):
             raise SearchError("Unknown folder.") from None
+        if not -2 ** 63 <= folder < 2 ** 63:         # past SQLite's INTEGER range: no such folder
+            raise SearchError("Unknown folder.")
+        query.params.append(folder)
     if params.get("type") in TYPE_GROUPS:
         types = TYPE_GROUPS[params["type"]]
         query.where.append(f"i.item_type IN ({','.join('?' * len(types))})")

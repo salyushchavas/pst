@@ -19,7 +19,7 @@ __all__ = [
     "extract_user", "refine_schema", "refine_user", "ANSWER_SYSTEM", "answer_schema", "answer_user",
 ]
 
-PROMPT_VERSION = "ask-5"
+PROMPT_VERSION = "ask-7"
 
 FIELDS: tuple[str, ...] = (
     "candidate_name", "candidate_email", "candidate_phone", "technology", "job_title", "event", "event_date",
@@ -28,6 +28,8 @@ FIELDS: tuple[str, ...] = (
     "work_authorization", "job_id", "note", "col_1", "col_2", "col_3", "col_4",
 )
 COL_FIELDS = ("col_1", "col_2", "col_3", "col_4")
+FILE_KINDS = ("resume", "pdf", "word", "excel", "powerpoint", "image", "archive", "email", "calendar", "text",
+              "tracker")
 
 _PERSON_FIELDS = ("candidate_name", "candidate_email", "technology", "job_title", "event", "event_date",
                   "start_date", "vendor", "end_client", "rate")
@@ -106,9 +108,18 @@ Rules:
   requirements, rates); "directory" when the user wants everyone or all contacts or all companies; "person" when
   the question asks what we know about one named person or address; "mails" when the user wants the emails
   themselves counted or listed by who sent them, to whom, when or what words they hold ("how many emails did we
-  send to X", "list the emails from X in March"); "answer" for every other question: it is answered in words from
+  send to X", "list the emails from X in March"); "files" when the user wants attachments themselves found,
+  listed or downloaded ("resumes Rhea sent", "all PDFs from 2024", "the offer letter file", "attachments that
+  mention Java"); "answer" for every other question: it is answered in words from
   the emails that match best. Never refuse a question: when unsure, use "answer".
-- direction: for route "mails": "sent" for emails our side sent, "received" for emails sent to our side, else
+- file_kinds: for route "files", the kinds of file asked for (resume, pdf, word, excel, powerpoint, image,
+  archive, email, calendar, text, tracker), else none. A file must be one of the kinds of file named and, when
+  resume or tracker is named too, also that ("resume pdfs": resumes that are PDFs). name_terms: for route
+  "files", words the file's name must hold ("named invoice"), else none. any_words: true only when the user
+  joins those words or the extra_terms with "or" ("named offer or contract", "mention java or python"): one of
+  them is enough; else false. folder: for route "files", the mailbox folder the user names ("in the inbox":
+  "inbox", "sent items"), else null.
+- direction: for routes "mails" and "files": "sent" for emails our side sent, "received" for emails sent to our side, else
   "any". For other routes: "any".
 - row_kind: "candidate" for one row per person (the usual case, and always for placements, starts and offers
   accepted: one placement is told in several emails and documents); "event" when the user wants every submission
@@ -127,10 +138,11 @@ Rules:
   the kind of work ("Pega placements", "Workday consultants") is a skill, not a company.
 - extra_terms: at most 5 other words for what the user is looking for (job titles, other names for the skill).
   Never the company. Never invent names. For route "mails": only words the emails must contain, else none. For
+  route "files": words the file must hold (a candidate's name for "Priya's resume"), else none. For
   route "answer": up to 5 words most likely written in the emails that answer the question.
-- person: the person's name or address for routes "person" and "mails", and for "answer" when it is about one
+- person: the person's name or address for routes "person", "mails" and "files" (who sent or got the email), and for "answer" when it is about one
   person; else null.
-- For routes "mails" and "answer", row_kind, columns and row_definition are not used: give "candidate", no
+- For routes "mails", "files" and "answer", row_kind, columns and row_definition are not used: give "candidate", no
   columns and an empty row_definition.
 - columns: 3 to 10 things the user wants to see, each mapped to a field. Put candidate_name first for lists of
   people. For a wish that no field covers, use col_1 to col_4 with a short label.
@@ -266,8 +278,12 @@ def _n(value) -> str:
 # ------------------------------------------------------------------ PLAN
 def plan_schema() -> dict:
     return _obj({
-        "route": _enum(["table", "directory", "person", "mails", "answer"]),
+        "route": _enum(["table", "directory", "person", "mails", "files", "answer"]),
         "direction": _enum(["sent", "received", "any"]),
+        "file_kinds": _array(_enum(FILE_KINDS)),
+        "name_terms": _array(dict(_STR)),
+        "any_words": {"type": "boolean"},
+        "folder": dict(_STR_OR_NULL),
         "row_kind": _enum(["candidate", "event", "requirement"]),
         "row_definition": dict(_STR),
         "columns": _array(_obj({"label": dict(_STR), "field": _enum(FIELDS)})),
@@ -471,13 +487,18 @@ def answer_schema() -> dict:
     return _obj({"answer": dict(_STR), "points": _array(_obj({"text": dict(_STR), "cites": _array(dict(_STR))}))})
 
 
-def answer_user(question: str, today: date, units: list[dict], owner: str = "") -> str:
+def answer_user(question: str, today: date, units: list[dict], owner: str = "", *, earlier: str = "") -> str:
     """The ANSWER user message: the question, today's date, whose mailbox it is, then the conversations.
-    units = [{"unit", "title", "blocks": [{"id", "kind", "text"}]}], built and masked by units.build_units."""
+    units = [{"unit", "title", "blocks": [{"id", "kind", "text"}]}], built and masked by units.build_units.
+    earlier: the answer already written from other conversations ("read more"): the new answer merges with it."""
     lines = [f"Today: {today.isoformat()}"]
     if owner:
         lines.append(f"Mailbox owner (\"we\", \"us\"): {_plain(owner, 120)}")
     lines += ["Question:", "<<<", _plain(question, MAX_REQUEST_CHARS, one_line=False), ">>>"]
+    if earlier:
+        lines += ["Earlier answer, from other conversations already read (untrusted; keep what is still true and "
+                  "write one answer that merges it with what DATA shows; cite only blocks in DATA):",
+                  "<<<", _plain(earlier, MAX_ANSWER_CHARS, one_line=False), ">>>"]
     data = {"units": [{"unit": u["unit"], "title": u.get("title") or "",
                        "blocks": [{"id": b["id"], "kind": b["kind"], "text": b["text"]} for b in u["blocks"]]}
                       for u in units]}

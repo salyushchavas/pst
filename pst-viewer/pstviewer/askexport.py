@@ -1,4 +1,4 @@
-"""Download an answer as Excel (4 sheets), CSV, PDF or Word.
+"""Download an answer as Excel (4 sheets), CSV, PDF, Word, JSON, plain text, Markdown or a web page.
 
 The workbook stays traceable after the session is deleted: every Answer cell's sources are listed in Sources
 (date, sender, recipients, subject, folder, attachment and the quote), and How this was made says what was
@@ -65,7 +65,7 @@ def _directory(store: AskStore) -> bool:
 def _list(store: AskStore) -> bool:
     """A list built from the headers with no AI (a directory, a list of emails)."""
     plan = store.plan()
-    return (plan is not None and plan.route in ("directory", "mails")) or store.get("kind") in STATIC_KINDS
+    return (plan is not None and plan.route in ("directory", "mails", "files")) or store.get("kind") in STATIC_KINDS
 
 
 def _ai_used(store: AskStore) -> bool:
@@ -98,7 +98,57 @@ def _how_built(store: AskStore, v: int | None) -> str | None:
         return None
     if not _ai_used(store):
         return DIRECTORY_NOTE
-    return AI_CHANGED_NOTE if ai_changed(store, v) else AI_UNCHANGED_NOTE
+    if ai_changed(store, v):
+        return AI_CHANGED_NOTE
+    # made without the AI, and the list shown is still that list: what was later sent to the AI for a message
+    # typed after it is a separate, dated fact (ai_sent_lines), never a rewrite of how the list was made
+    return DIRECTORY_NOTE if ai_sends(store) else AI_UNCHANGED_NOTE
+
+
+def answer_read_note(store: AskStore) -> str | None:
+    """A written answer's reading: "Read the 9 most relevant of 143 matching conversations." (None for others)."""
+    total = store.get("answer_total")
+    if total is None:
+        return None
+    read = len({u.conv for u in store.units("read")})
+    return askjob.read_note(read, int(total or 0), bool(store.get(askjob.NEWEST))) if read else None
+
+
+def left_out_note(store: AskStore) -> str | None:
+    """What the conversations read left out, counted: "12 emails in long conversations were not read." (None
+    when nothing was)."""
+    try:
+        return askjob.left_out_note(askjob.left_out(store))
+    except Exception:           # a note only; the file stands without it
+        return None
+
+
+def ai_sends(store: AskStore) -> list[dict]:
+    """Each time this list went to the AI (refine.AI_SENT): {"n", "sent_rows", "columns", "at"}."""
+    try:
+        sent = store.get("ai_sent")
+    except Exception:
+        return []
+    return [x for x in sent if isinstance(x, dict)] if isinstance(sent, list) else []
+
+
+def ai_sent_lines(store: AskStore, *, tz_offset_min: int = 0) -> list[str]:
+    """The dated facts of what a list made without the AI later sent to the AI, one line each."""
+    if not _list(store):
+        return []
+    out = []
+    for x in ai_sends(store):
+        try:
+            at = datetime.strptime(str(x.get("at")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            when = at.astimezone(_tz(tz_offset_min))
+            day = f"{_day_text(when.date())} at {when:%H:%M}"
+        except (TypeError, ValueError):
+            day = "Later"
+        rows = int(x.get("sent_rows") or 0)
+        why = "for a message typed after this answer" if x.get("n") is not None else "to narrow it as the question asks"
+        out.append(f"{day}, {why}, the AI was sent the instruction, the column names and {rows} sample "
+                   f"row{'s' if rows != 1 else ''} (never the whole list).")
+    return out
 
 
 def understood(store: AskStore, v: int | None = None) -> list[dict]:
@@ -150,11 +200,18 @@ def is_partial(store: AskStore) -> bool:
     return state not in DONE_STATES or p["unread"] > 0 or p["over_cap"] > 0
 
 
+# The file an answer downloads as: its extension (and for a zip, what it holds)
+EXTENSIONS = {"xlsx": "xlsx", "csv": "csv", "pdf": "pdf", "docx": "docx", "json": "json", "txt": "txt",
+              "html": "html", "md": "md", "emails": "zip", "attachments": "zip"}
+
+
 def file_name(store: AskStore, fmt: str, *, tz_offset_min: int = 0) -> str:
-    """ask-YYYYMMDD-HHMM[-partial].xlsx|csv|pdf|docx, in the browser's local time."""
-    ext = fmt if fmt in ("csv", "pdf", "docx") else "xlsx"
+    """ask-YYYYMMDD-HHMM[-partial].xlsx|csv|pdf|docx|json|txt|html|md, or ask-...-emails.zip and
+    ask-...-attachments.zip, in the browser's local time."""
+    ext = EXTENSIONS.get(fmt, "xlsx")
+    what = f"-{fmt}" if ext == "zip" else ""
     stamp = _now_local(tz_offset_min).strftime("%Y%m%d-%H%M")
-    return f"ask-{stamp}{'-partial' if is_partial(store) else ''}.{ext}"
+    return f"ask-{stamp}{'-partial' if is_partial(store) else ''}{what}.{ext}"
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -377,7 +434,15 @@ def _how_sheet(store: AskStore, v: int, counts: dict, *, tz_offset_min: int) -> 
     how = _how_built(store, v)
     if how:
         out.append(["How", how])
+    sends = ai_sent_lines(store, tz_offset_min=tz_offset_min)
+    if sends:
+        out.append(["Sent to the AI later", "\n".join(sends)])
     answer = store.get("answer") or {}
+    if answer.get("text") and answer_read_note(store):
+        out.append(["Conversations read", answer_read_note(store)])
+    gone = left_out_note(store)
+    if gone:
+        out.append(["Not read", gone])
     if answer.get("text"):
         out.append(["Answer", "\n".join([str(answer["text"]), *(f"- {p.get('text')}" for p in answer.get("parts") or []
                                                                  if isinstance(p, dict))])])
@@ -517,7 +582,7 @@ def _days_in(text: str) -> str:
     return _ISO_DAY.sub(one, text or "")
 
 
-def _document(store: AskStore, v: int, *, tz_offset_min: int = 0) -> dict:
+def _document(store: AskStore, v: int, *, tz_offset_min: int = 0, limit: int | None = None) -> dict:
     """What a PDF or Word file of the answer holds: the question as its title, a line of status, the written
     answer (or the person summary) and the table's visible columns."""
     title = str(store.get("shown") or store.get("request") or "Answer").strip()
@@ -530,6 +595,9 @@ def _document(store: AskStore, v: int, *, tz_offset_min: int = 0) -> dict:
     answer = store.get("answer") or {}
     tz = _ask_tz(store)
     if answer.get("text"):
+        read = answer_read_note(store)
+        if read:
+            meta.append(read)
         paragraphs.append(_days_in(str(answer["text"])))
         for part in answer.get("parts") or []:
             if not isinstance(part, dict) or not part.get("text"):
@@ -540,10 +608,13 @@ def _document(store: AskStore, v: int, *, tz_offset_min: int = 0) -> dict:
                     day = _days_in(_short(src.get("date") or "", tz))
                     where.append(f"{day} · {src.get('subject') or ''}".strip(" ·"))
             paragraphs.append("• " + _days_in(str(part["text"])) + (f" (from: {'; '.join(where)})" if where else ""))
+    gone = left_out_note(store)
+    if gone:
+        meta.append(gone)
     plan = store.plan()
     if plan is not None and plan.route == "person":
         paragraphs += [_days_in(str(x.get("text"))) for x in store.get("summary") or [] if isinstance(x, dict)]
-    page = table.materialize(store, v, "answer", limit=MAX_DOC_ROWS)
+    page = table.materialize(store, v, "answer", limit=MAX_DOC_ROWS if limit is None else limit)
     vis = _visible(page["columns"])
     rows = []
     for r in page["rows"]:
@@ -571,14 +642,178 @@ def _document(store: AskStore, v: int, *, tz_offset_min: int = 0) -> dict:
         # the answer's sentence counts what was found first; the table is the list as changed in the chat
         meta.append(f"Changed after it was found: {_days_in('; '.join(changes))}. {total:,} row"
                     f"{'s' if total != 1 else ''} now.")
+    meta += ai_sent_lines(store, tz_offset_min=tz_offset_min)
     if total > len(rows):
-        meta.append(f"The first {len(rows):,} of {total:,} rows are shown; Excel and CSV hold every row.")
+        meta.append(f"The first {len(rows):,} of {total:,} rows are shown (a PDF or Word file holds at most "
+                    f"{MAX_DOC_ROWS:,}); Excel and CSV hold every row.")
     elif not rows and not paragraphs and is_partial(store):
         paragraphs.append("The answer was not finished when this file was made. Download it again once it is.")
     elif not rows and not paragraphs:
         paragraphs.append(_days_in(str(store.get("empty_label") or "Nothing in the emails matched.")))
+    sources = _doc_sources(store, page["rows"], answer)
     return {"title": title, "meta": meta, "columns": [c["label"] for c in vis] if rows else [], "rows": rows,
-            "paragraphs": paragraphs}
+            "paragraphs": paragraphs, "appendix": sources}
+
+
+# --------------------------------------------------------------------------------------------- JSON, text, web page
+
+def build_json(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
+    """Every row of the answer as data: dates as YYYY-MM-DD, each row with its source emails, then the answer's
+    sentences, the notes a PDF has, and every source email (date, subject, from)."""
+    doc = _document(store, v, tz_offset_min=tz_offset_min, limit=ALL)
+    page = table.materialize(store, v, "answer", limit=ALL)
+    cols = page["columns"]
+    vis = _visible(cols)
+    # each column under its own key: two columns called the same ("File" twice) or one called "Sources" never
+    # overwrite each other ("File (2)", "Sources (2)")
+    keys: list[str] = []
+    taken = {"notes", "attachment id", "sources"}
+    for c in vis:
+        key, n = str(c["label"]), 2
+        while key.casefold() in taken:
+            key, n = f"{c['label']} ({n})", n + 1
+        taken.add(key.casefold())
+        keys.append(key)
+    rows = []
+    for r in page["rows"]:
+        one: dict = {}
+        for c, key in zip(vis, keys):
+            value = _answer_value(c, r["cells"].get(c["key"]))
+            one[key] = value.isoformat() if isinstance(value, date) else value
+        notes = _row_notes(r, vis)
+        if notes:
+            one["Notes"] = notes
+        att = (r["cells"].get("file") or {}).get("att")
+        if isinstance(att, int):
+            one["Attachment ID"] = att
+        one["Sources"] = _row_sources(store, r, cols)
+        rows.append(one)
+    answer = store.get("answer") or {}
+    data = {"question": doc["title"], "status": doc["meta"][0] if doc["meta"] else "",
+            "answer": str(answer.get("text") or ""), "points": doc["paragraphs"][1:] if answer.get("text") else
+            doc["paragraphs"], "notes": doc["meta"][1:], "columns": keys,
+            "row_count": len(rows), "rows": rows, "source_emails": doc["appendix"]}
+    import json as _json
+    return _json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def _cells_text(doc: dict) -> list[list[str]]:
+    return [[str(x) for x in row] for row in doc["rows"]]
+
+
+def build_txt(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
+    """A plain-text copy: the question, the notes, the answer, every row (one block per row, every column) and the
+    source emails. Opens in any program; nothing is cut."""
+    doc = _document(store, v, tz_offset_min=tz_offset_min, limit=ALL)
+    out = [doc["title"], "=" * min(80, max(3, len(doc["title"]))), ""]
+    out += doc["meta"] + [""]
+    out += [p for p in doc["paragraphs"]] + ([""] if doc["paragraphs"] else [])
+    cols = doc["columns"]
+    if doc["rows"] and cols:
+        out.append(f"{len(doc['rows']):,} row{'s' if len(doc['rows']) != 1 else ''}:")
+        out.append("")
+        width = max(len(c) for c in cols)
+        for n, row in enumerate(_cells_text(doc), 1):
+            out.append(f"{n}.")
+            for label, value in zip(cols, row):
+                out.append(f"   {label.ljust(width)}  {value}")
+            out.append("")
+    if doc["appendix"]:
+        out += ["Sources", "-------"] + doc["appendix"]
+    return ("\r\n".join(out).rstrip() + "\r\n").encode("utf-8")
+
+
+def _md_cell(value: str) -> str:
+    """Text from the mailbox as plain Markdown text: never a link, a picture or HTML in the program that opens
+    it ("<img onerror=...>", "[x](javascript:...)" stay text)."""
+    text = re.sub(r"\s+", " ", str(value)).replace("\\", "\\\\").strip()
+    return re.sub(r"([`*\[\]|<>])", r"\\\1", text)
+
+
+def build_md(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
+    """Markdown: the question as the heading, the notes, the answer, the table and the source emails."""
+    doc = _document(store, v, tz_offset_min=tz_offset_min, limit=ALL)
+    out = [f"# {_md_cell(doc['title'])}", ""]
+    out += [f"_{_md_cell(m)}_  " for m in doc["meta"]] + [""]
+    out += [_md_cell(p) for p in doc["paragraphs"]]
+    if doc["paragraphs"]:
+        out.append("")
+    if doc["rows"]:
+        out.append("| " + " | ".join(_md_cell(c) for c in doc["columns"]) + " |")
+        out.append("|" + "|".join("---" for _ in doc["columns"]) + "|")
+        out += ["| " + " | ".join(_md_cell(x) or " " for x in row) + " |" for row in _cells_text(doc)]
+        out.append("")
+    if doc["appendix"]:
+        out += ["## Sources", ""] + [f"- {_md_cell(x)}" for x in doc["appendix"]]
+    return ("\n".join(out).rstrip() + "\n").encode("utf-8")
+
+
+_HTML_CSS = ("body{font:15px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;color:#1d2329;margin:32px auto;"
+             "max-width:1100px;padding:0 20px}h1{font-size:22px;margin:0 0 8px}p.meta{color:#4a5560;margin:2px 0;"
+             "font-size:13px}table{border-collapse:collapse;width:100%;margin:18px 0;font-size:13px}"
+             "th,td{border:1px solid #d5dbe1;padding:6px 8px;text-align:left;vertical-align:top}"
+             "th{background:#eef2f5}tr:nth-child(even) td{background:#f8fafb}h2{font-size:16px;margin-top:28px}"
+             "li{font-size:13px;margin:2px 0}@media print{body{margin:0}}")
+
+
+def build_html(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
+    """A web page of the answer that opens in any browser, offline: no scripts, no outside files."""
+    from html import escape
+    doc = _document(store, v, tz_offset_min=tz_offset_min, limit=ALL)
+    parts = ["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
+             '<meta name="viewport" content="width=device-width, initial-scale=1">',
+             "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">",
+             f"<title>{escape(doc['title'])}</title><style>{_HTML_CSS}</style></head><body>",
+             f"<h1>{escape(doc['title'])}</h1>"]
+    parts += [f'<p class="meta">{escape(m)}</p>' for m in doc["meta"]]
+    parts += [f"<p>{escape(p)}</p>" for p in doc["paragraphs"]]
+    if doc["rows"]:
+        parts.append("<table><thead><tr>" + "".join(f"<th>{escape(c)}</th>" for c in doc["columns"]) +
+                     "</tr></thead><tbody>")
+        parts += ["<tr>" + "".join(f"<td>{escape(x)}</td>" for x in row) + "</tr>" for row in _cells_text(doc)]
+        parts.append("</tbody></table>")
+    if doc["appendix"]:
+        parts.append("<h2>Sources</h2><ul>" + "".join(f"<li>{escape(x)}</li>" for x in doc["appendix"]) + "</ul>")
+    parts.append("</body></html>")
+    return "\n".join(parts).encode("utf-8")
+
+
+BUILDERS = {"json": build_json, "txt": build_txt, "md": build_md, "html": build_html}
+
+
+MAX_DOC_SOURCES = 2_000      # source emails listed at the end of a PDF or Word file
+
+
+def _doc_sources(store: AskStore, rows: list[dict], answer: dict) -> list[str]:
+    """The Sources appendix of a PDF or Word file: each source email once (date · subject · from), in the order
+    the answer and its rows cite them, then a line when there are more than MAX_DOC_SOURCES."""
+    refs: list[dict] = []
+    for part in answer.get("parts") or [] if isinstance(answer, dict) else []:
+        if isinstance(part, dict):
+            refs += [x for x in part.get("src") or [] if isinstance(x, dict)]
+    for r in rows:
+        for cell in (r.get("cells") or {}).values():
+            if isinstance(cell, dict):
+                refs += [x for x in cell.get("src") or [] if isinstance(x, dict)]
+        refs += [x for x in r.get("src") or [] if isinstance(x, dict)]
+    seen: set[int] = set()
+    lines: list[str] = []
+    more = 0
+    tz = _ask_tz(store)
+    for src in table.sources(store, refs, limit=None):
+        item = src.get("item_id")
+        if not item or item in seen:
+            continue
+        seen.add(item)
+        if len(lines) >= MAX_DOC_SOURCES:
+            more += 1
+            continue
+        day = _days_in(_short(src.get("date") or "", tz)) or "No date"
+        lines.append(" · ".join(x for x in (day, str(src.get("subject") or "(no subject)"),
+                                            f"from {src.get('sender')}" if src.get("sender") else "") if x))
+    if more:
+        lines.append(f"{more:,} more source emails are listed in the Excel file's Sources sheet.")
+    return lines
 
 
 def build_pdf(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:

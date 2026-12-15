@@ -13,13 +13,14 @@ rows through table.apply_local, table.undo and add_task) never interleave half-d
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import threading
 import time
 import urllib.parse
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -76,7 +77,29 @@ CREATE TABLE IF NOT EXISTS usage(n INTEGER PRIMARY KEY, purpose TEXT, model TEXT
 """ + CHAT_SCHEMA
 
 
+# ask.db's schema version (PRAGMA user_version). A new ask is made at SCHEMA_VERSION; an older ask.db is brought up
+# to it when it is opened, one step at a time: MIGRATIONS[n] takes a database from version n to n + 1, inside one
+# transaction. Version 0 is every ask.db made before the version was kept: its schema is version 1's.
+SCHEMA_VERSION = 1
+
+
+def _migrate_0_to_1(c: sqlite3.Connection) -> None:
+    """Nothing changes: version 1 is the schema as it was before the version was kept."""
+
+
+MIGRATIONS = {0: _migrate_0_to_1}
+
+
+def _as_v(value) -> int:
+    """A version number read from meta: a whole number of at least 1 within SQLite's range, else 1 (the first
+    version, which every ask has) so a damaged value never stops the table from opening."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return 1
+    v = int(value)
+    return v if 1 <= v < 2 ** 63 else 1
+
 # Task kinds and their meaning are in spec 3.3 / 4.3.5. Statuses: pending|running|done|failed|held.
+CHAT_TASK_KINDS = ("refine", "read_more")    # the kinds a chat message waits for (closed with it)
 TASK_KINDS = ("extract", "refine", "ops", "replan", "read_more")
 MAX_TASK_ATTEMPTS = 3
 
@@ -138,6 +161,11 @@ class Plan:
     note: str | None
     source: str                   # ai|rules|quick
     direction: str = "any"        # mails: sent|received|any, as seen from the mailbox's owner ("we")
+    file_kinds: list[str] = field(default_factory=list)   # files: pdf, word, resume ... (files.KINDS)
+    name_terms: list[str] = field(default_factory=list)   # files: words of the file's name
+    any_terms: bool = False       # files: any one of extra_terms is enough ("java or python"), not all of them
+    any_names: bool = False       # files: any one of name_terms is enough ("named resume or tracker")
+    folder: str = ""              # files: only the emails in this mailbox folder ("inbox", "sent items")
 
     def filters(self) -> Filters:
         return Filters(events=list(self.events), event_filter_required=bool(self.event_filter_required),
@@ -156,6 +184,7 @@ class Plan:
             "skill_words": [], "skill_meaning": "any", "events": [], "event_filter_required": False,
             "date_from": None, "date_to": None, "date_meaning": "event", "person": None, "company": None,
             "extra_terms": [], "assumptions": [], "note": None, "source": "ai", "direction": "any",
+            "file_kinds": [], "name_terms": [], "any_terms": False, "any_names": False, "folder": "",
         }
         names = {f.name for f in fields(cls)}
         merged = {**defaults, **{k: v for k, v in (data or {}).items() if k in names}}
@@ -165,9 +194,9 @@ class Plan:
 # Answers whose rows are stored whole, as ready cells, instead of being rebuilt from the AI's facts: the people in
 # the mailbox, a list of emails, and the emails a written answer quotes. Their tables take only changes that need
 # no AI (hide, sort, filter rows, delete rows); "only 2024" asks the question again instead.
-STATIC_ROUTES = ("directory", "mails", "answer")
+STATIC_ROUTES = ("directory", "mails", "files", "answer")
 # Kinds of ask built at once in the web process, with no AI and no place in the AI queue.
-STATIC_KINDS = ("directory", "mails")
+STATIC_KINDS = ("directory", "mails", "files")
 
 
 def is_static(store, plan: "Plan | None") -> bool:
@@ -439,6 +468,8 @@ class AskStore:
         self._seq: int | None = None
         if create:
             self._create()
+        else:
+            self._upgrade()
 
     def _create(self) -> None:
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -450,6 +481,23 @@ class AskStore:
                           (_now_iso(), "Answer as first built", "[]", "start"))
             for key, value in (("current_v", 1), ("rows_rev", 0), ("round", 0), ("created", time.time())):
                 c.execute("INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)", (key, _dumps(value)))
+        self._upgrade()
+
+    def schema_version(self) -> int:
+        return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+
+    def _upgrade(self) -> None:
+        """Brings an older ask.db up to SCHEMA_VERSION (a new one is version 0 here too, and takes every step).
+        A database newer than this program is left as it is."""
+        if self.schema_version() >= SCHEMA_VERSION:
+            return
+        with self._tx() as c:
+            version = int(c.execute("PRAGMA user_version").fetchone()[0])   # again: another process may be first
+            version = max(0, version)       # a negative version (set by hand) is read as the oldest one
+            while version < SCHEMA_VERSION:
+                MIGRATIONS[version](c)
+                version += 1
+            c.execute(f"PRAGMA user_version={int(version)}")
 
     def close(self) -> None:
         try:
@@ -839,7 +887,7 @@ class AskStore:
         with self._tx() as c:
             if expect_current is not None:
                 row = c.execute("SELECT value FROM meta WHERE key='current_v'").fetchone()
-                now = int(_loads(row[0], 1) or 1) if row else 1
+                now = _as_v(_loads(row[0], 1)) if row else 1
                 if now != int(expect_current):
                     raise VersionConflict(now)
             cur = c.execute("INSERT INTO versions(parent,created,label,ops,origin) VALUES(?,?,?,?,?)",
@@ -867,7 +915,7 @@ class AskStore:
         return list(reversed(out))
 
     def current_v(self) -> int:
-        return int(self.get("current_v", 1) or 1)
+        return _as_v(self.get("current_v", 1))
 
     def set_current(self, v: int) -> None:
         self.put("current_v", int(v))
@@ -907,16 +955,24 @@ class AskStore:
 
     # ------------------------------------------------------------------ the chat about this question
     def add_chat(self, text: str, reply: str = "", state: str = "done", *, fmt: str | None = None,
-                 task_id: int | None = None, rows: int | None = None, plan: Plan | None = None) -> int:
+                 task_id: int | None = None, rows: int | None = None, plan: Plan | None = None,
+                 within: list[int] | None = None) -> int:
         """Keeps one typed message and its reply (the oldest go once there are CHAT_MAX). plan: the list of
-        emails a "new" message asks for, read without the AI (it is asked with that plan)."""
+        emails a "new" message asks for, read without the AI (it is asked with that plan). within: only these
+        emails (ids), the ones of the list shown when it was changed ("how many of those are from 2024?" after
+        "only those with attachments")."""
         if state not in CHAT_STATES:
             raise ValueError(state)
+        kept = None
+        if plan is not None:
+            kept = plan.to_dict()
+            if within is not None:
+                kept["_within"] = sorted({int(i) for i in within})
         with self._tx() as c:
             c.execute(CHAT_SCHEMA)                # questions made before the chat was kept have no table yet
             cur = c.execute("INSERT INTO chat(created,text,reply,state,fmt,task_id,rows,plan) VALUES(?,?,?,?,?,?,?,?)",
                             (_now_iso(), str(text)[:1000], str(reply or "")[:1000], state, fmt, task_id, rows,
-                             json.dumps(plan.to_dict()) if plan is not None else None))
+                             json.dumps(kept) if kept is not None else None))
             c.execute("DELETE FROM chat WHERE n <= (SELECT MAX(n) FROM chat) - ?", (CHAT_MAX,))
             return int(cur.lastrowid)
 
@@ -937,10 +993,12 @@ class AskStore:
             c.execute(CHAT_SCHEMA)
             rows = c.execute("SELECT n, task_id FROM chat WHERE state='working' AND (? IS NULL OR created < ?)",
                              (before, before)).fetchall()
+        # a closed message's task fails with it, whatever its kind (a typed change or "read more"), so it never
+        # runs later behind a message that says it was not made, nor blocks the next one as "still working"
+        ids = {int(r["task_id"]) for r in rows if r["task_id"] is not None}
         if before is None:
-            ids = {t.task_id for status in ("pending", "running") for t in self.tasks(status=status, kinds=("refine",))}
-        else:
-            ids = {int(r["task_id"]) for r in rows if r["task_id"] is not None}
+            ids |= {t.task_id for status in ("pending", "running")
+                    for t in self.tasks(status=status, kinds=CHAT_TASK_KINDS)}
         for task_id in ids:
             t = self.task(task_id)
             if t is not None and t.status in ("pending", "running"):
@@ -969,8 +1027,12 @@ class AskStore:
         if r is None:
             return None
         out = dict(r)
+        out["within"] = None
         try:
-            out["plan"] = Plan.from_dict(json.loads(out["plan"])) if out.get("plan") else None
+            data = json.loads(out["plan"]) if out.get("plan") else None
+            out["plan"] = Plan.from_dict(data) if data else None
+            if isinstance(data, dict) and isinstance(data.get("_within"), list):
+                out["within"] = [int(i) for i in data["_within"]]
         except (ValueError, TypeError, KeyError):
             out["plan"] = None
         return out
@@ -1010,34 +1072,43 @@ class AskStore:
 
     @staticmethod
     def events_after(ask_dir: Path, after: int, limit: int = 200) -> tuple[list[dict], int]:
-        """Events with seq > after (at most `limit`), and the seq to pass as `after` next time."""
+        """Events with seq > after (at most `limit`), and the seq to pass as `after` next time.
+
+        `after` stays a line count (the page's cursor), but the file is read from the byte offset where line
+        `after` ends, remembered from earlier polls (_EVENT_OFFSETS): a poll reads only the new events, not the
+        whole file again."""
         path = Path(ask_dir) / "events.jsonl"
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except FileNotFoundError:
-            return [], max(0, int(after))
-        except OSError:
-            return [], max(0, int(after))
         after = max(0, int(after))
-        events: list[dict] = []
-        last = after
-        lines = text.split("\n")
-        if lines and lines[-1] == "":
-            lines.pop()          # the text ends with a newline
-        elif lines:
-            lines.pop()          # an unfinished last line (being written right now): read it next time
-        for n, line in enumerate(lines[after:], start=after + 1):
-            if len(events) >= limit:
-                break
-            last = n
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(ev, dict):
-                ev["seq"] = n
-                events.append(ev)
-        return events, last
+        try:
+            with open(path, "rb") as f:
+                st = os.fstat(f.fileno())
+                line, offset = _event_offset(path, st, after)
+                f.seek(offset)
+                while line < after:              # from the nearest known line to the asked one
+                    chunk = f.readline()
+                    if not chunk.endswith(b"\n"):
+                        return [], after         # fewer lines than the page has seen (or one being written)
+                    line += 1
+                    offset += len(chunk)
+                events: list[dict] = []
+                last = after
+                while len(events) < limit:
+                    chunk = f.readline()
+                    if not chunk.endswith(b"\n"):
+                        break                    # the end, or an unfinished last line: read it next time
+                    offset += len(chunk)
+                    last += 1
+                    try:
+                        ev = json.loads(chunk.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict):
+                        ev["seq"] = last
+                        events.append(ev)
+                _remember_offset(path, st, last, offset)
+                return events, last
+        except OSError:              # no events yet, or the ask is gone
+            return [], after
 
     @staticmethod
     def read_state(ask_dir: Path) -> dict:
@@ -1073,6 +1144,42 @@ class AskStore:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+# Where line n of an events.jsonl ends, per file: {path: (file id, {n: byte offset})}. Each poller's cursor is a
+# line count; the offsets of the last few cursors are kept, so the next poll seeks straight to its new events.
+_EVENT_OFFSETS: dict[str, tuple[tuple, dict[int, int]]] = {}
+_EVENT_OFFSETS_LOCK = threading.Lock()
+_EVENT_FILES_MAX = 256
+_EVENT_CURSORS_MAX = 16
+
+
+def _event_offset(path: Path, st: os.stat_result, after: int) -> tuple[int, int]:
+    """(line, byte offset) of the nearest known line end at or before line `after`; (0, 0) when none is known.
+    A known offset is used only while the file is the same one (inode) and still that long."""
+    with _EVENT_OFFSETS_LOCK:
+        hit = _EVENT_OFFSETS.get(str(path))
+        if hit is None or hit[0] != (st.st_dev, st.st_ino):
+            return 0, 0
+        known = [(n, off) for n, off in hit[1].items() if n <= after and off <= st.st_size]
+    return max(known) if known else (0, 0)
+
+
+def _remember_offset(path: Path, st: os.stat_result, line: int, offset: int) -> None:
+    if line <= 0:
+        return
+    key, ident = str(path), (st.st_dev, st.st_ino)
+    with _EVENT_OFFSETS_LOCK:
+        hit = _EVENT_OFFSETS.get(key)
+        if hit is None or hit[0] != ident:
+            if len(_EVENT_OFFSETS) >= _EVENT_FILES_MAX:
+                _EVENT_OFFSETS.pop(next(iter(_EVENT_OFFSETS)))     # the oldest file
+            hit = _EVENT_OFFSETS[key] = (ident, {})
+        offsets = hit[1]
+        offsets.pop(line, None)
+        offsets[line] = offset                                       # newest last
+        while len(offsets) > _EVENT_CURSORS_MAX:
+            offsets.pop(next(iter(offsets)))
 
 
 def _count_lines(path: Path) -> int:
