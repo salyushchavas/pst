@@ -1,5 +1,6 @@
 """A small Word (.docx) writer for an Ask answer: a title, grey lines under it, paragraphs, and one table whose
-header row repeats on every page. Landscape Letter. No dependency: a .docx is a zip of a few XML files.
+header row repeats on every page. Landscape Letter (Legal or Tabloid for a
+wide table). No dependency: a .docx is a zip of a few XML files.
 
 Text is written as plain runs (never fields or links), so nothing from a mailbox can run in Word."""
 
@@ -9,6 +10,8 @@ import re
 import zipfile
 from io import BytesIO
 from xml.sax.saxutils import escape
+
+from . import pdfdoc
 
 MAX_ROWS = 5_000              # rows written; a longer table ends with a line saying how many were left out
 MAX_CELL_CHARS = 2_000
@@ -77,16 +80,14 @@ def _para(text: str, rpr: str = "", ppr: str = "") -> str:
     return f"<w:p>{ppr and f'<w:pPr>{ppr}</w:pPr>'}{_runs(text, rpr)}</w:p>"
 
 
-def _widths(columns: list[str], rows: list[list[str]], total: int) -> list[int]:
-    """Column widths (twips) by the longest text in each column, sampled, with a floor and a cap."""
-    if not columns:
-        return []
-    want = []
-    for i, c in enumerate(columns):
-        longest = max([len(c), *(min(60, len(str(r[i]) if i < len(r) else "")) for r in rows[:300])])
-        want.append(max(6, min(60, longest)))
-    scale = total / sum(want)
-    return [max(700, int(w * scale)) for w in want]
+def _layout(columns: list[str], rows: list[list[str]]) -> tuple[int, int, int, list[int]]:
+    """(page width, page height, text size in half-points, column widths), page sizes and widths in twips. The
+    PDF's layout, measured the same way (its margins and cell padding are these): no column narrower than its
+    heading's longest word or its short values, and wider paper (Legal, then Tabloid) for a wide table before
+    smaller text."""
+    pw, ph, size, widths = pdfdoc._fit(columns, [[_clean(x) for x in r] for r in rows])
+    twips = [int(w * 20) for w in widths]
+    return int(pw * 20), int(ph * 20), max(12, round(size * 2)), twips
 
 
 def build(title: str, meta: list[str] | None = None, columns: list[str] | None = None,
@@ -98,9 +99,11 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
     body = [_para(title or "Answer", ppr='<w:pStyle w:val="Title"/>')]
     body += [_para(m, '<w:color w:val="595959"/><w:sz w:val="18"/>') for m in meta]
     body += [_para(p, ppr='<w:spacing w:before="120"/>') for p in paragraphs]
+    page_w, page_h = PAGE_W, PAGE_H
     if columns:
         shown = rows[:MAX_ROWS]
-        widths = _widths(columns, shown, PAGE_W - 2 * MARGIN)
+        page_w, page_h, half_pts, widths = _layout(columns, [[str(x) if x is not None else "" for x in r]
+                                                             for r in shown])
         border = '<w:{0} w:val="single" w:sz="4" w:space="0" w:color="BFBFBF"/>'
         borders = "".join(border.format(k) for k in ("top", "left", "bottom", "right", "insideH", "insideV"))
         tbl = ['<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/>'
@@ -108,12 +111,13 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
                '<w:tblCellMar><w:top w:w="40" w:type="dxa"/><w:left w:w="80" w:type="dxa"/>'
                '<w:bottom w:w="40" w:type="dxa"/><w:right w:w="80" w:type="dxa"/></w:tblCellMar></w:tblPr>',
                "<w:tblGrid>" + "".join(f'<w:gridCol w:w="{w}"/>' for w in widths) + "</w:tblGrid>"]
-        small = '<w:sz w:val="17"/><w:szCs w:val="17"/>'
+        small = f'<w:sz w:val="{half_pts}"/><w:szCs w:val="{half_pts}"/>'
         cell_p = '<w:spacing w:after="0" w:line="240" w:lineRule="auto"/>'
 
         def cell(text: str, w: int, head: bool) -> str:
             shade = '<w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/>' if head else ""
-            rpr = ("<w:b/>" if head else "") + small
+            gap = not head and _clean(text).strip() == pdfdoc.NOT_STATED     # gaps in grey, the values stand out
+            rpr = ("<w:b/>" if head else "") + ('<w:color w:val="8C8C8C"/>' if gap else "") + small
             return f'<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/>{shade}</w:tcPr>{_para(text, rpr, cell_p)}</w:tc>'
 
         tbl.append('<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>'
@@ -132,7 +136,7 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
     if appendix:
         body.append(_para(appendix_title, "<w:b/>", '<w:pStyle w:val="Heading1"/><w:spacing w:before="240"/>'))
         body += [_para(x, '<w:sz w:val="17"/><w:szCs w:val="17"/>', '<w:spacing w:after="0"/>') for x in appendix]
-    sect = (f'<w:sectPr><w:pgSz w:w="{PAGE_W}" w:h="{PAGE_H}" w:orient="landscape"/>'
+    sect = (f'<w:sectPr><w:pgSz w:w="{page_w}" w:h="{page_h}" w:orient="landscape"/>'
             f'<w:pgMar w:top="{MARGIN}" w:right="{MARGIN}" w:bottom="{MARGIN}" w:left="{MARGIN}" w:header="360" '
             'w:footer="360" w:gutter="0"/></w:sectPr>')
     document = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'

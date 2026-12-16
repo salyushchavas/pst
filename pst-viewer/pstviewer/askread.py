@@ -127,7 +127,8 @@ def fields_for(plan: Plan, task: Task) -> list[str]:
     if anchor not in std:
         std.insert(0, anchor)
     extra = [c.get("field") for c in plan.columns or [] if isinstance(c, dict)]
-    extra = [f for f in dict.fromkeys(extra) if f and f in prompts.FIELDS and f not in std]
+    extra = [f for f in dict.fromkeys(extra)
+             if f and f in prompts.FIELDS and f not in std and f not in prompts.COMPUTED_FIELDS]
     return _ordered(std + extra[:max(0, MAX_FIELDS - len(std))])
 
 

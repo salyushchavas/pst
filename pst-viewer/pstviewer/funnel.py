@@ -28,6 +28,11 @@ from .textutil import emails_in, loose, name_key, signature_lines, split_quoted,
 DOC_WEIGHT = {"start_confirmation": 6, "offer": 5, "po_sow": 5, "onboarding": 4, "rate_confirmation": 3,
               "submission": 2, "rtr": 2, "interview": 2, "requirement": 1}
 DEFAULT_EVENTS = ("placed", "submitted", "interview")
+# A tracker spreadsheet lists many candidates with their client, vendor, rate and dates: its conversation is read
+# first, before any single email.
+TRACKER_WEIGHT = 7
+TRACKER_MATCH = "has a tracker spreadsheet"
+TRACKER_ROW_KINDS = ("candidate", "event")
 ITEM_FTS_COLUMNS = "{subject body_text att_names}"
 MAX_LINKS_PER_CANDIDATE = 3
 MAX_IDS = 50
@@ -336,6 +341,56 @@ class _Funnel:
                 "SELECT DISTINCT item_id FROM ix.candidate_mentions WHERE part <> 'quoted'")}
         return found
 
+    def tracker_items(self) -> dict[int, set[str]]:
+        """item_id -> its tracker spreadsheets that fit the question: holding one of its skills or words and
+        naming its company, when it has those."""
+        out: dict[int, set[str]] = {}
+        for item_id, blob in self.conn.execute(
+                """SELECT a.item_id, a.blob FROM attachments a JOIN ix.att_text t ON t.blob = a.blob
+                   WHERE t.is_tracker = 1 AND a.inline = 0 AND a.embedded_item_id IS NULL"""):
+            out.setdefault(item_id, set()).add(blob)
+        plan = self.plan
+        if plan.skills or plan.skill_words or plan.extra_terms:
+            ok: set[str] = set()
+            if plan.skills:
+                frag, arg = _in(skills.expand(plan.skills))
+                ok |= {b for (b,) in self.conn.execute(
+                    f"""SELECT DISTINCT blob FROM ix.item_skills WHERE source = 'attachment' AND blob IS NOT NULL
+                        AND family IN {frag}""", (arg,))}
+            for word in [*plan.skill_words, *plan.extra_terms]:
+                for blobs in self.ix.fts_att(word).values():
+                    ok |= blobs
+            out = {i: bs & ok for i, bs in out.items() if bs & ok}
+        if plan.company:
+            named = set().union(set(), *self.ix.fts_att(plan.company).values())
+            out = {i: bs & named for i, bs in out.items() if bs & named}
+        return out
+
+    def add_trackers(self, by_conv: dict[str, list[int]], added: dict[str, list[int]],
+                     conv_items: dict[str, list[_Item]]) -> set[str]:
+        """Every conversation carrying a tracker that fits the question (in the dates, when it has dates), into
+        by_conv. Its emails need not say the event's words: the sheet's rows say it, row by row."""
+        if self.plan.route != "table" or (self.plan.row_kind or "candidate") not in TRACKER_ROW_KINDS:
+            return set()
+        t_items = self.tracker_items()
+        by_t: dict[str, list[int]] = {}
+        for i, it in self.ix.items(set(t_items)).items():
+            if not it.mass and it.conv not in self.exclude:
+                by_t.setdefault(it.conv, []).append(i)
+        new = [c for c in by_t if c not in by_conv and c not in added]
+        if new:
+            conv_items.update(self.ix.conv_items(new))
+        out: set[str] = set()
+        for c, ids in by_t.items():
+            if self.window is not None and not self.in_dates(conv_items.get(c, [])):
+                continue
+            out.add(c)
+            if c in added:
+                added[c] = sorted(set(added[c]) | set(ids))
+            else:
+                by_conv[c] = sorted(set(by_conv.get(c, [])) | set(ids))
+        return out
+
     # ------------------------------------------------------------------ run
     def run(self) -> FunnelResult:
         plan = self.plan
@@ -419,9 +474,14 @@ class _Funnel:
             self.stage(6, "candidates",
                        f"conversations about candidates linked to {self.what} resumes or submissions", len(added))
 
+        # S6b: tracker spreadsheets that fit the question
+        trackers = self.add_trackers(by_conv, added, conv_items)
+
         # S7: rank
-        ranked = self.rank(by_conv, added, reached, conv_items, hits, b_items)
-        self.stage(7, "ranked", "conversations to read", len(ranked))
+        ranked = self.rank(by_conv, added, reached, conv_items, hits, b_items, trackers)
+        with_sheet = sum(1 for r in ranked if r.conv in trackers)
+        self.stage(7, "ranked", "conversations to read" + (
+            f" ({with_sheet} with a tracker spreadsheet, read first)" if with_sheet else ""), len(ranked))
         return FunnelResult(ranked=ranked, stages=self.stages, piles=self.piles, links=links,
                             matched=len(matched), set_aside=len(mass))
 
@@ -572,7 +632,8 @@ class _Funnel:
 
     # ------------------------------------------------------------------ S7
     def rank(self, by_conv: dict[str, list[int]], added: dict[str, list[int]], reached: dict[str, dict],
-             conv_items: dict[str, list[_Item]], hits: dict[int, _Hit], b_items: set[int]) -> list[Ranked]:
+             conv_items: dict[str, list[_Item]], hits: dict[int, _Hit], b_items: set[int],
+             trackers: set[str] = frozenset()) -> list[Ranked]:
         cands = self.cands
         rows: list[Ranked] = []
         days = [it.day for c in (*by_conv, *added) for it in conv_items.get(c, []) if it.day]
@@ -591,6 +652,8 @@ class _Funnel:
             score += min(3, sum(h.body_att for h in conv_hits))
             if linked:
                 score += 3
+            if conv in trackers:
+                score += TRACKER_WEIGHT
             last = max((it.day for it in all_items if it.day), default="")
             first = min((it.day for it in all_items if it.day), default="")
             if last and hi > lo:
@@ -599,6 +662,8 @@ class _Funnel:
                 names = [cands[c]["name"] for c in sorted(linked) if c in cands][:2]
                 topic = next((self.cid_labels[c] for c in sorted(linked) if c in self.cid_labels), self.what)
                 match = f"mentions {' and '.join(names) or 'a candidate'}, linked to a {topic} resume or submission"
+            elif conv in trackers and not conv_hits and not any(_shows_event(it, self.evs, self.docs) for it in live):
+                match = TRACKER_MATCH
             else:
                 match = self._match_label(conv_hits, items, b_items)
             title = strip_subject_prefixes((all_items[0].subject if all_items else "") or "")[:MAX_TITLE]
@@ -645,6 +710,35 @@ def run(conn: sqlite3.Connection, plan: Plan, *, exclude_convs: set[str] = froze
 # --------------------------------------------------------------------------------------------- written answers
 
 _BM25 = "bm25(fts, 6.0, 4.0, 2.0, 1.0, 3.0, 2.0)"
+
+
+DEEP_MATCH = "read in depth: every conversation"
+
+
+def all_conversations(conn: sqlite3.Connection, *, exclude: set[str] = frozenset()) -> list[Ranked]:
+    """In depth: every conversation of the mailbox, those in `exclude` (already ranked by the search) left out.
+    Conversations a person wrote come first, newest first; then bulk mail and machine-sent mail (no-reply,
+    notifications), newest first, which In depth reads too: a vendor's requirement blast is "bulk" mail."""
+    rows = conn.execute(
+        """SELECT f.conv, min(i.date), max(i.date), max(f.mass = 0 AND NOT EXISTS (
+               SELECT 1 FROM ix.person_items pi JOIN ix.people p ON p.pid = pi.pid
+               WHERE pi.item_id = f.item_id AND pi.role = 'from' AND p.kind = 'role'))
+           FROM ix.item_flags f JOIN items i ON i.id = f.item_id GROUP BY f.conv""").fetchall()
+    convs = {conv: (first or "", last or "", bool(person)) for conv, first, last, person in rows
+             if conv and conv not in exclude}
+    titles: dict[str, str] = {}
+    for conv, subject in conn.execute(
+            """SELECT f.conv, i.subject FROM ix.item_flags f JOIN items i ON i.id = f.item_id
+               ORDER BY i.date DESC, i.id DESC"""):
+        if conv in convs:
+            titles[conv] = subject or ""          # the oldest email's subject wins (the last one written)
+    out = [Ranked(conv=conv, rank=0, score=1.0 if person else 0.0, match=DEEP_MATCH, item_ids=[], cids=[],
+                  title=strip_subject_prefixes(titles.get(conv, ""))[:MAX_TITLE], first_date=first[:10],
+                  last_date=last[:10]) for conv, (first, last, person) in convs.items()]
+    out = _numbered(out, by_score=True)
+    for r in out:
+        r.score = 0.0
+    return out
 
 
 def answer_words(plan: Plan) -> list[str]:

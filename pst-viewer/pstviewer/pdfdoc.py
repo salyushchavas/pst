@@ -10,8 +10,15 @@ import time
 import zlib
 from dataclasses import dataclass, field
 
-# Letter, landscape: the office prints on US Letter, and tables need the width.
+# Letter, landscape: the office prints on US Letter, and tables need the width. A table too wide for it goes on
+# wider paper before its text gets smaller: Legal, then Tabloid (both landscape; printers fit them to the sheet).
 PAGE_W, PAGE_H = 792.0, 612.0
+PAGE_SIZES = ((792.0, 612.0), (1008.0, 612.0), (1224.0, 792.0))
+MIN_SIZE = 6.5            # table text is never set smaller than this
+SHORT_CELL = 18           # a value this short is never wrapped: "(908) 555-0157", "Jun 17, 2024", "Not stated"
+LONG_PIECE = 120.0        # a long value's widest unbreakable piece is given at most this much width
+NOT_STATED = "Not stated"
+_BREAK_AFTER = "@./-_"    # where a word too long for its column may break: "ravi.kumar@" | "freemail.test"
 MARGIN = 36.0
 BODY_SIZE = 8.5
 HEAD_SIZE = 8.5
@@ -68,8 +75,23 @@ def _encode(text: str) -> bytes:
     return raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
 
 
+def _pieces(word: str) -> list[str]:
+    """A word cut where it breaks cleanly, after @ . / - _ ("ravi.kumar@", "freemail.", "test")."""
+    out, cur = [], ""
+    for ch in word:
+        cur += ch
+        if ch in _BREAK_AFTER:
+            out.append(cur)
+            cur = ""
+    if cur:
+        out.append(cur)
+    return out
+
+
 def wrap(text: str, width: float, font: str = "F1", size: float = BODY_SIZE, max_lines: int = 0) -> list[str]:
-    """Lines of at most `width` points; very long words are cut. With max_lines, the last line ends in "..."."""
+    """Lines of at most `width` points. A word wider than that breaks after @ . / - _ where it can ("ravi.kumar@"
+    over "freemail.test"), and only a piece still too wide is cut between letters. With max_lines, the last line
+    ends in "..."."""
     words = _clean(text).split()
     lines: list[str] = []
     cur = ""
@@ -80,13 +102,23 @@ def wrap(text: str, width: float, font: str = "F1", size: float = BODY_SIZE, max
             continue
         if cur:
             lines.append(cur)
-        while text_width(w, font, size) > width and len(w) > 1:     # a word wider than the column
-            cut = len(w)
-            while cut > 1 and text_width(w[:cut], font, size) > width:
-                cut -= 1
-            lines.append(w[:cut])
-            w = w[cut:]
-        cur = w
+            cur = ""
+        if text_width(w, font, size) <= width:
+            cur = w
+            continue
+        for piece in _pieces(w):
+            if text_width(cur + piece, font, size) <= width:
+                cur += piece
+                continue
+            if cur:
+                lines.append(cur)
+            while text_width(piece, font, size) > width and len(piece) > 1:     # a piece wider than the column
+                cut = len(piece)
+                while cut > 1 and text_width(piece[:cut], font, size) > width:
+                    cut -= 1
+                lines.append(piece[:cut])
+                piece = piece[cut:]
+            cur = piece
     if cur:
         lines.append(cur)
     if max_lines and len(lines) > max_lines:
@@ -116,22 +148,55 @@ class _Page:
         return "".join(self.ops).encode("latin-1")
 
 
-def column_widths(columns: list[str], rows: list[list[str]], total: float) -> list[float]:
-    """Widths that share `total` by how much each column holds, each at least its heading's longest word."""
+def column_widths(columns: list[str], rows: list[list[str]], total: float, size: float = BODY_SIZE,
+                  head: float = HEAD_SIZE, *, squeeze: bool = True) -> list[float] | None:
+    """Widths that share `total` by how much each column holds. No column is narrower than its heading's longest
+    word, its short values ("Jun 17, 2024", "Not stated") or its long values' widest unbreakable piece (capped), so
+    nothing is cut in the middle of a word. When those alone are wider than `total`: None, or with `squeeze`
+    every width shrunk to fit (words are then cut)."""
     if not columns:
         return []
     want, least = [], []
     for i, c in enumerate(columns):
         sample = [_clean(r[i]) if i < len(r) else "" for r in rows[:300]]
-        longest = max([text_width(s) for s in sample] + [text_width(_clean(c), "F2", HEAD_SIZE)])
+        longest = max([text_width(x, "F1", size) for x in sample] + [text_width(_clean(c), "F2", head)])
+        need = [text_width(w, "F2", head) for w in _clean(c).split()] + [24.0]
+        for x in sample:
+            if len(x) <= SHORT_CELL:
+                need.append(text_width(x, "F1", size))
+            else:
+                need.extend(min(LONG_PIECE, max(text_width(piece, "F1", size) for piece in _pieces(w)))
+                            for w in x.split())
         want.append(min(longest, 260.0) + 2 * CELL_PAD)
-        least.append(max([text_width(w, "F2", HEAD_SIZE) for w in _clean(c).split()] + [24.0]) + 2 * CELL_PAD)
+        least.append(max(need) + 2 * CELL_PAD + 1.0)     # + 1: rounding must never push a value onto two lines
+    if sum(least) > total:
+        if not squeeze:
+            return None
+        return [w * total / sum(least) for w in least]
     if sum(want) <= total:
         extra = (total - sum(want)) / len(want)
         return [w + extra for w in want]
-    widths = [max(l, total * w / sum(want)) for w, l in zip(want, least, strict=True)]
-    scale = total / sum(widths)
-    return [w * scale for w in widths]
+    # every column gets its least, and the room left goes to the columns that want more than that
+    more = [w - l for w, l in zip(want, least, strict=True)]
+    room = total - sum(least)
+    return [l + room * m / sum(more) for l, m in zip(least, more, strict=True)]
+
+
+def _fit(columns: list[str], rows: list[list[str]]) -> tuple[float, float, float, list[float]]:
+    """(page width, page height, text size, column widths) for a table: the smallest paper on which every column
+    fits at the usual size, else Tabloid with smaller text (not below MIN_SIZE)."""
+    for pw, ph in PAGE_SIZES:
+        widths = column_widths(columns, rows, pw - 2 * MARGIN, squeeze=False)
+        if widths is not None:
+            return pw, ph, BODY_SIZE, widths
+    pw, ph = PAGE_SIZES[-1]
+    size = BODY_SIZE
+    while size > MIN_SIZE:
+        size = max(MIN_SIZE, size - 0.5)
+        widths = column_widths(columns, rows, pw - 2 * MARGIN, size, size, squeeze=False)
+        if widths is not None:
+            return pw, ph, size, widths
+    return pw, ph, MIN_SIZE, column_widths(columns, rows, pw - 2 * MARGIN, MIN_SIZE, MIN_SIZE) or []
 
 
 def build(title: str, meta: list[str] | None = None, columns: list[str] | None = None,
@@ -141,13 +206,14 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
     the table under `appendix_title` (the source emails)."""
     meta, columns, rows, paragraphs = meta or [], columns or [], rows or [], paragraphs or []
     pages: list[_Page] = []
-    width = PAGE_W - 2 * MARGIN
+    page_w, page_h, size, widths = _fit(columns, rows) if columns else (PAGE_W, PAGE_H, BODY_SIZE, [])
+    width = page_w - 2 * MARGIN
     bottom = MARGIN + 18                       # room for the page number
 
     def new_page() -> tuple[_Page, float]:
         p = _Page()
         pages.append(p)
-        return p, PAGE_H - MARGIN
+        return p, page_h - MARGIN
 
     page, y = new_page()
     for ln in wrap(title, width, "F2", TITLE_SIZE, 3):
@@ -169,16 +235,15 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
 
     cut = False
     if columns:
-        widths = column_widths(columns, rows, width)
-        head = [wrap(c, w - 2 * CELL_PAD, "F2", HEAD_SIZE, 3) for c, w in zip(columns, widths, strict=True)]
-        head_h = max(len(x) for x in head) * HEAD_SIZE * LEADING + 2 * CELL_PAD
+        head = [wrap(c, w - 2 * CELL_PAD, "F2", size, 3) for c, w in zip(columns, widths, strict=True)]
+        head_h = max(len(x) for x in head) * size * LEADING + 2 * CELL_PAD
 
         def draw_head(p: _Page, top: float) -> float:
             p.rect(MARGIN, top - head_h, width, head_h, 0.93)
             x = MARGIN
             for lines, w in zip(head, widths, strict=True):
                 for k, ln in enumerate(lines):
-                    p.text(x + CELL_PAD, top - CELL_PAD - (k + 1) * HEAD_SIZE * LEADING + 2, ln, "F2", HEAD_SIZE, 0.2)
+                    p.text(x + CELL_PAD, top - CELL_PAD - (k + 1) * size * LEADING + 2, ln, "F2", size, 0.2)
                 x += w
             return top - head_h
 
@@ -186,9 +251,9 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
             page, y = new_page()
         y = draw_head(page, y)
         for r in rows:
-            cells = [wrap(r[i] if i < len(r) else "", w - 2 * CELL_PAD, "F1", BODY_SIZE, MAX_CELL_LINES)
-                     for i, w in enumerate(widths)]
-            h = max(len(c) for c in cells) * BODY_SIZE * LEADING + 2 * CELL_PAD
+            texts = [r[i] if i < len(r) else "" for i in range(len(widths))]
+            cells = [wrap(t, w - 2 * CELL_PAD, "F1", size, MAX_CELL_LINES) for t, w in zip(texts, widths, strict=True)]
+            h = max(len(c) for c in cells) * size * LEADING + 2 * CELL_PAD
             if y - h < bottom:
                 if len(pages) >= MAX_PAGES:
                     cut = True
@@ -196,9 +261,10 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
                 page, y = new_page()
                 y = draw_head(page, y)
             x = MARGIN
-            for lines, w in zip(cells, widths, strict=True):
+            for lines, w, t in zip(cells, widths, texts, strict=True):
+                gray = 0.55 if _clean(t) == NOT_STATED else 0.0     # the values found stand out from the gaps
                 for k, ln in enumerate(lines):
-                    page.text(x + CELL_PAD, y - CELL_PAD - (k + 1) * BODY_SIZE * LEADING + 2, ln, "F1", BODY_SIZE)
+                    page.text(x + CELL_PAD, y - CELL_PAD - (k + 1) * size * LEADING + 2, ln, "F1", size, gray)
                 x += w
             y -= h
             page.line(MARGIN, y, MARGIN + width, y)
@@ -228,10 +294,10 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
     for n, p in enumerate(pages, 1):
         foot = f"Page {n} of {total}" + ("  (the rest did not fit; download Excel for every row)" if cut and n == total else "")
         p.text(MARGIN, MARGIN, foot, "F1", 8, 0.45)
-    return _assemble(pages, title)
+    return _assemble(pages, title, page_w, page_h)
 
 
-def _assemble(pages: list[_Page], title: str) -> bytes:
+def _assemble(pages: list[_Page], title: str, page_w: float = PAGE_W, page_h: float = PAGE_H) -> bytes:
     objs: list[bytes] = []
 
     def add(body: bytes) -> int:
@@ -246,7 +312,7 @@ def _assemble(pages: list[_Page], title: str) -> bytes:
     for p in pages:
         stream = zlib.compress(p.data())
         content = add(b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(stream) + stream + b"\nendstream")
-        kids.append(add((f"<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 {PAGE_W:.0f} {PAGE_H:.0f}] "
+        kids.append(add((f"<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 {page_w:.0f} {page_h:.0f}] "
                          f"/Resources << /Font << /F1 {f1} 0 R /F2 {f2} 0 R >> >> /Contents {content} 0 R >>").encode()))
     objs[catalog - 1] = f"<< /Type /Catalog /Pages {tree} 0 R >>".encode()
     objs[tree - 1] = f"<< /Type /Pages /Kids [{' '.join(f'{k} 0 R' for k in kids)}] /Count {len(kids)} >>".encode()

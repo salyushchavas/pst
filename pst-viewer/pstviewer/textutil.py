@@ -133,6 +133,14 @@ def norm_phone(s: str) -> str | None:
     return "+" + digits
 
 
+def phone_shown(s: str) -> str:
+    """A phone as people write it: a US number "+12145550142" -> "(214) 555-0142"; any other is kept."""
+    p = norm_phone(s or "")
+    if p and len(p) == 12 and p.startswith("+1"):
+        return f"({p[2:5]}) {p[5:8]}-{p[8:]}"
+    return (s or "").strip()
+
+
 def phones_in(s: str) -> list[str]:
     """Phone numbers in the text, normalised by norm_phone(), each once, in order of appearance."""
     out: list[str] = []
@@ -604,6 +612,37 @@ __all__ = [
     "clean_text", "norm", "loose", "name_key", "name_tokens", "EMAIL_RE", "PHONE_RE", "emails_in", "norm_phone",
     "phones_in", "split_quoted", "strip_boilerplate", "signature_lines", "GENERIC_SUBJECT_WORDS", "norm_subject",
     "strip_subject_prefixes", "parse_date", "dates_in", "money_in", "money_parts", "pack_lines", "title_case_caps",
-    "email_date", "email_day", "tz_minutes",
+    "email_date", "email_day", "tz_minutes", "address_fits", "phone_shown",
 ]
 
+
+def address_fits(addr: str, name: str) -> bool:
+    """Whether an address with no name shown spells this person's name: their first name ("kavyar81" for Kavya
+    Raghunathan; a first name of 3 letters only at the start), most of a long first name ("adhavi.d" for
+    Madhavi Desai), a second given name the address starts with ("varun.b" for Anil Varun Bhat: many people
+    go by it), or two of their names ("harianand" for Nikhil Hari Anand). One surname alone ("desai.m") is never
+    enough: many different people share a surname."""
+    letters = re.sub(r"[^a-z]", "", (addr or "").split("@", 1)[0].casefold())
+    toks = [re.sub(r"[^a-z]", "", t) for t in name_tokens(name)]
+    toks = [t for t in toks if t]
+    if len(letters) < 4 or len(toks) < 2:
+        return False
+    first = toks[0]
+    if (len(first) >= 4 and first in letters) or (len(first) == 3 and letters.startswith(first)):
+        return True
+    if len(first) >= 6 and _common_run(first, letters) >= 5:
+        return True
+    if any(len(t) >= 5 and letters.startswith(t) for t in toks[1:-1]):
+        return True
+    return sum(1 for t in toks if len(t) >= 4 and t in letters) >= 2
+
+
+def _common_run(a: str, b: str) -> int:
+    """The length of the longest run of letters of a that is also in b."""
+    best = 0
+    for i in range(len(a)):
+        for j in range(i + best + 1, len(a) + 1):
+            if a[i:j] not in b:
+                break
+            best = j - i
+    return best

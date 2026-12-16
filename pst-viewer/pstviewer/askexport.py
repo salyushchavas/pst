@@ -288,7 +288,7 @@ def _answer_sheet(store: AskStore, rows: list[dict], cols: list[dict]) -> list[l
     notes = _has_notes(rows, vis)
     out = [[c["label"] for c in vis] + (["Notes"] if notes else []) + ["Sources", "Row ID"]]
     for r in rows:
-        out.append([_answer_value(c, r["cells"].get(c["key"])) for c in vis] + ([_row_notes(r, vis)] if notes else [])
+        out.append([_answer_value(c, r["cells"].get(c["key"])) for c in vis] + ([_row_notes(r, vis) or None] if notes else [])
                    + [_row_sources(store, r, cols), r["id"]])
     return out
 
@@ -512,6 +512,30 @@ def _widths(cols: list[dict]) -> list[int]:
     return out + [40, 10]
 
 
+def _fit_widths(sheet: list[list], base: list[int]) -> list[int]:
+    """Each column as wide as its heading and its longest value (the first 300 rows), between 10 and 45
+    characters, so values stay on one line; the Sources and Row ID columns keep their set widths."""
+    if not sheet:
+        return base
+    head = [str(h) for h in sheet[0]]
+    out = []
+    for i, w in enumerate(base):
+        if i >= len(head) or head[i] in ("Sources", "Row ID"):
+            out.append(w)
+            continue
+        longest = max([len(head[i])] + [len(_text_of(r[i])) for r in sheet[1:301] if i < len(r)])
+        out.append(max(10, min(45, longest + 2)))
+    return out
+
+
+def _text_of(value) -> str:
+    if isinstance(value, datetime):
+        return "Mmm 00, 0000 00:00"
+    if isinstance(value, date):
+        return "Mmm 00, 0000"
+    return "" if value is None else max(str(value).split("\n"), key=len)
+
+
 def build_xlsx(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     """The workbook: Answer, Sources, Needs review, How this was made."""
     answer = table.materialize(store, v, "answer", limit=ALL)
@@ -522,12 +546,14 @@ def build_xlsx(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     counts = table.counts(store, v)
     sheets = [("Answer", _answer_sheet(store, rows, cols)), ("Sources", _sources_sheet(store, rows, cols)),
               ("Needs review", review), ("How this was made", _how_sheet(store, v, counts, tz_offset_min=tz_offset_min))]
-    answer_widths = _widths(cols)
-    if _has_notes(rows, _visible(cols)):
-        answer_widths = answer_widths[:len(_visible(cols))] + [40] + answer_widths[len(_visible(cols)):]
+    answer_widths = _fit_widths(sheets[0][1], _widths(cols) if not _has_notes(rows, _visible(cols)) else
+                                _widths(cols)[:len(_visible(cols))] + [40] + _widths(cols)[len(_visible(cols)):])
     widths = {"Answer": answer_widths, "Sources": [8, 18, 24, 80, 22, 12, 30, 30, 40, 24, 24],
               "Needs review": [28, 16, 24, 50, 80, 12, 40], "How this was made": [22, 100]}
-    return xlsx.workbook(sheets, widths=widths, freeze_header=True, bold_rows={"Needs review": bold})
+    head = sheets[0][1][0] if sheets[0][1] else []
+    flat = {i for i, h in enumerate(head) if h == "Sources"}      # a reference column: one line high per row
+    return xlsx.workbook(sheets, widths=widths, freeze_header=True, bold_rows={"Needs review": bold},
+                         no_wrap={"Answer": flat})
 
 
 def build_csv(store: AskStore, v: int, tab: str = "answer") -> bytes:
@@ -748,12 +774,24 @@ def build_md(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     return ("\n".join(out).rstrip() + "\n").encode("utf-8")
 
 
-_HTML_CSS = ("body{font:15px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;color:#1d2329;margin:32px auto;"
-             "max-width:1100px;padding:0 20px}h1{font-size:22px;margin:0 0 8px}p.meta{color:#4a5560;margin:2px 0;"
-             "font-size:13px}table{border-collapse:collapse;width:100%;margin:18px 0;font-size:13px}"
+_HTML_CSS = ("body{font:15px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;color:#1d2329;margin:32px 0;"
+             "padding:0 24px}h1,p,h2,ul{max-width:1100px}h1{font-size:22px;margin:0 0 8px}"
+             "p.meta{color:#4a5560;margin:2px 0;font-size:13px}"
+             # a wide table scrolls sideways in its own box: the page never cuts a column off
+             ".wrap{overflow-x:auto;margin:18px 0}table{border-collapse:collapse;font-size:13px}"
              "th,td{border:1px solid #d5dbe1;padding:6px 8px;text-align:left;vertical-align:top}"
-             "th{background:#eef2f5}tr:nth-child(even) td{background:#f8fafb}h2{font-size:16px;margin-top:28px}"
-             "li{font-size:13px;margin:2px 0}@media print{body{margin:0}}")
+             "td{max-width:26em;overflow-wrap:break-word}td.s,th{white-space:nowrap}td.gap{color:#8a949e}"
+             "th{background:#eef2f5;position:sticky;top:0}tr:nth-child(even) td{background:#f8fafb}"
+             "h2{font-size:16px;margin-top:28px}li{font-size:13px;margin:2px 0}"
+             "@media print{body{margin:0;padding:0}.wrap{overflow:visible}th{position:static}}")
+
+
+def _td(text: str) -> str:
+    """A table cell: a short value ("(908) 555-0157", "Jun 17, 2024") never breaks over lines; a gap is grey."""
+    from html import escape
+    cls = " ".join(c for c in ("s" if len(text) <= pdfdoc.SHORT_CELL else "",
+                               "gap" if text.strip() == pdfdoc.NOT_STATED else "") if c)
+    return f'<td class="{cls}">{escape(text)}</td>' if cls else f"<td>{escape(text)}</td>"
 
 
 def build_html(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
@@ -768,10 +806,10 @@ def build_html(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     parts += [f'<p class="meta">{escape(m)}</p>' for m in doc["meta"]]
     parts += [f"<p>{escape(p)}</p>" for p in doc["paragraphs"]]
     if doc["rows"]:
-        parts.append("<table><thead><tr>" + "".join(f"<th>{escape(c)}</th>" for c in doc["columns"]) +
-                     "</tr></thead><tbody>")
-        parts += ["<tr>" + "".join(f"<td>{escape(x)}</td>" for x in row) + "</tr>" for row in _cells_text(doc)]
-        parts.append("</tbody></table>")
+        parts.append('<div class="wrap"><table><thead><tr>' +
+                     "".join(f"<th>{escape(c)}</th>" for c in doc["columns"]) + "</tr></thead><tbody>")
+        parts += ["<tr>" + "".join(_td(x) for x in row) + "</tr>" for row in _cells_text(doc)]
+        parts.append("</tbody></table></div>")
     if doc["appendix"]:
         parts.append("<h2>Sources</h2><ul>" + "".join(f"<li>{escape(x)}</li>" for x in doc["appendix"]) + "</ul>")
     parts.append("</body></html>")

@@ -21,8 +21,9 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from . import classify, cues, docworker, doctext, emlbuild, indexdb, search, skills
-from .textutil import (EMAIL_RE, email_date, emails_in, loose, name_key, name_tokens, norm, phones_in,
-                       signature_lines, split_quoted, strip_boilerplate, strip_subject_prefixes, title_case_caps)
+from .textutil import (EMAIL_RE, address_fits, email_date, emails_in, loose, name_key, name_tokens, norm,
+                       phones_in, signature_lines, split_quoted, strip_boilerplate, strip_subject_prefixes,
+                       title_case_caps)
 
 
 @dataclass(slots=True)
@@ -58,6 +59,9 @@ _LINE_SEGMENTS = re.compile(r"\s*(?:\||•|·|\t|\s[-–—]\s)\s*")
 _SUBJECT_KEYWORD = re.compile(r"\b(?:submission|profile|resume|candidate)\b[^-:–|]*[-:–|]\s*(.+)$", re.I)
 _SUBJECT_SPLIT = re.compile(r"\s+[-–|]\s+|\s*\|\s*|\s*:\s+|\s*\(|\)|\s+for\s+", re.I)
 _DASH_SPLIT = re.compile(r"\s+[-–|]\s+")
+_UNDERSCORES = re.compile(r"_+")
+_SEGMENTS = re.compile(r"[-–—|:/()\[\]]+")       # the pieces of "Topic - Client-11-06-2026- Name-02:00 PM"
+_SEGMENT_TAIL = " !?.*~"
 _WORDS = re.compile(r"[^\W_]+")
 CONV_DAYS = 45
 BIG_THREAD = 5000
@@ -634,10 +638,20 @@ class _Builder:
             records.extend(self._resume_candidates(b, own_side_phones))
             self.progress("candidates", k, total)
         _drop_shared_contacts(records)
+        conv_people: dict[str, set[int]] = defaultdict(set)
+        for it in self.items.values():
+            conv_people[it.conv].update(it.participants)
         for k, it in enumerate(self.items.values(), len(resumes) + 1):
             name = _subject_name(it.subject)
             if name:
-                records.append(_Cand(name=name, how="submission_subject", item_id=it.id, day=it.day))
+                own = self._own_address(name, conv_people.get(it.conv, set()))
+                records.append(_Cand(name=name, how="submission_subject", item_id=it.id, day=it.day,
+                                     emails={own.email} if own else set(), pid=own.pid if own else None))
+            else:
+                found = self._subject_person(it, conv_people.get(it.conv, set()))
+                if found:
+                    records.append(_Cand(name=found[0], how="submission_subject", item_id=it.id, day=it.day,
+                                         emails={found[1].email}, pid=found[1].pid))
             if k % 1000 == 0:
                 self.progress("candidates", k, total)
         self._merge(records)
@@ -651,6 +665,34 @@ class _Builder:
         self.stats["candidates"] = len(self.cands)
         self.stats["ambiguous"] = sum(1 for c in self.cands if c["ambiguous"])
         self.progress("candidates", total, total)
+
+    def _subject_person(self, it: _Item, pids: set[int]) -> tuple[str, _Person] | None:
+        """The person a subject such as "Support Confirmation - Northwind-11-06-2026- Kavya Rao-02:00 PM" is
+        about, and their own address: a piece of the subject that reads as a name, when exactly one person of
+        the conversation writes from a personal address that is theirs (shown with that name, or with no name
+        and an address that spells it). A company name that reads like a person's ("Harlow Bennett") has no
+        such address, so it is never taken."""
+        if not pids:
+            return None
+        names = {n for n in (cues.name_like(seg.strip(_SEGMENT_TAIL))
+                             for seg in _SEGMENTS.split(strip_subject_prefixes(it.subject or ""))) if n}
+        if not names:
+            return None
+        hits = [(name, own) for name in names if (own := self._own_address(name, pids)) is not None]
+        return hits[0] if len(hits) == 1 else None
+
+    def _own_address(self, name: str, pids: set[int]) -> _Person | None:
+        """The one person of a conversation who writes from a personal address that is this person's: shown with
+        their name; else a shorter form of it ("Ravi Kumar", "Kavya R") or no name, with an address that spells
+        it. None when nobody, or more than one, fits."""
+        people = [self.by_pid[p] for p in pids if p in self.by_pid and self.by_pid[p].kind == "freemail"]
+        key, toks = name_key(name), set(name_tokens(name))
+        own = [p for p in people if key in {name_key(n) for n in p.names if "@" not in n}]
+        if not own:
+            shown = {p.pid: [set(name_tokens(n)) for n in p.names if "@" not in n and name_tokens(n)] for p in people}
+            own = [p for p in people if address_fits(p.email, name)
+                   and (not shown[p.pid] or any(_short_form(t, toks) for t in shown[p.pid]))]
+        return own[0] if len(own) == 1 else None
 
     def _resume_candidates(self, b: _Blob, own_side_phones: set[str]) -> list[_Cand]:
         """(a) the name at the top of a resume, with the emails and phones there; (c) a candidate who sent
@@ -969,8 +1011,8 @@ def _resume_name(text: str, filename: str) -> str | None:
 
 
 def _subject_name(subject: str) -> str | None:
-    """A candidate's name from "Submission - Ravi Kumar - Java" (or Profile/Resume/Candidate ...) or from
-    "<Name> - <Skill> - <Client>". "Java Developer - Northwind - Remote" gives nothing."""
+    """A candidate's name from "Submission - Ravi Kumar - Java" (or Profile/Resume/Candidate ...), from
+    "<Name> - <Skill> - <Client>" or from "<Topic>_ <Name>". "Java Developer - Northwind - Remote" gives nothing."""
     s = strip_subject_prefixes(subject)
     if not s:
         return None
@@ -985,7 +1027,20 @@ def _subject_name(subject: str) -> str | None:
     parts = [p.strip() for p in _DASH_SPLIT.split(s)]
     if len(parts) >= 2 and skills.scan(parts[1]):
         return cues.name_like(parts[0])
+    if "_" in s:
+        # "Service Agreement_ Ravi Kumar", "Welcome aboard_ Ravi Kumar !!!", "AGREEMENT _Ravi Kumar__Northwind":
+        # a name set off by underscores after the topic
+        names = {n for n in (cues.name_like(seg.strip(_SEGMENT_TAIL)) for seg in _UNDERSCORES.split(s)[1:]) if n}
+        if len(names) == 1:
+            return names.pop()
     return None
+
+
+def _short_form(shown: set[str], toks: set[str]) -> bool:
+    """A shown name that is a shorter form of the full one: every word is one of its words, or the initial of one
+    ("Kavya R" of Kavya Raghunathan), and at least one whole word is."""
+    whole = shown & toks
+    return bool(whole) and all(t in toks or (len(t) == 1 and any(x.startswith(t) for x in toks)) for t in shown)
 
 
 def _match_words(name: str) -> list[str]:

@@ -14,6 +14,7 @@ UNIT_TOKENS = 1300
 RESUME_TOKENS = 700
 BLOCK_ID = re.compile(r"^[EA]\d+\.B\d+$")
 HEADER = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2} \| From: .+ \| To: .+ \| Subject: ")
+HEADER_FROM_TO = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2} \| From: .+ \| To: .+")
 
 
 @pytest.fixture(scope="module")
@@ -105,17 +106,24 @@ def test_header_block_has_from_to_subject(built, truth, conn):
     item = truth["cases"]["P01"]["thread"]["start"]
     pre = _email_prefix(blocks, item)
     b0 = next(b for b in blocks if b.block_id == f"{pre}.B0")
-    assert b0.kind == "header" and HEADER.match(b0.text), b0.text
+    assert b0.kind == "header" and HEADER_FROM_TO.match(b0.text), b0.text
     assert "dana@acmetalent.test" in b0.text            # the To address
-    assert "Subject: RE: Submission - Nikhil Varmaan - Java" in b0.text
+    # the subject is sent once per unit: on this header, or on the header just before it when this reply's subject
+    # is the same one (fewer tokens, nothing lost)
+    heads = [b for b in blocks if b.unit_id == b0.unit_id and b.kind == "header"]
+    assert HEADER.match(heads[0].text)
+    assert any("Subject: " in h.text and "Submission - Nikhil Varmaan - Java" in h.text
+               for h in heads[:heads.index(b0) + 1])
 
 
 def test_signature_block(built, truth):
     _, blocks, _, _ = built
     item = truth["cases"]["P01"]["thread"]["start"]
-    sigs = [b for b in blocks if b.item_id == item and b.kind == "signature"]
+    # her signature is sent once in the unit: with this email, or with her earlier one when it is the same
+    unit = next(b.unit_id for b in blocks if b.item_id == item and b.kind == "header")
+    sigs = [b for b in blocks if b.unit_id == unit and b.kind == "signature" and "Rhea Castellan" in b.text]
     assert len(sigs) == 1
-    assert "Rhea Castellan" in sigs[0].text and "Bluepeak Systems" in sigs[0].text
+    assert "Bluepeak Systems" in sigs[0].text
     texts = [b.text for b in blocks if b.item_id == item and b.kind == "text"]
     assert texts and not any("rhea@bluepeak.test" in t for t in texts)
 

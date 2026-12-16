@@ -287,7 +287,23 @@ def _rate_span(value: str, text: str) -> tuple[int, int] | None:
         if unit and t_unit and unit != t_unit:
             continue
         return s, e
+    # A spreadsheet row or a "Rate: 65" line gives the number alone under a rate heading ("PO Rate: 65",
+    # "Billing Rate: 120K/PA"): there the heading says it is a rate.
+    for m in _RATE_CELL.finditer(text or ""):
+        cell, start = m.group(2).rstrip(), m.start(2)
+        whole, whole_unit = _money(cell)
+        if unit and whole_unit and unit != whole_unit:
+            continue
+        for n in _NUMBER.finditer(cell):
+            if abs(float(n.group().replace(",", "")) - amount) <= 0.005:
+                return start + n.start(), start + n.end()
+        if whole is not None and abs(whole - amount) <= 0.005:          # "120K/PA" read as 120000 a year
+            return start, start + len(cell)
     return None
+
+
+_RATE_CELL = re.compile(r"(?im)(?:^|\|)[ \t]*([^:|\n]{0,40}\brates?\b[^:|\n]{0,20}):[ \t]*([^|\n]*)")
+_NUMBER = re.compile(r"(?<![\d.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d])|(?<![\d.,])\d+(?:\.\d+)?(?![\d])")
 
 
 def _date_span(value: str, text: str, ref: date) -> tuple[int, int] | None:
@@ -661,6 +677,19 @@ def _anchor_field(plan: Plan) -> str:
     return "job_title" if plan.row_kind == "requirement" else "candidate_name"
 
 
+_PAIR = re.compile(r"^\s*([^/]{2,60}?)\s*/\s*([^/]{2,60}?)\s*$")
+
+
+def split_pair(field: str, value: str) -> list[tuple[str, str]]:
+    """Staffing emails write the partner and the end client joined by a slash ("Northwind/ Big Bank"): each
+    goes to its own column, the client last. Any other value stays as it is."""
+    m = _PAIR.match(value or "") if field in COMPANY_FIELDS else None
+    if m is None or any(sum(ch.isalpha() for ch in part) < 2 for part in m.groups()):
+        return [(field, value)]
+    first, client = m.group(1).strip(), m.group(2).strip()
+    return [("implementation_partner" if field == "end_client" else field, first), ("end_client", client)]
+
+
 def verify_rows(raw: dict, ctx: VerifyContext, *, task_id: int, round_: int) -> list[Fact]:
     """Turn one EXTRACT answer into facts, each with a verdict. Nothing is dropped: unverified values are
     returned too, so Needs review can show them."""
@@ -690,7 +719,9 @@ def verify_rows(raw: dict, ctx: VerifyContext, *, task_id: int, round_: int) -> 
             fld, val, fc = _s(item.get("field")).strip(), _s(item.get("value")), _s(item.get("cite")).strip()
             if fld == anchor_field and _loose(val) == _loose(about):
                 has_anchor_fact = True
-            row.facts.append(_RawFact(fld, val, fc, _new_fact(task_id, grp, row, fld, val.strip(), fc, round_)))
+            for fld2, val2 in split_pair(fld, val):
+                row.facts.append(_RawFact(fld2, val2, fc, _new_fact(task_id, grp, row, fld2, val2.strip(), fc,
+                                                                     round_)))
         if about and not has_anchor_fact:
             # The row's own name is a claim too: it becomes the anchor fact, so every row keeps its name and
             # an unanchored row still shows up in Needs review.
@@ -1273,6 +1304,42 @@ def is_sent_date(f: Fact) -> bool:
     return f.field in DATE_FIELDS and f.note == SENT_DATE
 
 
+# A tracker row states its event by its status column or by what the sheet is, not in an email's words: a
+# consultant roster says "Active" for someone on a project, and a "Submission tracker" lists submissions. Only
+# for tracker rows: "active" in an email proves nothing.
+_ROW_STATUS = re.compile(r"(?i)(?:^|\|)\s*(?:current\s+)?(?:status|stage)\s*:\s*([^|]*)")
+STATUS_EVENTS = {
+    "active": "placed", "productive": "placed", "working": "placed", "on project": "placed", "billing": "placed",
+    "billable": "placed", "placed": "placed", "onboarded": "start", "on-boarded": "start", "joined": "start",
+    "started": "start", "inactive": "end", "ended": "end", "project ended": "end", "released": "end",
+    "submitted": "submitted", "submission": "submitted", "interview": "interview",
+    "interview scheduled": "interview", "rejected": "rejected", "not selected": "rejected",
+    "withdrawn": "withdrawn", "offer": "offer", "offer accepted": "offer_accepted",
+}
+_SHEET_EVENTS = ((re.compile(r"submi(?:ssion|ttal|tted)"), "submitted"),
+                 (re.compile(r"placement|placed|onboard|joining|joinee"), "placed"))
+
+
+def tracker_row_event(row: str, sheet: str = "") -> str | None:
+    """The event a tracker row states: its status column's value when it has one ("Active": placed,
+    "Inactive": end, "Bench": none), else what its sheet's file name says it lists."""
+    m = _ROW_STATUS.search(row or "")
+    if m is not None:
+        return STATUS_EVENTS.get(" ".join(m.group(1).casefold().split()).strip(" .!"))
+    name = re.sub(r"[_\-.]+", " ", (sheet or "").casefold())
+    found = {ev for rx, ev in _SHEET_EVENTS if rx.search(name)}
+    return found.pop() if len(found) == 1 else None
+
+
+def _sheet_name(batch: "_Batch", block: Block) -> str:
+    """The file name of the tracker a row block belongs to (its attachment block, A<n>.B0)."""
+    head = batch.ctx.blocks.get(f"{_prefix(block.block_id)}.B0")
+    if head is None or head.kind != "att_header":
+        return ""
+    m = re.match(r"Attachment: (.*?) \(in E\d+\)", head.text or "")
+    return m.group(1) if m else ""
+
+
 def _check_in_block(rf: _RawFact, block: Block, batch: _Batch, ref: date, row: _RawRow | None = None
                     ) -> tuple[str, Block, tuple[int, int] | None]:
     """(verdict, block where the value was found, span)."""
@@ -1292,6 +1359,10 @@ def _check_in_block(rf: _RawFact, block: Block, batch: _Batch, ref: date, row: _
             # words ("has joined") is kept under the code those words prove.
             proved = next((e for e in sorted(cues.PLACED_EVENTS, key=lambda e: -cues.EVENT_RANK[e])
                            if ev in cues.PLACED_EVENTS and cues.event_cue_ok(e, text, doc_type)), None)
+            if proved is None and block.kind == "tracker_row":
+                said = tracker_row_event(block.text or "", _sheet_name(batch, block))
+                if said is not None and (said == ev or (said in cues.PLACED_EVENTS and ev in cues.PLACED_EVENTS)):
+                    proved = ev
             if proved is None:
                 return "no_cue", block, None
             ev = proved
@@ -1715,7 +1786,21 @@ def _header_people(text: str, label: str) -> list[tuple[str, str]]:
                     name = name[max(name.rfind(c) for c in '<>|"') + 1:]
             name = name.strip().strip("'\"")
             out.append((name, m.group(1).strip().lower()))
+        # A person shown by address alone ("To: ravi.k81@freemail.test", no name, so no angle brackets) is a
+        # person of the header too: before, such an address was never seen at all.
+        for m in textutil.EMAIL_RE.finditer(body):
+            i, j = m.start() - 1, m.end()
+            while i >= 0 and body[i] == " ":
+                i -= 1
+            while j < len(body) and body[j] == " ":
+                j += 1
+            if (i >= 0 and body[i] == "<") or (j < len(body) and body[j] == ">"):
+                continue
+            out.append(("", m.group(0).strip().lower()))
     return out
+
+
+address_fits = textutil.address_fits
 
 
 def _is_role(addr: str) -> bool:
@@ -1795,10 +1880,16 @@ def _header_facts(rows: list[_RawRow], batch: _Batch, task_id: int, round_: int)
         text = head.text or ""
         senders = _header_people(text, "From")
         recipients = _header_people(text, "To") + _header_people(text, "Cc")
-        for name, addr in senders + _header_people(text, "To"):
-            if not name or _is_role(addr) or _owner_side(addr, ctx):
-                continue
-            if not _name_window(row.tokens, _Loose(name)):
+        people = [(n, a) for n, a in senders + _header_people(text, "To")
+                  if not _is_role(a) and not _owner_side(a, ctx)]
+        # An address shown with no name is the row's person when it spells their name and is the only such
+        # address of the header (two that fit: which is theirs is not known, so neither).
+        bare = {a for n, a in people if (not n or "@" in n) and address_fits(a, row.about)}
+        for name, addr in people:
+            if name and "@" not in name:
+                if not _name_window(row.tokens, _Loose(name)):
+                    continue
+            elif len(bare) != 1 or addr not in bare:
                 continue
             key = (row.row_key, "candidate_email", addr)
             if key in seen:
@@ -1861,10 +1952,174 @@ def code_facts(links: list[Link], round_: int) -> list[Fact]:
                 if not v:
                     continue
                 vn = v.lower() if fld == "candidate_email" else (textutil.norm_phone(v) or v)
+                v = v if fld == "candidate_email" else textutil.phone_shown(v)
                 out.append(Fact(fact_id=None, task_id=0, unit_id=None, grp=grp, row_key=key, about=link.name,
                                 field=fld, value=v, value_norm=vn, cite="", block_id=None, item_id=link.item_id,
                                 blob=link.blob, quote=v, q_start=0, q_end=len(v), verdict="ok", origin="resume",
                                 round=round_))
+    return out
+
+
+_OWN_SIDE_KINDS = ("owner", "internal", "role")
+
+
+def mailbox_directory(conn) -> dict[str, list[tuple]]:
+    """Every name in the mailbox's people (the name a person writes under and every name others address them
+    by), keyed by name_key: key -> [(pid, email, name, kind, phones)]. Names of one word are left out: "Ravi"
+    alone is never enough to say whose address it is."""
+    out: dict[str, list[tuple]] = {}
+    for pid, email, name, names, key, kind, phones in conn.execute(
+            "SELECT pid, email, name, names, name_key, kind, phones FROM ix.people"):
+        try:
+            seen = [n for n in json.loads(names or "[]") if isinstance(n, str)]
+        except ValueError:
+            seen = []
+        try:
+            ph = [p for p in json.loads(phones or "[]") if isinstance(p, str)]
+        except ValueError:
+            ph = []
+        keys = {key or ""} | {textutil.name_key(n) for n in seen}
+        for k in keys:
+            if k and len(k.split()) >= 2:
+                out.setdefault(k, []).append((pid, (email or "").lower(), name or "", kind or "", ph))
+    return out
+
+
+def _latest_item(conn, pid: int, sent: bool) -> int | None:
+    role = "= 'from'" if sent else "IN ('to', 'cc')"
+    r = conn.execute(
+        f"""SELECT i.id FROM ix.person_items pi JOIN items i ON i.id = pi.item_id
+            WHERE pi.pid = ? AND pi.role {role} AND {indexdb.eligible_sql('i')}
+            ORDER BY i.date DESC, i.id DESC LIMIT 1""", (pid,)).fetchone()
+    return int(r[0]) if r else None
+
+
+def mailbox_facts(conn, directory: dict[str, list[tuple]], wanted: dict[str, str], round_: int) -> list[Fact]:
+    """Each candidate's own email address and phone, copied by the program from the mailbox, for the names the
+    AI gave rows (wanted: row_key -> the name as written). Two places, each used only when it names exactly
+    one person:
+      - the address book of the mailbox: the one outside person who writes under that name or is written to by
+        it (with the phone in their own signature), cited to an email they sent, else one sent to them;
+      - the candidates the index found: the emails and phones at the top of their resume.
+    A name two outside people share, or one the owner's own side also uses, gives nothing."""
+    out: list[Fact] = []
+    for key in sorted(wanted):
+        about = wanted[key]
+        if not key or len(key.split()) < 2:
+            continue
+        people = directory.get(key, [])
+        if not any(kind in _OWN_SIDE_KINDS for _, _, _, kind, _ in people):
+            outside = {p[0]: p for p in people}
+            if len(outside) == 1:
+                pid, email, name, _, phones = next(iter(outside.values()))
+                sent = _latest_item(conn, pid, True)
+                item = sent if sent is not None else _latest_item(conn, pid, False)
+                if item is not None and email:
+                    shown = f"{name or about} <{email}>"
+                    k = shown.find(email)
+                    out.append(Fact(fact_id=None, task_id=0, unit_id=None, grp=f"mbx:{pid}", row_key=key,
+                                    about=about, field="candidate_email", value=email, value_norm=email, cite="",
+                                    block_id=None, item_id=item, blob=None, quote=shown, q_start=k,
+                                    q_end=k + len(email), verdict="ok", origin="mailbox", round=round_))
+                    if sent is not None:
+                        for ph in phones:
+                            norm = textutil.norm_phone(ph)
+                            if norm:
+                                out.append(Fact(fact_id=None, task_id=0, unit_id=None, grp=f"mbx:{pid}",
+                                                row_key=key, about=about, field="candidate_phone",
+                                                value=textutil.phone_shown(ph), value_norm=norm, cite="",
+                                                block_id=None, item_id=sent, blob=None,
+                                                quote=ph, q_start=0, q_end=len(ph), verdict="ok",
+                                                origin="mailbox", round=round_))
+        cands = conn.execute("SELECT cid, emails, phones, how, blob, item_id FROM ix.candidates "
+                             "WHERE name_key = ? AND ambiguous = 0", (key,)).fetchall()
+        if len(cands) != 1:
+            continue
+        cid, emails, phones, how, blob, item = cands[0]
+        if item is None:
+            continue
+        origin = "resume" if how == "resume" else "mailbox"
+        for fld, raw in (("candidate_email", emails), ("candidate_phone", phones)):
+            try:
+                values = [v for v in json.loads(raw or "[]") if isinstance(v, str) and v]
+            except ValueError:
+                values = []
+            for v in values:
+                norm = v.lower() if fld == "candidate_email" else textutil.norm_phone(v)
+                if not norm:
+                    continue
+                v = v if fld == "candidate_email" else textutil.phone_shown(v)
+                out.append(Fact(fact_id=None, task_id=0, unit_id=None, grp=f"code:{cid}", row_key=key, about=about,
+                                field=fld, value=v, value_norm=norm, cite="", block_id=None, item_id=int(item),
+                                blob=blob if origin == "resume" else None, quote=v, q_start=0, q_end=len(v),
+                                verdict="ok", origin=origin, round=round_))
+    return out
+
+
+def _person_keys(name: str, names: str) -> set[str]:
+    try:
+        seen = [n for n in json.loads(names or "[]") if isinstance(n, str)]
+    except ValueError:
+        seen = []
+    return {k for k in {textutil.name_key(name or "")} | {textutil.name_key(n) for n in seen} if k}
+
+
+def conversation_facts(conn, rows: dict[str, tuple[str, set[int]]], others: set[str], round_: int) -> list[Fact]:
+    """Each row's own address (and the phone in their signature) from the conversations the row was read from
+    (rows: row_key -> (name as written, item ids)): the one outside person there whose name is the row's, else
+    the one whose address, shown with no other name, spells it (address_fits). Two who fit, or a person whose
+    name is another row's (others: every row key), give nothing."""
+    out: list[Fact] = []
+    for key in sorted(rows):
+        about, items = rows[key]
+        if len(key.split()) < 2 or not items:
+            continue
+        convs = [r[0] for r in conn.execute(
+            "SELECT DISTINCT conv FROM ix.item_flags WHERE item_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(int(i) for i in items)),))]
+        if not convs:
+            continue
+        people: dict[int, dict] = {}
+        for pid, email, name, names, kind, phones, item, role in conn.execute(
+                """SELECT p.pid, p.email, p.name, p.names, p.kind, p.phones, pi.item_id, pi.role
+                   FROM ix.item_flags f JOIN ix.person_items pi ON pi.item_id = f.item_id
+                   JOIN ix.people p ON p.pid = pi.pid
+                   WHERE f.conv IN (SELECT value FROM json_each(?))""", (json.dumps(convs),)):
+            email = (email or "").lower()
+            if not email or kind in _OWN_SIDE_KINDS or _is_role(email):
+                continue
+            p = people.setdefault(pid, {"email": email, "keys": _person_keys(name, names), "kind": kind,
+                                        "phones": phones, "sent": [], "got": []})
+            (p["sent"] if role == "from" else p["got"]).append(int(item))
+        named = [p for p in people.values() if key in p["keys"]]
+        if not named:
+            toks = set(key.split())
+            named = [p for p in people.values()
+                     if not (p["keys"] & (others - {key}))
+                     and (not p["keys"] or (p["kind"] == "freemail" and any(toks & set(k.split()) for k in p["keys"])))
+                     and address_fits(p["email"], about)]
+        if len(named) != 1:
+            continue
+        p = named[0]
+        item = max(p["sent"]) if p["sent"] else max(p["got"])
+        shown = p["email"]
+        out.append(Fact(fact_id=None, task_id=0, unit_id=None, grp=f"mbx:{p['email']}", row_key=key, about=about,
+                        field="candidate_email", value=p["email"], value_norm=p["email"], cite="", block_id=None,
+                        item_id=item, blob=None, quote=shown, q_start=0, q_end=len(shown), verdict="ok",
+                        origin="mailbox", round=round_))
+        if p["sent"]:
+            try:
+                phones = [x for x in json.loads(p["phones"] or "[]") if isinstance(x, str)]
+            except ValueError:
+                phones = []
+            for ph in phones:
+                norm = textutil.norm_phone(ph)
+                if norm:
+                    out.append(Fact(fact_id=None, task_id=0, unit_id=None, grp=f"mbx:{p['email']}", row_key=key,
+                                    about=about, field="candidate_phone", value=textutil.phone_shown(ph),
+                                    value_norm=norm, cite="",
+                                    block_id=None, item_id=max(p["sent"]), blob=None, quote=ph, q_start=0,
+                                    q_end=len(ph), verdict="ok", origin="mailbox", round=round_))
     return out
 
 

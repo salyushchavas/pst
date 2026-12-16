@@ -341,3 +341,21 @@ def test_the_pdf_draws_its_appendix():
     plain = pdfdoc.build("T", ["m"], ["A"], [["1"]], [])
     more = pdfdoc.build("T", ["m"], ["A"], [["1"]], [], appendix=["Jan 2, 2024 · Hello · from x@y.test"] * 200)
     assert len(more) > len(plain)
+
+
+def test_in_depth_written_answer_waits_for_start_then_reads_every_conversation(site, monkeypatch):
+    monkeypatch.setattr(askjob, "ANSWER_CONVS", 2)
+    s = site()
+    r = s.c.post(s.url("/asks"), json={"request": "what about the invoice?", "kind": "question", "depth": "deep"},
+                 headers=H)
+    aid = r.json()["id"]
+    a = s.wait(aid)
+    assert a["state"] == "partial" and a["stopped"] and a["confirm"]["deep"], a
+    assert "Press Start reading" in a["label"]
+    assert not [q for q in s.provider.requests if q.purpose == "answer"]       # nothing read before Start
+    assert s.post(aid, "/continue").status_code == 200                           # Start reading
+    a = s.wait(aid, states={"done"})
+    assert not a["confirm"], a
+    ans = a["answer"]
+    assert ans["read_more"] == 0 and ans["read_convs"] == ans["matched_convs"] > 2
+    assert len([q for q in s.provider.requests if q.purpose == "answer"]) > 1      # in rounds, merged

@@ -22,8 +22,8 @@ from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from . import (askchat, askplan, askread, files, funnel, indexdb, llm, mails, people, prompts, refine, skills, table, textutil,
-               units, verify)
+from . import (askchat, askplan, askread, config, files, funnel, indexdb, llm, mails, people, prompts, refine, skills,
+               table, textutil, units, verify)
 from .aitypes import (AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated, ProviderUnavailable,
                       QuotaExhausted, Refused, RequestTooLarge, Stopped, TlsFailed)
 from .askstore import AskStore, JobLimits, Plan, Task, Unit
@@ -80,7 +80,6 @@ WHY_LIMIT = "The AI service's daily limit will not allow more before this file i
 WHY_CAP = "This site's daily limit on AI use will not allow more before this file is deleted."
 WAIT_MINUTE = "Waiting {s} s for the per-minute limit"
 WAIT_BUSY = "The AI service is busy; trying again in {s} s"
-FREE_PLAN = " (free plan: about 1 to 2 conversations a minute)"
 LABEL_NO_INDEX = "Could not prepare this mailbox for questions: its search data is missing."
 MAY_PAUSE = " · may pause when the free allowance runs out"
 MAY_PAUSE_CAP = " · may pause at this site's daily limit on AI use"
@@ -90,6 +89,9 @@ MAY_PAUSE_CAP = " · may pause at this site's daily limit on AI use"
 # askread.answer_rate. A typical unit (tokens, emails) stands in for conversations not yet cut into units.
 CALL_OVERHEAD = 1250
 CALL_REASONING = 330
+CALL_ANSWER = 450             # the rows one reading call writes, on average
+ESTIMATE_SAMPLE = 24          # conversations cut into units to estimate a read's size (the rest are scaled)
+PAID_TOKENS_PER_MINUTE = 130_000   # measured on Groq's Dev tier, one call at a time
 TYPICAL_UNIT = 900
 TYPICAL_EMAILS = 4
 # Seconds one reading call takes, for the time estimate until this ask has its own (measured live on
@@ -154,6 +156,22 @@ def _duration(seconds: float) -> str:
     return f"{hours} h {minutes} min" if minutes else f"{hours} h"
 
 
+def _tokens(n: int) -> str:
+    """1,234,567 tokens as "1.2M", 45,600 as "46K"."""
+    return f"{n / 1e6:.1f}M" if n >= 1_000_000 else f"{max(1, round(n / 1000))}K"
+
+
+def confirm_label(est: dict) -> str:
+    """The line a read waiting for Start shows: "Ready to read every conversation: 3,106 conversations (6,258
+    emails, 1,995 attachments), about 15M tokens, about $2.40 and 1 h 50 min. Press Start reading." """
+    what = "every conversation" if est.get("deep") else "what the search found"
+    cost = est.get("cost") or 0
+    money = "under $0.01" if cost < 0.01 else f"${cost:,.2f}"
+    return (f"Ready to read {what}: {_count(est.get('convs'), 'conversation')} ({_count(est.get('emails'), 'email')}, "
+            f"{_count(est.get('atts'), 'attachment')}), about {_tokens(int(est.get('tokens') or 0))} tokens, about "
+            f"{money} and {_duration(60 * int(est.get('minutes') or 1))}. Press Start reading.")
+
+
 def _tag(ask_dir: Path) -> str:
     """The ask id as it may appear in logs."""
     return hashlib.sha256(ask_dir.name.encode()).hexdigest()[:8]
@@ -191,6 +209,7 @@ class _Job:
         self.masker = Masker()
         self.plan: Plan | None = None
         self.who: dict | None = None
+        self.mbx_dir: dict | None = None
         self.round = 0
         self.sent: set[str] | None = None
         self.requeued: set[str] = set()
@@ -307,6 +326,7 @@ class _Job:
                 return self.answer_step()
             self.timeline_step()
             self.search_step()
+            self.confirm_step(self.store.ranked("queued"))
             return self.task_loop()
         except _Exit as e:
             return e.code
@@ -581,6 +601,9 @@ class _Job:
             self.set_state("searching", LABEL_SEARCHING)
             self.answer_search()
             self.checkpoint()
+        if self.store.get("answer") is None and self.deep():
+            tried = {r.conv for r in self.store.ranked()}
+            self.confirm_step(self.answer_candidates(ANSWER_CONVS).ranked, answer=True, tried=tried)
         if self.store.get("answer") is None:
             sent = [u for u in self.store.units() if u.status == "unread"] or self.store.units()
             if not sent:
@@ -594,6 +617,15 @@ class _Job:
             else:
                 self.set_state("reading", LABEL_ANSWERING, **self.progress())
                 self.answer_call(sent)
+        while self.deep():      # In depth: the next conversations, round after round, until all are read
+            total, read = self.answer_counts()
+            answer = self.store.get("answer") or {}
+            if read >= total or answer.get("failed") or answer.get("failed_more"):
+                break
+            _, sent = self.answer_next(dict(answer))
+            if not sent:
+                break
+            self.checkpoint()
         while True:             # "read more" typed after the answer: the next conversations, merged into it
             task = self.store.next_task()
             if task is None:
@@ -621,6 +653,60 @@ class _Job:
         self.set_state("done", label, why=None, resume_at=None, note=None, read_more=max(0, total - read), **prog)
         self.store.event("done", label=label)
         return EXIT_DONE
+
+    # ------------------------------------------------------------------ check before reading
+    def confirm_step(self, convs: list, *, answer: bool = False, tried: set | None = None) -> None:
+        """Before the first read: what it will send and cost. In depth always waits for Start (Continue), and
+        so does a Moderate read costing over AI_CONFIRM_COST; a cheaper one starts at once. Start sets
+        "confirmed" (sessions.continue_ask), so later rounds read on."""
+        if self.store.get("confirmed") or not convs:
+            return
+        est = self.estimate(convs, answer=answer, tried=tried or set())
+        if not self.deep() and est["cost"] <= config.AI_CONFIRM_COST:
+            self.store.put("confirmed", True)
+            return
+        self.store.put("estimate", est)
+        self.store.put("stopped", True)
+        label = confirm_label(est)
+        self.set_state("partial", label, why="confirm", note=None, resume_at=None, **self.progress())
+        self.store.event("partial", label=label)
+        log.info("ask %s waits for Start: %d conversations, about %d tokens", self.tag, est["convs"], est["tokens"])
+        raise _Exit(EXIT_DONE)
+
+    def estimate(self, convs: list, *, answer: bool, tried: set) -> dict:
+        """What reading these conversations will send: conversations, emails, attachments, tokens (a sample
+        cut into units, scaled), dollars at config.AI_PRICE_* and minutes at this plan's speed."""
+        n = len(convs)
+        step = max(1, n // ESTIMATE_SAMPLE)
+        sample = convs[::step][:ESTIMATE_SAMPLE]
+        us, _, _ = units.build_units(
+            self.conn, self.session_dir / "blobs", sample, self.plan, Masker(),
+            unit_tokens=self.limits.unit_tokens, resume_tokens=self.limits.resume_tokens,
+            cpt=self.ledger.chars_per_token(), start_unit=1, start_e=1, start_a=1, sent=set(), deep=self.deep())
+        data = sum(u.est_tokens for u in us) * n / max(1, len(sample))
+        if answer:       # rounds of one request each, every one with the answer so far
+            calls = math.ceil(data / max(1, self.answer_budget()))
+            _, room = self.answer_room()
+            prompt = data + calls * (CALL_OVERHEAD + room // 2)
+            output = calls * (CALL_REASONING + room // 2)
+        else:
+            calls = math.ceil(data / max(1, self.limits.data_tokens))
+            prompt = data + calls * CALL_OVERHEAD
+            output = calls * (CALL_REASONING + CALL_ANSWER)
+        cost = prompt / 1e6 * config.AI_PRICE_INPUT + output / 1e6 * config.AI_PRICE_OUTPUT
+        rate = PAID_TOKENS_PER_MINUTE if self._paid() else max(1000, self.limits.tpm)
+        arg = json.dumps([r.conv for r in convs])
+        emails, atts = self.conn.execute(
+            """SELECT count(DISTINCT f.item_id), count(a.blob) FROM ix.item_flags f
+               LEFT JOIN attachments a ON a.item_id = f.item_id AND a.inline = 0 AND a.embedded_item_id IS NULL
+               WHERE f.conv IN (SELECT value FROM json_each(?))""", (arg,)).fetchone()
+        return {"convs": n, "emails": int(emails or 0), "atts": int(atts or 0), "tokens": int(prompt + output),
+                "cost": round(cost, 2), "minutes": max(1, math.ceil((prompt + output) / rate)),
+                "deep": self.deep(), "read": len(tried)}
+
+    def deep(self) -> bool:
+        """In depth was chosen: everything is read and sent (units.build_units deep)."""
+        return self.store.get("depth") == "deep"
 
     def newest(self) -> bool:
         """No email held the words of the question: the newest conversations were read in their place."""
@@ -650,7 +736,7 @@ class _Job:
                 self.conn, self.session_dir / "blobs", [r], plan, self.masker,
                 unit_tokens=self.limits.unit_tokens, resume_tokens=self.limits.resume_tokens,
                 cpt=self.ledger.chars_per_token(), start_unit=ids["unit"], start_e=ids["e"], start_a=ids["a"],
-                sent=set(), left_out=left)
+                sent=set(), left_out=left, deep=self.deep())
             size = sum(u.est_tokens for u in new_units)
             if not new_units or ((kept or used) and used + size > budget):
                 continue
@@ -677,23 +763,8 @@ class _Job:
     def answer_more(self, task: Task) -> None:
         """"read more" after a written answer: the next most relevant conversations (the search again, less those
         already tried), as many as fit in one request, read with the answer so far, which the AI merges with."""
-        plan = self.plan
         before = dict(self.store.get("answer") or {})
-        tried = {r.conv for r in self.store.ranked()}
-        for u in self.store.units("failed"):          # cut from an earlier request to fit: read now
-            self.store.set_unit_status(u.unit_id, "unread")
-        asked = str(self.store.get("asked_about") or "")
-        named = bool(asked or plan.person or plan.company) or any("@" in w for w in funnel.answer_words(plan))
-        result = funnel.top_conversations(self.conn, plan, limit=len(tried) + ANSWER_CONVS, fallback=not named,
-                                          exact=frozenset({asked} if asked else ()),
-                                          question=str(self.store.get("request", "") or ""))
-        self.store.put("answer_total", max(len(result.ranked), int(self.store.get("answer_total") or 0)))
-        self.store.put(NEWEST, bool(self.store.get(NEWEST)) and _stand_ins(result.ranked))
-        rest = [r for r in result.ranked if r.conv not in tried][:ANSWER_CONVS]
-        used = sum(u.est_tokens for u in self.store.units("unread"))
-        kept = self.answer_units(rest, self.answer_budget(), used)
-        self.store.save_ranked(kept)
-        sent = self.store.units("unread")
+        kept, sent = self.answer_next(before)
         total = int(self.store.get("answer_total") or 0)
         if not sent:
             _, read = self.answer_counts()
@@ -701,8 +772,6 @@ class _Job:
             self.store.finish_chat(task.task_id, f"There was nothing more to read: {note}", "said")
             self.store.finish_task(task.task_id, "done")
             return
-        self.set_state("reading", LABEL_ANSWERING, **self.progress())
-        self.answer_call(sent, earlier=before)
         after = self.store.get("answer") or {}
         _, read = self.answer_counts()
         if after.get("failed_more"):
@@ -719,6 +788,44 @@ class _Job:
         self.store.finish_task(task.task_id, "done")
         self.store.event("refined", v=self.store.current_v(), more=True)
 
+    def answer_next(self, before: dict) -> tuple[list, list]:
+        """The next conversations of a written answer (the search again, less those already tried), as many as
+        fit in one request, read with the answer so far (`before`), which the AI merges with. Returns (the
+        conversations kept, the units sent); nothing is called when no unit is left to send."""
+        tried = {r.conv for r in self.store.ranked()}
+        for u in self.store.units("failed"):          # cut from an earlier request to fit: read now
+            self.store.set_unit_status(u.unit_id, "unread")
+        result = self.answer_candidates(len(tried) + ANSWER_CONVS)
+        self.store.put("answer_total", max(len(result.ranked), int(self.store.get("answer_total") or 0)))
+        self.store.put(NEWEST, bool(self.store.get(NEWEST)) and _stand_ins(result.ranked))
+        rest = [r for r in result.ranked if r.conv not in tried][:ANSWER_CONVS]
+        used = sum(u.est_tokens for u in self.store.units("unread"))
+        kept = self.answer_units(rest, self.answer_budget(), used)
+        self.store.save_ranked(kept)
+        sent = self.store.units("unread")
+        if sent:
+            self.set_state("reading", LABEL_ANSWERING, **self.progress())
+            self.answer_call(sent, earlier=before)
+        return kept, sent
+
+    def answer_candidates(self, limit: int):
+        """The conversations a written answer reads, best first. In depth: every match, then every other
+        conversation of the mailbox (funnel.all_conversations)."""
+        plan = self.plan
+        asked = str(self.store.get("asked_about") or "")
+        named = bool(asked or plan.person or plan.company) or any("@" in w for w in funnel.answer_words(plan))
+        deep = self.deep()
+        result = funnel.top_conversations(self.conn, plan, limit=10 ** 6 if deep else limit, fallback=not named,
+                                          exact=frozenset({asked} if asked else ()),
+                                          question=str(self.store.get("request", "") or ""))
+        if deep:
+            more = funnel.all_conversations(self.conn, exclude={r.conv for r in result.ranked})
+            base = len(result.ranked)
+            for i, r in enumerate(more, 1):
+                r.rank = base + i
+            result.ranked += more
+        return result
+
     def answer_room(self) -> tuple[int, int]:
         """(tokens one answer request may hold, its answer room): bigger on a paid plan."""
         room = askread.max_output(self.limits, getattr(self.provider, "output_cap", None))
@@ -731,11 +838,7 @@ class _Job:
         plan = self.plan
         self.store.clear_search()
         # someone, an address or a company that no email names: no stand-in emails, the answer says so
-        asked = str(self.store.get("asked_about") or "")
-        named = bool(asked or plan.person or plan.company) or any("@" in w for w in funnel.answer_words(plan))
-        result = funnel.top_conversations(self.conn, plan, limit=ANSWER_CONVS, fallback=not named,
-                                          exact=frozenset({asked} if asked else ()),
-                                          question=str(self.store.get("request", "") or ""))
+        result = self.answer_candidates(ANSWER_CONVS)
         kept = []
         # every matching conversation is counted, so the answer says how many it read of how many ("read more")
         self.store.put("answer_total", len(result.ranked))
@@ -869,6 +972,15 @@ class _Job:
         else:
             result = funnel.run(self.conn, plan)
             cap = self.limits.max_units
+            if self.deep():
+                # In depth: after the conversations the search found, every other conversation of the mailbox
+                # (bulk and machine-sent mail last), with no cap; the answer reads them all.
+                more = funnel.all_conversations(self.conn, exclude={r.conv for r in result.ranked})
+                base = len(result.ranked)
+                for i, r in enumerate(more, 1):
+                    r.rank = base + i
+                result.ranked += more
+                cap = len(result.ranked)
         for s in result.stages:
             self.store.save_stage(s["n"], s["name"], s["label"], s["count"])
         for p in result.piles:
@@ -927,7 +1039,7 @@ class _Job:
         label = (f"Searching… {_n(matched)} emails {found} · {_n(set_aside)} hotlists and mass emails set "
                  f"aside · narrowed to {_n(convs)} conversations")
         if convs > cap:
-            label += f"; reading the best {_n(cap)}. Add dates or a client to cover the rest."
+            label += f"; reading the best {_n(cap)}"
         return label
 
     def empty_label(self, matched: int = 0, piles: list[dict] | None = None, *, words: bool = True) -> str:
@@ -968,7 +1080,7 @@ class _Job:
             self.conn, self.session_dir / "blobs", queued, self.plan, self.masker,
             unit_tokens=self.limits.unit_tokens, resume_tokens=self.limits.resume_tokens,
             cpt=self.ledger.chars_per_token(), start_unit=ids["unit"], start_e=ids["e"], start_a=ids["a"],
-            sent=self.sent, left_out=left)
+            sent=self.sent, left_out=left, deep=self.deep())
         self.store.add_units(new_units, blocks, metas)
         keep_left_out(self.store, left, [u.unit_id for u in new_units])
         self.note_namesakes(new_units)
@@ -1092,7 +1204,47 @@ class _Job:
             self.store.put("batch_notes", notes[-500:])
         log.info("ask %s task %s failed: %s", self.tag, task.kind, note if note != REFUSED_NOTE else "refused")
 
+    def mailbox_contacts(self) -> None:
+        """Each candidate the rows name gets their own email address and phone from the mailbox itself, with
+        no AI: the address they write from (or are written to), the phone in their signature, and the contacts
+        at the top of their resume, when exactly one person in the mailbox has that name. Each name is looked
+        up once per ask; a name the AI gives later is looked up after the batch that gave it."""
+        if self.conn is None or self.plan is None or (self.plan.row_kind or "candidate") != "candidate":
+            return
+        done = set(self.store.get("mbx_keys", []) or [])
+        read: dict[str, list[int]] = dict(self.store.get("mbx_items", {}) or {})
+        names: dict[str, str] = {}
+        items: dict[str, set[int]] = {}
+        for f in self.store.facts(verdicts=verify.VERIFIED):
+            if f.origin == "ai" and f.field == "candidate_name" and f.row_key:
+                names.setdefault(f.row_key, f.about or f.value)
+                if f.item_id is not None:
+                    items.setdefault(f.row_key, set()).add(int(f.item_id))
+        wanted = {k: v for k, v in names.items() if k not in done}
+        grown = {k: (names[k], ids) for k, ids in items.items() if ids - set(read.get(k, []))}
+        if not wanted and not grown:
+            return
+        try:
+            if self.mbx_dir is None:
+                self.mbx_dir = verify.mailbox_directory(self.conn)
+            facts = verify.mailbox_facts(self.conn, self.mbx_dir, wanted, self.round)
+            facts += verify.conversation_facts(self.conn, grown, set(names), self.round)
+        except sqlite3.Error as e:      # an index without these tables: the AI's own values still stand
+            log.info("ask %s mailbox contacts skipped: %s", self.tag, type(e).__name__)
+            return
+        have = {(f.row_key, f.field, f.value_norm, f.origin) for f in self.store.facts(verdicts=("ok",))
+                if f.origin == "mailbox"}
+        facts = [f for f in facts if (f.row_key, f.field, f.value_norm, f.origin) not in have]
+        if facts:
+            self.store.add_facts(facts)
+            self.store.add_items_meta(units.item_metas(self.conn, [f.item_id for f in facts
+                                                                   if f.item_id is not None]))
+        read.update({k: sorted(ids) for k, (_, ids) in grown.items()})
+        self.store.put("mbx_keys", sorted(done | set(wanted)))
+        self.store.put("mbx_items", read)
+
     def after_task(self) -> None:
+        self.mailbox_contacts()
         rev = table.rebuild(self.store)
         if self.plan.route == "person":
             try:
@@ -1321,7 +1473,7 @@ class _Job:
         seconds, over = self.eta()
         left = "less than a minute left" if seconds < 60 else f"about {_duration(seconds)} left"
         label = (f"Reading {_n(prog['done'])} of {_count(prog['total'], 'conversation')} · "
-                 f"{_count(prog['rows'], 'row')} so far · {left}{'' if self._paid() else FREE_PLAN}")
+                 f"{_count(prog['rows'], 'row')} so far · {left}")
         # On a paid plan only this site's own daily limit can stop an ask for the day (Groq states none).
         return label + ((MAY_PAUSE_CAP if self._paid() else MAY_PAUSE) if over else "")
 

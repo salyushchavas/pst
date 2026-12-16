@@ -38,8 +38,9 @@ def test_header_people_reads_names_as_before():
     text = ('From: Rhea Castellan <rhea@bluepeak.test> | To: Dana Whitfield <dana@acmetalent.test>, '
             '"Doe, Jane" <JANE@x.test>, bob@x.test, Ben <ben@c.test> | Cc: <solo@x.test>')
     assert verify._header_people(text, "From") == [("Rhea Castellan", "rhea@bluepeak.test")]
+    # bob@x.test is shown with no name (no angle brackets): it is read too, with an empty name
     assert verify._header_people(text, "To") == [("Dana Whitfield", "dana@acmetalent.test"), ("Doe, Jane", "jane@x.test"),
-                                                 ("Ben", "ben@c.test")]
+                                                 ("Ben", "ben@c.test"), ("", "bob@x.test")]
     assert verify._header_people(text, "Cc") == [("", "solo@x.test")]
 
 

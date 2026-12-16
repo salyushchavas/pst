@@ -126,6 +126,15 @@
     if (!b || b - a <= 86400000) return f(startIso);
     return `${f(startIso)} – ${f(new Date(b.getTime() - 86400000).toISOString())}`;
   }
+  const ASK_DEPTH_NOTE = { moderate: "Reads the emails your question matches.",
+    deep: "Reads everything. Shows the cost before it starts." };
+
+  /** 1,234,567 tokens as "1.2M", 45,600 as "46K". */
+  function fmtTokens(n) {
+    n = Number(n || 0);
+    return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : `${Math.max(1, Math.round(n / 1000))}K`;
+  }
+
   function fmtDuration(sec) {
     if (!isFinite(sec) || sec < 0) return "";
     if (sec < 60) return "less than a minute";
@@ -2412,7 +2421,7 @@
   // Measured live (gpt-oss-120b, test mailbox): 24 conversations took about 15 minutes and 70,000 tokens, so the
   // daily allowance (about 200,000 tokens) covers roughly 65 to 90 conversations (spec 7.5).
   const ASK_FREE_PLAN_CONVS = 65;
-  const ASK_FREE_PLAN = "On the free plan about 65 to 90 conversations can be read before this file is deleted. Add dates or a client to narrow, or download what was found.";
+  const ASK_FREE_PLAN = "On the free plan about 65 to 90 conversations can be read before this file is deleted.";
   /** The plan as a running question last saw it (its state), else as the server's panel status says now: a
    *  finished question's plan may be from before the site's plan changed. */
   const askPlan = (st, x) => {
@@ -2736,8 +2745,8 @@
     return w === "zip" ? (files ? "attachments" : "emails") : w;
   }
   // The four every answer shows as buttons, then the rest under "More formats"
-  const ASK_FILES = [["xlsx", "Excel"], ["csv", "CSV"], ["pdf", "PDF"], ["docx", "Word"]];
-  const ASK_MORE_FILES = [["json", "JSON"], ["txt", "Text"], ["html", "Web page"], ["md", "Markdown"],
+  const ASK_FILES = [["xlsx", "Excel"], ["pdf", "PDF"]];
+  const ASK_MORE_FILES = [["csv", "CSV"], ["docx", "Word"], ["json", "JSON"], ["txt", "Text"], ["html", "Web page"], ["md", "Markdown"],
     ["emails", "Emails (.zip)"], ["attachments", "Attachments (.zip)"]];
   const ASK_FILE_NAMES = Object.fromEntries([...ASK_FILES, ...ASK_MORE_FILES]);
   const ASK_FILE_A = { xlsx: "an Excel file", csv: "a CSV file", pdf: "a PDF", docx: "a Word document", json: "a JSON file",
@@ -3207,11 +3216,23 @@
       this.sendWith(f.text, () => this.follow(info, f.text));
     },
 
+    /** "moderate" (the emails the search finds) or "deep" (every conversation), as last chosen on this computer. */
+    depth() {
+      if (this._depth) return this._depth;
+      try { return localStorage.getItem("pstv-depth") === "deep" ? "deep" : "moderate"; } catch (e) { return "moderate"; }
+    },
+    setDepth(value) {
+      this._depth = value === "deep" ? "deep" : "moderate";
+      try { localStorage.setItem("pstv-depth", this._depth); } catch (e) { /* storage blocked: this page only */ }
+      for (const b of this.el.depth.querySelectorAll("[data-depth]")) b.setAttribute("aria-pressed", String(b.dataset.depth === this._depth));
+      this.el.depthNote.textContent = ASK_DEPTH_NOTE[this._depth];
+    },
+
     /** A new question. shown: what the person typed, when the question asked is that message written out whole;
      *  from: the message it came from ({ask, n}), so it is asked once only. */
     async ask(text, { shown = "", from = null } = {}) {
       // The time zone lets email dates show the day the user's calendar shows (an evening email is not tomorrow).
-      const body = { request: text, kind: "question", tz: -new Date().getTimezoneOffset() };
+      const body = { request: text, kind: "question", tz: -new Date().getTimezoneOffset(), depth: this.depth() };
       if (shown && shown !== text) body.shown = shown;
       if (from) body.from = from;
       const r = await api(`${this.base()}/asks`, { method: "POST", body });
@@ -3386,7 +3407,7 @@
 
       const privacy = (App.cfg.ask && App.cfg.ask.privacy) || "";
       const intro = this.botMsg([h("p", { class: "chat-answer chat-hello" }, "What do you need from this mailbox?"),
-        h("p", { class: "small muted chat-privacy" }, "Only the emails that match your question go to an outside AI service, with ID numbers hidden."),
+        h("p", { class: "small muted chat-privacy" }, "Emails go to an outside AI service with ID numbers hidden: Moderate sends only what your question needs, In depth sends everything after you see the cost."),
         privacy ? h("details", { class: "ask-details chat-privacy-more" }, h("summary", null, "What is sent to the AI?"),
           h("p", { class: "small muted chat-privacy" }, privacy)) : null], "chat-intro");
 
@@ -3431,7 +3452,17 @@
         h("button", { class: "chat-link", type: "button", onclick: () => { this.forceNew = false; this.onInput(); this.el.input.focus(); } }, "Send it as a reply instead"));
       el.form = h("form", { class: "chat-composer", hidden: true, onsubmit: (e) => { e.preventDefault(); this.send(); } },
         h("div", { class: "chat-input-row" }, el.input, el.send));
-      el.hint = h("p", { class: "chat-hint small", id: "chat-hint" }, "Enter sends · Shift + Enter starts a new line · / goes to this box");
+      // how much a new question reads: the conversations the search finds, or every conversation of the mailbox
+      const depthBtn = (value, label, why) => h("button", { type: "button", class: "chat-depth-opt", "data-depth": value,
+        "aria-pressed": String(this.depth() === value), title: why,
+        onclick: () => { this.setDepth(value); this.el.input.focus(); } }, label);
+      el.depth = h("div", { class: "chat-depth", role: "group", "aria-label": "How much to read" },
+        depthBtn("moderate", "Moderate", "Reads the emails that match your question. Quick, uses less of the AI allowance."),
+        depthBtn("deep", "In depth", "Reads everything in the mailbox: every conversation, email and attachment. Shows the cost and waits for you to start."));
+      // what the chosen depth does, in words (a title tooltip is never seen on a phone)
+      el.depthNote = h("span", { class: "chat-depth-note", "aria-live": "polite" }, ASK_DEPTH_NOTE[this.depth()]);
+      el.hint = h("p", { class: "chat-hint small", id: "chat-hint" }, el.depth, el.depthNote,
+        h("span", { class: "sr-only" }, "Enter sends, Shift + Enter starts a new line, slash goes to this box."));
       const dock = h("div", { class: "chat-dock" }, h("div", { class: "chat-dock-in" }, el.keep, el.usageBox, el.newNote, el.form, el.error, el.hint));
       el.live = h("p", { class: "sr-only", role: "status" });
       el.root = h("section", { class: "chat", "aria-label": "Ask this mailbox", hidden: true }, head, el.scroll, dock, el.live);
@@ -3583,15 +3614,16 @@
       const out = [this.readAsNode(info)];
       if (state === "reading" && st.total > 0) {
         const done = Math.min(st.done || 0, st.total);
-        out.push(h("p", { class: "chat-status" }, "Reading the matching conversations: ",
+        out.push(h("p", { class: "chat-status" }, "Reading conversations: ",
           h("strong", null, num(done)), ` of ${num(st.total)}`));
         const bar = h("div");
         bar.style.width = `${Math.min(100, (done / st.total) * 100).toFixed(1)}%`;
         out.push(h("div", { class: "progress chat-bar", role: "progressbar", "aria-label": "Conversations read",
           "aria-valuemin": "0", "aria-valuemax": String(st.total), "aria-valuenow": String(done) }, bar));
-        const speed = [this.rateText(info), st.eta_s > 0 ? `about ${fmtDuration(st.eta_s)} left` : ""].filter(Boolean);
-        if (speed.length) out.push(h("p", { class: "chat-stats" }, speed.join(" · ")));
-        out.push(h("p", { class: "chat-stats" }, this.sentText(st)));
+        // one quiet line: time left and the allowance used (the count is in the line above)
+        const line = [st.eta_s > 0 ? `about ${fmtDuration(st.eta_s)} left` : "",
+          st.tokens ? askUsedNode(st.tokens, (this.status || {}).allowance, true) : ""].filter(Boolean);
+        if (line.length) out.push(h("p", { class: "chat-stats" }, ...line.flatMap((x, i) => (i ? [" · ", x] : [x]))));
       } else {
         const label = starting ? "Starting…" : askFillTime(askSaid(st, d) || ASK_STATE_WORDS[state] || "", st);
         out.push(h("p", { class: "chat-status" }, state === "paused" ? null : crocDots(), plainDates(label)));
@@ -3609,15 +3641,8 @@
       return out;
     },
 
-    /** What has gone to the AI: only the matching conversations, picked from the emails the search found. */
-    sentText(st) {
-      let first = `Going to the AI: ${plural(st.total, "conversation")}`;
-      if (st.matched) first += `, picked from ${plural(st.matched, "matching email")}`;
-      return st.tokens ? [first, " · ", askUsedNode(st.tokens, (this.status || {}).allowance, true)] : first;
-    },
-
-    /** "I read this as: searched for … · one row is …", from what the server understood, with a way to ask again
-     *  in other words. Only for questions the AI answers; lists straight from the mailbox say what they are. */
+    /** "I read this as: searched for … · one row is …", from what the server understood. Only for questions the
+     *  AI answers; lists straight from the mailbox say what they are. */
     readAsNode(info) {
       const d = info.d || {};
       if (!d.route || d.route === "unsupported" || ASK_STATIC.has(d.route) || ASK_STATIC.has(d.kind)) return null;
@@ -3625,11 +3650,8 @@
       const parts = (d.understood || []).filter((c) => c && c.k && typeof c.v === "string" && c.v.trim() && !skip.has(c.k) && !/means$/i.test(c.k))
         .slice(0, 3).map((c) => (/(?:for|about|is)$/i.test(c.k) ? `${c.k.toLowerCase()} ${c.v}` : `${c.k.toLowerCase()}: ${c.v}`));
       if (!parts.length) return null;
-      const q = info.a.shown || info.a.request;
       return h("p", { class: "chat-readas" }, h("span", { class: "chat-readas-k" }, "I read this as: "),
-        plainDates(parts.join(" · ")), ". ",
-        h("button", { class: "chat-link", type: "button", dataset: { key: `again-${info.aid}` }, onclick: () => this.rephrase(q) },
-          "Not what you meant? Ask it another way"));
+        plainDates(parts.join(" · ")), ".");
     },
 
     /** The emails an answer used (its points' sources, or those of the rows shown), collapsed; each opens. */
@@ -3705,7 +3727,25 @@
       return { rows, review, noun, text };
     },
 
+    /** Waiting for Start: what the read will send to the AI and what it costs, before anything is sent. */
+    confirmNodes(info) {
+      const d = info.d || {}, e = d.confirm || {}, cost = Number(e.cost || 0);
+      const facts = [["Conversations", num(e.convs)], ["Emails", num(e.emails)], ["Attachments", num(e.atts)],
+        ["AI tokens", `about ${fmtTokens(e.tokens)}`], ["Cost", cost < 0.01 ? "under $0.01" : `about $${cost.toFixed(2)}`],
+        ["Time", `about ${fmtDuration(60 * (e.minutes || 1))}`]];
+      const key = (x) => ({ key: `${x}-${info.aid}` });
+      return [this.readAsNode(info), h("section", { class: "chat-confirm", "aria-label": "Check before reading" },
+        h("p", { class: "chat-confirm-title" }, e.deep ? "In depth reads the whole mailbox" : "This is a big read"),
+        h("dl", { class: "chat-confirm-facts" }, ...facts.map(([k, v]) => h("div", null, h("dt", null, k), h("dd", null, v)))),
+        h("p", { class: "chat-stats" }, "Nothing goes to the AI until you start."),
+        h("div", { class: "chat-actions" },
+          h("button", { class: "btn small primary", type: "button", dataset: key("start"), onclick: () => this.resume(info) }, "Start reading"),
+          h("button", { class: "btn small", type: "button", dataset: key("change"),
+            onclick: () => this.rephrase(info.a.shown || info.a.request || "") }, "Change question")))];
+    },
+
     finalNodes(info, state) {
+      if (state === "partial" && (info.d || {}).stopped && (info.d || {}).confirm) return this.confirmNodes(info);
       const st = info.st || {}, d = info.d || {}, p = info.preview;
       const c = (p && p.counts) || {};
       const ans = d.answer && d.answer.text ? d.answer : null;

@@ -181,6 +181,11 @@ ASK_RESUME_TOKENS = _bounded(_int("PSTV_ASK_RESUME_TOKENS", 700), 100, ASK_UNIT_
 
 # Queue and fairness. One ask child runs at a time on the whole server, so the per-minute limit is never shared.
 ASK_MAX_ASKS_PER_SESSION = _bounded(_int("PSTV_ASK_MAX_ASKS_PER_SESSION", 20), 1, 200)
+# Groq's list price of the default model (openai/gpt-oss-120b), dollars per million tokens: Ask's estimate of
+# what a read costs before it starts. Change these if Groq changes its price or another model is used.
+AI_PRICE_INPUT = _float("PSTV_AI_PRICE_INPUT", 0.15)
+AI_PRICE_OUTPUT = _float("PSTV_AI_PRICE_OUTPUT", 0.60)
+AI_CONFIRM_COST = _float("PSTV_AI_CONFIRM_COST", 0.25)   # Moderate: a read costing more waits for Start
 AI_CONCURRENCY = 1                     # PSTV_AI_CONCURRENCY: only 1 is supported in this version
 AI_QUEUE_MAX = _bounded(_int("PSTV_AI_QUEUE_MAX", 10), 1, 100)
 # On the office site, one browser, or one network address, may use at most this share of the day's AI allowance
@@ -200,9 +205,9 @@ PREINDEX_PDF_PAGES = _bounded(_int("PSTV_PREINDEX_PDF_PAGES", 6), 1, 60)
 ASK_DEBUG = os.environ.get("PSTV_ASK_DEBUG", "0") == "1"
 
 ASK_PRIVACY_TEXT = ("Ask sends the text of matching emails and attachments to Groq, an outside AI service, so it "
-                    "can read them. ID numbers such as SSNs, dates of birth and bank or card numbers are hidden "
-                    "first; names, emails, phone numbers, rates and dates are sent. Nothing is sent until you ask "
-                    "a question.")
+                    "can read them (In depth: the whole mailbox, after you see what it costs). ID "
+                    "numbers such as SSNs, dates of birth and bank or card numbers are hidden first; names, emails, "
+                    "phone numbers, rates and dates are sent. Nothing is sent until you ask a question.")
 
 
 def max_file_bytes() -> int:

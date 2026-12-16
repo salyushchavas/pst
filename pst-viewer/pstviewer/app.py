@@ -1738,6 +1738,7 @@ async def create_ask(request: Request, sid: str):
         return _err("Please keep the question under 1,000 characters.", 400)
     if kind not in ("question", "directory"):
         return _err("Unknown kind of question.", 400)
+    depth = "deep" if body.get("depth") == "deep" else "moderate"
     tz = textutil.tz_minutes(body.get("tz")) if isinstance(body.get("tz"), int) else 0
     shown = body.get("shown") if isinstance(body.get("shown"), str) else ""
     shown = shown.strip()[:1000] if shown.strip() != text.strip() else ""
@@ -1759,7 +1760,7 @@ async def create_ask(request: Request, sid: str):
                     not (plan.route == "directory" and askplan.directory_narrows(text)):
                 k = plan.route           # needs no AI: built at once instead of waiting for the AI service
         manager.want_index(sid)
-        aid, state = manager.start_ask(sid, s.owner, text, k, tz_min=tz, shown=shown)
+        aid, state = manager.start_ask(sid, s.owner, text, k, tz_min=tz, shown=shown, depth=depth)
         if given is not None and k in askstore.STATIC_KINDS:
             with _ask_lock(aid), _ask_store(sid, aid) as b:
                 b.save_plan(given)
@@ -1838,6 +1839,8 @@ def get_ask(request: Request, sid: str, aid: str):
             "read_more": _answer_more(a)["read_more"] if plan is not None and plan.route == "answer" else 0,
             "also_found": a.get("also_found"),
             "partial": st.get("state") != "done", "stopped": bool(a.get("stopped")),
+            # waiting for Start: what the read will send and cost (askjob.estimate)
+            "confirm": a.get("estimate") if a.get("stopped") and not a.get("confirmed") else None,
             "empty_label": a.get("empty_label"),
             # the state line naming what was searched for ("95 emails mention Java"), shown in place of "label"
             # while that is the same line with counts only ("95 emails matched"): state.json holds no such word

@@ -20,7 +20,9 @@ from .search import _fts_term
 from .textutil import PHONE_RE, emails_in, loose, norm, norm_phone
 
 PLAN_MAX_OUTPUT = 2000
-MAX_COLUMNS = 10
+# Every field the user names is a visible column: a long question ("name, email, phone, ... start date") gets
+# all of them, never the first 10 with the rest silently dropped.
+MAX_COLUMNS = len(prompts.FIELDS)
 MAX_SKILL_WORDS = 5
 MAX_EXTRA_TERMS = 5
 RULES_ASSUMPTION = "Understood with simple rules"
@@ -170,8 +172,55 @@ def _label(field: str) -> str:
     return prompts.FIELD_LABELS.get(field, field.replace("_", " ").capitalize())
 
 
+# Column words a request lists ("name, email, phone, vendor, client, rate, start date"), longest first so
+# "start date" is read before "date" and "recruiter email" before "email". Only words that name one field.
+_NAMED_FIELDS = (
+    (r"(?:latest|last|most recent) email(?: date)?|last contacted|last contact", "last_email"),
+    (r"vendor contact(?:'s)? email", "vendor_contact_email"),
+    (r"vendor contacts?", "vendor_contact_name"),
+    (r"recruiter(?:'s)? emails?", "recruiter_email"),
+    (r"recruiters?", "recruiter_name"),
+    (r"implementation partners?", "implementation_partner"),
+    (r"prime vendors?|prime", "prime_vendor"),
+    (r"vendors?", "vendor"),
+    (r"end clients?|clients?|customers?", "end_client"),
+    (r"(?:email|e-mail|mail) (?:address(?:es)?|ids?)|e-?mail", "candidate_email"),
+    (r"phone numbers?|phones?|mobile(?: numbers?)?|contact numbers?", "candidate_phone"),
+    (r"(?:candidate|full|consultant)(?:'s)? names?|names?", "candidate_name"),
+    (r"(?:bill|pay) rates?|rates?", "rate"),
+    (r"(?:rate|tax) terms", "rate_terms"),
+    (r"start(?:ing)? dates?|joining dates?", "start_date"),
+    (r"end dates?", "end_date"),
+    (r"job titles?|titles?|roles?|positions?", "job_title"),
+    (r"technolog(?:y|ies)|skills?|tech stack", "technology"),
+    (r"locations?|cit(?:y|ies)", "location"),
+    (r"visa(?: status)?|work authori[sz]ation", "work_authorization"),
+    (r"(?:job|req|requirement) ids?", "job_id"),
+)
+_NAMED_FIELD_RE = re.compile(r"(?i)\b(?:" + "|".join(f"(?P<f{i}>{p})" for i, (p, _) in enumerate(_NAMED_FIELDS))
+                             + r")\b")
+
+
+def named_fields(request: str) -> list[str]:
+    """The fields a request lists as columns, in its order. Only when it names two or more (a list of
+    columns), so a single word ("placements at a client") is not read as one."""
+    out: list[str] = []
+    for m in _NAMED_FIELD_RE.finditer(request or ""):
+        field = _NAMED_FIELDS[int(m.lastgroup[1:])][1]
+        if field not in out:
+            out.append(field)
+    return out if len(out) >= 2 else []
+
+
+def _rule_columns(row_kind: str, text: str) -> list[tuple[str, str]]:
+    """The columns a request lists, led by what a row is (the candidate's name) when it does not list that."""
+    named = named_fields(text)
+    first = DEFAULT_COLUMNS.get(row_kind, DEFAULT_COLUMNS["candidate"])[0]
+    return [(f, "") for f in ([first] if named and first not in named else []) + named]
+
+
 def build_columns(row_kind: str, wanted: list[tuple[str, str]]) -> list[dict]:
-    """Visible columns for the fields the user wanted (deduped by field, at most 10; the row kind's defaults
+    """Visible columns for the fields the user wanted (deduped by field; the row kind's defaults
     when none are usable), then every other standard field as a hidden column, so "add rate" is instant."""
     cols: list[dict] = []
     seen: set[str] = set()
@@ -2321,7 +2370,10 @@ def validate(data: dict, request: str, stats: dict, today: date) -> Plan:
         return plan
     row_kind = default_row_kind(route, events, request, data.get("row_kind"))
     wanted = [(c.get("field"), c.get("label")) for c in _as_list(data, "columns") if isinstance(c, dict)]
-    columns = build_columns(row_kind, [(f, lbl) for f, lbl in wanted if isinstance(f, str)])
+    wanted = [(f, lbl) for f, lbl in wanted if isinstance(f, str)]
+    # every column the user named is shown, even one PLAN left out ("email" and "start date" hidden is a miss)
+    wanted += [(f, "") for f in named_fields(request) if f not in {w for w, _ in wanted}]
+    columns = build_columns(row_kind, wanted)
     # a skill_meaning given for a plan with no skill (the skill was taken for a company) is not used
     skill_meaning = data.get("skill_meaning") if data.get("skill_meaning") in ("job", "resume", "any") \
         and (meaning_given or not skill_note) else ("job" if events else "any")
@@ -2368,7 +2420,9 @@ def validate(data: dict, request: str, stats: dict, today: date) -> Plan:
         or _row_phrase(row_kind)
     return Plan(route=route, row_kind=row_kind, row_definition=row_definition, columns=columns,
                 skills=families, skill_words=words, skill_meaning=skill_meaning, events=events,
-                event_filter_required=bool(data.get("event_filter_required")) and bool(events),
+                # by rule, not PLAN's say: the same question read twice got true once and false once, and
+                # that decides which conversations are searched at all (named events are what rows must show)
+                event_filter_required=bool(events),
                 date_from=d1.isoformat() if d1 else None, date_to=d2.isoformat() if d2 else None,
                 date_meaning=date_meaning, person=person if route == "person" else None, company=company,
                 extra_terms=extra_terms, assumptions=assumptions, note=note, source="ai")
@@ -2692,7 +2746,7 @@ def rules_plan(request: str, today: date, stats: dict) -> Plan:
     row_kind = default_row_kind("table", events, text)
     meaning = "resume" if re.search(r"\bresumes?\b|\bwho has\b", text, re.I) else ("job" if events else "any")
     return Plan(route="table", row_kind=row_kind, row_definition=_row_phrase(row_kind),
-                columns=build_columns(row_kind, []), skills=families,
+                columns=build_columns(row_kind, _rule_columns(row_kind, text)), skills=families,
                 skill_words=split_skills(words)[1], skill_meaning=meaning,
                 events=events, event_filter_required=bool(events),
                 date_from=d1.isoformat() if d1 else None, date_to=d2.isoformat() if d2 else None,

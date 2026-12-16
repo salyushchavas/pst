@@ -43,7 +43,8 @@ NOT_STATED = "Not stated"
 READING = "Reading…"
 MULTI_FIELDS = frozenset({"candidate_email", "candidate_phone"})
 CHANGE_FIELDS = ("start_date", "end_date", "rate", "rate_terms")
-DATE_FIELDS = frozenset({"event_date", "start_date", "end_date", "first_seen", "last_seen", "email_date"})
+DATE_FIELDS = frozenset({"event_date", "start_date", "end_date", "first_seen", "last_seen", "email_date",
+                         "last_email"})
 SAME_EVENT_DAYS = 45       # two dates for one event type this close together are one event that changed
 
 EVENT_LABELS = {"requirement": "Requirement", "submitted": "Submitted", "interview": "Interview", "offer": "Offer",
@@ -55,7 +56,7 @@ EVENT_NOUNS = {"requirement": "requirement", "submitted": "submission", "intervi
 CHECK_LABELS = {"ok": "Verified", "ok_near": "Verified (next paragraph)", "ok_email": "Verified (same email)",
                 "ok_read": "Read by the app from the email's sentence", "header": "From the email header",
                 "resume": "From the resume", "subject": "From the submission subject", "edited": "Edited by you",
-                "also": "Also seen"}
+                "mailbox": "From this person's own emails", "also": "Also seen"}
 _FIELD_LABELS_FALLBACK = {"candidate_name": "Candidate", "candidate_email": "Email", "candidate_phone": "Phone",
                           "technology": "Technology", "job_title": "Job title", "event": "Event",
                           "event_date": "Event date", "start_date": "Start date", "end_date": "End date",
@@ -64,7 +65,8 @@ _FIELD_LABELS_FALLBACK = {"candidate_name": "Candidate", "candidate_email": "Ema
                           "recruiter_name": "Recruiter", "recruiter_email": "Recruiter email",
                           "vendor_contact_name": "Vendor contact", "vendor_contact_email": "Vendor contact email",
                           "rate": "Rate", "rate_terms": "Rate terms", "location": "Location",
-                          "work_authorization": "Work authorization", "job_id": "Job ID", "note": "Note"}
+                          "work_authorization": "Work authorization", "job_id": "Job ID",
+                          "last_email": "Latest email", "note": "Note"}
 
 
 class ChainFull(ValueError):
@@ -245,7 +247,7 @@ def rebuild(store) -> int:
                 unverified.setdefault(f.grp, []).append(f)
         elif f.verdict == "ok" and f.origin == "header":
             header.append(f)
-        elif f.verdict == "ok" and f.origin in ("resume", "subject"):
+        elif f.verdict == "ok" and f.origin in ("resume", "subject", "mailbox"):
             code.append(f)
     for grp, fs in verified.items():
         # A group is one event in one conversation: a value from another conversation (verify refuses those;
@@ -1108,6 +1110,12 @@ def _choose(row: Row, cx: _Ctx, by_conv: _ByConv) -> tuple[dict | None, str | No
                     return None, f"possibly another person named {(ident.get('names') or ['this name'])[0]}", None
     if f.event_filter_required and cx.events:
         passing = [g for g in groups if g["event"] in cx.events]
+        if not passing and "start" in cx.events:
+            # "who started in 2025": a placement that states its date is a start (a roster lists an Active
+            # consultant with a Start Date, and the AI files that row as placed). Its date is the one shown.
+            passing = [g for g in groups if g["event"] == "placed" and any(
+                _value_cell(fld, row, g, False).get("flag") not in ("missing", "pending", "from_email", None)
+                for fld in ("start_date", "event_date"))]
         if not passing:
             if cx.events <= (cues.PLACED_EVENTS | {"placed"}):
                 return None, "no placement found", None
@@ -1240,6 +1248,14 @@ def _field_cell(field: str, row: Row, win: dict | None, evidence: list[list], cx
     pending = field in cx.pending
     if win is None:
         return _missing(pending)
+    if field == "last_email":
+        # The newest email the row was read from (the app's own date, no AI), linked to that email.
+        dated = [g for g in groups if _iso(g.get("email_date")) and g.get("item_id") is not None]
+        if not dated:
+            return _missing(False)
+        g = max(dated, key=lambda g: (_iso(g["email_date"]), g["item_id"]))
+        d = _iso(g["email_date"])
+        return _cell(d, d, [{"item_id": g["item_id"], "email_date": True}], "ok")
     if field in ("candidate_name",) and cx.kind != "requirement":
         names = Counter()
         newest: dict[str, str] = {}

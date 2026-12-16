@@ -14,19 +14,22 @@ from datetime import date
 from .cues import EVENTS, PLACED_EVENTS, name_like
 
 __all__ = [
-    "PROMPT_VERSION", "FIELDS", "EVENTS", "PLACED_EVENTS", "STANDARD_FIELDS", "FIELD_LABELS", "FIELD_NOTES",
+    "PROMPT_VERSION", "FIELDS", "COMPUTED_FIELDS", "EVENTS", "PLACED_EVENTS", "STANDARD_FIELDS", "FIELD_LABELS",
+    "FIELD_NOTES",
     "ROW_TEXT", "PLAN_SYSTEM", "REFINE_SYSTEM", "plan_schema", "plan_user", "extract_system", "extract_schema",
     "extract_user", "refine_schema", "refine_user", "ANSWER_SYSTEM", "answer_schema", "answer_user",
 ]
 
-PROMPT_VERSION = "ask-7"
+PROMPT_VERSION = "ask-9"
 
 FIELDS: tuple[str, ...] = (
     "candidate_name", "candidate_email", "candidate_phone", "technology", "job_title", "event", "event_date",
     "start_date", "end_date", "vendor", "prime_vendor", "implementation_partner", "end_client", "recruiter_name",
     "recruiter_email", "vendor_contact_name", "vendor_contact_email", "rate", "rate_terms", "location",
-    "work_authorization", "job_id", "note", "col_1", "col_2", "col_3", "col_4",
+    "work_authorization", "job_id", "last_email", "note", "col_1", "col_2", "col_3", "col_4",
 )
+# Filled by the app from the emails' own dates, never read by the AI: the newest email about the row.
+COMPUTED_FIELDS = ("last_email",)
 COL_FIELDS = ("col_1", "col_2", "col_3", "col_4")
 FILE_KINDS = ("resume", "pdf", "word", "excel", "powerpoint", "image", "archive", "email", "calendar", "text",
               "tracker")
@@ -48,7 +51,8 @@ FIELD_LABELS: dict[str, str] = {
     "implementation_partner": "Implementation partner", "end_client": "End client", "recruiter_name": "Recruiter",
     "recruiter_email": "Recruiter email", "vendor_contact_name": "Vendor contact",
     "vendor_contact_email": "Vendor contact email", "rate": "Rate", "rate_terms": "Rate terms",
-    "location": "Location", "work_authorization": "Work authorization", "job_id": "Job ID", "note": "Note",
+    "location": "Location", "work_authorization": "Work authorization", "job_id": "Job ID",
+    "last_email": "Latest email", "note": "Note",
     "col_1": "Extra 1", "col_2": "Extra 2", "col_3": "Extra 3", "col_4": "Extra 4",
 }
 
@@ -144,8 +148,10 @@ Rules:
   person; else null.
 - For routes "mails", "files" and "answer", row_kind, columns and row_definition are not used: give "candidate", no
   columns and an empty row_definition.
-- columns: 3 to 10 things the user wants to see, each mapped to a field. Put candidate_name first for lists of
-  people. For a wish that no field covers, use col_1 to col_4 with a short label.
+- columns: every thing the user asks to see, in the order they ask, each mapped to a field; never leave one out
+  (when they name none, give the usual 3 to 10). Put candidate_name first for lists of people. "last_email" is
+  the date of the newest email about the row ("date of the latest email", "last contact", "last heard from"):
+  the app fills it. For a wish that no field covers, use col_1 to col_4 with a short label.
 - row_definition: one short sentence saying what one row is.
 - assumptions: one short sentence for each guess you made, such as how you read "placed" or a date range."""
 
@@ -179,6 +185,10 @@ How to answer:
   placed; "offer accepted" and "accepted the offer" are offer_accepted; "submitted" is submitted. Use other
   only when the words about this candidate state none of the events. A "start date" inside a job description
   or requirement is not a start.
+- A block of kind "tracker_row" is one row of a spreadsheet. Its Status column says its event: "Active",
+  "Productive", "Working" or "Billing" are placed, or start when the row gives a start date (that date is the
+  event date); "Onboarded" or "Joined" are start; "Inactive" or "Ended" are end; "Bench" is none of the events. With no Status column, a sheet whose file name (in the attachment block
+  before its rows) says submissions lists submitted, and one that says placements lists placed. Cite the row.
 - Tokens like [SSN] are removed private data: never use them as values.
 - Keep each value under 120 characters."""
 

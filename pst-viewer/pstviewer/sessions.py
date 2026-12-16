@@ -843,10 +843,11 @@ class Manager:
         return indexdb.status(s.dir)
 
     def start_ask(self, sid: str, owner: str, request: str, kind: str = "question", *,
-                  tz_min: int = 0, shown: str = "") -> tuple[str, str]:
+                  tz_min: int = 0, shown: str = "", depth: str = "moderate") -> tuple[str, str]:
         """Create an ask and start it with no other call. Returns (aid, state). A directory ask returned in state
         "searching" is built by the caller with build_directory (the index is ready). `tz_min` is the user's time
-        zone (minutes east of UTC): email dates in the answer are days of that zone."""
+        zone (minutes east of UTC): email dates in the answer are days of that zone. `depth` "deep" reads every
+        conversation of the mailbox, not only those the search finds ("moderate")."""
         if kind != "question" and kind not in askstore.STATIC_KINDS:
             raise SessionError("Unknown kind of question.", 400)
         request = (request or "").strip()
@@ -865,7 +866,7 @@ class Manager:
         try:
             ask_dir.parent.mkdir(mode=0o700, exist_ok=True)
             ask_dir.mkdir(mode=0o700)
-            self._create_store(ask_dir, request, kind, now, tz_min, shown)
+            self._create_store(ask_dir, request, kind, now, tz_min, shown, depth)
         except (OSError, sqlite3.Error) as exc:
             shutil.rmtree(ask_dir, ignore_errors=True)
             self._check_still_open(s)
@@ -1027,6 +1028,7 @@ class Manager:
                 if self._owner_busy(s.owner, except_aid=aid):
                     raise SessionError(ONE_ACTIVE_ASK, 409, "busy")
                 st.put("stopped", False)
+                st.put("confirmed", True)      # Start reading after the estimate (askjob.confirm_step)
                 st.release_held()
             finally:
                 st.close()
@@ -1272,10 +1274,13 @@ class Manager:
         return not (e.resume or (e.rerun and self._pending(ask_dir) > 0))
 
     @staticmethod
-    def _create_store(ask_dir: Path, request: str, kind: str, now: float, tz_min: int = 0, shown: str = "") -> None:
+    def _create_store(ask_dir: Path, request: str, kind: str, now: float, tz_min: int = 0, shown: str = "",
+                      depth: str = "moderate") -> None:
         st = askstore.AskStore(ask_dir, create=True)
         try:
             st.put("request", request)
+            if depth == "deep":
+                st.put("depth", "deep")
             if shown:
                 st.put("shown", shown)
             st.put("kind", kind)

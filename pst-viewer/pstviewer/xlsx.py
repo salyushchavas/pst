@@ -87,7 +87,8 @@ def _cell(ref: str, value, *, bold: bool, width: int) -> tuple[str, str]:
     return f'<c r="{ref}" t="inlineStr"{s}><is><t xml:space="preserve">{escape(text)}</t></is></c>', text
 
 
-def _sheet(rows: list[list], *, widths: list[int] | None, freeze: bool, bold: set[int]) -> str:
+def _sheet(rows: list[list], *, widths: list[int] | None, freeze: bool, bold: set[int],
+           no_wrap: set[int] = frozenset()) -> str:
     auto: dict[int, int] = {}
     body = []
     for r, row in enumerate(rows, 1):
@@ -96,7 +97,8 @@ def _sheet(rows: list[list], *, widths: list[int] | None, freeze: bool, bold: se
             if value is None:
                 continue
             fixed = widths[c] if widths and c < len(widths) and widths[c] else 60
-            xml, text = _cell(f"{_col(c)}{r}", value, bold=(r == 1 or (r - 1) in bold), width=fixed)
+            xml, text = _cell(f"{_col(c)}{r}", value, bold=(r == 1 or (r - 1) in bold),
+                              width=10**9 if c in no_wrap and r > 1 else fixed)
             cells.append(xml)
             if not widths:
                 auto[c] = max(auto.get(c, 0), min(60, max((len(x) for x in text.split("\n")), default=0)))
@@ -117,19 +119,27 @@ def _sheet(rows: list[list], *, widths: list[int] | None, freeze: bool, bold: se
 
 _STYLES = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+           # dates as "Jun 17, 2024": the same in every country, never "6/17/24" read as 17 June elsewhere
+           '<numFmts count="2"><numFmt numFmtId="164" formatCode="mmm d, yyyy"/>'
+           '<numFmt numFmtId="165" formatCode="mmm d, yyyy h:mm"/></numFmts>'
            '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
            '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
            '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-           '<cellXfs count="6"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
-           '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
-           '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1">'
-           '<alignment vertical="top" wrapText="1"/></xf>'
-           '<xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
-           '<xf numFmtId="22" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+           # every cell sits at the top left of its box, so a row with one long (wrapped) value still reads straight
+           '<cellXfs count="6"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1">'
+           '<alignment horizontal="left" vertical="top"/></xf>'
            '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1">'
-           '<alignment vertical="top" wrapText="1"/></xf></cellXfs>'
+           '<alignment horizontal="left" vertical="top"/></xf>'
+           '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1">'
+           '<alignment horizontal="left" vertical="top" wrapText="1"/></xf>'
+           '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1">'
+           '<alignment horizontal="left" vertical="top"/></xf>'
+           '<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1">'
+           '<alignment horizontal="left" vertical="top"/></xf>'
+           '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1">'
+           '<alignment horizontal="left" vertical="top" wrapText="1"/></xf></cellXfs>'
            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>')
 
 
@@ -142,11 +152,14 @@ def _cap_rows(rows: list[list]) -> list[list]:
 
 
 def workbook(sheets: list[tuple[str, list[list]]], *, widths: dict[str, list[int]] | None = None,
-             freeze_header: bool = True, bold_rows: dict[str, set[int]] | None = None) -> bytes:
+             freeze_header: bool = True, bold_rows: dict[str, set[int]] | None = None,
+             no_wrap: dict[str, set[int]] | None = None) -> bytes:
     """An .xlsx file with one sheet per (name, rows); the first row of each sheet is its bold header.
 
     widths: column widths per sheet name (in characters); otherwise they follow the content.
-    bold_rows: extra bold rows per sheet name, as indexes into that sheet's rows (0 is the header)."""
+    bold_rows: extra bold rows per sheet name, as indexes into that sheet's rows (0 is the header).
+    no_wrap: columns per sheet name whose long values stay on one line (the whole value shows in the cell's box
+    when clicked), so they do not make every row tall."""
     used: set[str] = set()
     names = [_sheet_name(n, used) for n, _ in sheets]
     buf = BytesIO()
@@ -185,6 +198,7 @@ def workbook(sheets: list[tuple[str, list[list]]], *, widths: dict[str, list[int
             rows = _cap_rows(rows or [[""]])
             sheet_widths = (widths or {}).get(given) or (widths or {}).get(name)
             bold = (bold_rows or {}).get(given) or (bold_rows or {}).get(name) or set()
+            flat = (no_wrap or {}).get(given) or (no_wrap or {}).get(name) or set()
             z.writestr(f"xl/worksheets/sheet{i}.xml",
-                       _sheet(rows, widths=sheet_widths, freeze=freeze_header, bold=set(bold)))
+                       _sheet(rows, widths=sheet_widths, freeze=freeze_header, bold=set(bold), no_wrap=set(flat)))
     return buf.getvalue()

@@ -56,6 +56,9 @@ FIELD_SYNONYMS = {
     "skills": "technology", "technology": "technology", "tech": "technology", "terms": "rate_terms",
     "tax terms": "rate_terms", "rate terms": "rate_terms", "c2c": "rate_terms", "event": "event", "status": "event",
     "event date": "event_date", "date": "event_date", "note": "note", "notes": "note",
+    "latest email": "last_email", "last email": "last_email", "latest email date": "last_email",
+    "last email date": "last_email", "date of the latest email": "last_email", "last contact": "last_email",
+    "last contacted": "last_email", "last heard": "last_email", "most recent email": "last_email",
 }
 _EVENT_WORDS = {
     "start": "start", "starts": "start", "started": "start", "starting": "start", "joined": "start",
@@ -692,7 +695,7 @@ def followup(ops: list[dict], plan: Plan, searched: dict) -> list[dict]:
         name = op.get("op")
         if name == "add_field" or (name == "add_column" and op.get("field") not in extracted):
             field = op.get("field")
-            if not field or field not in prompts.FIELDS or field in fields_done:
+            if not field or field not in prompts.FIELDS or field in fields_done or field in prompts.COMPUTED_FIELDS:
                 continue
             fields_done.add(field)
             label = op.get("label") or table.field_label(field)

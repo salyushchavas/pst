@@ -29,6 +29,7 @@ from .textutil import (clean_text, emails_in, loose, name_tokens, pack_lines, ph
                        split_quoted, strip_boilerplate, strip_subject_prefixes)
 
 BLOCK_CHARS = 600
+SUBJECT_PART = " | Subject: "          # the header's last part (verify._SUBJECT finds it there)
 MAX_MESSAGES = 25            # emails read per conversation; the least relevant are left out first
 MAX_PARTS = 8                # unit parts per conversation (a backstop for very long threads)
 MAX_RECIPIENTS = 6
@@ -40,8 +41,9 @@ CONTACT_LINES = 15
 SKILL_LINES = 5
 WINDOW_CHARS = 400
 MAX_WINDOWS = 5
-MAX_TRACKER_ROWS = 200       # matching rows of one tracker sent (long ones are split over units); the rest are counted
-TRACKER_CHARS = 20_000       # and at most this much of its rows' text
+MAX_TRACKER_ROWS = 1000      # matching rows of one tracker sent (long ones are split over units); the rest are counted
+TRACKER_CHARS = 120_000      # and at most this much of its rows' text (a roster of a few hundred consultants)
+DEEP_ATT_CHARS = 60_000      # In depth: an attachment's text sent whole, up to this much (about 15,000 tokens)
 UNREADABLE = ("too_large", "scanned", "locked", "aes_unreadable", "failed")   # files that could not be read
 SCAN_CHARS = 60_000          # attachment text scanned for words and cues
 HTML_LIMIT = 500_000
@@ -351,9 +353,12 @@ def sent_keys_from_blocks(blocks: list[Block]) -> set[str]:
 
 class _Builder:
     def __init__(self, conn: sqlite3.Connection, plan: Plan, masker: Masker, *, unit_tokens: int,
-                 resume_tokens: int, cpt: float, sent: set[str]):
+                 resume_tokens: int, cpt: float, sent: set[str], deep: bool = False):
         self.conn = conn
         self.plan = plan
+        # In depth: everything is sent (bulk mail, every email of a long thread, every readable attachment whole,
+        # every tracker row); only what is sent twice is left out (quoted copies, repeated signatures and files).
+        self.deep = deep
         self.masker = masker
         self.unit_tokens = max(200, int(unit_tokens))
         self.resume_chars = int(resume_tokens * cpt)
@@ -364,6 +369,9 @@ class _Builder:
         self.words = [w for w in (*plan.skill_words, *plan.extra_terms, *([plan.company] if plan.company else []))
                       if loose(w)]
         self.families = set(skills.expand(plan.skills))
+        # Nothing in the question narrows a tracker's rows ("every candidate submitted or placed"): all of them
+        # are sent (up to MAX_TRACKER_ROWS a sheet), each row a candidate the answer may need.
+        self.all_rows = deep or not (self.families or self.words or plan.person)
         self._att_cache: dict[str, tuple] = {}
         self._cands_by_blob: dict[str, dict | None] = {}
 
@@ -392,7 +400,7 @@ class _Builder:
                WHERE f.conv = ? ORDER BY i.date, i.id""", (ranked.conv,)).fetchall()
         if not flags:
             return [], 0
-        if any(not mass for _, mass in flags):
+        if not self.deep and any(not mass for _, mass in flags):
             flags = [(item_id, mass) for item_id, mass in flags if not mass]
         ids = [item_id for item_id, _ in flags]
         recips = self._recipients(ids)
@@ -427,6 +435,8 @@ class _Builder:
     def select(self, msgs: list[_Msg]) -> tuple[list[_Msg], int]:
         """Keeps at most MAX_MESSAGES emails and MAX_PARTS parts' worth of tokens: emails with a hit first,
         then those nearest to a hit. Returns (kept emails in date order, number left out)."""
+        if self.deep:
+            return msgs, 0
         budget = MAX_PARTS * self.unit_tokens
         sizes = [self.msg_tokens(m, set()) for m in msgs]
         if len(msgs) <= MAX_MESSAGES and sum(sizes) <= budget:
@@ -471,8 +481,7 @@ class _Builder:
                  f"To: {_people_list(to) if to else '(none)'}"]
         if recips.get("cc"):
             parts.append(f"Cc: {_people_list(recips['cc'])}")
-        parts.append(f"Subject: {(r['subject'] or '').strip()[:300]}")
-        header = " | ".join(parts)
+        header = " | ".join(parts) + SUBJECT_PART + (r['subject'] or '').strip()[:300]
 
         body = self._body(r)
         own_raw, quoted = split_quoted(body)
@@ -545,6 +554,8 @@ class _Builder:
                 reason = "match"
             elif self.has_cue(head):
                 reason = "cue"
+            elif self.deep:
+                reason = "whole"
             else:
                 continue
             out.append(_AttInfo(blob=blob, filename=filename or "attachment", status=status,
@@ -558,7 +569,7 @@ class _Builder:
         left: gets the number of its matching tracker rows not sent ("tracker_rows")."""
         truncated = " (first pages only)" if att.status == "truncated" else ""
         if att.reason == "resume":
-            full_ok = self.plan.skill_meaning in ("resume", "any") and att.blob not in sent
+            full_ok = (self.deep or self.plan.skill_meaning in ("resume", "any")) and att.blob not in sent
             if full_ok:
                 text = att.text[:self.resume_chars]
                 return "(resume)" + truncated, [_Piece("text", c) for c in pack_lines(text, BLOCK_CHARS)], [att.blob]
@@ -567,9 +578,13 @@ class _Builder:
             rows, keys, over = self.tracker_rows(att, sent, unit_cands)
             if left is not None and over:
                 left["tracker_rows"] = int(left.get("tracker_rows") or 0) + over
-            note = "(tracker: rows that match)" if not over else \
-                f"(tracker: rows that match; {over} more matching rows not included)"
+            which = "its rows" if self.all_rows else "rows that match"
+            note = f"(tracker: {which})" if not over else f"(tracker: {which}; {over} more rows not included)"
             return note, [_Piece("tracker_row", r) for r in rows], keys
+        if self.deep:
+            text = att.text[:DEEP_ATT_CHARS]
+            cut = " (first pages only)" if att.status == "truncated" or len(att.text) > DEEP_ATT_CHARS else ""
+            return "(whole file)" + cut, [_Piece("text", c) for c in pack_lines(text, BLOCK_CHARS)], []
         return "(parts that match)" + truncated, [_Piece("text", w) for w in self.windows(att.text)], []
 
     def excerpt(self, att: _AttInfo) -> list[str]:
@@ -635,7 +650,7 @@ class _Builder:
         over, used = 0, 0
         for line in _tracker_lines(att.text):
             line = line[:BLOCK_CHARS]
-            if not (self.has_terms(line) or _names_candidate(line, unit_cands)):
+            if not (self.all_rows or self.has_terms(line) or _names_candidate(line, unit_cands)):
                 continue
             key = tracker_key(self.mask(line))
             if key in sent or key in keys:
@@ -711,6 +726,12 @@ def _names_candidate(line: str, cands: list[dict]) -> bool:
     return False
 
 
+def _header_subject(header: str) -> str:
+    """The subject of a header line, without RE:/FW: and case, to compare one email's with the one before."""
+    k = header.rfind(SUBJECT_PART)
+    return loose(strip_subject_prefixes(header[k + len(SUBJECT_PART):])) if k >= 0 else ""
+
+
 # --------------------------------------------------------------------------------------------- numbering
 
 class _Numberer:
@@ -738,8 +759,12 @@ class _Numberer:
         self.next_unit += 1
         blocks: list[Block] = []
         in_unit: dict[str, int] = {}
+        sigs: set[str] = set()
+        prev: str | None = None
         for m in msgs:
-            blocks += self.message_blocks(m, unit_id, in_unit)
+            subject = _header_subject(m.header)
+            blocks += self.message_blocks(m, unit_id, in_unit, same_subject=subject == prev, sigs=sigs)
+            prev = subject
         self.finish(unit_id, part, msgs, blocks)
 
     def emit_split(self, m: _Msg, part: int) -> int:
@@ -774,12 +799,23 @@ class _Numberer:
                         seq=i, text=b.text) for i, b in enumerate([head, *body])]
         self.finish(unit_id, part, [m], blocks)
 
-    def message_blocks(self, m: _Msg, unit_id: str, in_unit: dict[str, int]) -> list[Block]:
+    def message_blocks(self, m: _Msg, unit_id: str, in_unit: dict[str, int], *, same_subject: bool = False,
+                       sigs: set[str] | None = None) -> list[Block]:
+        """One email's blocks. Fewer tokens, nothing lost: a reply whose subject is the one just before it in
+        the unit is sent without it (the first email of every unit keeps its subject, so a value read from
+        it can still be checked there), and a signature already sent in the unit is not sent again."""
         e = self.next_e
         self.next_e += 1
         mask = self.b.mask
-        out = [Block(f"E{e}.B0", unit_id, m.item_id, None, "header", 0, mask(m.header))]
-        for n, p in enumerate(m.pieces, start=1):
+        header = m.header
+        if same_subject and (k := header.rfind(SUBJECT_PART)) >= 0:
+            header = header[:k]
+        out = [Block(f"E{e}.B0", unit_id, m.item_id, None, "header", 0, mask(header))]
+        pieces = m.pieces
+        if sigs is not None:
+            pieces = [p for p in pieces if p.kind != "signature" or p.text not in sigs]
+            sigs.update(p.text for p in pieces if p.kind == "signature")
+        for n, p in enumerate(pieces, start=1):
             out.append(Block(f"E{e}.B{n}", unit_id, m.item_id, None, p.kind, 0, mask(p.text)))
         pend = self._pending
         for blob in m.unreadable:
@@ -842,12 +878,15 @@ def _conversation_candidates(conn: sqlite3.Connection, msgs: list[_Msg], ranked:
 
 def build_units(conn: sqlite3.Connection, blobs_dir: Path, ranked: list[Ranked], plan: Plan, masker: Masker, *,
                 unit_tokens: int, resume_tokens: int, cpt: float, start_unit: int, start_e: int, start_a: int,
-                sent: set[str], left_out: dict | None = None) -> tuple[list[Unit], list[Block], list[ItemMeta]]:
+                sent: set[str], left_out: dict | None = None,
+                deep: bool = False) -> tuple[list[Unit], list[Block], list[ItemMeta]]:
     """Units, blocks and item metadata for these ranked conversations, in rank order. `sent` holds the blobs
     of resumes already sent whole and the keys of tracker rows already sent in this ask; it is updated in
     place. Attachment text comes from the index (ix.att_text), so `blobs_dir` is not read. left_out: gets, by
-    unit id, what was left out of that unit ({"emails", "tracker_rows": counts, "atts", "part": file blobs})."""
-    b = _Builder(conn, plan, masker, unit_tokens=unit_tokens, resume_tokens=resume_tokens, cpt=cpt, sent=sent)
+    unit id, what was left out of that unit ({"emails", "tracker_rows": counts, "atts", "part": file blobs}).
+    deep: In depth, everything is sent (see _Builder)."""
+    b = _Builder(conn, plan, masker, unit_tokens=unit_tokens, resume_tokens=resume_tokens, cpt=cpt, sent=sent,
+                 deep=deep)
     units: list[Unit] = []
     blocks: list[Block] = []
     item_ids: list[int] = []

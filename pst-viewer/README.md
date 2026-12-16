@@ -59,8 +59,19 @@ with the email it came in, each with its own download and all of them in one zip
 ### What is sent, and to whom
 
 * Ask sends the text of the matching emails and attachments to [Groq](https://groq.com), an outside AI service,
-  over HTTPS, so it can read them. Nothing is sent until someone asks a question, and only the conversations the
-  search picked are sent, never the whole mailbox.
+  over HTTPS, so it can read them. Nothing is sent until someone asks a question. With **Moderate** (the default,
+  under the typing box) only the conversations the search picked are sent. With **In depth** the whole mailbox is
+  sent: every conversation (bulk mail and no-reply notices too), every email of a long thread, every readable
+  attachment whole and every tracker row. Before an In depth read, or a Moderate read estimated to cost more than
+  $0.25 (`PSTV_AI_CONFIRM_COST`), Ask shows how many conversations, emails and attachments it will send, about how
+  many tokens, what that costs at Groq's list price (`PSTV_AI_PRICE_INPUT`, `PSTV_AI_PRICE_OUTPUT`, dollars per
+  million tokens) and how long it takes, and sends nothing until someone presses **Start reading**. For a table of candidates, conversations carrying a
+  tracker spreadsheet that fits the question are read first, and a tracker row's Status ("Active", "Bench",
+  "Inactive") says whether that person is placed.
+* To spend fewer tokens on the same text, a reply's repeated subject, a signature already sent, quoted copies of
+  emails that are themselves in the mailbox and legal boilerplate are never sent; with Moderate, mass mail and
+  machine-sent notices are not sent either.
+  A quoted email that is not in the mailbox is sent, since it is often the only copy.
 * Before anything is sent, ID numbers are hidden for good: SSNs, dates of birth, passport, driver licence, visa,
   I-94 and alien numbers, and bank and card numbers. Names, emails, phone numbers, rates and other dates are sent,
   because they are what the answers are made of.
