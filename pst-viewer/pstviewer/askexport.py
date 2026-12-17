@@ -125,6 +125,13 @@ def _agent_words(store: AskStore) -> bool:
     return isinstance(a, dict) and bool(a.get("agent")) and not a.get("table")
 
 
+def _written_answer(store: AskStore) -> bool:
+    """Both lookup modes can produce prose backed by a separate set of emails."""
+    a = store.get("answer")
+    return _agent_words(store) or (isinstance(a, dict) and "convs" in a and bool(a.get("text"))
+                                   and not a.get("agent") and not a.get("table"))
+
+
 def _words_sheet(store: AskStore, table_note: str = "") -> list[list]:
     """An answer in words as the rows of a sheet or a CSV: the answer itself, one line per paragraph, heading or
     list item (an item under another indented; a table in it as its own rows of cells, after a blank line), then
@@ -144,6 +151,9 @@ def _words_sheet(store: AskStore, table_note: str = "") -> list[list]:
                 out.append([_days_in(_text_line(block))])
     while out and out[-1] == [""]:
         out.pop()
+    for point in answer.get("parts") or []:
+        if isinstance(point, dict) and point.get("text"):
+            out.append([_days_in(str(point["text"]))])
     sources = _doc_sources(store, [], answer)
     if sources:
         out += [[""], ["Sources"]] + [[x] for x in sources]
@@ -852,14 +862,14 @@ def build_xlsx(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     outside = table.materialize(store, v, "outside", limit=ALL)["rows"]
     cols = answer["columns"]
     rows = answer["rows"]
-    if _agent_words(store):
+    if _written_answer(store):
         cited = _cited(store, rows)
         emails = _answer_sheet(store, [r for _, r in cited], cols)
         emails[0][0] = "Source"
         for k, (n, _) in enumerate(cited, 1):
             emails[k][0] = f"[{n}]" if n else ""
         # an answer in words that lists (or counts) emails: every one of them, not only the ones it cites
-        name = "Emails" if (store.get("answer") or {}).get("listed") else "Emails cited"
+        name = "Emails" if not _agent(store) or (store.get("answer") or {}).get("listed") else "Emails cited"
         words = _words_sheet(store)
         how = _how_sheet(store, v, table.counts(store, v), tz_offset_min=tz_offset_min)
         return xlsx.workbook([("Answer", words), (name, emails), ("How this was made", how)],
@@ -890,7 +900,7 @@ def build_csv(store: AskStore, v: int, tab: str = "answer") -> bytes:
     """One tab of version v as CSV (UTF-8 with BOM, CRLF). The Answer tab has the Answer sheet's columns."""
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\r\n")
-    if tab == "answer" and _agent_words(store) and not (store.get("answer") or {}).get("listed"):
+    if tab == "answer" and _written_answer(store) and not (store.get("answer") or {}).get("listed"):
         # an answer in words: the answer itself and its numbered Sources, never only the emails it cites
         for line in _words_sheet(store):
             w.writerow([csv_cell(x) for x in line])
@@ -937,7 +947,7 @@ def build_csv(store: AskStore, v: int, tab: str = "answer") -> bytes:
 
 # --------------------------------------------------------------------------------------------- PDF and Word
 
-_ISO_DAY = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_ISO_DAY = re.compile(r"https?://\S+|\b(\d{4})-(\d{2})-(\d{2})\b", re.I)
 MAX_DOC_ROWS = 5_000         # rows a PDF or Word file holds; Excel and CSV hold them all
 
 
@@ -948,6 +958,8 @@ def _day_text(d: date) -> str:
 def _days_in(text: str) -> str:
     """ISO days in a sentence written for people ("from 2023-10-02") as "Oct 2, 2023"."""
     def one(m):
+        if m.group(1) is None:
+            return m.group(0)  # preserve URLs verbatim
         try:
             return _day_text(date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
         except ValueError:

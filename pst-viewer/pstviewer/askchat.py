@@ -84,6 +84,8 @@ FOLLOW_UP = " (follow-up: "
 def wants(text: str) -> str | None:
     """The file format a message asks for (FORMATS), "zip" for a zip of no stated kind (the emails, or the files
     of a list of attachments), or None."""
+    if re.search(r"(?i)\bexport (?:the |this )?answer as excel[. ]*$", text or ""):
+        return "xlsx"
     for fmt, pattern in _WANTS:
         if pattern.search(text or ""):
             return fmt
@@ -113,6 +115,7 @@ _SAID_FORMAT = re.compile(
     r"(?i)" + _AS_FORMAT.pattern + r"|" + _LEAD_FORMAT + r"|"
     r"\b" + _FMT + r"\s+(?:please|pls|plz)\b|"
     r"\b(?:a|an)\s+" + _FMT + r"(?:\s+(?:file|sheet|document|doc|copy|version|report))?\s+(?:of|with|for|listing)\b|"
+    r"\bi (?:need|want) (?:an? )?(?:excel|xlsx?|csv) (?:sheet|report|export)(?: like (?:this|that))?[.!? ]*$|"
     r"\b(?:give|send|make|create|export|download|generate|prepare|email)\s+(?:me\s+|us\s+)?(?:an?\s+)?" + _FMT +
     r"(?:\s+(?:file|sheet|document|doc|copy|version|report))?(?:\s*[.?!]*\s*$|\s+(?:of|with|for)\b)|"
     r"\b" + _FMT + r"\s+(?:format|version|copy|export)\b")

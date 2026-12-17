@@ -115,7 +115,8 @@
   function fmtDay(iso) { const d = parseDate(iso); return d ? dDay.format(d) : ""; }
   /** Server text with ISO dates ("dates 2025-01-01 to 2025-12-31") in the app's usual date format. */
   function plainDates(text) {
-    return String(text || "").replace(/\b(\d{4}-\d{2}-\d{2})\b/g, (iso) => fmtDay(`${iso}T00:00:00Z`) || iso);
+    return String(text || "").replace(/https?:\/\/\S+|\b(\d{4}-\d{2}-\d{2})\b/gi,
+      (raw, iso) => iso ? fmtDay(`${iso}T00:00:00Z`) || iso : raw);
   }
   function fmtDayLong(iso) { const d = parseDate(iso); return d ? dDayLong.format(d) : ""; }
   /** All-day span: "Mon, 1 Jan 2012" or "Mon, 1 Jan 2012 – Wed, 3 Jan 2012" (Outlook stores the end as the next midnight). */
@@ -127,7 +128,7 @@
     return `${f(startIso)} – ${f(new Date(b.getTime() - 86400000).toISOString())}`;
   }
   const ASK_DEPTH_NOTE = { moderate: "Reads the emails your question matches.",
-    deep: "Reads everything. Shows the cost before it starts." };
+    deep: "Checks more mail. Shows the estimated cost first." };
 
   /** 1,234,567 tokens as "1.2M", 45,600 as "46K". */
   function fmtTokens(n) {
@@ -2731,6 +2732,7 @@
   ];
   function askWants(text) {
     const t = String(text || "");
+    if (/\bexport (?:the |this )?answer as excel[. ]*$/i.test(t)) return "xlsx";
     for (const [fmt, rx] of ASK_WANTS) if (rx.test(t)) return fmt;
     return null;
   }
@@ -2746,7 +2748,7 @@
   // a document a person sends comes right after it ("pdf of the offer letter"), as the server's _LEAD_FORMAT reads it
   const ASK_LEAD_FORMAT = String.raw`^\s*(?:(?:i\s+)?need\s+(?:an?\s+)?|an?\s+)?(?:pdf|excel|csv|docx?|xlsx?|spreadsheet|json|txt|html?|markdown|word\s+(?:doc|document|file))(?:\s+(?:file|sheet|list|report|export|version|copy|document|doc))?(?:\s+(?:of|with|for|listing)\b|\s*:)(?!(?:\s+(?:the|this|that|her|his|their|its|my|our|your|[\w.-]+['\u2019]s|signed|latest|last|final|new|original|updated|scanned))*\s+(?:offer|letter|r[e\u00e9]sum[e\u00e9]|cv|sow|contract|agreement|i-?9|w-?2|w-?9|paystub|payslip|passport|licen[cs]e|i-?797|ead|transcript|certificate|attachment|nda|msa|invoice|timesheet|jd|job\s+description|rtr|document|doc|file)(?![\w\u00c0-\u024f]))`;
   const ASK_SAID_FORMAT = new RegExp(ASK_AS_FORMAT.source + "|" + ASK_LEAD_FORMAT + String.raw`|\b` + ASK_FMT + String.raw`\s+(?:please|pls|plz)\b|\b(?:a|an)\s+` +
-    ASK_FMT + ASK_FMT_THING + String.raw`\s+(?:of|with|for|listing)\b|\b(?:give|send|make|create|export|download|generate|prepare|email)\s+(?:me\s+|us\s+)?(?:an?\s+)?` +
+    ASK_FMT + ASK_FMT_THING + String.raw`\s+(?:of|with|for|listing)\b|\bi (?:need|want) (?:an? )?(?:excel|xlsx?|csv) (?:sheet|report|export)(?: like (?:this|that))?[.!? ]*$|\b(?:give|send|make|create|export|download|generate|prepare|email)\s+(?:me\s+|us\s+)?(?:an?\s+)?` +
     ASK_FMT + ASK_FMT_THING + String.raw`(?:\s*[.?!]*\s*$|\s+(?:of|with|for)\b)|\b` + ASK_FMT + String.raw`\s+(?:format|version|copy|export)\b`, "i");
   // A format right after a sending verb ("was the resume attached in word?") or, in a question, right after a
   // document ("did Ravi send the SOW as a pdf?") is how that document was sent, not the answer's format, unless the
@@ -3442,7 +3444,7 @@
       t.style.height = "auto";
       t.style.height = `${Math.min(t.scrollHeight, 200)}px`;
       el.send.disabled = this.sending || !t.value.trim();
-      if (this.forceNew && !t.value.trim() && !this.sending) this.forceNew = false;
+      if (el.newQuestion) el.newQuestion.hidden = this.forceNew || !this.target();
       el.newNote.hidden = !this.forceNew || !this.target();
     },
 
@@ -3452,7 +3454,7 @@
       this.el.input.value = text;
       this.forceNew = asNew;
       this.onInput();
-      this.send();
+      this.send(false);
     },
 
     /** Puts a question back in the box, to be asked again in other words as a question of its own. */
@@ -3467,10 +3469,40 @@
 
     /** Like any chat: the first message is a question; later ones go to the latest answer, and the server says
      *  what each one was (a change, a file, or another question). */
-    async send() {
-      const el = this.el, text = el.input.value.trim();
+    async send(useFormat = true) {
+      const el = this.el;
+      let text = el.input.value.trim();
       if (!text || this.sending) return;
+      // Keep the user's choices in the saved question, so replay, retries and downloads agree.
+      const choice = useFormat && el.format && el.format.value;
+      if (choice) {
+        const cols = !el.columns.hidden && el.columns.value.trim();
+        if (cols) text += "\nColumns: " + cols;
+        text += "\n" + choice;
+        if (text.length > 1000) {
+          el.error.textContent = "Shorten your message or headings by " + (text.length - 1000) + " characters.";
+          return;
+        }
+        el.format.value = "";
+        el.columns.value = "";
+        el.columns.hidden = true;
+      }
       const target = this.forceNew ? null : this.target();
+      // Pure presentation requests reuse the current grid, even if the user types them.
+      // Anything that changes which rows or fields are shown still follows the normal path.
+      const grid = target && target.node && target.node.querySelector(".chat-switch");
+      if (grid && !choice) {
+        const view = text.match(/^(?:please )?(?:(?:show|put|give|make|display|format) (?:me )?(?:(?:it|this|that|the (?:list|answer)) )?)?(?:(?:in|as) )?(?:a |one )?(?:single )?(numbered list|list|table)(?: with (?:s\.?no\.?|serial numbers?|row numbers?))?[.!? ]*$/i);
+        if (view) {
+          if (!!target.asList !== /list/i.test(view[1])) grid.click();
+          el.input.value = "";
+          el.error.textContent = "";
+          this.onInput();
+          grid.closest(".chat-grid").scrollIntoView({ block: "nearest" });
+          el.live.textContent = target.asList ? "Showing a numbered list." : "Showing a table.";
+          return;
+        }
+      }
       const early = target || this.forceNew ? null : this.understanding();
       this.forceNew = false;
       el.input.value = "";
@@ -3531,7 +3563,7 @@
       } finally {
         this.sending = false;
         this.onInput();
-        }
+      }
     },
 
     /** "Try again" under a change that failed: the same message once more, to the same answer. */
@@ -3782,11 +3814,23 @@
         onclick: () => { this.setDepth(value); this.el.input.focus(); } }, label);
       el.depth = h("div", { class: "chat-depth", role: "group", "aria-label": "How much to read" },
         depthBtn("moderate", "Moderate", "Reads the emails that match your question. Quick, uses less of the AI allowance."),
-        depthBtn("deep", "In depth", "Reads everything in the mailbox: every conversation, email and attachment. Shows the cost and waits for you to start."));
+        depthBtn("deep", "In depth", "Checks more conversations and readable attachments for questions that require it. Some content may be unavailable."));
       // what the chosen depth does, in words (a title tooltip is never seen on a phone)
       el.depthNote = h("span", { class: "chat-depth-note", "aria-live": "polite" }, ASK_DEPTH_NOTE[this.depth()]);
+      const views = [["", "Auto"], ["Answer briefly.", "Brief"], ["Explain in detail.", "Detailed"],
+        ["Use a numbered list.", "Numbered list"], ["Use a table.", "Table"], ["Export the answer as Excel.", "Excel"]];
+      el.columns = h("input", { class: "chat-columns", hidden: true, type: "text", maxlength: "500",
+        "aria-label": "Column headings in order, separated by commas", placeholder: "Optional columns, e.g. Date, Vendor, Person, Email, Rate" });
+      el.format = h("select", { class: "chat-format", "aria-label": "Answer format", title: "Answer format for this message",
+        onchange: () => {
+          el.columns.hidden = !["Use a table.", "Export the answer as Excel."].includes(el.format.value);
+          (el.columns.hidden ? el.input : el.columns).focus();
+        } }, views.map(([value, label]) => h("option", { value }, label)));
+      el.newQuestion = h("button", { class: "chat-link chat-new", type: "button", hidden: true,
+        onclick: () => { this.forceNew = true; el.newNote.hidden = false; el.newQuestion.hidden = true; el.input.focus(); } },
+        "New question");
       el.form = h("form", { class: "chat-composer", hidden: true, onsubmit: (e) => { e.preventDefault(); this.send(); } },
-        el.input, h("div", { class: "chat-tools" }, el.depth, el.depthNote, el.send));
+        el.input, el.columns, h("div", { class: "chat-tools" }, el.depth, el.format, el.depthNote, el.newQuestion, el.send));
       el.hint = h("p", { class: "sr-only", id: "chat-hint" }, "Enter sends, Shift + Enter starts a new line, slash goes to this box.");
       const dock = h("div", { class: "chat-dock" },
         h("div", { class: "chat-dock-in" }, el.keep, el.usageBox, el.newNote, el.form, el.error, el.hint));
@@ -3840,6 +3884,7 @@
       const active = this.anyActive();
       el.keep.hidden = el.form.hidden || (!active && this.keepSeen(false));
       el.keepX.hidden = active;
+      el.newQuestion.hidden = this.forceNew || !this.target();
       el.newNote.hidden = !this.forceNew || !this.target();
     },
 
@@ -4076,7 +4121,7 @@
         return { rows, review: 0, text: plainDates(first.replace(/\*\*/g, "").replace(/\s*\[\d{1,3}\]/g, "").replace(/^#{1,4}\s+/, "").replace(ASK_BULLET, "")) };
       }
       if (d.kind === "directory" || d.route === "directory") {
-        return { rows, review: 0, text: rows ? `I found ${plural(rows, "person", "people")} in this mailbox.` : "I found nobody in this mailbox." };
+        return { rows, review: 0, text: rows ? `I found ${plural(rows, "contact")} in the mailbox index.` : "No contacts matched in the mailbox index." };
       }
       const toRead = Math.max(0, (st.total || 0) - (st.done || 0));
       if (!rows && toRead && st.state !== "done") {
@@ -4112,7 +4157,7 @@
           : e.widen ? "Waiting for you: your change found more to read" : "Waiting for you: this is a big read"),
         h("dl", { class: "chat-confirm-facts" }, ...facts.map(([k, v]) => h("div", null, h("dt", null, k), h("dd", null, v)))),
         Number(e.share_left_pct) > 100 ? h("p", { class: "chat-answer chat-confirm-over" }, ASK_OVER_SHARE) : null,
-        h("p", { class: "chat-stats" }, "Nothing goes to the AI until you start."),
+        h("p", { class: "chat-stats" }, "Planning may already have sent your question and mailbox statistics. Start sends the matching content for analysis."),
         h("div", { class: "chat-actions" },
           h("button", { class: "btn small primary", type: "button", dataset: key("start"), onclick: () => this.resume(info) }, "Start reading"),
           h("button", { class: "btn small", type: "button", dataset: key("change"),
@@ -4136,7 +4181,8 @@
       const sum = d.summary || [];
       // after a change typed below, the changed table shows under that change, not twice
       const changed = this.followList(info).some((f) => f.state === "done");
-      const grid = !sum.length && p && p.rows && p.rows.length && !changed && !(ans && ans.agent && !ans.table);
+      const prose = ans && !ans.table && (ans.agent || d.route === "answer");
+      const grid = p && p.rows && p.rows.length && !changed && !prose;
       // the AI's table where it wrote it: under the label it wrote above it, before the words it wrote after it
       const split = ans && ans.agent ? askTableSplit(ans) : null;
       out.push(this.readAsNode(info));
@@ -4155,7 +4201,7 @@
         const more = Number(ans.read_more || d.read_more || 0);
         if (more > 0 && state === "done") {
           out.push(h("div", { class: "chat-actions" }, h("button", { class: "btn small", type: "button", dataset: { key: `readmore-${info.aid}` },
-            onclick: () => this.sendText("read more") }, `Read the next ones (${plural(more, "more conversation")})`)));
+            onclick: () => { if (!this.sending) this.sendWith("read more", () => this.follow(info, "read more")); } }, `Read the next ones (${plural(more, "more conversation")})`)));
         }
       } else {
         const noun = head.noun;
@@ -4186,7 +4232,8 @@
       if (sum.length && !ans) {
         out.push(h("ul", { class: "chat-list" }, sum.slice(0, 6).map((line) => h("li", null, plainDates(line.text)))));
         if (sum.length > 6) out.push(h("p", { class: "small muted" }, `${plural(sum.length - 6, "more line")} in the table.`));
-      } else if (grid && !split) {
+      }
+      if (grid && !split) {
         // an answer in words keeps its emails for the files and Sources, never shown as a table it is not
         out.push(...this.previewNodes(info));
       }
@@ -4258,9 +4305,29 @@
       const side = h("span", { class: "chat-grid-side", hidden: true }, `Scroll sideways for all ${plural(cols.length, "column")}`);
       requestAnimationFrame(() => {
         if (g.top || g.left) { wrap.scrollTop = g.top; wrap.scrollLeft = g.left; }
-        side.hidden = wrap.scrollWidth <= wrap.clientWidth + 4;
+        side.hidden = info.asList || wrap.scrollWidth <= wrap.clientWidth + 4;
       });
+      // Change the presentation of the same verified rows locally. Keep the original
+      // cell content (including attachment links), with no new lookup or export.
+      const switchView = h("button", { type: "button", class: "chat-link chat-switch",
+        dataset: { key: `view-${info.aid}-${key}` }, onclick: () => showRows(!info.asList) });
+      const showRows = (list) => {
+        info.asList = list;
+        switchView.textContent = list ? "Show as table" : "Show as numbered list";
+        if (list) {
+          const entries = Array.from(table.tBodies[0].rows, (row) => h("li", null, cols.map((c, i) => {
+            const cell = row.cells[i + 1];
+            return h("div", { class: cell.className }, cols.length > 1 ? h("strong", null, c.label, " · ") : null,
+              Array.from(cell.childNodes, (node) => node.cloneNode(true)));
+          })));
+          wrap.replaceChildren(h("ol", { class: "chat-numbered" }, entries));
+        } else wrap.replaceChildren(table);
+        side.hidden = list || wrap.scrollWidth <= wrap.clientWidth + 4;
+      };
+      const question = info.a && (info.a.shown || info.a.request);
+      showRows(info.asList ?? /\b(?:as a|use a|give me a) numbered list[.!? ]*$/i.test(question || ""));
       const foot = h("div", { class: "chat-grid-foot" },
+        switchView,
         h("span", { class: "chat-grid-count" }, !total ? "No rows" : more ? `Showing ${num(rows.length)} of ${num(total)} rows` : `All ${plural(total, "row")}`),
         more ? h("button", { class: "chat-link", type: "button", disabled: !!info.gridBusy, dataset: { key: `rows-${info.aid}-${title || ""}-${tab}` },
           onclick: () => { info.gridErr = null; this.moreRows(info, tab); } },

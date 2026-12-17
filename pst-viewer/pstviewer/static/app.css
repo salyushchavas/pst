@@ -818,6 +818,12 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-table td.dim { color: var(--text-3); font-weight: 400; }
 .chat-grid-foot { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin: 0; font-size: 13px;
   color: var(--text-2); font-variant-numeric: tabular-nums; }
+.chat-numbered { margin: 0; padding: 0 16px 0 48px; line-height: 1.55; font-size: 14px; }
+.chat-numbered li { padding: 9px 0; overflow-wrap: anywhere; }
+.chat-numbered li + li { border-top: 1px solid var(--line); }
+.chat-numbered li::marker { color: var(--ask-ink); font-variant-numeric: tabular-nums; font-weight: 600; }
+.chat-numbered strong { font-weight: 600; }
+.chat-numbered .dim { color: var(--text-3); }
 .chat-grid-side[hidden] { display: none; }
 .chat-grid-side::after { content: " →"; }
 .chat-grid-foot .chat-link:disabled { color: var(--text-3); cursor: default; text-decoration: none; }
@@ -934,6 +940,23 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 }
 .chat-composer textarea::placeholder { color: var(--text-3); opacity: 1; }
 .chat-tools { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.chat-format, .chat-columns {
+  color: var(--text); background: var(--surface); border: 1px solid var(--input-line);
+  border-radius: 7px; font: inherit; font-size: 13px; padding: 6px 8px; min-width: 0;
+}
+.chat-columns { width: 100%; margin-bottom: 4px; font-size: 14px; }
+.chat-format { flex: none; max-width: 134px; }
+.chat-format:focus-visible, .chat-columns:focus-visible { outline: 2px solid var(--ask-fill); }
+.chat-tools .chat-new { font-size: 13px; flex: none; }
+@media (max-width: 600px) {
+  .chat-tools { flex-wrap: wrap; gap: 6px; }
+  .chat-tools .chat-depth { order: 1; }
+  .chat-tools .chat-new { order: 2; margin-left: auto; }
+  .chat-tools .chat-format { flex: 1; max-width: none; font-size: 16px; }
+  .chat-columns { font-size: 16px; }
+  .chat-tools .chat-send { order: 0; }
+  .chat-tools::after { content: ""; width: 100%; order: 0; }
+}
 .chat-tools .chat-send { margin-left: auto; }
 .chat-send {
   flex: none; width: 38px; height: 38px; border-radius: 50%; border: 0; display: inline-flex; align-items: center; justify-content: center;

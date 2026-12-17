@@ -184,34 +184,136 @@ _NAMED_FIELDS = (
     (r"recruiters?", "recruiter_name"),
     (r"implementation partners?", "implementation_partner"),
     (r"prime vendors?|prime", "prime_vendor"),
-    (r"vendors?", "vendor"),
-    (r"end clients?|clients?|customers?", "end_client"),
+    (r"vendors?(?: names?)?", "vendor"),
+    (r"(?:end clients?|clients?|customers?)(?: names?)?", "end_client"),
+    (r"(?:person|perosn|candidate|consultant|employee)s?(?:['’]s?)? (?:e-?mails?|email addresses?)", "candidate_email"),
+    (r"(?:event|placement|submission) dates?", "event_date"),
+    (r"email dates?", "last_email"),
     (r"(?:email|e-mail|mail) (?:address(?:es)?|ids?)|e-?mail", "candidate_email"),
     (r"phone numbers?|phones?|mobile(?: numbers?)?|contact numbers?", "candidate_phone"),
-    (r"(?:candidate|full|consultant)(?:'s)? names?|names?", "candidate_name"),
+    (r"(?:candidate|person|perosn|employee|full|consultant)(?:'s)? names?|names?", "candidate_name"),
     (r"(?:bill|pay) rates?|rates?", "rate"),
     (r"(?:rate|tax) terms", "rate_terms"),
-    (r"start(?:ing)? dates?|joining dates?", "start_date"),
-    (r"end dates?", "end_date"),
+    (r"(?:project |contract )?(?:start(?:ing)?|joining) dates?", "start_date"),
+    (r"(?:project |contract )?(?:end(?:ing)?|finish) dates?", "end_date"),
     (r"job titles?|titles?|roles?|positions?", "job_title"),
-    (r"technolog(?:y|ies)|skills?|tech stack", "technology"),
+    (r"technolog(?:y|ies)(?: names?)?|skills?|tech stack", "technology"),
     (r"locations?|cit(?:y|ies)", "location"),
     (r"visa(?: status)?|work authori[sz]ation", "work_authorization"),
     (r"(?:job|req|requirement) ids?", "job_id"),
 )
-_NAMED_FIELD_RE = re.compile(r"(?i)\b(?:" + "|".join(f"(?P<f{i}>{p})" for i, (p, _) in enumerate(_NAMED_FIELDS))
+# A list of headings describes the output, not search terms. The same grammar is
+# used after a failed PLAN and when the model leaves out a requested heading.
+_REPORT_FIELDS = _NAMED_FIELDS + (
+    (r"(?:project |contract )?start(?:ing)? times?", "start_time"),
+    (r"(?:project |contract )?(?:end(?:ing)?|finish) times?", "end_time"),
+    (r"(?:how (?:many|much) )?dol{1,2}ars?|amounts?", "amount"),
+    (r"(?:e-?mails|dates?|person)", "generic"),
+    (r"(?:project|contract) start", "start_date"),
+    (r"(?:project|contract) end", "end_date"),
+)
+_NAMED_FIELD_RE = re.compile(r"(?i)\b(?:" + "|".join(f"(?P<f{i}>{p})" for i, (p, _) in enumerate(_REPORT_FIELDS))
                              + r")\b")
+_EXTRA_LABELS = {"start_time": "Start time", "end_time": "End time", "amount": "Amount or rate"}
+_COLUMN_LIST = re.compile(r"(?i)\b(?:columns?|fields?)\s*:\s*([^\n]+)")
+_REPORT_WORDS = re.compile(r"(?i)\b(?:excel|xlsx?|spreadsheet|csv|table|columns|fields|report|list|show|export)\b")
+_FILLER = re.compile(r"(?i)\b(?:list|show|me|i|want|need|like|give|make|create|build|prepare|generate|export|"
+                     r"please|a|an|the|that|this|all|each|for|and|with|in|as|their|of|to|per|by|project[s]?|"
+                     r"candidates?|consultants?|people|persons?|excel|xlsx?|sheet|spreadsheet|csv|table|"
+                     r"answer|use|columns?|fields?|report|include|including|s\.?no)\b")
+
+
+_VIEW_SUFFIX = re.compile(
+    r"(?:\nColumns: [^\n]*)?\n(?:Export the answer as Excel|Use a table|Use a numbered list|"
+    r"Answer briefly|Explain in detail)\.$")
+
+
+def _question_text(text: str) -> str:
+    """Keep the composer's presentation settings out of keyword and criteria matching."""
+    return _VIEW_SUFFIX.sub("", text or "")
+
+
+def requested_columns(text: str) -> list[str]:
+    """Explicit headings in any domain. Prefer the last set on a follow-up."""
+    matches = _COLUMN_LIST.findall(text)
+    if not matches:
+        return []
+    labels = {}
+    for raw in matches[-1].split(","):
+        label = _clean(raw, 60)
+        if label:
+            labels.setdefault(label.casefold(), label)
+    return list(labels.values())
+
+
+def _headings(text: str, *, report: bool = False) -> list[str]:
+    out = []
+    for m in _NAMED_FIELD_RE.finditer(text):
+        field = _REPORT_FIELDS[int(m.lastgroup[1:])][1]
+        if field == "generic":
+            # Bare date or plural emails can also be part of a question about messages.
+            if not report:
+                continue
+            word = m[0].lower()
+            field = "last_email" if word.startswith("date") else "candidate_name" if word == "person" else "candidate_email"
+        if field not in out:
+            out.append(field)
+    return out
 
 
 def named_fields(request: str) -> list[str]:
-    """The fields a request lists as columns, in its order. Only when it names two or more (a list of
-    columns), so a single word ("placements at a client") is not read as one."""
-    out: list[str] = []
-    for m in _NAMED_FIELD_RE.finditer(request or ""):
-        field = _NAMED_FIELDS[int(m.lastgroup[1:])][1]
-        if field not in out:
-            out.append(field)
+    """Two or more named standard fields, in first-mention order."""
+    out = [f for f in _headings(request or "") if f in prompts.FIELDS]
     return out if len(out) >= 2 else []
+
+
+def _report_columns(request: str) -> list[tuple[str, str]]:
+    """Map a list of staffing fields. Other domains use the general mailbox lookup."""
+    if not _REPORT_WORDS.search(request):
+        return []
+    explicit = requested_columns(request)
+    headings = []
+    if explicit:
+        # Match only whole headings. "Team name" is different from "Name".
+        for label in explicit:
+            match = _NAMED_FIELD_RE.fullmatch(label)
+            headings.append((_headings(label, report=True)[0], "") if match else ("custom", label))
+    else:
+        headings = [(f, "") for f in _headings(request, report=True)]
+    fields = {f for f, _ in headings}
+    if len(headings) < 3 or not (
+            {"candidate_name", "candidate_email"} & fields and
+            {"technology", "rate", "start_date", "end_date", "start_time", "end_time", "vendor"} & fields):
+        return []
+    labels = {"last_email": "Latest email date", "candidate_name": "Person", "candidate_email": "Email"}
+    out = []
+    slots = iter(prompts.COL_FIELDS)
+    for field, custom in headings:
+        if field in ("start_time", "end_time"):
+            day = field.replace("_time", "_date")
+            if day not in fields:
+                out.append((day, _label(day)))
+        label = custom or _EXTRA_LABELS.get(field)
+        if label:
+            slot = next(slots, None)
+            if slot is None:
+                return []  # leave wider custom reports to the general planner
+            out.append((slot, label))
+        else:
+            out.append((field, labels.get(field, _label(field))))
+    return out
+
+
+def _column_only_plan(text: str, source: str) -> Plan | None:
+    """Only override a route if the whole question is a list of known headings.
+    Any remaining name, constraint or unfamiliar phrase stays with normal planning."""
+    cols = _report_columns(text)
+    if not cols or re.search(r"\w", _FILLER.sub("", _NAMED_FIELD_RE.sub("", text))):
+        return None
+    project = bool(re.search(r"(?i)\bprojects?\b", text))
+    kind = "event" if project else "candidate"
+    return _empty_plan("table", kind, "one person per conversation" if project else "one candidate",
+                       build_columns(kind, cols), source=source)
 
 
 def _rule_columns(row_kind: str, text: str) -> list[tuple[str, str]]:
@@ -342,7 +444,7 @@ def asks_all_mail(request: str) -> bool:
 
 def directory_narrows(request: str) -> bool:
     """A question for everyone in the mailbox that also says which of them, or in what order."""
-    text = request or ""
+    text = _question_text(request)
     return bool(_ROLES.search(text) or _NARROWS.search(_IN_MAILBOX.sub(" ", _DIRECTORY.sub(" ", text))))
 
 
@@ -369,6 +471,9 @@ def quick_route(request: str, *, today: date | None = None, stats: dict | None =
     text = spelled(request or "", known)       # "emails we recieved from selma", "mails frm rhea"
     if askchat.glued(text):
         return None        # "Everyone in this mailbox (follow-up: and emails to selma?)": the AI reads it (PLAN)
+    report = _column_only_plan(request, "rules")
+    if report:
+        return report
     # "resumes we received from rhea", "pdfs from 2024": the attachments themselves
     found_files = files_request(text, known, today=today, stats=stats)
     if found_files is not None:
@@ -2417,6 +2522,9 @@ def plan_search(value, route: str, plan: Plan | None = None) -> str:
 
 def validate(data: dict, request: str, stats: dict, today: date) -> Plan:
     """_validate, with the AI's search-box query for the question (plan_search)."""
+    report = _column_only_plan(request, "ai")
+    if report is not None:
+        return report
     plan = _validate(data, request, stats, today)
     plan.search = plan_search(data.get("search"), plan.route, plan)
     return plan
@@ -2493,6 +2601,15 @@ def _validate(data: dict, request: str, stats: dict, today: date) -> Plan:
     wanted = [(f, lbl) for f, lbl in wanted if isinstance(f, str)]
     # every column the user named is shown, even one PLAN left out ("email" and "start date" hidden is a miss)
     wanted += [(f, "") for f in named_fields(request) if f not in {w for w, _ in wanted}]
+    report = _report_columns(request) if route == "table" else []
+    if report:
+        # Retain additional user-defined headings suggested by PLAN, assigning free slots.
+        extras = [label for f, label in wanted if f in prompts.COL_FIELDS and isinstance(label, str)
+                  and not _COLUMN_LIST.search(request) and not _headings(label, report=True)]
+        used = {f for f, _ in report}
+        report.extend(zip((f for f in prompts.COL_FIELDS if f not in used), extras))
+        wanted = report + [(f, label) for f, label in wanted if f not in prompts.COL_FIELDS and
+                           f not in used and not _COLUMN_LIST.search(request)]
     columns = build_columns(row_kind, wanted)
     # a skill_meaning given for a plan with no skill (the skill was taken for a company) is not used
     skill_meaning = data.get("skill_meaning") if data.get("skill_meaning") in ("job", "resume", "any") \
@@ -2693,6 +2810,7 @@ emails message messages mailbox inbox thread threads conversation conversations
 def question_words(text: str, limit: int = MAX_EXTRA_TERMS) -> list[str]:
     """The words of a question worth searching for ("what did contoso say about the invoice" -> contoso,
     invoice): no question words, no words for people, at least 3 letters, the longest first."""
+    text = _question_text(text)
     words = []
     for w in re.findall(r"[A-Za-z][\w#+.'-]*", re.sub(r"\S+@\S+", " ", text or "")):
         w = w.strip(".'-")
@@ -2808,6 +2926,12 @@ def _known_anywhere(text: str, stats: dict) -> str | None:
 def rules_plan(request: str, today: date, stats: dict) -> Plan:
     """A plan from simple rules: skills.scan, event keywords and a year/month regex. Used when PLAN fails."""
     text = request or ""
+    report = _column_only_plan(text, "rules")
+    if report is not None:
+        report.assumptions = [RULES_ASSUMPTION]
+        return report
+    projection = _report_columns(text)
+    text = _question_text(text)
     m = _PERSON_NAME.match(text)
     if m and not skills.scan(text) and not _TABLE_WORDS.search(m.group(1)):
         plan = person_plan(_clean(m.group(1), 120), source="rules")
@@ -2818,6 +2942,10 @@ def rules_plan(request: str, today: date, stats: dict) -> Plan:
         plan = mails_plan_for(text, found, today=today, stats=stats, source="rules")
         plan.assumptions = [RULES_ASSUMPTION]
         return plan
+    if not projection and requested_columns(request) and not _TABLE_WORDS.search(text):
+        plan = answer_plan(text, source="rules")
+        plan.assumptions = [RULES_ASSUMPTION]
+        return plan
     if _mail_reading(text) is not None or EMAIL_COUNT.search(text):
         # emails asked for with words the rules do not read ("except from ben", "with attachments"), or counted:
         # answered in words from the best-matching emails, never as a list that leaves those words out
@@ -2826,8 +2954,9 @@ def rules_plan(request: str, today: date, stats: dict) -> Plan:
         return plan
     families = list(skills.scan(text).keys())
     events: list[str] = []
+    criteria = _NAMED_FIELD_RE.sub(" ", text) if projection else text
     for pattern, evs in _RULE_EVENTS:
-        if pattern.search(text):
+        if pattern.search(criteria):
             events.extend(e for e in evs if e not in events)
     assumptions = [RULES_ASSUMPTION]
     if set(PLACED_EVENTS) <= set(events):
@@ -2866,7 +2995,7 @@ def rules_plan(request: str, today: date, stats: dict) -> Plan:
     row_kind = default_row_kind("table", events, text)
     meaning = "resume" if re.search(r"\bresumes?\b|\bwho has\b", text, re.I) else ("job" if events else "any")
     return Plan(route="table", row_kind=row_kind, row_definition=_row_phrase(row_kind),
-                columns=build_columns(row_kind, _rule_columns(row_kind, text)), skills=families,
+                columns=build_columns(row_kind, projection or _rule_columns(row_kind, text)), skills=families,
                 skill_words=split_skills(words)[1], skill_meaning=meaning,
                 events=events, event_filter_required=bool(events),
                 date_from=d1.isoformat() if d1 else None, date_to=d2.isoformat() if d2 else None,

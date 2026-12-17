@@ -840,7 +840,8 @@ class _Job:
         row_items = [i for _, ids in final.rows for i in ids] if final.columns else []
         metas = people.item_metas(self.conn, list(dict.fromkeys([*sources, *row_items, *listed])))
         if final.columns:
-            cols, rows = _agent_table(final)
+            question = self.store.get("shown") or self.store.get("request") or ""
+            cols, rows = _agent_table(final, askplan.requested_columns(question))
             self.store.put("agent_table", True)
         else:
             ids = listed or sources
@@ -1301,7 +1302,7 @@ class _Job:
         data = data if isinstance(data, dict) else {}
         sent_ids = {b.block_id: b.item_id for u in todo for b in self.store.blocks(u.unit_id)}
         text = data.get("answer") if isinstance(data.get("answer"), str) else ""
-        text = " ".join(text.split())[:prompts.MAX_ANSWER_CHARS]
+        text = "\n".join(" ".join(line.split()) for line in text.splitlines()).strip()[:prompts.MAX_ANSWER_CHARS]
         failed = not text                     # refused, cut off or unreadable: said so, not "answered"
         text = text or NO_ANSWER
         parts, cited = [], []
@@ -2459,10 +2460,19 @@ def list_headline(n: int, query: str, *, cut: bool = False) -> str:
         return bare
 
 
-def _agent_table(final: askagent.Final) -> tuple[list[dict], list[Row]]:
+def _agent_table(final: askagent.Final, requested: list[str] | None = None) -> tuple[list[dict], list[Row]]:
     """The AI's own table as a stored list: one column per label (keys c1, c2 …), each cell with the emails its
     row came from. A date or a number is kept sortable (norm); a column of dates or amounts says so (kind: a sort
     is then by date or by amount, "oldest first")."""
+    # Only remap unambiguous matches. Never guess that two different labels mean the same
+    # thing, or lose a verified column when the model used different terminology.
+    if requested and len(requested) <= askagent.MAX_COLUMNS:
+        order = {name.casefold(): i for i, name in enumerate(final.columns)}
+        wanted = [label.casefold() for label in requested]
+        if len(order) == len(final.columns) and order and order.keys() <= set(wanted):
+            final.rows = [([cells[order[k]] if k in order and order[k] < len(cells) else ""
+                            for k in wanted], ids) for cells, ids in final.rows]
+            final.columns = requested
     final.rows = [([_cell_value(c) for c in cells], ids) for cells, ids in final.rows]
     cols = [{"key": f"c{i + 1}", "label": label, "field": f"c{i + 1}", "hidden": False}
             for i, label in enumerate(final.columns)]

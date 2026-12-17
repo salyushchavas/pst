@@ -121,7 +121,7 @@ def asked_fields(plan: Plan, fields: list[str]) -> list[str]:
 
 def fields_for(plan: Plan, task: Task) -> list[str]:
     """The fields one EXTRACT call asks for: the task's own fields (add_field), else the standard fields of the
-    row kind plus the plan's column fields; in prompts.FIELDS order, at most 16."""
+    row kind plus the plan's column fields. Trim only optional defaults for a wide report."""
     if task.fields:
         return _ordered(list(task.fields))[:MAX_FIELDS]
     std = list(prompts.STANDARD_FIELDS.get(plan.row_kind) or prompts.STANDARD_FIELDS["candidate"])
@@ -131,7 +131,11 @@ def fields_for(plan: Plan, task: Task) -> list[str]:
     extra = [c.get("field") for c in plan.columns or [] if isinstance(c, dict)]
     extra = [f for f in dict.fromkeys(extra)
              if f and f in prompts.FIELDS and f not in std and f not in prompts.COMPUTED_FIELDS]
-    return _ordered(std + extra[:max(0, MAX_FIELDS - len(std))])
+    requested = [c["field"] for c in plan.columns if not c.get("hidden")
+                 and c.get("field") in prompts.FIELDS and c["field"] not in prompts.COMPUTED_FIELDS]
+    required = _ordered([anchor, "event", "event_date", *requested])
+    optional = [f for f in std + extra if f not in required]
+    return _ordered(required + optional[:max(0, MAX_FIELDS - len(required))])
 
 
 def _col_labels(plan: Plan) -> dict[str, str]:
@@ -217,7 +221,7 @@ def _fields(store: AskStore, plan: Plan, task: Task) -> list[str]:
         if len(fields) > MAX_FIELDS:
             keep = set(fields_for(plan, task))
             fields = [f for f in fields if f in keep] + [f for f in fields if f not in keep]
-            fields = _ordered(fields[:MAX_FIELDS])
+            fields = _ordered(fields[:max(MAX_FIELDS, len(keep))])
     return fields
 
 
