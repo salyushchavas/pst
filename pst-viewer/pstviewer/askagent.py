@@ -505,6 +505,24 @@ def _hit(snip) -> str:
     return m.group(1) if m else ""
 
 
+# what a RESULT says of a file the index read only in part (doctext status "truncated"), never the status code
+_PART_NOTE = ("That file was read only in part: what its text does not show may be in the part that was not "
+              "read, so never say the file does not hold something.")
+
+
+def _in_part(status, pages_read, pages_total) -> str:
+    """How a file read only in part is told ("read in part: the first 6 pages of 40"); "" for one read whole.
+    The index stops at a page, row or character limit (preindex, doctext)."""
+    if status != "truncated":
+        return ""
+    read, total = int(pages_read or 0), int(pages_total or 0)
+    if read and total > read:
+        return f"read in part: the first {read:,} pages of {total:,}"
+    if read and not total:              # an index built before the number of pages was kept
+        return f"read in part: the first {read:,} page{'s' if read != 1 else ''}"
+    return "read in part: the rest of the file was not read"
+
+
 def _chunks(text: str, room: int) -> list[str]:
     """A long text in parts of at most `room` characters, each ending at a line."""
     out, cur = [], ""
@@ -553,6 +571,7 @@ class Mailbox:
         self.named: frozenset = frozenset()     # the days the question names (run() sets them): _windows
         self._att_ids: dict[int, list[int]] = {}
         self._owner: set[str] | None = None
+        self._pages_total: bool | None = None   # whether the index keeps a PDF's number of pages (_part_cols)
 
     # ---- helpers
     def mask(self, text: str) -> str:
@@ -844,15 +863,30 @@ class Mailbox:
             out.setdefault(item_id, {}).setdefault(kind, []).append(_person(name, email))
         return out
 
+    def _part_cols(self) -> str:
+        """The index's columns that tell a file read only in part (_in_part). An index built before the number of
+        a PDF's pages was kept has no pages_total."""
+        if not self.has_ix:
+            return ", NULL AS pages_read, NULL AS pages_total"
+        if self._pages_total is None:
+            try:
+                cols = self.conn.execute("PRAGMA ix.table_info(att_text)").fetchall()
+                self._pages_total = any(c[1] == "pages_total" for c in cols)
+            except sqlite3.Error:
+                self._pages_total = False
+        return ", t.pages_read, " + ("t.pages_total" if self._pages_total else "NULL AS pages_total")
+
     def _att_list(self, item_ids: list[int]) -> dict[int, list[str]]:
         out: dict[int, list[str]] = {}
         sql = ("SELECT a.id, a.item_id, a.filename, a.embedded_item_id{st} FROM attachments a{join} "
                "WHERE a.item_id IN (SELECT value FROM json_each(?)) AND a.inline = 0 ORDER BY a.item_id, a.position")
-        sql = sql.format(st=", t.status" if self.has_ix else ", NULL",
+        sql = sql.format(st=(", t.status" if self.has_ix else ", NULL") + self._part_cols(),
                          join=" LEFT JOIN ix.att_text t ON t.blob = a.blob" if self.has_ix else "")
-        for att_id, item_id, name, child, status in self.conn.execute(sql, (json.dumps(item_ids),)):
+        for att_id, item_id, name, child, status, pages_read, pages_total in self.conn.execute(
+                sql, (json.dumps(item_ids),)):
             self._att_ids.setdefault(item_id, []).append(int(att_id))
-            note = (" (attached email: read_file opens it)" if child else
+            part = _in_part(status, pages_read, pages_total)
+            note = (" (attached email: read_file opens it)" if child else f" ({part})" if part else
                     "" if status in doctext.OK_STATUSES else (" (no text)" if status else ""))
             out.setdefault(item_id, []).append(f"@{att_id} {self.mask(name or 'file')[:80]}{note}")
         return out
@@ -960,7 +994,8 @@ class Mailbox:
         own, quoted = textutil.split_quoted(_body(r))
         text = self.mask(textutil.strip_boilerplate(own)).strip()
         if quotes and quoted.strip():
-            text += "\n[quoted earlier text]\n" + self.mask(quoted).strip()[:max(300, self.size.email_chars // 3)]
+            text += "\n[quoted earlier text]\n" + units.clip(self.mask(quoted).strip(),
+                                                               max(300, self.size.email_chars // 3))
         att = ("Attachments: " + ", ".join(atts[r["id"]])) if atts.get(r["id"]) else ""
         return " | ".join(head_), text, att
 
@@ -982,7 +1017,7 @@ class Mailbox:
         for k in keep:
             head_, text, att = parts[k]
             if len(text) > cap:
-                text = text[:cap].rstrip() + " […]"
+                text = units.clip(text, cap).rstrip() + " […]"     # never inside a link's address
             out.append(head_ + "\n" + text + ("\n" + att if att else ""))
         return "\n\n".join(out), [ids[k] for k in keep], [ids[k] for k in range(len(parts)) if k not in keep]
 
@@ -1067,11 +1102,13 @@ class Mailbox:
         kind = "; brief rows: who and subject (To: on an email we sent)" if brief else ""
         if words:
             plain, pargs, _ = self._where(query, match=False)
-            rank = f"bm25(fts, 6, 4, 2, 1, 3, 2), {by_date}" if best else by_date
+            # the search box's best match (whole words, then the words together, then a person's name, then bm25)
+            order, oargs = search.rank_sql(self.conn, parsed, has_index=self.has_ix) if best else ("", [])
+            rank = f"{order}, {by_date}" if best else by_date
             rows = self.conn.execute(
                 f"SELECT {cols}, snippet(fts, 3, char(2), char(3), '', 6) AS hit FROM fts "
                 f"JOIN items i ON i.id = fts.rowid WHERE fts MATCH ? AND {plain} ORDER BY {rank} LIMIT ? OFFSET ?",
-                [parsed.match, *pargs, per, (page - 1) * per]).fetchall()
+                [parsed.match, *pargs, *oargs, per, (page - 1) * per]).fetchall()
         else:
             rows = self.conn.execute(f"SELECT {cols}, NULL AS hit FROM items i WHERE {where} ORDER BY {by_date} "
                                      f"LIMIT ? OFFSET ?", [*args, per, (page - 1) * per]).fetchall()
@@ -1586,8 +1623,8 @@ class Mailbox:
             counted = f"{total:,} {kind} attachments{files_}."
         else:
             counted = f"{total:,} attachments" + (f": {', '.join(said)}" if said else "") + "."
-        st = ", t.status, t.is_resume, t.is_tracker" if self.has_ix else ", NULL AS status, 0 AS is_resume, " \
-                                                                         "0 AS is_tracker"
+        st = (", t.status, t.is_resume, t.is_tracker" if self.has_ix else ", NULL AS status, 0 AS is_resume, "
+                                                                          "0 AS is_tracker") + self._part_cols()
         rows = self.conn.execute(
             f"""SELECT a.id, a.filename, a.ext, a.embedded_item_id, i.id AS item_id, i.date, i.sender_name,
                 i.sender_email{st} {base} ORDER BY i.date DESC, i.id DESC, a.position LIMIT ? OFFSET ?""",
@@ -1597,7 +1634,9 @@ class Mailbox:
             self._att_ids.setdefault(int(r["item_id"]), []).append(int(r["id"]))
             what = ("attached email: read_file opens it" if r["embedded_item_id"] else
                     "resume" if r["is_resume"] else "tracker" if r["is_tracker"] else (r["ext"] or "file"))
-            readable = "" if (r["status"] in doctext.OK_STATUSES) else (" (no text)" if r["status"] else "")
+            part = _in_part(r["status"], r["pages_read"], r["pages_total"])
+            readable = f" ({part})" if part else "" if (r["status"] in doctext.OK_STATUSES) else \
+                (" (no text)" if r["status"] else "")
             lines.append(f"@{r['id']} | {self.mask(r['filename'] or 'file')[:100]} | {what}{readable} | "
                          f"in #{r['item_id']} {self._day(r['date'])} from "
                          f"{_person(r['sender_name'], r['sender_email'])}")
@@ -1617,7 +1656,8 @@ class Mailbox:
         ids = [i for i in ids if i in self.atts][:1]
         if not ids:
             return "No file to read: give one @id from a RESULT (the number only)."
-        cols = ", t.status, t.is_tracker, t.text" if self.has_ix else ", NULL AS status, 0 AS is_tracker, NULL AS text"
+        cols = (", t.status, t.is_tracker, t.text" if self.has_ix else
+                ", NULL AS status, 0 AS is_tracker, NULL AS text") + self._part_cols()
         join = " LEFT JOIN ix.att_text t ON t.blob = a.blob" if self.has_ix else ""
         r = self.conn.execute(f"SELECT a.filename, a.item_id, a.embedded_item_id{cols} FROM attachments a{join} "
                               f"WHERE a.id = ?", (ids[0],)).fetchone()
@@ -1647,9 +1687,17 @@ class Mailbox:
         head_ = f"@{ids[0]} {name} (attached to #{r['item_id']})"
         if len(chunks) > 1:
             head_ += f", part {part} of {len(chunks)}"
+        # a file the index read only in part says so on the line under its head (the head stays as _BLOCK and
+        # _FILE_HEAD read it), and its last part ends saying the rest was not read: data for the AI, never the code
+        in_part = _in_part(r["status"], r["pages_read"], r["pages_total"])
+        if in_part:
+            in_part = f"[{in_part}]\n" if "rest" in in_part else f"[{in_part}; the rest of the file was not read]\n"
+            if _PART_NOTE not in self.app:
+                self.app.append(_PART_NOTE)
         tail = f"\n[part {part} of {len(chunks)}: read_file id={ids[0]} part={part + 1} goes on]" \
-            if part < len(chunks) else ""
-        return f"{head_}:\n{chunks[part - 1]}{tail}"
+            if part < len(chunks) else "\n[the rest of this file was not read: it is not in this text]" \
+            if in_part else ""
+        return f"{head_}:\n{in_part}{chunks[part - 1]}{tail}"
 
     def _attached_email(self, att_id: int, name: str, child: int) -> str:
         """An email attached inside another (a forwarded .msg): it is not in the mailbox's own list, so this is

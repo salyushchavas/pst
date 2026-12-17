@@ -235,8 +235,9 @@ def test_5xx_backoff_then_unavailable(server, provider, limiter, clock):
     with pytest.raises(ProviderUnavailable) as ei:
         go(provider, limiter)
     assert len(server.requests) == 5
-    assert clock() - t0 == pytest.approx(2 + 5 + 15 + 30, abs=1)
-    assert ei.value.retry_at == pytest.approx(clock() + 300, abs=2)
+    # growing short waits (S4: 2, 10, 30, 60 s), then a first pause of a minute, never a fixed five minutes
+    assert clock() - t0 == pytest.approx(2 + 10 + 30 + 60, abs=1)
+    assert ei.value.retry_at == pytest.approx(clock() + 60, abs=2)
 
 
 def test_498_then_ok(server, provider, limiter):

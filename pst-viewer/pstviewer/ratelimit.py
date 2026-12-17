@@ -16,10 +16,12 @@ the stated one is used when lower, never more than the owner allowed.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import os
+import threading
 import time
 from collections import deque
 from contextlib import contextmanager
@@ -82,6 +84,45 @@ def _locked(lock_path: Path) -> Iterator[None]:
 
 LEDGER_VERSION = 3
 BUCKET = 60.0               # requests are counted per minute: one [t, requests, tokens] per model and minute
+# The per-minute window every process shares (several ask children may run at once, each with calls sent ahead):
+# [t, tokens, request id, kind] per request of the last minute. A request about to be sent is counted at once
+# (SENT, with its estimate) and its real count replaces it when it is answered; one that must wait for room takes
+# its place in the line at once (WAITING, at the time it may go), so later requests queue behind it, never ahead.
+FINAL, SENT, WAITING = 0, 1, 2
+MINUTE_KEEP = 1000          # most requests kept in that window (far more than one minute ever holds)
+
+
+def holder_key(name: str) -> str:
+    """How one ask's requests are named in the ledger ("holders"): a hash of its folder's name, never the name."""
+    return "h:" + hashlib.sha256(str(name).encode()).hexdigest()[:24]
+
+
+def _minute_list(entry: dict, now: float) -> list[list]:
+    """The model's shared per-minute window as it is at `now` (older requests dropped; a damaged item too)."""
+    raw = entry.get("minute")
+    keep = []
+    for x in raw if isinstance(raw, list) else []:
+        if (isinstance(x, list) and len(x) == 4 and _finite(x[0]) and _finite(x[1]) and isinstance(x[2], str)
+                and x[3] in (FINAL, SENT, WAITING) and x[0] > now - MINUTE):
+            keep.append(x)
+    keep = keep[-MINUTE_KEEP:]
+    entry["minute"] = keep
+    return keep
+
+
+def _finite(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _slot(window: list[list], est: int, start: float, budget: float) -> float:
+    """The earliest time from `start` (no earlier than every request in the window) at which a request of `est`
+    tokens fits the minute's budget, or the window is empty."""
+    times = sorted({start} | {x[0] + MINUTE for x in window if x[0] + MINUTE > start})
+    for t in times:
+        used = sum(x[1] for x in window if x[0] > t - MINUTE)
+        if used <= 0 or used + est <= budget:
+            return t
+    return times[-1]
 
 
 class Ledger:
@@ -89,7 +130,8 @@ class Ledger:
 
     File: {"v": 3, "spent": {"requests": n, "tokens": n}, "models": {model: {"entries": [[t, requests, tokens],
     ...], "cpt": 3.2, "probe_at": t|null, "limits": {"tpm": n|null, "rpd": n|null, "at": t}}},
-    "users": {key: [[t, requests, tokens], ...]}}.
+    "users": {key: [[t, requests, tokens], ...]}, "holders": {key: [requests, tokens, t]}}; each model may also keep
+    "minute": [[t, tokens, request id, kind], ...], the per-minute window every process shares (reserve).
     "limits" are the ones Groq last stated, when it has. Entries are per-minute buckets: t is the time of the
     bucket's latest request (so a bucket ages out no earlier than its last request). "spent" only ever grows: the
     server reads how much one ask's child spent from it. "users" holds the same buckets per browser and network
@@ -171,19 +213,90 @@ class Ledger:
         return sorted((e for e in entries if _entry_ok(e) and e[0] > since), key=lambda e: e[0])
 
     # ---- public
-    def record(self, *, prompt: int, cached: int, completion: int, requests: int = 1, t: float | None = None) -> None:
+    def record(self, *, prompt: int, cached: int, completion: int, requests: int = 1, t: float | None = None,
+               holder: str = "", rid: str = "") -> None:
+        """Counts one answered request. `holder`: the ask it was for (holder_key), so the server can tell what
+        each of several asks running at once spent. `rid`: the request's place in the shared minute window,
+        which its real count replaces."""
         tokens = max(0, int(prompt) - int(cached)) + max(0, int(completion))
         when = time.time() if t is None else float(t)
         with self._update_all() as data:
-            _add(self._model(data)["entries"], when, int(requests), tokens)
+            model = self._model(data)
+            _add(model["entries"], when, int(requests), tokens)
             spent = data["spent"]
             spent["requests"] = int(spent.get("requests") or 0) + int(requests)
             spent["tokens"] = int(spent.get("tokens") or 0) + tokens
+            if holder:
+                held = data["holders"].get(holder)
+                held = held if isinstance(held, list) and len(held) == 3 and all(map(_finite, held)) else [0, 0, 0]
+                data["holders"][holder] = [int(held[0]) + int(requests), int(held[1]) + tokens, round(when, 3)]
+            window = _minute_list(model, when)
+            if rid:
+                window[:] = [x for x in window if not (x[2] == rid and x[3] == SENT)]
+            window.append([round(when, 3), tokens, "", FINAL])
 
     def spent(self) -> tuple[int, int]:
         """(requests, tokens) counted since the file began, by every model. Only ever grows."""
         spent = self._read().get("spent") or {}
         return int(spent.get("requests") or 0), int(spent.get("tokens") or 0)
+
+    def spent_by(self, holder: str) -> tuple[int, int]:
+        """(requests, tokens) counted for one ask (record's holder) in the last 24 hours. Only grows meanwhile."""
+        held = (self._read().get("holders") or {}).get(holder)
+        if not isinstance(held, list) or len(held) != 3 or not all(map(_finite, held)):
+            return 0, 0
+        return max(0, int(held[0])), max(0, int(held[1]))
+
+    def reserve(self, rid: str, est: int, now: float, budget: float) -> float:
+        """The per-minute limit, shared by every process: seconds request `rid` must wait before it is sent, 0 when
+        it may go now (it is then counted at once, with its estimate). A request that must wait is put in line at
+        the time it may go, behind every request already waiting, so a large one is never passed for ever by small
+        ones; asked again, it finds its place and goes when its time has come."""
+        with self._update() as entry:
+            window = _minute_list(entry, now)
+            # an earlier try of this request that got no answer counted (a busy service): not counted any more
+            window[:] = [x for x in window if not (x[2] == rid and x[3] == SENT)]
+            mine = next((x for x in window if x[2] == rid and x[3] == WAITING), None)
+            if mine is not None and est <= mine[1]:
+                if mine[0] <= now:
+                    mine[3] = SENT
+                    return 0.0
+                return mine[0] - now
+            if mine is not None:
+                window.remove(mine)
+            start = max([now] + [x[0] for x in window])
+            at = _slot(window, max(0, int(est)), start, budget)
+            if at <= now:
+                window.append([round(now, 3), max(0, int(est)), rid, SENT])
+                return 0.0
+            window.append([at, max(0, int(est)), rid, WAITING])
+            return at - now
+
+    def forget_process(self, pid: int) -> None:
+        """A child that ended without giving up its places in the minute window (it was killed): a request it was
+        waiting to send is dropped; one it had sent still counts, as the service may have counted it."""
+        prefix = f"{int(pid)}."
+        with self._update_all() as data:
+            for model in data["models"].values():
+                raw = model.get("minute") if isinstance(model, dict) else None
+                if not isinstance(raw, list):
+                    continue
+                keep = []
+                for x in raw:
+                    if isinstance(x, list) and len(x) == 4 and isinstance(x[2], str) and x[2].startswith(prefix):
+                        if x[3] == WAITING:
+                            continue
+                        x = [x[0], x[1], "", FINAL]
+                    keep.append(x)
+                model["minute"] = keep
+
+    def release(self, rid: str) -> None:
+        """Request `rid` will not be sent after all, or got no answer: its place in the minute window is given up."""
+        with self._update() as entry:
+            raw = entry.get("minute")
+            if isinstance(raw, list):
+                entry["minute"] = [x for x in raw if not (isinstance(x, list) and len(x) == 4 and x[2] == rid
+                                                          and x[3] in (SENT, WAITING))]
 
     def charge(self, keys: list[str], *, requests: int, tokens: int, t: float) -> None:
         """Counts what one ask spent against its browser's and its network address's share of the day."""
@@ -314,7 +427,7 @@ def _migrate(data) -> dict:
     """Any earlier ledger as the current one. A v2 file (one entry per request, no "users" or "spent") keeps its
     counts, merged into per-minute buckets; only an unreadable file starts again empty."""
     if not isinstance(data, dict) or not isinstance(data.get("models"), dict):
-        return {"v": LEDGER_VERSION, "spent": {"requests": 0, "tokens": 0}, "models": {}, "users": {}}
+        return {"v": LEDGER_VERSION, "spent": {"requests": 0, "tokens": 0}, "models": {}, "users": {}, "holders": {}}
     if data.get("v") != LEDGER_VERSION:
         for m in data["models"].values():
             if isinstance(m, dict) and isinstance(m.get("entries"), list):
@@ -322,6 +435,8 @@ def _migrate(data) -> dict:
         data["v"] = LEDGER_VERSION
     if not isinstance(data.get("users"), dict):
         data["users"] = {}
+    if not isinstance(data.get("holders"), dict):
+        data["holders"] = {}
     spent = data.get("spent") if isinstance(data.get("spent"), dict) else {}
     data["spent"] = {k: _whole(spent.get(k)) for k in ("requests", "tokens")}
     return data
@@ -355,6 +470,12 @@ def _prune(data: dict) -> None:
             users[key] = [e for e in users[key] if e[0] > newest - DAY]
             if not users[key]:
                 del users[key]
+    holders = data.get("holders") if isinstance(data.get("holders"), dict) else {}
+    for key in list(holders):
+        h = holders[key]
+        if not (isinstance(h, list) and len(h) == 3 and all(map(_finite, h))) or \
+                (newest is not None and h[2] <= newest - DAY):
+            del holders[key]
 
 
 def _quietly(fn: Callable, *args, **kwargs) -> None:
@@ -374,8 +495,10 @@ class Limiter:
 
     def __init__(self, ledger: Ledger, *, tpm: int, rpd: int, tpd: int, clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep, probe_per_task: bool = False,
-                 owner_set: frozenset[str] | set[str] | tuple = ()):
+                 owner_set: frozenset[str] | set[str] | tuple = (), holder: str = ""):
         self.ledger = ledger
+        self.holder = str(holder or "")         # the ask these requests are for (Ledger.record's holder)
+        self._held: set[str] = set()            # requests of this limiter with a place in the shared minute window
         # The settings: used until Groq states its limits, and kept as caps when the site's owner set them
         # (owner_set names them: "tpm", "rpd", "tpd").
         self._settings = {"tpm": int(tpm), "rpd": int(rpd), "tpd": int(tpd)}
@@ -474,9 +597,21 @@ class Limiter:
 
     def request_over(self) -> None:
         """The request holding the day's probe is over (answered or given up): the next one waits its turn,
-        unless the probe lasts for the whole task (probe_per_task)."""
+        unless the probe lasts for the whole task (probe_per_task). A place it still holds in the shared minute
+        window (it was stopped while waiting, or got no answer) is given up."""
+        self._probe_over()
+        rid = self._rid()
+        if rid in self._held:
+            self._held.discard(rid)
+            _quietly(self.ledger.release, rid)
+
+    def _probe_over(self) -> None:
         if not self.probe_per_task:
             self._holds_probe = False
+
+    def _rid(self) -> str:
+        """The request this thread is sending through this limiter (llm.call sends one at a time per thread)."""
+        return f"{os.getpid()}.{id(self)}.{threading.get_ident()}"
 
     def release_probe(self) -> None:
         """The task holding the day's probe is over: the next one waits its turn."""
@@ -505,10 +640,30 @@ class Limiter:
         raise QuotaExhausted(resume_at=max(resume_at, now + 1.0), source="ledger")
 
     def _minute_wait(self, now: float, est: int) -> float:
+        """Seconds to wait for the per-minute limit; 0 when the request goes now (and is then counted at once).
+        The window is the ledger's, shared by every process that sends requests with this key: several asks
+        running at once wait their turn in it rather than together going over the limit (and failing)."""
         while self._minute and self._minute[0][0] <= now - MINUTE:
             self._minute.popleft()
-        wait = 0.0
         budget = MINUTE_SHARE * self.tpm
+        h = self._headers
+        if (h is not None and h.at > now - MINUTE and h.remaining_tokens is not None
+                and h.remaining_tokens < est):
+            reset = min(MINUTE, h.reset_tokens_s if h.reset_tokens_s is not None else MINUTE)
+            if h.at + reset - now > 0:
+                return h.at + reset - now
+        rid = self._rid()
+        try:
+            wait = self.ledger.reserve(rid, est, now, budget)
+        except (OSError, ValueError, TypeError, OverflowError) as e:
+            # the ledger cannot be written: this process's own window, as a soft limit (Groq's 429 still protects)
+            log.warning("ai minute window not shared (%s)", type(e).__name__)
+            return self._own_minute_wait(now, est, budget)
+        self._held.add(rid)
+        return max(0.0, wait)
+
+    def _own_minute_wait(self, now: float, est: int, budget: float) -> float:
+        wait = 0.0
         used = sum(tok for _, tok in self._minute)
         if self._minute and used + est > budget:
             to_free = used + est - budget
@@ -518,11 +673,6 @@ class Limiter:
                 wait = t + MINUTE - now
                 if freed >= to_free:
                     break
-        h = self._headers
-        if (h is not None and h.at > now - MINUTE and h.remaining_tokens is not None
-                and h.remaining_tokens < est):
-            reset = min(MINUTE, h.reset_tokens_s if h.reset_tokens_s is not None else MINUTE)
-            wait = max(wait, h.at + reset - now)
         return max(0.0, wait)
 
     # ---- bookkeeping after a request
@@ -530,7 +680,7 @@ class Limiter:
         """A request answered: count its tokens (minute window and ledger), keep its rate headers, and
         calibrate the characters-per-token estimate when `chars` (the request's text length) is given."""
         now = self.clock()
-        self.request_over()
+        self._probe_over()
         if result.headers is not None and result.headers.present():
             self._headers = result.headers
             self._learn(result.headers, now)
@@ -546,7 +696,10 @@ class Limiter:
     def _count(self, now: float, *, prompt: int, cached: int, completion: int) -> None:
         tokens = max(0, prompt - cached) + max(0, completion)
         self._minute.append((now, tokens))
-        _quietly(self.ledger.record, prompt=prompt, cached=cached, completion=completion, t=now)
+        rid = self._rid()
+        _quietly(self.ledger.record, prompt=prompt, cached=cached, completion=completion, t=now, holder=self.holder,
+                 rid=rid if rid in self._held else "")
+        self._held.discard(rid)
 
     def on_rate_limited(self, err: RateLimited) -> float:
         """Seconds to wait for a per-minute limit; raises QuotaExhausted for a daily one."""

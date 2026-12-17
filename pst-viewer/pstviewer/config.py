@@ -185,7 +185,12 @@ ASK_BATCH_SET = frozenset(name for env, name in (("PSTV_ASK_UNITS_PER_CALL", "un
                                                  ("PSTV_AI_MAX_OUTPUT_TOKENS", "max_output_tokens"))
                           if _positive_set(env))
 
-# Queue and fairness. One ask child runs at a time on the whole server, so the per-minute limit is never shared.
+# Queue and fairness. Up to AI_CHILDREN questions are answered at once on the whole server (each in its own child
+# process, one at a time per browser); they share the key's per-minute and daily limits through the ledger, where
+# each request waits its turn. On the free plan the per-minute tokens set the pace however many run, so
+# AI_CHILDREN_FREE of them (one unless set): the others wait in the queue and each is answered as soon as it can be.
+AI_CHILDREN = _bounded(_int("PSTV_AI_CHILDREN", 3), 1, 8)
+AI_CHILDREN_FREE = _bounded(_int("PSTV_AI_CHILDREN_FREE", 1), 1, 8)
 ASK_MAX_ASKS_PER_SESSION = _bounded(_int("PSTV_ASK_MAX_ASKS_PER_SESSION", 20), 1, 200)
 # Groq's list price of the default model (openai/gpt-oss-120b), dollars per million tokens: Ask's estimate of
 # what a read costs before it starts. Change these if Groq changes its price or another model is used.

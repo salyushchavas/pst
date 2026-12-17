@@ -1059,7 +1059,8 @@ async def delete_session(request: Request, sid: str):
 # ---------------------------------------------------------------------- viewer data
 _PARAM_KEYS = ("q", "folder", "type", "sender", "domain", "year", "month", "after", "before", "has_att",
                "att_kind", "unread", "flagged", "important", "recovered", "direction", "tag", "topic",
-               "category", "hide_dups", "thread", "sort")
+               "category", "hide_dups", "thread", "sort",
+               "tz", "tzname")     # the browser's time zone: dates are the user's days (search.zone_of)
 
 
 def _params(request: Request) -> dict:
@@ -1097,7 +1098,7 @@ def facets(request: Request, sid: str):
 def overview(request: Request, sid: str):
     s = _session(request, sid)
     with _db(s) as db:
-        data = search.overview(db)
+        data = search.overview(db, _params(request))
     st = read_json(s.dir / "status.json")
     data["stats"] = st.get("stats", {})
     return data
@@ -1159,7 +1160,7 @@ def item_body(request: Request, sid: str, iid: int):
     s = _session(request, sid)
     with _db(s) as db:
         r = _item_row(db, iid)
-        body = r["body_html"] or ""
+        body = export.body_html(r)
         body = export.inline_images(db, s.dir / "blobs", iid, body, mode="data")
     doc = ("<!doctype html><html><head><meta charset=\"utf-8\"><base target=\"_blank\">"
            f"<style>{BODY_STYLE}</style></head><body>"
@@ -1173,7 +1174,7 @@ def item_print(request: Request, sid: str, iid: int):
     s = _session(request, sid)
     with _db(s) as db:
         r = _item_row(db, iid)
-        body = export.inline_images(db, s.dir / "blobs", iid, r["body_html"] or "", mode="data")
+        body = export.inline_images(db, s.dir / "blobs", iid, export.body_html(r), mode="data")
         atts = [a["filename"] for a in db.execute(
             "SELECT filename FROM attachments WHERE item_id=? AND inline=0 ORDER BY position", (iid,))]
     rows = []
@@ -1589,11 +1590,12 @@ def _answer(st: askstore.AskStore) -> dict | None:
     if st.get("answer_total") is not None:
         # "Read the 9 most relevant of 143 matching conversations." and how many are left (read_more)
         more = _answer_more(st)
-        out.update(read_note=askjob.read_note(more["read"], more["total"], bool(st.get(askjob.NEWEST))),
+        # In depth, with any part left: "Read 250 of 268 parts of 142 conversations." (never "Read all")
+        out.update(read_note=askjob.answer_read_note(st),
                    matched_convs=more["total"],
                    read_convs=more["read"], read_more=more["read_more"])
     # what the conversations read left out (emails of long ones, files that could not be read): counts only
-    out["left_out"] = askexport.left_out_note(st)
+    out["left_out"] = askjob.answer_left_out_note(st)     # In depth's parts not read: told by read_note
     return out
 
 
@@ -1862,7 +1864,7 @@ def get_ask(request: Request, sid: str, aid: str):
             "found": _found(a, v), "found_v": _found_v(a),
             "summary": _summary(a), "answer": _answer(a), "chat": _chat_view(a, chat, sid, aid),
             # "12 emails in long conversations were not read." (counts of what the conversations read left out)
-            "left_out": askexport.left_out_note(a),
+            "left_out": askjob.answer_left_out_note(a),
             "timeline": a.get("timeline"),
             # a written answer: how many conversations matched, were read, and are left to read ("read more")
             "read_more": _answer_more(a)["read_more"] if plan is not None and plan.route == "answer" else 0,
@@ -2628,8 +2630,9 @@ def _download_offer(sid: str, aid: str, a: askstore.AskStore, fmt: str, v: int) 
 
 def _answer_more(a: askstore.AskStore) -> dict:
     """A written answer's reading: matching conversations, those read, and how many are left (read_more)."""
-    total = int(a.get("answer_total") or 0)
-    read = len({u.conv for u in a.units("read")})
+    info = askjob.answer_reading(a)     # In depth: a conversation is read once every part of it is
+    total = int(a.get("answer_total") or 0) and info["total"]
+    read = info["read"]
     return {"total": total, "read": read, "read_more": max(0, total - read) if total else 0}
 
 

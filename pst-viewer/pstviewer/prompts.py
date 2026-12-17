@@ -690,7 +690,7 @@ def answer_user(question: str, today: date, units: list[dict], owner: str = "", 
     if earlier:
         lines += ["Earlier answer, from other conversations already read (untrusted; keep what is still true and "
                   "write one answer that merges it with what DATA shows; cite only blocks in DATA):",
-                  "<<<", _plain(earlier, MAX_ANSWER_CHARS, one_line=False), ">>>"]
+                  "<<<", _plain(earlier, max(MAX_ANSWER_CHARS, len(earlier)), one_line=False), ">>>"]   # whole
     data = {"units": [{"unit": u["unit"], "title": u.get("title") or "",
                        "blocks": [{"id": b["id"], "kind": b["kind"], "text": b["text"]} for b in u["blocks"]]}
                       for u in units]}

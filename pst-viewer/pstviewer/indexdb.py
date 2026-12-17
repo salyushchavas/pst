@@ -23,7 +23,8 @@ CREATE TABLE att_text(
   hidden_text INTEGER DEFAULT 0,
   is_resume INTEGER DEFAULT 0, is_tracker INTEGER DEFAULT 0,
   note TEXT,
-  text TEXT);
+  text TEXT,
+  pages_total INTEGER);
 CREATE VIRTUAL TABLE fts_att USING fts5(filename, text, content='att_text', content_rowid='rowid',
   tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE item_skills(item_id INTEGER, family TEXT, source TEXT,

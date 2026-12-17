@@ -12,12 +12,13 @@ import sqlite3
 import time
 import unicodedata
 import zipfile
+import zlib
 from datetime import timedelta
 from pathlib import Path
 from typing import Callable
 from urllib.parse import quote
 
-from . import emlbuild, indexdb, search
+from . import emlbuild, htmlsafe, indexdb, search
 from .mapi import parse_iso
 
 _BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f]+')
@@ -96,6 +97,18 @@ def _image_mime(mime: str | None, filename: str) -> str:
     return _IMAGE_BY_EXT.get(ext, "")
 
 
+def body_html(r) -> str:
+    """An item's HTML as it is shown: its original HTML made safe again now, so a mailbox opened before the
+    sanitiser learned something (a button's "background:" colour, a link around a picture that is not loaded)
+    shows it too; else the safe copy made when the mailbox was opened."""
+    try:
+        if r["body_kind"] in ("html", "rtf-html") and r["raw_html"]:
+            return htmlsafe.sanitize(zlib.decompress(r["raw_html"]).decode("utf-8", "replace"))[0]
+    except (IndexError, KeyError, zlib.error, ValueError):
+        pass
+    return r["body_html"] or ""
+
+
 def inline_images(db: sqlite3.Connection, blobs: Path, item_id: int, body: str, mode: str = "data",
                   rel_prefix: str = "") -> str:
     """Replace cid: image references with the real attachment.
@@ -140,6 +153,7 @@ def csv_cell(value) -> str:
 def _item_ids(db: sqlite3.Connection, params: dict, *, has_index: bool = False) -> list[int]:
     q = search.build(params, has_index=has_index)
     where, args = search._where(q)
+    search.day_function(db)         # the user's days, as the list read them
     return [r[0] for r in db.execute(f"SELECT i.id FROM items i WHERE {where} ORDER BY i.folder_id, i.date DESC", args)]
 
 
@@ -417,7 +431,7 @@ class Exporter:
         row("Note", details.get("note"))
         cats = json.loads(r["categories"] or "[]")
         row("Categories", ", ".join(cats))
-        body = r["body_html"] or ""
+        body = body_html(r)
         body = inline_images(db, self.blobs, r["id"], body, mode="relative", rel_prefix=f"../files/{r['id']}/")
         atts = []
         for a in db.execute("SELECT * FROM attachments WHERE item_id=? AND inline=0 ORDER BY position", (r["id"],)):

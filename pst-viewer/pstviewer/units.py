@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 
-from . import cues, skills
+from . import cues, htmlsafe, skills
 from .askstore import Block, ItemMeta, Plan, Ranked, Unit
 from .emlbuild import full_text
 from .funnel import event_targets
@@ -69,7 +69,10 @@ class _TableText(HTMLParser):
     When a table's first row reads as column headings (short cells, no digits), each later row with the same
     number of cells carries them, like a tracker row: "Consultant: Lucas Ferrante | Start date: 05/06/2024".
     A row then holds the words that say what its values are, so a value is checked against its own row and
-    never against a heading shared with another person's row."""
+    never against a heading shared with another person's row.
+
+    A link's address is written after its words, in its row or text ("Timesheet: Download the file (https://…)"),
+    as htmlsafe.LinkNotes writes it: the AI then knows where a button points."""
 
     _BLOCK = {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "hr", "ul", "ol"}
     _SKIP = {"script", "style", "head", "title", "noscript", "template"}
@@ -82,6 +85,7 @@ class _TableText(HTMLParser):
         self.depth = 0                      # table nesting depth
         self.tables: list[dict] = []        # open tables: {"header": [...] | None, "rows": n}
         self.n_rows = 0
+        self.links = htmlsafe.LinkNotes()
 
     def _sink(self) -> list[str]:
         if self.rows and self.rows[-1]["cur"] is not None:
@@ -132,6 +136,12 @@ class _TableText(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag in self._SKIP:
             self.skip += 1
+        elif tag == "a":
+            if not self.skip:
+                self.links.start(attrs, self._sink())
+        elif tag == "img":
+            if not self.skip:
+                self.links.picture(attrs)
         elif tag == "table":
             if self.tables:
                 self._flush_header(self.tables[-1])
@@ -159,6 +169,8 @@ class _TableText(HTMLParser):
     def handle_endtag(self, tag):
         if tag in self._SKIP and self.skip:
             self.skip -= 1
+        elif tag == "a":
+            self.links.end(self._sink())
         elif tag in ("td", "th"):
             if self.rows:
                 self._close_cell(self.rows[-1])
@@ -180,6 +192,7 @@ class _TableText(HTMLParser):
             self._sink().append(data)
 
     def result(self) -> str:
+        self.links.end(self._sink())
         while self.rows:
             self._close_row()
         while self.tables:
@@ -260,13 +273,19 @@ def _segments(text: str) -> list[_Piece]:
     return out
 
 
+def clip(text: str, n: int) -> str:
+    """text cut to at most n characters, before a web address rather than inside it (a cut address is worse
+    than none)."""
+    return text[:htmlsafe.cut_clear(text, n)]
+
+
 def fit_row(row: str, limit: int = ROW_CHARS) -> str:
     """A table or tracker row as one block. A row longer than `limit` has its long cells (notes, comments)
     shortened first, so the short ones at its far end (an email, a phone) are kept; one still too long is cut."""
     if len(row) <= limit:
         return row
-    cells = [c if len(c) <= CELL_CHARS else c[:CELL_CHARS - 1].rstrip() + "…" for c in row.split(" | ")]
-    return " | ".join(cells)[:limit]
+    cells = [c if len(c) <= CELL_CHARS else clip(c, CELL_CHARS - 1).rstrip() + "…" for c in row.split(" | ")]
+    return clip(" | ".join(cells), limit)
 
 
 def _without_signature(own: str, sig: list[str]) -> str:
@@ -502,7 +521,7 @@ class _Builder:
         if quoted:
             probe = _quote_probe(quoted)
             if probe and not earlier_own.has(probe):
-                kept = quoted.replace(ROW_MARK, "")[:QUOTE_CAP].strip()
+                kept = clip(quoted.replace(ROW_MARK, ""), QUOTE_CAP).strip()
                 pieces.extend(_Piece("quote", chunk) for chunk in pack_lines(kept, BLOCK_CHARS))
         unreadable: list[str] = []
         return _Msg(item_id=r["id"], date=r["date"] or "", mass=bool(r["mass"]), header=header, pieces=pieces,
@@ -935,7 +954,10 @@ def build_units(conn: sqlite3.Connection, blobs_dir: Path, ranked: list[Ranked],
 
 def email_body(r) -> str:
     """An email's text as every Ask reading uses it: an HTML body with its tables kept as "Header: value" rows,
-    else the plain text. r: a row with body_kind, raw_html, body_html, body_text and body_full."""
+    else the plain text. Where each link points stays after its words ("Download the file (https://…)"): when
+    the plain text leaves out the addresses the HTML links to (a body made from the HTML has none), the HTML's
+    own words are read, with them. Outlook Safe Links are read as the addresses they guard.
+    r: a row with body_kind, raw_html, body_html, body_text and body_full."""
     if r["body_kind"] in ("html", "rtf-html"):
         html = None
         try:
@@ -943,10 +965,17 @@ def email_body(r) -> str:
                 html = zlib.decompress(r["raw_html"]).decode("utf-8", "replace")
         except zlib.error:
             html = None
-        converted = html_table_text(html or r["body_html"] or "")
+        source = html or r["body_html"] or ""
+        converted = html_table_text(source)
         if converted:
-            return converted
-    return full_text(r)
+            return htmlsafe.unwrap_safelinks(converted)
+        plain = full_text(r)
+        if htmlsafe.links_missing(source, plain):
+            linked = htmlsafe.html_to_text(source[:HTML_LIMIT], links=True)
+            if linked.strip():
+                return htmlsafe.unwrap_safelinks(linked)
+        return htmlsafe.unwrap_safelinks(plain)
+    return htmlsafe.unwrap_safelinks(full_text(r))
 
 
 def item_metas(conn: sqlite3.Connection, item_ids: list[int]) -> list[ItemMeta]:

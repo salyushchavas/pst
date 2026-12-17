@@ -30,7 +30,7 @@ from .aitypes import (AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTrun
                       QuotaExhausted, Refused, RequestTooLarge, Stopped, TlsFailed)
 from .askstore import AskStore, JobLimits, Plan, Row, Task, Unit
 from .mask import Masker
-from .ratelimit import MINUTE_SHARE, Ledger, Limiter
+from .ratelimit import MINUTE_SHARE, Ledger, Limiter, holder_key
 
 __all__ = ["EXIT_DONE", "EXIT_PAUSED", "EXIT_DEADLINE", "EXIT_YIELD", "JobLimits", "run", "run_directory",
            "run_static"]
@@ -73,6 +73,13 @@ AGAIN_SOON = "Type it again in a few minutes."
 LABEL_UNSUPPORTED = "Not answered: Ask answers only from the emails in this mailbox."
 LABEL_ANSWERING = "Reading the conversations that match best…"
 ANSWER_CONVS = 12             # conversations a written answer may read (as many as fit in one request)
+# In depth reads every part of every conversation, round after round: the parts that do not fit a round wait (unread)
+# for the next one, and a part the AI service gave no answer for is sent again, up to MAX_PART_TRIES times. After
+# DEEP_FAILED_ROUNDS rounds in a row with no answer the reading stops and says what is left ("read more" goes on).
+MAX_PART_TRIES = 3
+DEEP_FAILED_ROUNDS = 2
+DEEP_TRIES = "deep_tries"     # meta key: {unit_id: times the part was sent and the AI service gave no answer}
+DEEP_MIN_BUDGET = 600         # a round's emails, in tokens, however long the answer so far (one part always goes)
 ANSWER_PAID_REQUEST = 16_000  # one answer request's tokens on a paid plan (the free plan's request size otherwise)
 # Reading batches on a paid plan. The free plan's sizes keep each request under its 8,000 tokens a minute, so
 # every few emails repeat the whole instructions (about 1,300 tokens). A paid plan allows far bigger requests:
@@ -98,6 +105,10 @@ WHY_DEADLINE = "This mailbox session is ending."
 WHY_QUOTA = "The free AI allowance will not return before this file is deleted."
 WHY_LIMIT = "The AI service's daily limit will not allow more before this file is deleted."
 WHY_CAP = "This site's daily limit on AI use will not allow more before this file is deleted."
+# A busy service after the request's own retries (llm.BACKOFF): the ask pauses this long, longer each time in a
+# row (the count is kept in the ask, so it grows across rounds), and the next answered request starts it again.
+# Pauses for a daily or per-minute limit keep the time the service gives.
+BUSY_PAUSES = (60, 120, 300)
 WAIT_MINUTE = "Waiting {s} s for the per-minute limit"
 WAIT_BUSY = "The AI service is busy; trying again in {s} s"
 LABEL_NO_INDEX = "Could not prepare this mailbox for questions: its search data is missing."
@@ -291,6 +302,9 @@ class _Job:
         # what was left out of the conversations read is told with the answer (left_out), not here: this label
         # ends with why the reading stopped
         label = f"Read {_n(cp['read'])} of {_count(rc['all'], 'matching conversation')}. {why}"
+        if self._deep_answer():
+            # In depth, answered in words: the parts read of every part kept, and the conversations not cut yet
+            label = f"{answer_read_note(self.store)} {why}"
         if self.store.get("agent") and self.store.get("answer") is None:
             # looked up by the AI step by step: no conversations are counted ("Read 0 of 0 …" said nothing true)
             label = f"{LABEL_AGENT_PARTIAL} {why}"
@@ -367,7 +381,23 @@ class _Job:
                 self.noted = False
         self.store.add_usage(req.purpose, result.model or model, result.usage, result.ms, "ok", self.round)
         self.answered = True
+        if not self._busy_cleared:
+            self._busy_cleared = True
+            if self.store.get("busy_pauses", 0):
+                self.store.put("busy_pauses", 0)      # the service answers again: a later outage starts short
         return result
+
+    _busy_cleared = False
+
+    def busy_pause(self) -> float:
+        """When a busy service is tried again: BUSY_PAUSES, the next one each time it is still busy."""
+        try:
+            n = max(0, int(self.store.get("busy_pauses", 0) or 0))
+        except (TypeError, ValueError):
+            n = 0
+        self.store.put("busy_pauses", n + 1)
+        self._busy_cleared = False
+        return self.clock() + BUSY_PAUSES[min(n, len(BUSY_PAUSES) - 1)]
 
     def on_wait(self, seconds: float, why: str) -> None:
         s = max(1, round(seconds))
@@ -404,8 +434,8 @@ class _Job:
             return self.fail(e.code, e.label)
         except QuotaExhausted as e:
             return self.pause("quota", e.resume_at, source=getattr(e, "source", None))
-        except ProviderUnavailable as e:
-            return self.pause("busy", e.retry_at)
+        except ProviderUnavailable:
+            return self.pause("busy", self.busy_pause())
         except AuthFailed:
             self.requeue()
             return self.fail("auth", LABEL_AUTH)
@@ -454,7 +484,8 @@ class _Job:
         self.ledger = Ledger(self.ledger_path, model)
         self.limiter = Limiter(self.ledger, tpm=self.limits.tpm, rpd=self.limits.rpd, tpd=self.limits.tpd,
                                clock=self.clock, sleep=getattr(self.clock, "sleep", time.sleep),
-                               probe_per_task=True, owner_set=getattr(self.limits, "owner_set", ()))
+                               probe_per_task=True, owner_set=getattr(self.limits, "owner_set", ()),
+                               holder=holder_key(self.dir.name))
         if not built_list(self.store):
             # a finished list is never stopped or cut short as a whole: list_changes closes its typed changes
             self.checkpoint()
@@ -919,28 +950,18 @@ class _Job:
         if self.store.get("answer") is None and self.deep():
             tried = {r.conv for r in self.store.ranked()}
             self.confirm_step(self.answer_candidates(ANSWER_CONVS).ranked, answer=True, tried=tried)
-        if self.store.get("answer") is None:
+        if self.store.get("answer") is None and not (self.deep() and self.deep_left()):
             sent = [u for u in self.store.units() if u.status == "unread"] or self.store.units()
             if not sent:
-                words = ", ".join(funnel.answer_words(plan)[:4]) or "the words of your question"
-                where = "in this mailbox"
-                if plan.date_from or plan.date_to:
-                    where = (f"from {plan.date_from} to {plan.date_to}" if plan.date_from and plan.date_to else
-                             f"since {plan.date_from}" if plan.date_from else f"up to {plan.date_to}")
-                self.store.put("answer", {"text": f"I found no emails about {words} {where}.", "parts": [],
-                                          "convs": 0, "emails": 0})
+                self.found_none()
             else:
                 self.set_state("reading", LABEL_ANSWERING, **self.progress())
                 self.answer_call(sent)
-        while self.deep():      # In depth: the next conversations, round after round, until all are read
-            total, read = self.answer_counts()
-            answer = self.store.get("answer") or {}
-            if read >= total or answer.get("failed") or answer.get("failed_more"):
-                break
-            _, sent = self.answer_next(dict(answer))
-            if not sent:
-                break
-            self.checkpoint()
+        if self.deep() and not self.store.tasks(status="pending", kinds=("read_more",)):
+            # In depth: every part of every conversation, round after round (a "read more" waiting does it below)
+            self.deep_rounds()
+            if self.store.get("answer") is None:        # nothing in any conversation to send
+                self.found_none()
         while True:             # "read more" typed after the answer: the next conversations, merged into it
             task = self.store.next_task()
             if task is None:
@@ -956,10 +977,17 @@ class _Job:
         n = int(answer.get("convs") or 0)
         label = f"Answered from {_count(n, 'conversation')}." if n else "Answered: no emails matched."
         total, read = self.answer_counts()
-        if n and total > read:
-            label = f"Answered: {read_note(read, total, self.newest())} Say “read more” to read the next ones."
-        if answer.get("failed"):
-            label = f"Not answered: the AI service gave no answer from {_count(n, 'conversation')}."
+        if self.deep():
+            # never a complete label while a part is left: what was read, of every part kept, says so
+            if total > read:
+                label = f"Answered: {answer_read_note(self.store)}"
+            if answer.get("failed"):
+                label = f"Not answered: the AI service gave no answer. {answer_read_note(self.store)}"
+        else:
+            if n and total > read:
+                label = f"Answered: {read_note(read, total, self.newest())} Say “read more” to read the next ones."
+            if answer.get("failed"):
+                label = f"Not answered: the AI service gave no answer from {_count(n, 'conversation')}."
         if not answer.get("parts") and not n:
             self.store.put("empty_label", answer.get("text") or label)
         label = _with_left_out(self.store, label)
@@ -968,6 +996,17 @@ class _Job:
         self.set_state("done", label, why=None, resume_at=None, note=None, read_more=max(0, total - read), **prog)
         self.store.event("done", label=label)
         return EXIT_DONE
+
+    def found_none(self) -> None:
+        """A written answer with no email to read: says what was looked for, and where."""
+        plan = self.plan
+        words = ", ".join(funnel.answer_words(plan)[:4]) or "the words of your question"
+        where = "in this mailbox"
+        if plan.date_from or plan.date_to:
+            where = (f"from {plan.date_from} to {plan.date_to}" if plan.date_from and plan.date_to else
+                     f"since {plan.date_from}" if plan.date_from else f"up to {plan.date_to}")
+        self.store.put("answer", {"text": f"I found no emails about {words} {where}.", "parts": [], "convs": 0,
+                                  "emails": 0})
 
     # ------------------------------------------------------------------ check before reading
     def changes_before_start(self) -> None:
@@ -1084,8 +1123,11 @@ class _Job:
             cpt=self.ledger.chars_per_token(), start_unit=1, start_e=1, start_a=1, sent=set(), deep=self.deep())
         data = sum(u.est_tokens for u in us) * n / max(1, len(sample))
         if answer:       # rounds of one request each, every one with the answer so far
-            calls = math.ceil(data / max(1, self.answer_budget()))
             _, room = self.answer_room()
+            # every part is sent, packed into rounds as deep_batch packs them; each round's emails get what the
+            # answer so far (about half the answer room) leaves of the request
+            per = max(DEEP_MIN_BUDGET, self.answer_budget() - room // 2)
+            calls = math.ceil(_rounds([u.est_tokens for u in us], per) * n / max(1, len(sample)))
             prompt = data + calls * (CALL_OVERHEAD + room // 2)
             output = calls * (CALL_REASONING + room // 2)
         else:
@@ -1107,7 +1149,7 @@ class _Job:
                WHERE f.conv IN (SELECT value FROM json_each(?))""", (arg,)).fetchone()
         return {"convs": n, "emails": int(emails or 0), "atts": int(atts or 0), "tokens": int(prompt + output),
                 "cost": round(cost, 2), "minutes": max(1, math.ceil((prompt + output) / rate)),
-                "deep": self.deep(), "read": len(tried)}
+                "deep": self.deep(), "read": len(tried), "parts": round(len(us) * n / max(1, len(sample)))}
 
     def deep(self) -> bool:
         """In depth was chosen: everything is read and sent (units.build_units deep)."""
@@ -1118,10 +1160,15 @@ class _Job:
         return bool(self.store.get(NEWEST))
 
     def answer_counts(self) -> tuple[int, int]:
-        """(matching conversations, conversations read) of a written answer."""
-        total = int(self.store.get("answer_total") or 0)
-        read = len({u.conv for u in self.store.units("read")})
-        return max(total, read), read
+        """(matching conversations, conversations read) of a written answer. In depth counts a conversation read
+        only when every part of it was (answer_reading)."""
+        info = answer_reading(self.store)
+        return info["total"], info["read"]
+
+    def _deep_answer(self) -> bool:
+        """In depth, answered in words by reading every conversation (answer_step), not by the lookup AI."""
+        return (self.deep() and self.store.get("answer_total") is not None and not self.store.get("agent")
+                and (self.plan is None or self.plan.route == "answer"))
 
     def answer_budget(self) -> int:
         total, room = self.answer_room()
@@ -1132,6 +1179,8 @@ class _Job:
     def answer_units(self, ranked: list, budget: int, used: int = 0) -> list:
         """Cut these conversations into units, best first, as many as fit in `budget` tokens (`used` already
         taken); keeps the units and returns the conversations kept."""
+        if self.deep():
+            return self.deep_units(ranked, budget, used)
         plan = self.plan
         kept = []
         for r in ranked:
@@ -1156,6 +1205,10 @@ class _Job:
                 if gone:
                     first = left.setdefault(new_units[0].unit_id, {})
                     first["emails"] = int(first.get("emails") or 0) + len(gone)
+                # the later parts of an email or attachment sent only in part: said too, never gone unseen
+                halves = sum(1 for u in cut if u.unit_id not in keep_ids and set(u.item_ids) <= sent_items)
+                if halves:
+                    left.setdefault(new_units[0].unit_id, {})["parts_cut"] = halves
             r.status = "unit"
             kept.append(r)
             used += sum(u.est_tokens for u in new_units)
@@ -1165,9 +1218,144 @@ class _Job:
                 break
         return kept
 
+    # ------------------------------------------------------------------ In depth: every part, round after round
+    def deep_units(self, ranked: list, budget: int, used: int = 0) -> list:
+        """In depth: each conversation is cut into all of its parts and every part is kept (unread), best first,
+        until the parts not read yet fill `budget` tokens. The parts that do not fit this round are sent in the
+        next ones: none is ever thrown away. A conversation with nothing to send counts as tried (read)."""
+        kept = []
+        for r in ranked:
+            if used >= budget:
+                break
+            ids = self.store.next_ids()
+            left: dict = {}
+            new_units, blocks, metas = units.build_units(
+                self.conn, self.session_dir / "blobs", [r], self.plan, self.masker,
+                unit_tokens=self.limits.unit_tokens, resume_tokens=self.limits.resume_tokens,
+                cpt=self.ledger.chars_per_token(), start_unit=ids["unit"], start_e=ids["e"], start_a=ids["a"],
+                sent=set(), left_out=left, deep=True)
+            r.status = "unit"
+            kept.append(r)
+            if new_units:
+                self.store.add_units(new_units, blocks, metas)
+                keep_left_out(self.store, left, [u.unit_id for u in new_units])
+                used += sum(u.est_tokens for u in new_units)
+            self.store.save_ranked([r])     # tried, with its parts kept: never cut again
+        return kept
+
+    def deep_tried(self) -> set:
+        """In depth: the conversations already cut into parts."""
+        return {r.conv for r in self.store.ranked()} | {u.conv for u in self.store.units()}
+
+    def deep_left(self) -> bool:
+        """In depth: a part not read yet, a part with no answer that may be sent again, or a conversation not cut
+        into parts yet."""
+        tries = self.store.get(DEEP_TRIES) or {}
+        for u in self.store.units():
+            if u.status == "unread" or (u.status == "failed" and int(tries.get(u.unit_id) or 0) < MAX_PART_TRIES):
+                return True
+        return len(self.deep_tried()) < int(self.store.get("answer_total") or 0)
+
+    def deep_budget(self, before: dict | None) -> int:
+        """In depth: the tokens one round's parts may take; the answer so far goes whole with them."""
+        earlier = ""
+        if isinstance(before, dict) and before.get("text") and not before.get("failed"):
+            earlier = str(before["text"])
+        return max(DEEP_MIN_BUDGET, self.answer_budget() - (llm.estimate_tokens(earlier) + 80 if earlier else 0))
+
+    def deep_batch(self, budget: int) -> list[Unit]:
+        """In depth: the parts not read yet, in order (best conversation first, each from its start), as many as
+        fit in `budget` (always one); the rest wait for the next round."""
+        out, used = [], 0
+        for u in self.store.units("unread"):
+            if out and used + u.est_tokens > budget:
+                break
+            out.append(u)
+            used += u.est_tokens
+        return out
+
+    def deep_next(self, before: dict) -> tuple[list, list]:
+        """In depth: one round. More conversations are cut when the parts waiting do not fill the round; once
+        every part was sent, the parts with no answer are sent again (up to MAX_PART_TRIES times each, so one
+        part that never gets an answer cannot hold up the others); the parts that fit are sent with the answer so
+        far (`before`), which the AI merges with. Returns (the conversations cut, the parts sent)."""
+        budget = self.deep_budget(before)
+        used = sum(u.est_tokens for u in self.store.units("unread"))
+        kept: list = []
+        if used < budget and len(self.deep_tried()) < int(self.store.get("answer_total") or 0):
+            tried = self.deep_tried()
+            result = self.answer_candidates(len(tried) + ANSWER_CONVS)
+            self.store.put("answer_total", max(len(result.ranked), int(self.store.get("answer_total") or 0)))
+            self.store.put(NEWEST, bool(self.store.get(NEWEST)) and _stand_ins(result.ranked))
+            kept = self.deep_units([r for r in result.ranked if r.conv not in tried], budget, used)
+        if not self.store.units("unread"):
+            tries = self.store.get(DEEP_TRIES) or {}
+            for u in self.store.units("failed"):
+                if int(tries.get(u.unit_id) or 0) < MAX_PART_TRIES:
+                    self.store.set_unit_status(u.unit_id, "unread")
+        sent = self.deep_batch(budget)
+        if sent:
+            self.set_state("reading", LABEL_ANSWERING, **self.progress())
+            self.answer_call(sent, earlier=before)
+        return kept, sent
+
+    def deep_rounds(self) -> int:
+        """In depth: rounds until no part is left unread (or to send again) and every conversation was cut. Stops
+        after DEEP_FAILED_ROUNDS rounds in a row with no answer; the parts left are kept, and the label says what
+        was read. Returns how many parts were sent."""
+        sent_n, failed_rounds = 0, 0
+        while failed_rounds < DEEP_FAILED_ROUNDS and self.deep_left():
+            self.checkpoint()
+            _, sent = self.deep_next(dict(self.store.get("answer") or {}))
+            if not sent:
+                break
+            sent_n += len(sent)
+            after = self.store.get("answer") or {}
+            failed_rounds = failed_rounds + 1 if after.get("failed") or after.get("failed_more") else 0
+        return sent_n
+
+    def deep_more(self, task: Task) -> None:
+        """"read more" after an In depth answer: the parts not read yet, round after round; parts the AI service
+        gave no answer for are sent again (asked for again, their tries start over)."""
+        self.store.put(DEEP_TRIES, {})
+        before = answer_reading(self.store)["parts_read"]
+        sent = self.deep_rounds()
+        note = answer_read_note(self.store) or ""
+        if not sent:
+            self.store.finish_chat(task.task_id, f"There was nothing more to read: {note}".strip(), "said")
+            self.store.finish_task(task.task_id, "done")
+            return
+        more = answer_reading(self.store)["parts_read"] - before
+        if more <= 0:
+            reply = f"The AI service gave no answer from the next parts; the answer is as before. {note}"
+            state = "error"
+        else:
+            reply, state = f"Read {_count(more, 'more part')}: {note}", "done"
+        self.store.finish_chat(task.task_id, reply.strip(), state)
+        self.store.finish_task(task.task_id, "done")
+        self.store.event("refined", v=self.store.current_v(), more=True)
+
+    @staticmethod
+    def deep_titles(store: AskStore, todo: list[Unit], unit_dicts: list[dict]) -> None:
+        """In depth: a part sent without the other parts of its conversation says so in its title ("part 2 of 5"),
+        so the AI never takes the second half of a thread for the whole of it."""
+        n_parts: dict[str, int] = {}
+        for u in store.units():
+            n_parts[u.conv] = n_parts.get(u.conv, 0) + 1
+        here: dict[str, int] = {}
+        for u in todo:
+            here[u.conv] = here.get(u.conv, 0) + 1
+        for u, d in zip(todo, unit_dicts):
+            n = n_parts.get(u.conv, 0)
+            if n > 1 and here.get(u.conv, 0) < n:
+                d["title"] = (f"{d.get('title') or ''} (part {u.part} of {n} of this conversation; its other parts "
+                              "are sent in other requests)").strip()
+
     def answer_more(self, task: Task) -> None:
         """"read more" after a written answer: the next most relevant conversations (the search again, less those
         already tried), as many as fit in one request, read with the answer so far, which the AI merges with."""
+        if self.deep():
+            return self.deep_more(task)
         before = dict(self.store.get("answer") or {})
         kept, sent = self.answer_next(before)
         total = int(self.store.get("answer_total") or 0)
@@ -1197,6 +1385,8 @@ class _Job:
         """The next conversations of a written answer (the search again, less those already tried), as many as
         fit in one request, read with the answer so far (`before`), which the AI merges with. Returns (the
         conversations kept, the units sent); nothing is called when no unit is left to send."""
+        if self.deep():
+            return self.deep_next(before)
         tried = {r.conv for r in self.store.ranked()}
         for u in self.store.units("failed"):          # cut from an earlier request to fit: read now
             self.store.set_unit_status(u.unit_id, "unread")
@@ -1250,7 +1440,9 @@ class _Job:
         self.store.put("answer_total", len(result.ranked))
         self.store.put(NEWEST, _stand_ins(result.ranked))
         if not self.store.units():      # a search cut short after its units were kept keeps them
-            kept = self.answer_units(result.ranked[:ANSWER_CONVS], self.answer_budget())
+            # In depth: whole conversations, every part kept, until the first round is full (deep_units)
+            kept = self.answer_units(result.ranked if self.deep() else result.ranked[:ANSWER_CONVS],
+                                     self.answer_budget())
             self.store.save_ranked(kept)
         for st in result.stages:
             self.store.save_stage(st["n"], st["name"], st["label"], len(kept) or st["count"])
@@ -1274,8 +1466,11 @@ class _Job:
         _, room = self.answer_room()
         data: dict | None = None
         todo = list(sent)
+        deep = self.deep()
         for _ in range(3):
             unit_dicts = [askread._unit_dict(self.store, u) for u in todo]
+            if deep:
+                self.deep_titles(self.store, todo, unit_dicts)
             system, schema = prompts.ANSWER_SYSTEM, prompts.answer_schema()
             user = prompts.answer_user(request, self.today, unit_dicts, owner,
                                        earlier=str(earlier.get("text") or "") if earlier else "")
@@ -1302,29 +1497,31 @@ class _Job:
         data = data if isinstance(data, dict) else {}
         sent_ids = {b.block_id: b.item_id for u in todo for b in self.store.blocks(u.unit_id)}
         text = data.get("answer") if isinstance(data.get("answer"), str) else ""
-        text = "\n".join(" ".join(line.split()) for line in text.splitlines()).strip()[:prompts.MAX_ANSWER_CHARS]
+        # the AI's answer is kept whole, as written: never cut, its line breaks and indents kept (the owner)
+        text = text.replace("\r\n", "\n").strip()
         failed = not text                     # refused, cut off or unreadable: said so, not "answered"
         text = text or NO_ANSWER
         parts, cited = [], []
-        for p in (data.get("points") if isinstance(data.get("points"), list) else [])[:prompts.MAX_POINTS]:
+        for p in (data.get("points") if isinstance(data.get("points"), list) else []):
             if not isinstance(p, dict) or not isinstance(p.get("text"), str) or not p["text"].strip():
                 continue
             ids = [sent_ids[c] for c in (p.get("cites") or []) if isinstance(c, str) and sent_ids.get(c) is not None]
             ids = list(dict.fromkeys(ids))
             if not ids:
                 continue                       # a fact no sent email shows is left out (never shown as found)
-            parts.append({"text": " ".join(p["text"].split())[:300], "src": [{"item_id": i} for i in ids[:10]]})
+            parts.append({"text": p["text"].strip(), "src": [{"item_id": i} for i in ids[:10]]})
             cited += ids
         shown = list(dict.fromkeys(cited)) or sorted({i for i in sent_ids.values() if i is not None})
-        if not cited and self.newest():
+        if not cited and (self.newest() or (deep and earlier is not None)):
             # the newest conversations stood in for words no email holds: none of their emails is shown as
-            # the answer's, unless the AI quoted it
+            # the answer's, unless the AI quoted it. In depth: a later round's emails are the answer's only
+            # when the AI quoted them
             shown = []
         if earlier is not None:
             if failed:          # the next conversations gave no answer: the answer stays as it was
-                text, parts = str(earlier["text"]), list(earlier.get("parts") or [])
+                text, parts, shown = str(earlier["text"]), list(earlier.get("parts") or []), []
             else:
-                parts = (list(earlier.get("parts") or []) + parts)[:2 * prompts.MAX_POINTS]
+                parts = list(earlier.get("parts") or []) + parts
             shown = list(dict.fromkeys([*(earlier.get("items") or _part_items(earlier)), *shown]))
         rows, metas = mails.rows_for_items(self.conn, shown, tz_min=textutil.tz_minutes(self.store.get("tz_min")))
         for r, rid in zip(rows, self.store.row_ids_for([[r.row_key] for r in rows]), strict=True):
@@ -1333,21 +1530,31 @@ class _Job:
         self.store.add_items_meta(metas)
         self.store.put("columns", self.plan.columns)
         read = {t.unit_id for t in todo}
+        tries = dict(self.store.get(DEEP_TRIES) or {}) if deep else {}
         for u in self.store.units():
             if u.unit_id in read:
-                # the next conversations of "read more" that gave no answer are not read: tried again next time
-                self.store.set_unit_status(u.unit_id, "failed" if earlier is not None and failed else "read")
-            elif u.status == "unread":            # dropped to fit the request: not read, and said so
+                if deep:
+                    # In depth: a part with no answer is sent again in a later round (MAX_PART_TRIES times)
+                    if failed:
+                        tries[u.unit_id] = int(tries.get(u.unit_id) or 0) + 1
+                    self.store.set_unit_status(u.unit_id, "failed" if failed else "read")
+                else:
+                    # the next conversations of "read more" that gave no answer are not read: tried again next time
+                    self.store.set_unit_status(u.unit_id, "failed" if earlier is not None and failed else "read")
+            elif u.status == "unread" and not deep:     # dropped to fit the request: not read, and said so
                 self.store.set_unit_status(u.unit_id, "failed")
-        emails = len({i for i in sent_ids.values() if i is not None})
-        convs = len({u.conv for u in todo})
-        answer = {"text": text, "parts": parts, "convs": convs, "emails": emails, "quoted": len(set(cited)),
+            # In depth: a part dropped to fit (or not sent this round) stays unread and goes in the next round
+        if deep and failed:
+            self.store.put(DEEP_TRIES, tries)
+        # counted as sets over every round: a conversation sent again is never counted twice (never 160 of 142)
+        done = self.store.units("read")
+        quoted = {s["item_id"] for p in parts for s in (p.get("src") or []) if isinstance(s, dict)
+                  and isinstance(s.get("item_id"), int)}
+        answer = {"text": text, "parts": parts, "convs": len({u.conv for u in done}),
+                  "emails": len({i for u in done for i in u.item_ids}), "quoted": len(quoted),
                   "failed": failed, "items": shown}
         if earlier is not None:
-            answer.update(convs=int(earlier.get("convs") or 0) + (0 if failed else convs),
-                          emails=int(earlier.get("emails") or 0) + (0 if failed else emails),
-                          quoted=int(earlier.get("quoted") or 0) + (0 if failed else len(set(cited))),
-                          failed=False, failed_more=failed)
+            answer.update(failed=False, failed_more=failed)
         self.store.put("answer", answer)
 
     # ------------------------------------------------------------------ step 3: person timeline
@@ -2016,12 +2223,14 @@ def _quiet_wait(seconds: float, why: str) -> None:
 
 def _paid_sizes(base: JobLimits, limiter: Limiter | None) -> JobLimits:
     """The reading batches of a paid plan, each size grown only as far as the others allow: a request never holds
-    more than the minute's tokens shared by the calls out at once, its answer room never more than a quarter of
-    it, and its emails always fit what is left (PAID_RESERVE, PAID_CPT_MARGIN). A size the owner set stays."""
+    more than the minute's tokens shared by the calls that may be out at once (each ask's calls sent ahead, times
+    the asks the server answers at once), its answer room never more than a quarter of it, and its emails always
+    fit what is left (PAID_RESERVE, PAID_CPT_MARGIN). A size the owner set stays."""
     owner = base.batch_set
     share = None
     if limiter is not None and limiter.tpm:
-        share = int(MINUTE_SHARE * limiter.tpm / max(1, int(config.AI_CONCURRENCY)))
+        in_flight = max(1, int(config.AI_CONCURRENCY)) * max(1, int(getattr(config, "AI_CHILDREN", 1)))
+        share = int(MINUTE_SHARE * limiter.tpm / in_flight)
     request = base.max_request_tokens
     if "max_request_tokens" not in owner:
         request = max(request, min(PAID_BATCH["max_request_tokens"], share or PAID_BATCH["max_request_tokens"]))
@@ -2850,6 +3059,77 @@ def read_note(read: int, total: int, newest: bool = False) -> str:
     return f"Read the {_n(read)} most relevant of {_count(total, 'matching conversation')}."
 
 
+def answer_reading(store: AskStore) -> dict:
+    """A written answer's reading, counted (no words): {"total": matching conversations, "read": conversations
+    read, "deep", "tried": conversations cut into parts, "parts", "parts_read", "given_up": parts the AI service
+    gave no answer for MAX_PART_TRIES times}. Moderate counts a conversation read when a part of it was (its
+    later parts are left out on purpose and said so: left_out); In depth only when every part of it was."""
+    us = store.units()
+    deep = store.get("depth") == "deep"
+    done = [u for u in us if u.status == "read"]
+    if deep:
+        tried = {r.conv for r in store.ranked()} | {u.conv for u in us}
+        read = len(tried - {u.conv for u in us if u.status != "read"})
+    else:
+        tried = {u.conv for u in done}
+        read = len(tried)
+    tries = store.get(DEEP_TRIES) or {}
+    given_up = sum(1 for u in us if u.status == "failed" and int(tries.get(u.unit_id) or 0) >= MAX_PART_TRIES) \
+        if deep and isinstance(tries, dict) else 0
+    total = max(int(store.get("answer_total") or 0), read, len(tried) if deep else 0)
+    return {"total": total, "read": read, "deep": deep, "tried": len(tried), "parts": len(us),
+            "parts_read": len(done), "given_up": given_up}
+
+
+def answer_read_note(store: AskStore) -> str | None:
+    """What a written answer read, for its chat block, its state label and its files (None for other asks).
+    Moderate: read_note. In depth, with anything left: "Read 250 of 268 parts of 142 conversations." (and the
+    conversations not cut yet, and the parts the AI service gave no answer for), never a complete note."""
+    if store.get("answer_total") is None:
+        return None
+    info = answer_reading(store)
+    newest = bool(store.get(NEWEST))
+    if not info["deep"] or newest or info["read"] >= info["total"]:
+        return read_note(info["read"], info["total"], newest)
+    untried = max(0, info["total"] - info["tried"])
+    if info["parts"]:
+        note = (f"Read {_n(info['parts_read'])} of {_count(info['parts'], 'part')} of "
+                f"{_count(info['tried'], 'conversation')}")
+        if untried:
+            note += f"; {_count(untried, 'more conversation')} {'was' if untried == 1 else 'were'} not read yet"
+    else:
+        note = f"Read 0 of {_count(info['total'], 'conversation')}"
+    note += "."
+    if info["given_up"]:
+        n = info["given_up"]
+        note += (f" {_count(n, 'part')} could not be read: the AI service gave no answer for "
+                 f"{'it' if n == 1 else 'them'}.")
+    return note
+
+
+def answer_left_out_note(store: AskStore) -> str | None:
+    """left_out_note for the chat and the state label: an In depth answer's parts not read are told by its read
+    note (answer_read_note), so they are not told twice."""
+    try:
+        counts = left_out(store)
+        if store.get("depth") == "deep":
+            counts = {k: v for k, v in counts.items() if k not in ("parts", "parts_convs")}
+        return left_out_note(counts)
+    except Exception as e:          # a note only
+        log.info("left-out counts skipped: %s", type(e).__name__)
+        return None
+
+
+def _rounds(sizes: list[int], budget: int) -> int:
+    """How many In depth rounds these parts take, packed in order as deep_batch packs them."""
+    rounds, used = 0, 0
+    for s in sizes:
+        if used and used + s > budget:
+            rounds, used = rounds + 1, 0
+        used += s
+    return rounds + (1 if used else 0)
+
+
 # "read more", "read the rest", "keep reading", "read the next ones", "more conversations please"
 _MORE = re.compile(r"(?i)^\s*(?:(?:please|ok(?:ay)?|now|and|then)[\s,]+)*(?:read|go\s+through|look\s+at|check)\s+"
                    r"(?:the\s+)?(?:more|rest|others|remaining|next(?:\s+(?:ones|batch|\d+))?|all(?:\s+of\s+them)?)"
@@ -2883,11 +3163,7 @@ LEFT_OUT = "left_out"     # meta key: {unit_id: {"emails", "tracker_rows": count
 
 def _with_left_out(store: AskStore, label: str) -> str:
     """A state label, with what the conversations read left out (counts only: state.json holds no words)."""
-    try:
-        note = left_out_note(left_out(store))
-    except Exception as e:          # the label is still right without it
-        log.info("left-out counts skipped: %s", type(e).__name__)
-        note = None
+    note = answer_left_out_note(store)      # the label tells an In depth answer's parts not read itself
     return f"{label.rstrip()} {note}" if note else label
 
 
@@ -2902,9 +3178,14 @@ def keep_left_out(store: AskStore, left: dict, unit_ids: list[str]) -> None:
 def left_out(store: AskStore) -> dict:
     """What the conversations read left out, added up: {"emails": emails of long conversations not read,
     "tracker_rows": matching tracker rows not sent, "atts": attachments that could not be read, "part":
-    attachments read only in part}. Counts only."""
+    attachments read only in part}; an In depth answer also {"parts", "parts_convs"}: its parts not read (yet),
+    and in how many conversations. Counts only."""
     by_unit = store.get(LEFT_OUT) or {}
     out = {"emails": 0, "tracker_rows": 0, "atts": 0, "part": 0}
+    if store.get("depth") == "deep" and store.get("answer_total") is not None and not store.get("agent"):
+        unread = [u for u in store.units() if u.status != "read"]
+        if unread:
+            out.update(parts=len(unread), parts_convs=len({u.conv for u in unread}))
     if not isinstance(by_unit, dict) or not by_unit:
         return out
     read = {u.unit_id for u in store.units("read")}
@@ -2915,6 +3196,9 @@ def left_out(store: AskStore) -> dict:
             continue
         out["emails"] += int(x.get("emails") or 0)
         out["tracker_rows"] += int(x.get("tracker_rows") or 0)
+        if x.get("parts_cut"):          # Moderate: a long conversation's later parts, cut on purpose
+            out["parts"] = int(out.get("parts") or 0) + int(x["parts_cut"])
+            out["parts_convs"] = int(out.get("parts_convs") or 0) + 1
         atts.update(x.get("atts") or [])
         part.update(x.get("part") or [])
     out["atts"], out["part"] = len(atts), len(part - atts)
@@ -2939,6 +3223,9 @@ def left_out_note(counts: dict | None) -> str | None:
         out.append(f"{_count(c['atts'], 'attachment')} could not be read (too large, scanned or locked).")
     if c.get("part"):
         out.append(f"{_count(c['part'], 'attachment')} {were(c['part'])} read only in part (the first pages).")
+    if c.get("parts"):
+        out.append(f"{_count(c['parts'], 'part')} of {_count(c.get('parts_convs') or 1, 'conversation')} "
+                   f"{were(c['parts'])} not read.")
     return " ".join(out) or None
 
 

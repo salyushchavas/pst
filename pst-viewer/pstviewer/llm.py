@@ -31,8 +31,10 @@ log = logging.getLogger("pstviewer.ask")
 
 MAX_BODY = 2 * 1024 * 1024          # largest answer read
 MAX_ERROR_BODY = 64 * 1024          # largest error answer read (in memory only, never kept)
-BACKOFF = (2, 5, 15, 30)            # seconds between tries when the service is busy or unreachable
-BUSY_PAUSE = 300                    # then the ask pauses this long
+# Seconds between tries when the service is busy or unreachable: growing short waits (each shown in the chat line),
+# so an outage of a minute or so is waited out within the request, never with a long pause.
+BACKOFF = (2, 10, 30, 60)
+BUSY_PAUSE = 60                     # then the ask pauses: this long at first (askjob.busy_pause makes it grow)
 MAX_RATE_TRIES = 5                  # per-minute 429s allowed for one call
 MAX_SLEEP = 120                     # longest single wait
 EFFORTS = ("low", "medium", "high")

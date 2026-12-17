@@ -67,14 +67,16 @@ class DocResult:
     pages_read: int
     hidden_text: bool
     note: str = ""          # a short code, never document text
+    pages_total: int = 0    # a PDF's number of pages (0: not a PDF, or not known)
 
 
 class _Reading:
     """What a reader found besides the text."""
-    __slots__ = ("pages_read", "hidden", "more", "note")
+    __slots__ = ("pages_read", "hidden", "more", "note", "pages_total")
 
     def __init__(self) -> None:
         self.pages_read = 0
+        self.pages_total = 0
         self.hidden = False
         self.more = False       # stopped early: pages, rows or characters remain unread
         self.note = ""
@@ -111,7 +113,8 @@ def extract(path: Path, ext: str, *, limit: int, pdf_pages: int) -> DocResult:
         return DocResult("empty", "", info.pages_read, info.hidden, info.note)
     if ext == "pdf" and info.note == "scanned":
         return DocResult("scanned", text, info.pages_read, info.hidden, info.note)
-    return DocResult("truncated" if info.more else "ok", text, info.pages_read, info.hidden, info.note)
+    return DocResult("truncated" if info.more else "ok", text, info.pages_read, info.hidden, info.note,
+                     info.pages_total)
 
 
 def text_of(path: Path, ext: str, limit: int) -> str:
@@ -199,6 +202,7 @@ def _pdf(path: Path, limit: int, pdf_pages: int, info: _Reading) -> str:
                 info.note = "aes"
                 raise Unreadable("aes_unreadable") from None
         total_pages = len(reader.pages)
+        info.pages_total = total_pages
     except Unreadable:
         raise
     except (DependencyError, FileNotDecryptedError):

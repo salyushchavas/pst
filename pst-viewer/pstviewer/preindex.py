@@ -611,9 +611,10 @@ class _Builder:
             b.skill_hits = {f: h for f, (h, _first) in found.items()}
         self.db.execute(
             "INSERT INTO att_text(blob, ext, filename, status, chars, pages_read, hidden_text, is_resume, is_tracker, "
-            "note, text) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "note, text, pages_total) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (b.blob, b.ext, b.filename, result.status, len(text), result.pages_read, int(result.hidden_text),
-             int(b.is_resume), int(is_tracker), (result.note or "")[:40] or None, text or None))
+             int(b.is_resume), int(is_tracker), (result.note or "")[:40] or None, text or None,
+             result.pages_total or None))
         if found:
             self.db.executemany(
                 "INSERT INTO item_skills(item_id, family, source, blob, hits, first_term) VALUES(?,?,?,?,?,?)",

@@ -823,6 +823,10 @@ class Extractor:
             size = _safe(lambda: at.size) or 0
             if size > 0:
                 att["blob"], att["size"] = self._save_stream(at, size)
+                if att["size"] < size:
+                    # the mailbox gave less than the file's size: the stored copy (and its download) is short
+                    att["note"] = (f"Only {att['size']:,} of {size:,} bytes of this file could be read from the "
+                                   "mailbox: it may be incomplete.")
         elif method == "email":
             att["size"] = _safe(lambda: at.size) or 0
             sub = None
@@ -855,14 +859,18 @@ class Extractor:
             at.seek_offset(0, os.SEEK_SET)
         except Exception:
             pass
-        with open(tmp, "wb") as out:
-            while written < size:
-                chunk = at.read_buffer(min(1 << 20, size - written))
-                if not chunk:
-                    break
-                h.update(chunk)
-                out.write(chunk)
-                written += len(chunk)
+        try:
+            with open(tmp, "wb") as out:
+                while written < size:
+                    chunk = at.read_buffer(min(1 << 20, size - written))
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    out.write(chunk)
+                    written += len(chunk)
+        except BaseException:
+            tmp.unlink(missing_ok=True)      # a read that failed part-way leaves no temporary file behind
+            raise
         return self._commit_blob(tmp, h.hexdigest()), written
 
     def save_bytes(self, data: bytes) -> str:

@@ -161,19 +161,19 @@ def test_preindex_never_ahead_of_a_queued_reader_and_gives_way(env, monkeypatch)
     env.ingest.made[0].end(1)
     m._tick()
     assert len(env.indexes) == 1
-    # A new file arrives while the pre-index holds the slot: the pre-index is stopped and built again later.
+    # A new file arrives while the pre-index holds the slot: the pre-index is never stopped (all it had done would
+    # be lost and built again from scratch); the file is still read (a file always has one reading slot).
     other = Session(id="q" * 24, owner="o", filename="c.pst", length=10, dir=m.root / ("q" * 24), state="queued")
     other.dir.mkdir()
     with m.lock:
         m.sessions[other.id] = other
         m.queue.append(other.id)
     m._tick()
-    assert env.indexes[0][1].terminated and s.index_reset
+    assert not env.indexes[0][1].terminated and not s.index_reset and s.preindex is env.indexes[0][1]
     assert other.state == "processing"
-    m._tick()                                                # collected: forgotten, to be built from scratch
-    assert s.index_reset is False and s.preindex is None and s.index_attempts == 0
-    assert indexdb.status(s.dir)["state"] == "missing" and s.index_wanted
-    assert len(env.indexes) == 1                             # not while the reader holds the only slot
+    m._tick()
+    assert s.preindex is env.indexes[0][1] and s.index_attempts == 0 and s.index_wanted
+    assert len(env.indexes) == 1                             # the same pre-index goes on: never started again
 
 
 def test_index_failing_twice_fails_waiting_asks(env):

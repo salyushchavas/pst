@@ -97,6 +97,7 @@ class AiEntry:
     yielded: bool = False             # yield.flag already touched in this round
     yielded_at: float = 0.0           # when; a child still running long after it is stopped (stuck in one step)
     resume: bool = False              # Continue was pressed while its stopped child was still exiting
+    spent_seen: tuple[int, int] | None = None   # what the ledger counted for this ask, last charged to its browser
 
 
 @dataclass
@@ -338,14 +339,25 @@ class Manager:
         self.run: workfolder.Run | None = None
         self.app_dir: Path | None = None
         self._last_watch = 0.0
-        # Ask. One AI child at a time on the whole server; the queue and the running entry change under self.lock.
+        # Ask. Up to _ai_slots() AI children at once on the whole server, at most one per browser (its questions
+        # are answered one after another); the queue and the running entries change under self.lock.
         self.ai_queue: list[AiEntry] = []
         self.ai_broken: str | None = None        # "auth" | "tls" once the AI service refused us; cleared by a restart
         self.ask_launcher: Callable[[AskLaunch], ProcLike] = _launch_ask
         self.preindex_launcher: Callable[[Path, dict, bool], ProcLike] = _launch_preindex
-        self._ai_entry: AiEntry | None = None    # the entry whose child is running
+        self._ai_running: dict[str, AiEntry] = {}   # ask id -> the entry whose child is running
         self._spent_seen: tuple[int, int] | None = None   # the ledger's spent counter, last charged to an ask
         self._static_builds: dict[str, str] = {}   # owner -> the ask whose list is being made for that browser
+
+    @property
+    def _ai_entry(self) -> AiEntry | None:
+        """The running entry when one child runs (the earliest started when several do), else None."""
+        running = getattr(self, "_ai_running", None) or {}
+        return next(iter(running.values()), None)
+
+    @_ai_entry.setter
+    def _ai_entry(self, e: AiEntry | None) -> None:
+        self._ai_running = {} if e is None else {e.aid: e}
 
     # ------------------------------------------------------------------ lifecycle
     @property
@@ -383,7 +395,7 @@ class Manager:
             self.sessions.clear()
             self.queue.clear()
             self.ai_queue.clear()
-            self._ai_entry = None
+            self._ai_running.clear()
         for s in sessions:
             self._kill(s, wait)
         if self.run is not None:
@@ -663,8 +675,8 @@ class Manager:
         _stop_proc(s.ask_proc, wait)
         with self.lock:
             self.ai_queue[:] = [e for e in self.ai_queue if e.sid != s.id]
-            if self._ai_entry is not None and self._ai_entry.sid == s.id:
-                self._ai_entry = None
+            for aid in [aid for aid, e in self._ai_running.items() if e.sid == s.id]:
+                del self._ai_running[aid]
 
     # ------------------------------------------------------------------ jobs
     def _running(self) -> int:
@@ -778,8 +790,7 @@ class Manager:
                     self._watch_preindex(s, now)
                 if s.ask_proc is not None and not s.ask_proc.is_alive():
                     self._ask_finished(s)
-            self._make_room_for_readers()
-            while self.queue and self._running() < config.MAX_PARALLEL_JOBS:
+            while self.queue and self._running() < self._reader_slots():
                 sid = self.queue.popleft()
                 s = self.sessions.get(sid)
                 if s is None or s.state != "queued":
@@ -798,26 +809,26 @@ class Manager:
                 self._release_ready_indexes()
             self._start_ask(now)
             self._take_turns(now)
-            if self._ai_entry is not None:
+            if self._ai_running:
                 self._charge_ai(now)
                 if watch:
                     self._yield_over_share(now)
 
     def _yield_over_share(self, now: float) -> None:
-        """The running ask's browser or address used up its share: its child stops after its batch and the ask
+        """A running ask's browser or address used up its share: its child stops after its batch and the ask
         waits, paused, until the share is free again (_start_ask)."""
-        e = self._ai_entry
-        s = self.sessions.get(e.sid) if e is not None else None
-        if e is None or e.yielded or s is None or s.ask_proc is None:
-            return
-        if self.share_reset_at(e.owner, s.client, now) is None:
-            return
-        try:
-            (s.dir / "asks" / e.aid / "yield.flag").touch()
-            e.yielded, e.yielded_at = True, now
-            log.info("ask %s used its share of the allowance: asked to stop for now", _tag(e.aid))
-        except OSError:
-            pass
+        for e in list(self._ai_running.values()):
+            s = self.sessions.get(e.sid)
+            if e.yielded or s is None or s.ask_proc is None:
+                continue
+            if self.share_reset_at(e.owner, s.client, now) is None:
+                continue
+            try:
+                (s.dir / "asks" / e.aid / "yield.flag").touch()
+                e.yielded, e.yielded_at = True, now
+                log.info("ask %s used its share of the allowance: asked to stop for now", _tag(e.aid))
+            except OSError:
+                pass
 
     def start_export(self, s: Session, fmt: str, params: dict) -> str:
         if s.state not in ("ready",):
@@ -1047,8 +1058,8 @@ class Manager:
                 st.close()
             # A child still finishing its last batch must not stop after all.
             (ask_dir / "stop.flag").unlink(missing_ok=True)
-            if s.ask_running == aid and self._ai_entry is not None and self._ai_entry.aid == aid:
-                self._ai_entry.resume = True      # its child already ended (or ends) partial: run it once more
+            if s.ask_running == aid and aid in self._ai_running:
+                self._ai_running[aid].resume = True   # its child already ended (or ends) partial: run it once more
                 state = "queued"
             else:
                 self._enqueue(s, aid)
@@ -1068,8 +1079,7 @@ class Manager:
             with self.lock:
                 if s.ask_running == aid:
                     s.ask_proc, s.ask_running, s.ask_started = None, None, 0.0
-                    if self._ai_entry is not None and self._ai_entry.aid == aid:
-                        self._ai_entry = None
+                    self._ai_running.pop(aid, None)
         shutil.rmtree(ask_dir, ignore_errors=True)
         log.info("ask %s deleted", _tag(aid))
 
@@ -1117,8 +1127,8 @@ class Manager:
 
     def ai_status(self, aid: str | None = None) -> dict:
         with self.lock:
-            return {"busy": self._ai_entry is not None, "queued": len(self.ai_queue),
-                    "ahead": self._ahead(aid) if aid else 0}
+            return {"busy": bool(self._ai_running), "queued": len(self.ai_queue),
+                    "running": len(self._ai_running), "ahead": self._ahead(aid) if aid else 0}
 
     # ------------------------------------------------------------------ Ask: helpers (callers hold self.lock)
     def _ask_session(self, sid: str) -> Session:
@@ -1257,22 +1267,39 @@ class Manager:
             raise SessionError(share_message(reset, now), 429, "share_used", {"resume_at": round(reset)})
 
     def _charge_ai(self, now: float) -> None:
-        """Counts what the running ask's child spent since the last look against its browser's and network
-        address's share. One AI child runs at a time on the whole server, so everything the ledger's spent counter
-        grew by is that child's. Under self.lock."""
+        """Counts what each running ask's child spent since the last look against its browser's and network
+        address's share. Several children may run at once: each counts its own requests in the ledger under its
+        ask (ratelimit.holder_key), so one browser is never charged for another's. Growth no child claimed (a
+        child of an older version) is charged as before only when one child runs, whose it then is. Under
+        self.lock."""
         try:
             ledger = ratelimit.Ledger(self.ledger_path(), config.GROQ_MODEL)
             spent = ledger.spent()
             seen, self._spent_seen = self._spent_seen, spent
-            e = self._ai_entry
-            if e is None or seen is None or config.MODE != "server":
+            claimed = [0, 0]
+            charges: list[tuple[AiEntry, int, int]] = []
+            for e in list(self._ai_running.values()):
+                mine = ledger.spent_by(ratelimit.holder_key(e.aid))
+                before, e.spent_seen = e.spent_seen, mine
+                if before is None:
+                    continue
+                requests, tokens = mine[0] - before[0], mine[1] - before[1]
+                claimed[0] += max(0, requests)
+                claimed[1] += max(0, tokens)
+                charges.append((e, requests, tokens))
+            if seen is not None and len(self._ai_running) == 1:
+                (e,) = self._ai_running.values()
+                rest = (spent[0] - seen[0] - claimed[0], spent[1] - seen[1] - claimed[1])
+                if rest[0] > 0 or rest[1] > 0:
+                    charges.append((e, max(0, rest[0]), max(0, rest[1])))
+            if config.MODE != "server":
                 return
-            requests, tokens = spent[0] - seen[0], spent[1] - seen[1]
-            if requests <= 0 and tokens <= 0:
-                return
-            s = self.sessions.get(e.sid)
-            ledger.charge(_user_keys(e.owner, s.client if s is not None else ""), requests=requests,
-                          tokens=tokens, t=now)
+            for e, requests, tokens in charges:
+                if requests <= 0 and tokens <= 0:
+                    continue
+                s = self.sessions.get(e.sid)
+                ledger.charge(_user_keys(e.owner, s.client if s is not None else ""), requests=requests,
+                              tokens=tokens, t=now)
         except (OSError, ValueError, SessionError) as exc:
             log.warning("ai share not counted (%s)", type(exc).__name__)
 
@@ -1297,8 +1324,8 @@ class Manager:
         ask_dir = s.dir / "asks" / aid
         if askstore.AskStore.read_state(ask_dir).get("state") not in FINAL_STATES:
             return False
-        e = self._ai_entry
-        if e is None or e.aid != aid or (ask_dir / "stop.flag").exists():     # a late Stop: no rerun (_ask_finished)
+        e = self._ai_running.get(aid)
+        if e is None or (ask_dir / "stop.flag").exists():     # a late Stop: no rerun (_ask_finished)
             return True
         return not (e.resume or (e.rerun and self._pending(ask_dir) > 0))
 
@@ -1355,8 +1382,8 @@ class Manager:
             return
         if s.ask_running == aid:
             # Its child is running: it picks new tasks up as it goes, and runs once more if it ends first.
-            if self._ai_entry is not None and self._ai_entry.aid == aid:
-                self._ai_entry.rerun = True
+            if aid in self._ai_running:
+                self._ai_running[aid].rerun = True
             return
         if any(e.aid == aid for e in self.ai_queue):
             return
@@ -1391,18 +1418,42 @@ class Manager:
         self.ai_queue[:] = [e for e in self.ai_queue if e.aid != aid]
 
     def _ahead(self, aid: str | None) -> int:
-        """How many questions will be read before this one: the running one, plus those queued before it that
-        could start now (a paused question waiting for its time does not hold anyone up)."""
-        if not aid:
+        """How many questions must end (or take turns) before this one starts: those running and those queued
+        before it that could start now (a paused question waiting for its time does not hold anyone up), less
+        the AI children that may run at once."""
+        if not aid or aid in self._ai_running:
             return 0
         now = time.time()
-        n = 1 if self._ai_entry is not None and self._ai_entry.aid != aid else 0
+        n = 0
         for e in self.ai_queue:
             if e.aid == aid:
-                return n
+                return max(0, len(self._ai_running) + n - self._ai_slots() + 1)
             if e.not_before <= now:
                 n += 1
         return 0
+
+    def _ai_slots(self) -> int:
+        """AI children allowed at once: config.AI_CHILDREN on a paid plan. On the free plan the key's tokens a
+        minute set the pace however many run, so config.AI_CHILDREN_FREE (1 unless set): questions then wait in
+        the queue and each is answered as soon as it can be, rather than all of them slowly together."""
+        most = max(1, int(config.AI_CHILDREN))
+        free = max(1, min(most, int(config.AI_CHILDREN_FREE)))
+        if free >= most:
+            return most
+        try:
+            return most if self._paid_plan() else free
+        except Exception as exc:          # a ledger that cannot be read: the safe number
+            log.info("ai plan not read (%s)", type(exc).__name__)
+            return free
+
+    def _paid_plan(self) -> bool:
+        """Groq's stated limits (kept in the ledger by the children) or the owner's settings say a paid plan."""
+        ledger = ratelimit.Ledger(self.ledger_path(), config.GROQ_MODEL)
+        return ratelimit.Limiter(ledger, tpm=config.GROQ_TOKENS_PER_MINUTE, rpd=config.GROQ_REQUESTS_PER_DAY,
+                                 tpd=config.GROQ_TOKENS_PER_DAY, owner_set=config.GROQ_LIMITS_SET).paid
+
+    def _owner_running(self, owner: str) -> bool:
+        return any(e.owner == owner for e in self._ai_running.values())
 
     @staticmethod
     def _hold(ask_dir: Path) -> None:
@@ -1454,19 +1505,12 @@ class Manager:
         return (self.app_dir or self.root.parent) / "ai-ledger.json"
 
     # ------------------------------------------------------------------ Ask: the scheduler's part (under self.lock)
-    def _make_room_for_readers(self) -> None:
-        """A file waiting to be read outranks a pre-index: stop the newest pre-index when the slots are full.
-        It is built again from scratch later."""
-        if not any(sid in self.sessions and self.sessions[sid].state == "queued" for sid in self.queue):
-            return
-        building = [s for s in self.sessions.values() if s.preindex is not None and not s.index_reset]
-        if not building or self._running() + len(building) < config.MAX_PARALLEL_JOBS:
-            return
-        newest = max(building, key=lambda s: s.index_started)
-        newest.index_reset = True
-        newest.index_stopping = newest.index_stopping or time.time()
-        newest.preindex.terminate()
-        log.info("session %s pre-index stopped to make room for reading a file", newest.id[:6])
+    def _reader_slots(self) -> int:
+        """Files read at once: the job slots a pre-index being built does not hold, and always at least one. A
+        pre-index is never stopped to make room for reading a file (all it had done would be lost and built again
+        from scratch): a file that finds the slots full waits its turn in the queue instead."""
+        building = sum(1 for s in self.sessions.values() if s.preindex is not None and not s.index_stopping)
+        return max(1, config.MAX_PARALLEL_JOBS - building)
 
     def _start_preindex(self, now: float) -> None:
         if not config.ask_enabled():
@@ -1619,10 +1663,16 @@ class Manager:
         p.join(0)
         code = p.exitcode
         self._charge_ai(time.time())  # its last requests, before the entry is let go
-        aid, entry = s.ask_running, self._ai_entry
+        pid = getattr(p, "pid", None)
+        if code not in (askjob.EXIT_DONE, askjob.EXIT_PAUSED, askjob.EXIT_DEADLINE, EXIT_YIELD) and \
+                isinstance(pid, int) and pid != os.getpid():
+            try:            # killed or crashed: the places it held in the shared minute window are let go
+                ratelimit.Ledger(self.ledger_path(), config.GROQ_MODEL).forget_process(pid)
+            except (OSError, ValueError) as exc:
+                log.info("ask child's minute window not cleared (%s)", type(exc).__name__)
+        aid = s.ask_running
+        entry = self._ai_running.pop(aid, None) if aid is not None else None
         s.ask_proc, s.ask_running, s.ask_started = None, None, 0.0
-        if entry is not None and entry.aid == aid:
-            self._ai_entry = None
         if aid is None or aid not in s.asks:
             return
         ask_dir = s.dir / "asks" / aid
@@ -1688,12 +1738,21 @@ class Manager:
                 and e.not_before <= now)
 
     def _start_ask(self, now: float) -> None:
-        if self._ai_entry is not None or self.ai_broken or not self.ai_queue or not config.ask_enabled():
+        """Start queued asks, in queue order, while AI children may run (_ai_slots). One child per browser: a
+        browser's questions are answered one after another, never side by side."""
+        if self.ai_broken or not self.ai_queue or not config.ask_enabled():
             return
+        slots = None
         for e in list(self.ai_queue):
+            if slots is None:
+                slots = self._ai_slots()
+            if len(self._ai_running) >= slots:
+                return
             s = self.sessions.get(e.sid)
             if s is None or e.aid not in s.asks:
                 self.ai_queue.remove(e)
+                continue
+            if e.aid in self._ai_running or s.ask_proc is not None or self._owner_running(e.owner):
                 continue
             if not self._could_start(e, now):
                 continue
@@ -1707,8 +1766,7 @@ class Manager:
                     current = askstore.AskStore.read_state(ask_dir)
                     self._set_state(ask_dir, "partial", partial_label(current, WHY_ENDING), kind="partial")
                 continue
-            if self._launch_ask(s, e, deadline, now):
-                return
+            self._launch_ask(s, e, deadline, now)
 
     def _launch_ask(self, s: Session, e: AiEntry, deadline: float, now: float) -> bool:
         ask_dir = s.dir / "asks" / e.aid
@@ -1728,6 +1786,13 @@ class Manager:
         except Exception as exc:          # a guard only: the ask runs without it
             log.info("ask %s share not noted (%s)", _tag(e.aid), type(exc).__name__)
         try:
+            # what the ledger counts for this ask from now on is charged to its browser (_charge_ai)
+            e.spent_seen = ratelimit.Ledger(self.ledger_path(), config.GROQ_MODEL).spent_by(
+                ratelimit.holder_key(e.aid))
+        except (OSError, ValueError) as exc:
+            e.spent_seen = None
+            log.info("ask %s spending not noted (%s)", _tag(e.aid), type(exc).__name__)
+        try:
             p = self.ask_launcher(AskLaunch(ask_dir=ask_dir, session_dir=s.dir, ledger=self.ledger_path(),
                                             deadline=deadline, ai=ai, debug=_debug()))
             p.start()
@@ -1739,16 +1804,21 @@ class Manager:
         e.rerun = e.yielded = e.resume = False
         e.yielded_at = 0.0
         s.ask_proc, s.ask_running, s.ask_started = p, e.aid, now
-        self._ai_entry = e
-        log.info("ask %s round started", _tag(e.aid))
+        self._ai_running[e.aid] = e
+        log.info("ask %s round started (%d running)", _tag(e.aid), len(self._ai_running))
         return True
 
     def _take_turns(self, now: float) -> None:
-        """After a full slice, the running child yields to a waiting question (it continues later). A child asked
-        to yield that is still running YIELD_GRACE_S later is stuck inside one step (no batch ends): it is stopped,
-        so one question never holds the AI for everyone."""
-        e = self._ai_entry
-        if e is not None and e.yielded:
+        """When every AI child is busy and a question waits, the child that has run longest past a full slice
+        yields to it (it continues later), one at a time. A child asked to yield that is still running
+        YIELD_GRACE_S later is stuck inside one step (no batch ends): it is stopped, so one question never holds
+        the AI for everyone."""
+        running = list(self._ai_running.values())
+        yielding = False
+        for e in running:
+            if not e.yielded:
+                continue
+            yielding = True
             s = self.sessions.get(e.sid)
             p = s.ask_proc if s is not None else None
             if p is not None and e.yielded_at and now - e.yielded_at > YIELD_GRACE_S and p.is_alive():
@@ -1759,14 +1829,21 @@ class Manager:
                 if p.is_alive():
                     p.kill()
                     p.join(2)
+        if yielding or not running:
             return
-        if e is None:
+        over = []
+        for e in running:
+            s = self.sessions.get(e.sid)
+            if s is not None and s.ask_proc is not None and now - s.ask_started >= config.AI_SLICE_SECONDS:
+                over.append((s.ask_started, e, s))
+        if not over:
             return
-        s = self.sessions.get(e.sid)
-        if s is None or s.ask_proc is None or now - s.ask_started < config.AI_SLICE_SECONDS:
+        if not any(x.aid not in self._ai_running and not self._owner_running(x.owner) and self._could_start(x, now)
+                   for x in self.ai_queue):
             return
-        if not any(x.aid != e.aid and self._could_start(x, now) for x in self.ai_queue):
-            return
+        if len(running) < self._ai_slots():
+            return          # a child may still start: the waiting question starts without anyone yielding
+        _, e, s = min(over, key=lambda o: o[0])
         try:
             (s.dir / "asks" / e.aid / "yield.flag").touch()
             e.yielded, e.yielded_at = True, now

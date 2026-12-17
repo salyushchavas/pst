@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import sqlite3
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 
-from . import indexdb, skills
+from . import indexdb, skills, textutil
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:          # pragma: no cover - Python without zoneinfo: the offset alone is used
+    ZoneInfo = None
 
 TYPE_GROUPS = {
     "mail": ("mail", "report", "post"),
@@ -36,6 +43,8 @@ SORTS = {
     "conversation": "i.thread_size DESC, i.thread_key, i.date DESC",
 }
 
+UNREAD_TYPES = "('mail','meeting','post','report')"
+
 _TOKEN = re.compile(r'(-?)(?:([a-zA-Z]+):)?(?:"([^"]*)"|(\S+))')
 _DATE = re.compile(r"^\d{4}(-\d{2}(-\d{2})?)?$")
 
@@ -46,6 +55,129 @@ class Query:
     params: list = field(default_factory=list)
     match: str | None = None
     exclude_match: str | None = None
+    # For "best match" only (rank_sql), never for which emails match: each searched word as a whole word (no
+    # prefix star), and the plain words in the order typed (a phrase, a person's name)
+    rank_words: list[str] = field(default_factory=list)
+    words: list[str] = field(default_factory=list)
+    # the query looks inside the items (words, skills, attachment text, resumes, recipients), so an email attached
+    # to another is a result of its own; filters alone (dates, type, read, folder) list top-level items only
+    searched: bool = False
+
+
+# ---------------------------------------------------------------------------------------------- the user's days
+# The search box reads dates as the user's own days, as the list shows them (the browser's time zone): an email sent
+# at 9 PM in New York on May 31 is May 31, not the UTC June 1. The browser sends its zone's name (tzname, so daylight
+# saving is read for each date as the list reads it) and its offset now (tz, minutes east of UTC, as the Ask reads
+# days), used when this Python has no zone data. With neither, days are UTC days as stored. All-day calendar items
+# are stored as midnight UTC of their day and stay on that day.
+_UTC_NAMES = frozenset({"utc", "etc/utc", "etc/uct", "uct", "gmt", "etc/gmt", "zulu", "etc/zulu", "universal",
+                        "etc/universal", "greenwich", "etc/greenwich"})
+_ZONE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_+-]{0,40}(?:/[A-Za-z0-9_+-]{1,40}){0,3}")
+_OFFSET = re.compile(r"[+-]\d{1,4}")
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ONE_DAY = timedelta(days=1)
+
+
+@functools.lru_cache(maxsize=64)
+def _tzinfo(key: str):
+    """A zone key ("America/New_York", or "-240": minutes east of UTC) as a tzinfo; None when unusable."""
+    if _OFFSET.fullmatch(key):
+        n = textutil.tz_minutes(int(key))
+        return timezone(timedelta(minutes=n)) if n else None
+    if ZoneInfo is None or not _ZONE_NAME.fullmatch(key):
+        return None
+    try:
+        return ZoneInfo(key)
+    except Exception:        # unknown name, or no zone data on this computer
+        return None
+
+
+def zone_of(params: dict) -> str | None:
+    """The user's time zone as the request gives it (tzname, else tz), as a key for box_day; None for UTC."""
+    name = str(params.get("tzname") or "").strip()
+    if name.lower() in _UTC_NAMES:
+        return None
+    if name and _tzinfo(name) is not None:
+        return name
+    raw = params.get("tz")
+    try:
+        n = textutil.tz_minutes(int(str(raw).strip())) if raw not in (None, "", True, False) else 0
+    except ValueError:
+        n = 0
+    return f"{n:+d}" if n else None
+
+
+def box_day(iso, all_day, key) -> str:
+    """An item's day ("YYYY-MM-DD") in the zone `key`, "" when it has no date. All-day items keep their stored day."""
+    s = str(iso or "").strip()
+    try:
+        day = date.fromisoformat(s[:10])
+    except ValueError:
+        return ""
+    tz = None if all_day or not key else _tzinfo(str(key))
+    if tz is None or len(s) < 16 or s[10] not in "T ":
+        return day.isoformat()
+    try:
+        t = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return day.isoformat()
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return t.astimezone(tz).date().isoformat()
+
+
+def day_function(conn: sqlite3.Connection) -> None:
+    """box_day(date, all_day, zone) for the SQL of build(): call on a connection before running it."""
+    conn.create_function("box_day", 3, box_day, deterministic=True)
+
+
+def _day_range(first: date | None, end: date | None, zone: str) -> tuple[str, list]:
+    """Items on the user's days [first, end). A zone moves a day by at most 14 hours, so only items within a day of
+    an edge are read one by one (box_day); the rest are decided by the stored UTC date (which the date index reads)."""
+    where: list[str] = []
+    args: list = []
+    if first is not None:
+        where.append("i.date >= ? AND (i.date >= ? OR box_day(i.date, i.all_day, ?) >= ?)")
+        args += [(first - _ONE_DAY).isoformat(), (first + _ONE_DAY).isoformat(), zone, first.isoformat()]
+    if end is not None:
+        where.append("i.date < ? AND i.date > '' AND (i.date < ? OR box_day(i.date, i.all_day, ?) < ?)")
+        args += [(end + _ONE_DAY).isoformat(), (end - _ONE_DAY).isoformat(), zone, end.isoformat()]
+    return "(" + " AND ".join(where) + ")", args
+
+
+def _span(value: str) -> tuple[date, date] | None:
+    """The days a year ("2024"), a month ("2024-03") or a day ("2024-03-31") covers: [first, end). None for no date,
+    or one so far out (years 1 and 9999) that a day either side of it is no date."""
+    try:
+        if re.fullmatch(r"\d{4}", value):
+            first = date(int(value), 1, 1)
+            end = date(first.year + 1, 1, 1)
+        elif re.fullmatch(r"\d{4}-\d{2}", value):
+            first = date(int(value[:4]), int(value[5:]), 1)
+            end = (first + timedelta(days=31)).replace(day=1)
+        elif _DAY.fullmatch(value):
+            first = date.fromisoformat(value)
+            end = first + _ONE_DAY
+        else:
+            return None
+        first - _ONE_DAY, end + _ONE_DAY       # noqa: B018 - both edges have a day around them
+    except (ValueError, OverflowError):
+        return None
+    return first, end
+
+
+def _days_cond(fld: str, value: str, zone: str | None, query: Query) -> bool:
+    """after:, before:, year: and month: (typed, or the sidebar's) on the user's days. False when there is no zone
+    or the value is no date (the caller then compares the stored UTC dates as before)."""
+    span = _span(value) if zone else None
+    if span is None:
+        return False
+    first, end = span
+    sql, args = _day_range(first if fld != "before" else None,
+                           first if fld == "before" else None if fld == "after" else end, zone)
+    query.where.append(sql)
+    query.params.extend(args)
+    return True
 
 
 def _fts_term(text: str, phrase: bool) -> str | None:
@@ -70,6 +202,7 @@ _ATT_ANY = ("SELECT a.item_id FROM attachments a WHERE a.blob IN (SELECT t.blob 
 
 
 def _skill_cond(family: str, neg: bool, attachments_only: bool, query: Query) -> None:
+    query.searched |= not neg
     source = " AND source = 'attachment'" if attachments_only else ""
     cond = f"i.id IN (SELECT item_id FROM ix.item_skills WHERE family = ?{source})"
     query.where.append(f"NOT ({cond})" if neg else cond)
@@ -123,12 +256,13 @@ _ATT_ROLE = ("i.id IN (SELECT a.item_id FROM attachments a JOIN ix.att_text t ON
              "WHERE a.inline = 0 AND t.{col} = 1)")
 
 
-def parse_search(q: str, query: Query, *, has_index: bool = False) -> None:
+def parse_search(q: str, query: Query, *, has_index: bool = False, zone: str | None = None) -> None:
     """Turn the search box text into an FTS5 MATCH expression plus SQL filters.
 
     With the question index attached (has_index): skill:<name> finds emails tagged with that skill;
     in:attachments searches the plain words in attachment text; a plain C#, C++, .NET or Node.js is searched
-    as that skill (the plain index cannot see the symbols); and "java" no longer matches "javascript"."""
+    as that skill (the plain index cannot see the symbols); and "java" no longer matches "javascript".
+    zone (zone_of): after:, before: and year: are the user's days (box_day must be on the connection)."""
     tokens = []
     for m in _TOKEN.finditer(q or ""):
         neg, fld, phrase, word = m.group(1), (m.group(2) or "").lower(), m.group(3), m.group(4)
@@ -140,6 +274,7 @@ def parse_search(q: str, query: Query, *, has_index: bool = False) -> None:
         raise SearchError(PREPARING)
 
     positives: list[str] = []
+    exact: list[str | None] = []        # each of positives without the stars bare words get (None: it has none)
     negatives: list[str] = []
     att_positives: list[str] = []
     att_negatives: list[str] = []
@@ -158,10 +293,12 @@ def parse_search(q: str, query: Query, *, has_index: bool = False) -> None:
             if not has_index:
                 raise SearchError(PREPARING)
             cond = _ATT_ROLE.format(col="is_" + value.lower().rstrip("s"))
+            query.searched |= not neg
             query.where.append(f"NOT ({cond})" if neg else cond)
             continue
         if fld in ("cc", "bcc") and not in_or_group and _recipient_cond(fld, value, phrase is not None, bool(neg),
                                                                         query):
+            query.searched |= not neg
             continue
         if fld == "is":
             v = value.lower()
@@ -174,6 +311,9 @@ def parse_search(q: str, query: Query, *, has_index: bool = False) -> None:
             if cond:
                 query.where.append(f"NOT ({cond})" if neg else cond)
                 continue
+        if (fld in ("before", "after") and _DATE.match(value) or fld == "year" and value.isdigit()) \
+                and _days_cond(fld, value, zone, query):
+            continue
         if fld in ("before", "after") and _DATE.match(value):
             if fld == "before":
                 query.where.append("i.date < ?")
@@ -224,22 +364,32 @@ def parse_search(q: str, query: Query, *, has_index: bool = False) -> None:
             continue
         col = FIELD_COLUMNS.get(fld)
         expr = f"{col} : {term}" if col else term
+        # the same term as a whole word, for "best match" only: "ben" before Bench and Benhamou (ben* finds all)
+        whole = None if not term.endswith("*") else f"{col} : {term[:-1]}" if col else term[:-1]
         # In attachment mode the plain words search attachment text; field terms (from:, subject:) still
         # search the email. An OR only joins two terms that search the same place.
         target_pos, target_neg = (att_positives, att_negatives) if att_mode and not fld else (positives, negatives)
         if neg:
             target_neg.append(expr)
         elif pending_or and last_list is target_pos:
+            if target_pos is positives and (exact[-1] is not None or whole is not None):
+                exact[-1] = f"({exact[-1] or positives[-1]} OR {whole or expr})"
             target_pos[-1] = f"({target_pos[-1]} OR {expr})"
             pending_or = False
         else:
             target_pos.append(expr)
+            if target_pos is positives:
+                exact.append(whole)
+                if not fld and phrase is None and not in_or_group:
+                    query.words.append(value)
             pending_or = False
             last_list = target_pos
     if positives:
         query.match = " AND ".join(positives)
+        query.rank_words = [e for e in exact if e is not None]
     if negatives:
         query.exclude_match = " OR ".join(negatives)
+    query.searched |= att_mode
     if att_positives:
         query.where.append(f"i.id IN ({_ATT_MATCH})")
         query.params.append(" AND ".join(att_positives))
@@ -252,8 +402,10 @@ def parse_search(q: str, query: Query, *, has_index: bool = False) -> None:
 
 def build(params: dict, *, has_index: bool = False) -> Query:
     """Build WHERE clauses from request parameters (all optional). has_index: the question index is
-    attached to the connection as "ix" (indexdb.attach)."""
+    attached to the connection as "ix" (indexdb.attach). With the user's time zone (tzname, tz) the dates are their
+    own days: run the SQL on a connection with day_function."""
     query = Query()
+    zone = zone_of(params)
     query.where.append("i.parent_item_id IS NULL" if not params.get("q") else "1=1")
 
     if params.get("folder"):
@@ -275,16 +427,20 @@ def build(params: dict, *, has_index: bool = False) -> Query:
     if params.get("domain"):
         query.where.append("i.sender_domain = ?")
         query.params.append(params["domain"])
-    if params.get("year"):
+    if params.get("year") and not (re.fullmatch(r"\d{4}", str(params["year"]))
+                                   and _days_cond("year", str(params["year"]), zone, query)):
         query.where.append("substr(i.date,1,4) = ?")
         query.params.append(str(params["year"]))
-    if params.get("month"):
+    if params.get("month") and not (re.fullmatch(r"\d{4}-\d{2}", str(params["month"]))
+                                    and _days_cond("month", str(params["month"]), zone, query)):
         query.where.append("substr(i.date,1,7) = ?")
         query.params.append(str(params["month"]))
-    if params.get("after"):
+    if params.get("after") and not (_DAY.fullmatch(str(params["after"]))
+                                    and _days_cond("after", str(params["after"]), zone, query)):
         query.where.append("i.date >= ?")
         query.params.append(params["after"])
-    if params.get("before"):
+    if params.get("before") and not (_DAY.fullmatch(str(params["before"]))
+                                     and _days_cond("before", str(params["before"]), zone, query)):
         query.where.append("i.date < ?")
         query.params.append(params["before"])
     if params.get("has_att") in ("1", 1, True, "true"):
@@ -292,7 +448,9 @@ def build(params: dict, *, has_index: bool = False) -> Query:
     if params.get("att_kind"):
         query.where.append("EXISTS (SELECT 1 FROM attachments a WHERE a.item_id = i.id AND a.inline = 0 AND a.kind = ?)")
         query.params.append(params["att_kind"])
-    for flag, cond in (("unread", "i.is_read = 0"), ("flagged", "i.is_flagged = 1"),
+    # Unread: the messages the count beside it counts (facets), so ticking it lists that many (a calendar item or a
+    # contact has no unread state a person sets)
+    for flag, cond in (("unread", f"i.is_read = 0 AND i.item_type IN {UNREAD_TYPES}"), ("flagged", "i.is_flagged = 1"),
                        ("important", "i.importance = 2"), ("recovered", "i.provenance = 'orphan'")):
         if params.get(flag) in ("1", 1, True, "true"):
             query.where.append(cond)
@@ -310,7 +468,11 @@ def build(params: dict, *, has_index: bool = False) -> Query:
         query.params.append(params["thread"])
 
     if params.get("q"):
-        parse_search(str(params["q"])[:500], query, has_index=has_index)
+        parse_search(str(params["q"])[:500], query, has_index=has_index, zone=zone)
+        # Words also find an attached email (as its own result); filters alone ("year:2024", "is:unread") list
+        # what the same filters chosen in the sidebar list, so the two counts agree
+        if not (query.match or query.searched):
+            query.where[0] = "i.parent_item_id IS NULL"
     return query
 
 
@@ -357,8 +519,58 @@ class SearchError(ValueError):
     pass
 
 
+# bm25's weight for each fts column: subject, sender, recipients, body, attachment names, other fields
+BM25 = "bm25(fts, 6.0, 4.0, 2.0, 1.0, 3.0, 2.0)"
+_IN_FTS = "(i.id IN (SELECT rowid FROM fts WHERE fts MATCH ?))"
+_PEOPLE_COLS = "{sender_text recipients_text}"
+
+
+def _name_words(db: sqlite3.Connection, words: list[str]) -> list[str]:
+    """The words that are a token of a known person's name (the index's people), lowercased."""
+    out: list[str] = []
+    for w in words[:4]:
+        w = w.lower()
+        if not re.fullmatch(r"[^\W\d_]{2,40}", w):
+            continue
+        try:
+            if db.execute("SELECT 1 FROM ix.people WHERE kind <> 'role' AND ' ' || name_key || ' ' LIKE ? LIMIT 1",
+                          (f"% {w} %",)).fetchone() is not None:
+                out.append(w)
+        except sqlite3.Error:
+            return []
+    return out
+
+
+def rank_sql(db: sqlite3.Connection, query: Query, *, has_index: bool = False) -> tuple[str, list]:
+    """ORDER BY for "best match" over `query`'s matches (the caller adds its date order after it), and its
+    arguments, which come after the WHERE's. The emails found and their count never change; only the order:
+      1. the most words found as whole words: "ben" (Ben Ortiz) before Bench and Benhamou, which ben* also finds;
+      2. two or more words found together as typed ("offer letter", "Ravi Kumar");
+      3. a person's name (a word of a name the index knows) found in who sent it or whom it was sent to;
+      4. bm25, the subject and the people weighing most.
+    Shared by the search box (list_items) and the Ask's search tool."""
+    parts: list[str] = []
+    args: list = []
+    words = query.rank_words[:8]
+    if words:
+        parts.append("(" + " + ".join([_IN_FTS] * len(words)) + ") DESC")
+        args += words
+    plain = [w for w in query.words if _fts_term(w, True)][:8]
+    if len(plain) >= 2:
+        parts.append(f"{_IN_FTS} DESC")
+        args.append(_fts_term(" ".join(plain), True))
+    names = _name_words(db, plain) if has_index and plain else []
+    if names:
+        parts.append(f"{_IN_FTS} DESC")
+        args.append(f"{_PEOPLE_COLS} : (" + " AND ".join(_fts_term(w, True) for w in names) + ")")
+    parts.append(BM25)
+    return ", ".join(parts), args
+
+
 def list_items(db: sqlite3.Connection, params: dict, offset: int = 0, limit: int = 100) -> dict:
-    query = build(params, has_index=indexdb.has_index(db))
+    has_index = indexdb.has_index(db)
+    query = build(params, has_index=has_index)
+    day_function(db)
     where, args = _where(query)
     sort = params.get("sort") or ("relevance" if query.match else "newest")
     limit = max(1, min(int(limit), 500))
@@ -367,12 +579,13 @@ def list_items(db: sqlite3.Connection, params: dict, offset: int = 0, limit: int
     try:
         total = db.execute(f"SELECT COUNT(*) FROM items i WHERE {where}", args).fetchone()[0]
         if sort == "relevance" and query.match:
+            rank, rargs = rank_sql(db, query, has_index=has_index)
             sql = f"""SELECT {LIST_COLUMNS},
                         snippet(fts, 3, char(2), char(3), ' … ', 14) AS snip
                       FROM fts JOIN items i ON i.id = fts.rowid
                       WHERE fts MATCH ? AND {jwhere}
-                      ORDER BY bm25(fts, 6.0, 4.0, 2.0, 1.0, 3.0, 2.0), i.date DESC LIMIT ? OFFSET ?"""
-            rows = db.execute(sql, [query.match, *jargs, limit, offset]).fetchall()
+                      ORDER BY {rank}, i.date DESC LIMIT ? OFFSET ?"""
+            rows = db.execute(sql, [query.match, *jargs, *rargs, limit, offset]).fetchall()
         else:
             order = SORTS.get(sort, SORTS["newest"])
             if query.match:
@@ -400,21 +613,34 @@ def list_items(db: sqlite3.Connection, params: dict, offset: int = 0, limit: int
     return {"total": total, "offset": offset, "items": items, "sort": sort}
 
 
+# An item's year, on the user's days with a zone: only an item within a day of New Year is read one by one
+# (a zone moves a time by at most 14 hours)
+_YEAR_IN_ZONE = ("CASE WHEN substr(i.date,6,5) BETWEEN '01-02' AND '12-30' THEN substr(i.date,1,4) "
+                 "ELSE substr(box_day(i.date, i.all_day, ?),1,4) END")
+
+
 def facets(db: sqlite3.Connection, params: dict) -> dict:
-    query = build(params, has_index=indexdb.has_index(db))
+    """The counts beside the filters. Each is the number of items the list shows when that filter is chosen too
+    (the same rules, the user's days for the years)."""
+    has_index = indexdb.has_index(db)
+    query = build(params, has_index=has_index)
+    day_function(db)
+    zone = zone_of(params)
     where, args = _where(query)
 
-    def rows(sql, extra=()):
+    def rows(sql, extra=(), pre=()):
         try:
-            return db.execute(sql, [*args, *extra]).fetchall()
+            return db.execute(sql, [*pre, *args, *extra]).fetchall()
         except sqlite3.OperationalError:
             return []
 
     base = f"FROM items i WHERE {where}"
     out: dict = {}
     out["types"] = {r[0]: r[1] for r in rows(f"SELECT i.item_type, COUNT(*) {base} GROUP BY 1")}
+    year = _YEAR_IN_ZONE if zone else "substr(i.date,1,4)"
     out["years"] = [[r[0], r[1]] for r in rows(
-        f"SELECT substr(i.date,1,4) y, COUNT(*) {base} AND i.date IS NOT NULL GROUP BY 1 ORDER BY 1 DESC")]
+        f"SELECT {year} y, COUNT(*) {base} AND i.date IS NOT NULL GROUP BY 1 ORDER BY 1 DESC",
+        pre=[zone] if zone else [])]
     out["senders"] = [{"email": r[0], "name": r[1], "count": r[2]} for r in rows(
         f"""SELECT CASE WHEN i.sender_email <> '' THEN i.sender_email ELSE i.sender_name END k,
                    MAX(i.sender_name), COUNT(*) n {base} AND (i.sender_email <> '' OR i.sender_name <> '')
@@ -429,7 +655,7 @@ def facets(db: sqlite3.Connection, params: dict) -> dict:
         f"""SELECT a.kind, COUNT(DISTINCT a.item_id) n FROM attachments a JOIN items i ON i.id = a.item_id
             WHERE a.inline = 0 AND {where} GROUP BY 1 ORDER BY n DESC""")]
     out["direction"] = {r[0]: r[1] for r in rows(f"SELECT i.direction, COUNT(*) {base} AND i.direction <> '' GROUP BY 1")}
-    flags = rows(f"""SELECT SUM(i.att_count > 0), SUM(i.is_read = 0 AND i.item_type IN ('mail','meeting','post','report')),
+    flags = rows(f"""SELECT SUM(i.att_count > 0), SUM(i.is_read = 0 AND i.item_type IN {UNREAD_TYPES}),
                             SUM(i.is_flagged), SUM(i.importance = 2), SUM(i.dup_of IS NOT NULL),
                             SUM(i.provenance = 'orphan'), COUNT(*) {base}""")
     if flags:
@@ -437,18 +663,34 @@ def facets(db: sqlite3.Connection, params: dict) -> dict:
         out["flags"] = {"has_att": f[0] or 0, "unread": f[1] or 0, "flagged": f[2] or 0, "important": f[3] or 0,
                         "duplicates": f[4] or 0, "recovered": f[5] or 0}
         out["total"] = f[6] or 0
+        if params.get("hide_dups") in ("1", 1, True, "true"):
+            # while they are hidden: the copies it hides (never 0 beside a toggle that is hiding some)
+            shown = build({k: v for k, v in params.items() if k != "hide_dups"}, has_index=has_index)
+            swhere, sargs = _where(shown)
+            try:
+                out["flags"]["duplicates"] = db.execute(
+                    f"SELECT COUNT(*) FROM items i WHERE {swhere} AND i.dup_of IS NOT NULL", sargs).fetchone()[0] or 0
+            except sqlite3.OperationalError:
+                pass
     return out
 
 
-def overview(db: sqlite3.Connection) -> dict:
-    """Numbers for the mailbox overview page."""
+def overview(db: sqlite3.Connection, params: dict | None = None) -> dict:
+    """Numbers for the mailbox overview page. params: the user's time zone (tzname, tz), for the months."""
     def q(sql, *a):
         return db.execute(sql, a).fetchall()
     top = "parent_item_id IS NULL"
+    zone = zone_of(params or {})
+    day_function(db)
+    # a month on the user's days, as the month filter a bar sets reads it (only days 1 and 28-31 read one by one)
+    month = ("CASE WHEN substr(date,9,2) BETWEEN '02' AND '27' THEN substr(date,1,7) "
+             "ELSE substr(box_day(date, all_day, ?),1,7) END") if zone else "substr(date,1,7)"
+    mail = ",".join(f"'{t}'" for t in TYPE_GROUPS["mail"])
     return {
+        # the emails a bar's click lists (that month, type email): the same types as the "emails" total
         "by_month": [[r[0], r[1]] for r in q(
-            f"SELECT substr(date,1,7) m, COUNT(*) FROM items WHERE {top} AND date IS NOT NULL "
-            "AND item_type IN ('mail','meeting','post','report') GROUP BY 1 ORDER BY 1")],
+            f"SELECT {month} m, COUNT(*) FROM items WHERE {top} AND date IS NOT NULL "
+            f"AND item_type IN ({mail}) GROUP BY 1 ORDER BY 1", *([zone] if zone else []))],
         "top_senders": [{"email": r[0], "name": r[1], "count": r[2]} for r in q(
             f"""SELECT sender_email, MAX(sender_name), COUNT(*) n FROM items WHERE {top} AND sender_email <> ''
                 AND item_type IN ('mail','meeting','post','report') GROUP BY 1 ORDER BY n DESC LIMIT 10""")],

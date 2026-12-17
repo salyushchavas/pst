@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import urllib.parse
 from html.parser import HTMLParser
 
 import nh3
@@ -49,6 +50,41 @@ _ALLOWED_CSS = {
 
 _REMOTE = re.compile(r"^\s*(https?:)?//", re.I)
 
+# "background: #0a66c2" (the shorthand most email buttons use) is not an allowed property, so it was dropped
+# while "color: #ffffff" stayed: white words on a white page. Its colour is kept as background-color; nothing
+# else of it (url(), pictures, positions) ever is.
+_BACKGROUND = re.compile(r"(?<![\w-])background\s*:\s*([^;]*)", re.I)
+_CSS_COLOR = re.compile(r"#[0-9a-f]{3,8}(?![\w-])|\b(?:rgba?|hsla?)\([\w\s.,%/+-]*\)|"
+                        r"(?<![\w#-])(?!(?:none|transparent|inherit|initial|"
+                        r"unset|revert|important|repeat|no-repeat|repeat-x|repeat-y|space|round|scroll|fixed|"
+                        r"local|center|top|bottom|left|right|auto|cover|contain|border-box|padding-box|content-box|"
+                        r"url|var|calc|image|linear-gradient|radial-gradient)(?![\w-]))[a-z]{3,20}(?![\w(-])", re.I)
+# A link holding only pictures whose source was removed (remote pictures are never loaded) shows an empty box:
+# it gets the site it opens as its words. nh3 writes every attribute in double quotes.
+_PICTURE_ONLY_LINK = re.compile(r'(<a\s[^>]*?\bhref="([^"]+)"[^>]*>)((?:\s|<img\b[^>]*>)*)(</a>)', re.I)
+_IMG_TAG = re.compile(r"<img\b[^>]*>", re.I)
+
+
+def _background_color(style: str) -> str:
+    def one(m: re.Match) -> str:
+        value = re.sub(r"url\s*\([^)]*\)?", " ", m.group(1), flags=re.I)
+        color = _CSS_COLOR.search(value)
+        return f"background-color:{color.group(0)}" if color else ""
+    return _BACKGROUND.sub(one, style) if "background" in style.lower() else style
+
+
+def _picture_link_words(cleaned: str) -> str:
+    def one(m: re.Match) -> str:
+        imgs = _IMG_TAG.findall(m.group(3))
+        if not imgs or any(re.search(r'\ssrc="', t) or re.search(r'\salt="[^"]*\S', t) for t in imgs):
+            return m.group(0)            # a picture shown, or its alt words shown in its place
+        if all(re.search(r'\s(?:width|height)="\s*[0-2](?:px)?\s*"', t) for t in imgs):
+            return m.group(0)            # a tracking pixel: nothing to show
+        host = urllib.parse.urlsplit(html.unescape(m.group(2))).hostname or ""
+        words = f"Link: {host}" if host else "Link"
+        return m.group(1) + html.escape(words) + m.group(4)
+    return _PICTURE_ONLY_LINK.sub(one, cleaned) if "<img" in cleaned else cleaned
+
 
 class _Counter:
     def __init__(self):
@@ -79,7 +115,11 @@ def sanitize(raw_html: str) -> tuple[str, int]:
             low = v.lower()
             if low.startswith(("http://", "https://", "mailto:", "#")):
                 return v
+            if low.startswith("//") and len(v) > 2:
+                return "https:" + v      # a link with no scheme ("//host/file.pdf") opens over https
             return None
+        if attr == "style":
+            return _background_color(value)
         return value
 
     cleaned = nh3.clean(
@@ -93,7 +133,7 @@ def sanitize(raw_html: str) -> tuple[str, int]:
         link_rel="noopener noreferrer nofollow",
         strip_comments=True,
     )
-    return cleaned, counter.remote_images
+    return _picture_link_words(cleaned), counter.remote_images
 
 
 _URL = re.compile(r"(https?://[^\s<>\"']+)", re.I)
@@ -114,18 +154,177 @@ def text_to_html(text: str) -> str:
     return '<div class="pstv-plain">' + "".join(out) + "</div>"
 
 
+# ---------------------------------------------------------------------------------------------------------
+# Links as text: where a link points, written after its words for the AI to read ("Download the file
+# (https://…)"). Only http, https and mailto links: never javascript:, data:, file: or a tracking pixel.
+
+LINK_CHARS = 300         # a longer address (a tracking link) is named by its site only: never cut part-way
+MAX_LINKS = 40           # addresses written for one email; links after that keep their words only
+_SAFELINKS = re.compile(r"^https?://[a-z0-9.-]*\.safelinks\.protection\.outlook\.com/", re.I)
+_SAFELINKS_IN_TEXT = re.compile(r"https?://[a-z0-9.-]*\.safelinks\.protection\.outlook\.com/\?[^\s<>\"'()\[\]]+", re.I)
+_HREF = re.compile(r"<a\b[^>]*?\shref\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>]+))", re.I)
+# a web address in text as the AI reads it: in brackets ("(https://…)", "<https://…>") or bare
+_URL_SPAN = re.compile(r"[(<]?(?:https?://|mailto:)[^\s<>\"]+[)>]?", re.I)
+
+
+def link_target(href: str | None) -> str | None:
+    """The address a link opens, as it is read: http, https or mailto only ("//host/x" is https), an Outlook
+    Safe Links wrapper unwrapped to the address it guards; None for any other link."""
+    v = "".join(str(href or "").split())
+    if v.startswith("//") and len(v) > 2:
+        v = "https:" + v
+    low = v.lower()
+    if low.startswith("mailto:"):
+        address = urllib.parse.unquote(v[7:].split("?", 1)[0]).strip()
+        return f"mailto:{address}" if "@" in address else None
+    if not low.startswith(("http://", "https://")) or len(v) <= len("https://"):
+        return None
+    for _ in range(2):                  # a wrapped link can be wrapped once more
+        if not _SAFELINKS.match(v):
+            break
+        inner = urllib.parse.parse_qs(urllib.parse.urlsplit(v).query).get("url") or [""]
+        if not inner[0].lower().startswith(("http://", "https://")):
+            break
+        v = "".join(inner[0].split())
+    return v
+
+
+def link_targets(raw_html: str) -> list[str]:
+    """Every http, https and mailto link of an HTML body, as link_target reads it, once each in order (what an
+    answer that quotes a link can be checked against)."""
+    out: list[str] = []
+    for m in _HREF.finditer(raw_html or ""):
+        url = link_target(html.unescape(m.group(1) or m.group(2) or m.group(3) or ""))
+        if url and url not in out:
+            out.append(url)
+    return out
+
+
+def links_missing(raw_html: str, text: str) -> bool:
+    """Whether a plain text body leaves out an address its HTML links to. Outlook writes "words<https://…>"
+    in the plain text it keeps; a plain text made from the HTML (or written apart from it) has none."""
+    if "href" not in (raw_html or "").lower():
+        return False
+    low = (text or "").casefold()
+    for m in _HREF.finditer(raw_html):
+        raw = "".join(html.unescape(m.group(1) or m.group(2) or m.group(3) or "").split())
+        url = link_target(raw)
+        if not url:
+            continue
+        if url.startswith("mailto:"):
+            if url[7:].casefold() not in low:
+                return True
+        elif raw.casefold() not in low and url.casefold() not in low:
+            return True
+    return False
+
+
+def unwrap_safelinks(text: str) -> str:
+    """Outlook Safe Links addresses in a plain text as the addresses they guard (for reading only)."""
+    if "safelinks" not in text.lower():
+        return text
+    return _SAFELINKS_IN_TEXT.sub(lambda m: link_target(m.group(0)) or m.group(0), text)
+
+
+def link_shown(url: str) -> str:
+    """How a link's address is written for reading: an email address without "mailto:", a long address by its
+    site alone (a cut address is worse than none)."""
+    if url.lower().startswith("mailto:"):
+        return url[7:]
+    if len(url) > LINK_CHARS:
+        host = urllib.parse.urlsplit(url).hostname or ""
+        return f"a link to {host}, too long to show" if host else ""
+    return url
+
+
+def _bare(s: str) -> str:
+    s = re.sub(r"^(?:https?://|mailto:)", "", s.strip().casefold())
+    return re.sub(r"^www\.", "", s).rstrip("/")
+
+
+def _pixel(attrs: dict) -> bool:
+    """A tracking pixel or a hidden picture: 0 to 2 pixels wide or high, or display:none."""
+    def tiny(v) -> bool:
+        m = re.match(r"\s*(\d+)", str(v or ""))
+        return bool(m) and int(m.group(1)) <= 2
+    style = re.sub(r"\s+", "", str(attrs.get("style") or "")).casefold()
+    return tiny(attrs.get("width")) or tiny(attrs.get("height")) or "display:none" in style or \
+        bool(re.search(r"(?:^|;)(?:width|height):[0-2](?:px)?(?:;|$)", style))
+
+
+def cut_clear(text: str, n: int) -> int:
+    """Where to cut text to keep at most n characters without cutting a web address part-way: at n, or before
+    the address that n falls inside."""
+    if len(text) <= n:
+        return len(text)
+    for m in _URL_SPAN.finditer(text, max(0, n - 4000)):
+        if m.start() >= n:
+            break
+        if m.end() > n:
+            return m.start()
+    return n
+
+
+class LinkNotes:
+    """The links of one HTML text being read. A link's address is written after its words, the first time it
+    is linked ("Download the file (https://…)"); a link whose words already give it ("www.contoso.com"), an
+    empty link and one around a tracking pixel get nothing. A link that is only a picture is written as
+    "[picture: its alt words] (address)". Used by html_to_text(links=True) and units' table reader."""
+
+    def __init__(self) -> None:
+        self.open: list | None = None      # [the text list it started in, where, address, picture words]
+        self.seen: set[str] = set()
+        self.targets: list[str] = []       # the addresses written, in order
+
+    def start(self, attrs, sink: list[str]) -> None:
+        self.end(sink)                     # a link left open ends where the next one starts
+        url = link_target(dict(attrs).get("href"))
+        self.open = [sink, len(sink), url, ""] if url else None
+
+    def picture(self, attrs) -> None:
+        if self.open is not None and not self.open[3]:
+            a = dict(attrs)
+            if not _pixel(a):
+                alt = " ".join(str(a.get("alt") or a.get("title") or "").split())[:80]
+                self.open[3] = f"[picture: {alt}]" if alt else "[picture]"
+
+    def end(self, sink: list[str]) -> None:
+        if self.open is None:
+            return
+        began, at, url, picture = self.open
+        self.open = None
+        words = " ".join("".join(began[at:]).split()) if began is sink else "?"
+        if (not words and not picture) or url in self.seen or len(self.seen) >= MAX_LINKS:
+            return
+        if words and _bare(url) in _bare(words):
+            return
+        shown = link_shown(url)
+        if not shown:
+            return
+        self.seen.add(url)
+        self.targets.append(url)
+        sink.append((f" {picture}" if not words else "") + f" ({shown})")
+
+
 class _TextExtractor(HTMLParser):
     _BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "pre", "hr"}
     _SKIP = {"script", "style", "head", "title", "noscript", "template"}
 
-    def __init__(self):
+    def __init__(self, links: bool = False):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self.skip = 0
+        self.links = LinkNotes() if links else None
 
     def handle_starttag(self, tag, attrs):
         if tag in self._SKIP:
             self.skip += 1
+        elif tag == "a" and self.links is not None:
+            if not self.skip:
+                self.links.start(attrs, self.parts)
+        elif tag == "img" and self.links is not None:
+            if not self.skip:
+                self.links.picture(attrs)
         elif tag in self._BLOCK:
             self.parts.append("\n")
         elif tag in ("td", "th"):
@@ -134,6 +333,8 @@ class _TextExtractor(HTMLParser):
     def handle_endtag(self, tag):
         if tag in self._SKIP and self.skip:
             self.skip -= 1
+        elif tag == "a" and self.links is not None:
+            self.links.end(self.parts)
         elif tag in self._BLOCK:
             self.parts.append("\n")
 
@@ -146,11 +347,14 @@ _WS = re.compile(r"[ \t\r\f\v ]+")
 _NL = re.compile(r"\n\s*\n+")
 
 
-def html_to_text(raw_html: str) -> str:
-    p = _TextExtractor()
+def html_to_text(raw_html: str, links: bool = False) -> str:
+    """The words of an HTML body. links=True (reading for the AI): each link's address after its words."""
+    p = _TextExtractor(links)
     try:
         p.feed(raw_html)
         p.close()
+        if p.links is not None:
+            p.links.end(p.parts)
     except Exception:
         return re.sub(r"<[^>]+>", " ", raw_html)
     text = "".join(p.parts)

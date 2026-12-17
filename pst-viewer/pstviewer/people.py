@@ -2,8 +2,10 @@
 
 directory_rows() lists people from the index (email headers and resumes): one row per person, merged only when
 two addresses are the same person by a simple, exact rule (same full name at the same domain), plus candidates
-who never emailed. person_timeline() lists one person's emails. template_summary() writes a few fixed sentences
-from verified rows and the timeline; every sentence carries its sources.
+who never emailed, plus the mailbox's own address book (Outlook contact cards and contact groups), whose phones and
+addresses also fill in the rows of the people they describe. A name written only inside an email's text is no
+correspondent and is not listed. person_timeline() lists one person's emails. template_summary() writes a few
+fixed sentences from verified rows and the timeline; every sentence carries its sources.
 """
 
 from __future__ import annotations
@@ -12,9 +14,9 @@ import json
 import re
 from collections import Counter
 
-from . import cues, skills
+from . import classify, cues, skills
 from .askstore import ItemMeta, Row
-from .textutil import email_day
+from .textutil import email_day, emails_in, name_key, norm_phone
 
 DIRECTORY_COLUMNS = ["company", "person", "emails", "phone", "skills", "hires_for", "emails_exchanged",
                      "first_seen", "last_seen"]
@@ -27,6 +29,9 @@ DIRECTORY_LABELS = {"company": "Company", "person": "Person", "emails": "Email(s
                     "first_seen": "First seen", "last_seen": "Last seen"}
 PERSONAL = "(personal email)"
 CANDIDATE = "(candidate)"
+# "Emails exchanged" of a person known only from the address book: none, and where they are written down
+IN_CONTACTS = "0 (in Outlook Contacts)"
+IN_GROUP = "0 (in an Outlook contact group)"
 _CHUNK = 500
 
 
@@ -196,6 +201,7 @@ def directory_rows(conn, *, limit: int = 20_000) -> tuple[list[Row], list[ItemMe
         "WHERE cm.cid IN ({marks}) GROUP BY cm.cid", cids)
     for cid, name, _key, emails, phones, fams in loose_cands:
         rows.append(_candidate_row(cid, name, emails, phones, fams, mentioned.get(cid, 0), cseen.get(cid)))
+    rows += _address_book(conn, rows)
 
     rows.sort(key=lambda r: r[0])
     rows = rows[:max(0, int(limit))]
@@ -270,6 +276,171 @@ def _candidate_row(cid: int, name: str, emails: list[str], phones: list, fams: l
     }
     order = (True, CANDIDATE, (name or "").casefold(), emails[0] if emails else "")
     return order, f"dir:c{cid}", cells
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The address book: Outlook contact cards and the members of Outlook contact groups (top-level items, never a
+# duplicate copy or one attached to an email)
+
+def _book_entries(conn) -> list[dict]:
+    """Each contact card, and each contact group member with an address: {item, name, emails, phones, company,
+    how}. Addresses lowercased; phones as the index keeps them (norm_phone) where they read as one."""
+    out: list[dict] = []
+    for iid, subject, sname, semail, details in conn.execute(
+            "SELECT id, subject, sender_name, sender_email, details FROM items WHERE item_type = 'contact' "
+            "AND parent_item_id IS NULL AND dup_of IS NULL ORDER BY id"):
+        try:
+            d = json.loads(details or "{}")
+        except ValueError:
+            d = {}
+        d = d if isinstance(d, dict) else {}
+        emails: list[str] = []
+        for raw in [*(d.get("emails") if isinstance(d.get("emails"), list) else []), semail]:
+            for e in emails_in(str(raw or ""))[:1]:
+                if e not in emails:
+                    emails.append(e)
+        phones = []
+        raw_phones = d.get("phones") if isinstance(d.get("phones"), dict) else {}
+        for label, ph in raw_phones.items():
+            if isinstance(ph, str) and ph.strip() and "fax" not in str(label).lower() \
+                    and "pager" not in str(label).lower():
+                phones.append(norm_phone(ph) or " ".join(ph.split())[:40])
+        name = ""
+        for cand in (d.get("name"), " ".join(str(d.get(k) or "") for k in ("first_name", "last_name")), sname, subject):
+            cand = " ".join(str(cand or "").split())
+            if cand and "@" not in cand:
+                name = cand[:120]
+                break
+        company = " ".join(str(d.get("company") or "").split())[:120]
+        out.append({"item": iid, "name": name, "emails": emails, "phones": phones, "company": company,
+                    "how": "contact"})
+    for iid, name, email in conn.execute(
+            "SELECT i.id, r.name, r.email FROM recipients r JOIN items i ON i.id = r.item_id "
+            "WHERE i.item_type = 'distlist' AND i.parent_item_id IS NULL AND i.dup_of IS NULL AND r.kind = 'member' "
+            "ORDER BY i.id, r.rowid"):
+        emails = emails_in(str(email or ""))[:1]
+        if not emails:
+            continue          # a member with no address: nothing says who it is
+        name = " ".join(str(name or "").split())
+        out.append({"item": iid, "name": "" if "@" in name else name[:120], "emails": emails, "phones": [],
+                    "company": "", "how": "group"})
+    return out
+
+
+def _split(v: str) -> list[str]:
+    return [] if v in ("", "Not stated") else [x.strip() for x in v.split(";") if x.strip()]
+
+
+def _domain(email: str) -> str:
+    return email.rsplit("@", 1)[-1] if "@" in email else ""
+
+
+def _add_phones(cells: dict, phones: list[str]) -> None:
+    """A row's phones and the card's, each once (by its digits), at most 3 as the directory shows them."""
+    have = _split(cells["phone"]["v"])
+    seen = {norm_phone(p) or p for p in have}
+    for ph in phones:
+        k = norm_phone(ph) or ph
+        if k not in seen and len(have) < 3:
+            seen.add(k)
+            have.append(ph)
+    shown = "; ".join(have)
+    if shown != (cells["phone"]["v"] if cells["phone"]["v"] != "Not stated" else ""):
+        cells["phone"] = _cell(shown, shown, cells["phone"]["src"])
+
+
+def _address_book(conn, rows: list[tuple[tuple, str, dict]]) -> list[tuple[tuple, str, dict]]:
+    """The address book in the directory. A card or member whose address (or, at a company's domain, whose full
+    name) is already a row's fills in that row: its phones, and its other addresses. The rest are rows of their
+    own, one per person (cards that share an address are one), with no emails exchanged. The owner's own card and
+    shared mailboxes (jobs@, info@ ...) are left out, as in the rest of the directory."""
+    entries = _book_entries(conn)
+    if not entries:
+        return []
+    from .preindex import ROLE_LOCALS            # here: preindex is heavy and imports much
+    left_out: set[str] = set()
+    try:
+        left_out = {str(r[0]).lower() for r in conn.execute("SELECT email FROM ix.people WHERE kind IN ('owner', "
+                                                            "'role')") if r[0]}
+        from . import indexdb
+        own = str(indexdb.owner(conn).get("email") or "").lower()
+        if own:
+            left_out.add(own)
+    except Exception:                            # no index attached: nothing more to leave out
+        pass
+    at: dict[str, int] = {}                      # an address -> its row
+    named: dict[tuple[str, str], int] = {}       # (full name, company domain) -> its row, as the directory merges
+    for k, (_order, _key, cells) in enumerate(rows):
+        for e in _split(cells["emails"]["v"]):
+            at.setdefault(e.lower(), k)
+            nk, dom = name_key(cells["person"]["v"]), _domain(e.lower())
+            if nk.count(" ") >= 1 and dom and not classify.is_public_domain(dom):
+                named.setdefault((nk, dom), k)
+    book: list[dict] = []
+    book_at: dict[str, int] = {}
+    for e in entries:
+        emails = [x for x in e["emails"] if x not in left_out and x.split("@", 1)[0] not in ROLE_LOCALS]
+        if (e["emails"] and not emails) or (not emails and not e["phones"]):
+            continue        # the owner's own card or a shared mailbox's; or a name with nothing to reach them by
+        hits = sorted({at[x] for x in emails if x in at})
+        nk = name_key(e["name"])
+        if not hits and nk.count(" ") >= 1:
+            hits = sorted({named[(nk, _domain(x))] for x in emails if (nk, _domain(x)) in named})
+        if hits:
+            for k in hits:
+                _add_phones(rows[k][2], e["phones"])
+            extra = [x for x in emails if x not in at]
+            if extra:
+                cells = rows[hits[0]][2]
+                shown = "; ".join(sorted({*(x.lower() for x in _split(cells["emails"]["v"])), *extra}))
+                cells["emails"] = _cell(shown, shown, cells["emails"]["src"])
+                for x in extra:
+                    at[x] = hits[0]
+            continue
+        j = next((book_at[x] for x in emails if x in book_at), None)
+        if j is None:
+            j = len(book)
+            book.append({"items": [], "names": Counter(), "emails": [], "phones": [], "company": "", "how": set()})
+        b = book[j]
+        b["items"].append(e["item"])
+        if e["name"]:
+            b["names"][e["name"]] += 1
+        for x in emails:
+            if x not in b["emails"]:
+                b["emails"].append(x)
+            book_at[x] = j
+        for ph in e["phones"]:
+            if (norm_phone(ph) or ph) not in {norm_phone(p) or p for p in b["phones"]}:
+                b["phones"].append(ph)
+        b["company"] = b["company"] or e["company"]
+        b["how"].add(e["how"])
+    return [_book_row(b) for b in book]
+
+
+def _book_row(b: dict) -> tuple[tuple, str, dict]:
+    emails = sorted(b["emails"])
+    first = emails[0] if emails else ""
+    if first:
+        company = PERSONAL if classify.is_public_domain(_domain(first)) else _domain(first)
+    else:
+        company = b["company"]
+    person = b["names"].most_common(1)[0][0] if b["names"] else first
+    src = [{"item_id": i} for i in sorted(set(b["items"]))[:2]]
+    note = IN_CONTACTS if "contact" in b["how"] else IN_GROUP
+    phones = b["phones"][:3]
+    cells = {
+        "company": _cell(company, company.casefold() or None, src),
+        "person": _cell(person, person.casefold(), src),
+        "emails": _cell("; ".join(emails), "; ".join(emails), src),
+        "phone": _cell("; ".join(phones), "; ".join(phones), src),
+        "skills": _cell("", None, src),
+        "hires_for": _cell("", None, src),
+        "emails_exchanged": _cell(note, 0, src),
+        "first_seen": _cell("", None, src),
+        "last_seen": _cell("", None, src),
+    }
+    order = (company in (PERSONAL, CANDIDATE), company.casefold(), person.casefold(), first)
+    return order, f"dir:k{min(b['items'])}", cells
 
 
 # ---------------------------------------------------------------------------------------------------------------

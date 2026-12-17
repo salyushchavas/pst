@@ -113,10 +113,20 @@
   const dDay = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
   const dDayLong = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
   function fmtDay(iso) { const d = parseDate(iso); return d ? dDay.format(d) : ""; }
-  /** Server text with ISO dates ("dates 2025-01-01 to 2025-12-31") in the app's usual date format. */
+  // What plainDates never rewrites: a web or mailto address, a Windows share path, an email address, and a file
+  // name holding a date ("Timesheet-2023-10-02.xlsx", "Invoice 2023-10-02.pdf"): a date in them is part of the name.
+  const PLAIN_DATE = /(?:https?:\/\/|mailto:|www\.|\\\\)[^\s<>"]+|[\w.%+-]+@[\w-]+(?:\.[\w-]+)+|[^\s<>"'()[\]]*\d{4}-\d{2}-\d{2}[^\s<>"'()[\]]*?\.[A-Za-z][A-Za-z0-9]{0,5}(?![A-Za-z0-9])|(\d{4}-\d{2}-\d{2})/gi;
+  /** Server text with ISO dates ("dates 2025-01-01 to 2025-12-31") in the app's usual date format. Only a date
+   *  standing alone is rewritten: one touching a letter, digit, "/", "=", "&", "?", "#", "@", "\", "_" or a "-"
+   *  (a piece of an address, a file name or a code) stays as written; "(2023-10-02)", "2023-10-02," and a sentence
+   *  ending "2023-10-02." are days. */
   function plainDates(text) {
-    return String(text || "").replace(/https?:\/\/\S+|\b(\d{4}-\d{2}-\d{2})\b/gi,
-      (raw, iso) => iso ? fmtDay(`${iso}T00:00:00Z`) || iso : raw);
+    return String(text || "").replace(PLAIN_DATE, (raw, iso, at, all) => {
+      if (!iso) return raw;
+      const before = all.charAt(at - 1), after = all.slice(at + raw.length, at + raw.length + 2);
+      if (/[\w\/=&?#@~+\\.-]/.test(before) || /^[\w\/=&?#@~+\\-]/.test(after) || /^\.[A-Za-z0-9]/.test(after)) return raw;
+      return fmtDay(`${iso}T00:00:00Z`) || iso;
+    });
   }
   function fmtDayLong(iso) { const d = parseDate(iso); return d ? dDayLong.format(d) : ""; }
   /** All-day span: "Mon, 1 Jan 2012" or "Mon, 1 Jan 2012 – Wed, 3 Jan 2012" (Outlook stores the end as the next midnight). */
@@ -427,6 +437,9 @@
           continue;
         }
         if (f.size === 0) { problems.push(`“${f.name}” is empty, so there is nothing to read.`); continue; }
+        // the same file dropped twice while it is still waiting or being sent goes up once
+        if (this.list.some((u) => (u.state === "waiting" || u.state === "uploading") && u.file.name === f.name
+          && u.file.size === f.size && u.file.lastModified === f.lastModified)) continue;
         const max = Home.uploadLimit();
         if (max && f.size > max) {
           problems.push([`“${f.name}” is larger than the ${size(max)} limit set for this website. `, Home.appHint()]);
@@ -602,7 +615,8 @@
         onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); activate(); } },
         ondragover: (e) => { e.preventDefault(); drop.classList.add("over"); },
         ondragleave: () => drop.classList.remove("over"),
-        ondrop: (e) => { e.preventDefault(); drop.classList.remove("over"); Uploads.add([...e.dataTransfer.files]); },
+        // handled here once: the page's own drop handler (pageDrop) must not upload the same file again
+        ondrop: (e) => { e.preventDefault(); e.stopPropagation(); drop.classList.remove("over"); Uploads.add([...e.dataTransfer.files]); },
       },
       icon("inbox", "hero"),
       h("div", { class: "big" }, App.cfg.local_files ? "Open an Outlook file from this computer"
@@ -793,7 +807,11 @@
         h("p", { class: "small muted app-foot" }, "Your browser opens the viewer by itself. It stops a few minutes after you close the browser tab and deletes what it read; the Outlook file itself is never changed."));
     },
     pageDrag(e) { e.preventDefault(); },
-    pageDrop(e) { e.preventDefault(); if (e.dataTransfer && e.dataTransfer.files.length) Uploads.add([...e.dataTransfer.files]); },
+    pageDrop(e) {
+      if (e.defaultPrevented) return;      // a drop box on the page already took this drop
+      e.preventDefault();
+      if (e.dataTransfer && e.dataTransfer.files.length) Uploads.add([...e.dataTransfer.files]);
+    },
     async refresh() {
       if (!this.listEl) return;
       clearTimeout(this.timer);
@@ -971,6 +989,14 @@
     "important", "recovered", "direction", "tag", "topic", "category", "hide_dups"];
   const PARAM_KEYS = ["q", "folder", "type", "sender", "domain", "year", "month", "after", "before", "has_att", "att_kind",
     "unread", "flagged", "important", "recovered", "direction", "tag", "topic", "category", "hide_dups", "thread", "sort"];
+  /** The browser's time zone, sent with every list, count and copy so dates are the user's own days (an email sent
+   *  at 9 PM on May 31 in New York is May 31, as the list shows it): its name, so daylight saving is read for each
+   *  date, and its offset now (minutes east of UTC), for a server with no zone data. Never in the address. */
+  function zoneParams() {
+    const out = { tz: String(-new Date().getTimezoneOffset()) };
+    try { const name = Intl.DateTimeFormat().resolvedOptions().timeZone; if (name) out.tzname = name; } catch (e) { /* offset only */ }
+    return out;
+  }
   // Detail fields that hold a day rather than a moment (see fmtDay).
   const DATE_ONLY_KEYS = new Set(["due", "start", "start_date", "due_date", "date_completed", "completed", "birthday", "anniversary"]);
   const DETAIL_LABELS = {
@@ -1355,7 +1381,8 @@
 
     setParam(k, v, extra) {
       if (v === null || v === undefined || v === "") delete this.params[k]; else this.params[k] = String(v);
-      if (extra) for (const [ek, ev] of Object.entries(extra)) { if (ev === null) delete this.params[ek]; else this.params[ek] = ev; }
+      // in extra: null removes a filter, undefined leaves it as it is (a chart bar's month must not wipe itself)
+      if (extra) for (const [ek, ev] of Object.entries(extra)) { if (ev === null) delete this.params[ek]; else if (ev !== undefined) this.params[ek] = ev; }
       this.closeDrawer(this.el.rows);
       this.changed();
     },
@@ -1580,12 +1607,15 @@
     query(extra) {
       const qs = new URLSearchParams();
       for (const k of PARAM_KEYS) if (this.params[k]) qs.set(k, this.params[k]);
+      for (const [k, v] of Object.entries(zoneParams())) qs.set(k, v);
       if (extra) for (const [k, v] of Object.entries(extra)) qs.set(k, v);
       return qs.toString();
     },
 
     async reload(withFacets) {
+      const kept = withFacets === false && this.facetSeq === this.seq;   // only the order changed: same counts
       const seq = ++this.seq;
+      if (kept) this.facetSeq = seq;
       this.items = [];
       this.el.total.textContent = this.params.q ? "Searching…" : "Loading…";
       this.renderChips();
@@ -1609,6 +1639,8 @@
         const f = await facetP;
         if (seq !== this.seq) return;
         this.lastFacets = f;
+        this.facetSeq = seq;
+        this.renderTotal();
         this.renderSide(f);
       } else if (!this.el.sideBody.childElementCount) this.renderSide(this.lastFacets);
     },
@@ -1636,7 +1668,10 @@
       const shown = this.items.length;
       const what = this.params.q ? "result" : this.params.type === "calendar" ? "calendar item" : this.params.type === "contacts" ? "contact"
         : this.params.type === "tasks" ? "task" : this.params.type === "mail" ? "email" : "item";
-      this.el.total.textContent = plural(n, what);
+      const [kinds, whole] = this.totalKinds(n);
+      this.el.total.textContent = plural(n, what) + kinds;
+      this.el.total.title = whole;
+      this.el.total.style.whiteSpace = kinds && this.narrow() ? "normal" : "";    // on a phone it may take two lines
       // breadcrumb: file > folder path (or the chosen view)
       const parts = [];
       const f = this.params.folder && this.fmap.get(Number(this.params.folder));
@@ -1655,6 +1690,24 @@
       });
       this.el.crumb.replaceChildren(...nodes);
       this.el.crumb.title = parts.join(" › ");
+    },
+
+    /** What a total is made of, once the counts for the same filters are in, so it reads beside the Ask's "N
+     *  emails" (emails only, no copies): [" (146 emails; 3 duplicate copies)", the whole of it for the tooltip]. */
+    totalKinds(n) {
+      const f = this.facetSeq === this.seq ? this.lastFacets : null;
+      if (!f || !n || f.total !== n) return ["", ""];
+      const names = { mail: "email", calendar: "calendar item", contacts: "contact", tasks: "task", notes: "note", other: "other item" };
+      const kinds = Object.keys(TYPE_GROUPS).map((g) => [g, TYPE_GROUPS[g].reduce((a, t) => a + ((f.types || {})[t] || 0), 0)])
+        .filter(([, c]) => c > 0);
+      const mail = kinds.length > 1 ? kinds.find(([g]) => g === "mail") : null;
+      const dups = (f.flags || {}).duplicates || 0;
+      const copies = dups && !this.params.hide_dups ? plural(dups, "duplicate copy", "duplicate copies") : "";
+      const shown = [mail ? plural(mail[1], "email") : "", copies].filter(Boolean);
+      if (!shown.length) return ["", ""];
+      const whole = (kinds.length > 1 ? kinds.map(([g, c]) => plural(c, names[g])).join(", ") + ". " : "")
+        + (copies ? `${copies} of another item: Hide duplicate copies (under Filters) leaves them out.` : "");
+      return [` (${shown.join("; ")})`, whole.trim()];
     },
 
     renderChips() {
@@ -2175,7 +2228,7 @@
       const body = h("div", null, h("p", { class: "muted" }, "Counting…"));
       openDialog({ title: `Overview of ${v.s.filename}`, body, wide: true });
       let o;
-      try { o = await api(`/api/sessions/${v.sid}/overview`); } catch (e) { body.replaceChildren(h("p", null, e.message)); return; }
+      try { o = await api(`/api/sessions/${v.sid}/overview?${new URLSearchParams(zoneParams())}`); } catch (e) { body.replaceChildren(h("p", null, e.message)); return; }
       const st = o.stats || {};
       const types = o.types || {};
       const sum = (g) => TYPE_GROUPS[g].reduce((a, t) => a + (types[t] || 0), 0);
@@ -2274,7 +2327,9 @@
         bar.style.height = `${(p.value / max) * 100}%`;
         if (!p.value) bar.style.minHeight = "0";
         const slot = h("div", { class: "bar-slot", role: "listitem", tabindex: "0", "aria-label": `${p.label}: ${plural(p.value, "email")}`,
-          onclick: () => filter(p.param[0], p.param[1], { month: p.param[0] === "year" ? null : undefined, year: p.param[0] === "month" ? null : undefined }),
+          // the bar's emails: that month (or year) of the whole file, type email, as the bar counts them
+          onclick: () => filter(p.param[0], p.param[1], { month: p.param[0] === "year" ? null : undefined, year: p.param[0] === "month" ? null : undefined,
+            type: "mail", folder: null, thread: null }),
           onkeydown: (e) => { if (e.key === "Enter") slot.click(); } }, bar);
         const show = () => {
           tip.textContent = `${p.label}: ${plural(p.value, "email")}`;
@@ -2348,6 +2403,7 @@
         const sc = body.querySelector("input[name=scope]:checked").value;
         const params = {};
         if (sc === "shown") for (const k of PARAM_KEYS) if (k !== "sort" && v.params[k]) params[k] = v.params[k];
+        if (sc === "shown") Object.assign(params, zoneParams());
         go.disabled = true;
         progress.hidden = false;
         progress.classList.add("indeterminate");
