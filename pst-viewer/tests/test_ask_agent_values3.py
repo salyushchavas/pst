@@ -548,8 +548,10 @@ REQS = [
     ("Bluepeak sent us **8** requirement emails in 2024.", []),
     ("Bluepeak sent us 8 new requirement emails in 2024.", []),
     ("Bluepeak sent us 8 Java requirement emails in 2024.", []),
-    ("Bluepeak sent us **8** requirements in 2024.", ["8 requirements (an email count)"]),
-    ("Bluepeak sent us 8 new requirements in 2024.", ["8 new requirements (an email count)"]),
+    # r4-fixed-b-2 (updated): of a count of requirement emails with -is:reply, "8 requirements" stands and
+    # finish() says it as "8 requirement emails" (Check.say_emails); never so of a count with the replies in
+    ("Bluepeak sent us **8** requirements in 2024.", []),
+    ("Bluepeak sent us 8 new requirements in 2024.", []),
     ("Bluepeak sent us 9 requirement emails in 2024.", ["9 requirement emails"]),
 ]
 

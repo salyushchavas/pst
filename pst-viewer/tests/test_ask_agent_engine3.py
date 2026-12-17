@@ -313,7 +313,8 @@ def test_a_cut_recipient_list_names_the_call_that_lists_it_whole(indexed_small):
     blast = _shown(box.run(_act("search", query="to:desk00")))[-1]
     subject, day = box.conn.execute("SELECT subject, substr(date, 1, 10) FROM items WHERE id = ?", (blast,)).fetchone()
     out = box.run(_act("count", query=f'subject:"{subject}" on:{day}', group_by="recipient"))
-    assert out.startswith("Total: 1 emails.") and len(re.findall(r"^1  Vendor Desk \d\d ", out, re.M)) == 30
+    # (round 4: a count with dates says the days it covers, "Total: 1 emails, 2024-03-11.")
+    assert out.startswith(f"Total: 1 emails, {day}.") and len(re.findall(r"^1  Vendor Desk \d\d ", out, re.M)) == 30
     # a list that is whole says nothing
     prov = _scripted({"step": "search", "query": "Bianca Holtz"}, lambda req: fake_ai.chat_result(
         {"step": "read", "ids": [int(re.findall(r"^#(\d+) \|", req.user, re.M)[0])]}, req), {"content": "Done."})

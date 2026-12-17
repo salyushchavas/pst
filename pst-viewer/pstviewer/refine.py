@@ -1138,7 +1138,9 @@ def _looked_up_again(plan: Plan, text: str, question: str) -> dict:
     """{"lookup": True} for a new question that leans on an answer the AI looked up ("add their visa status",
     "and their rates?"): asked as a lookup with that answer (app.create_ask), never planned alone into a table of
     its own. A question that stands alone ("Java placements in 2024") is planned as any question is."""
-    leans = askchat.leans(text) or askchat.FOLLOW_UP in (question or "")
+    # "as a table please", "shorter", "as bullet points": the answer above in another shape, never a table of its
+    # own planned over every matching conversation (owner-4: 3,677 emails waiting for Start, with no answer)
+    leans = askchat.leans(text) or askchat.FOLLOW_UP in (question or "") or askchat.reworks(text)
     return {"lookup": True} if plan.route == "answer" and leans else {}
 
 

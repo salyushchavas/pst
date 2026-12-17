@@ -2742,7 +2742,10 @@
   // "give me an excel", "excel format"), as the server's askchat.wants_for reads it
   const ASK_FMT = String.raw`(?:pdf|excel|csv|word|docx?|xlsx?|spreadsheet|sheet|json|txt|text|html?|web\s*page|markdown|md)`;
   const ASK_FMT_THING = String.raw`(?:\s+(?:file|sheet|document|doc|copy|version|report))?`;
-  const ASK_SAID_FORMAT = new RegExp(ASK_AS_FORMAT.source + String.raw`|\b` + ASK_FMT + String.raw`\s+(?:please|pls|plz)\b|\b(?:a|an)\s+` +
+  // a request that opens with the format ("excel of all placements in 2024", "pdf of emails from Rhea in May"), unless
+  // a document a person sends comes right after it ("pdf of the offer letter"), as the server's _LEAD_FORMAT reads it
+  const ASK_LEAD_FORMAT = String.raw`^\s*(?:(?:i\s+)?need\s+(?:an?\s+)?|an?\s+)?(?:pdf|excel|csv|docx?|xlsx?|spreadsheet|json|txt|html?|markdown|word\s+(?:doc|document|file))(?:\s+(?:file|sheet|list|report|export|version|copy|document|doc))?(?:\s+(?:of|with|for|listing)\b|\s*:)(?!(?:\s+(?:the|this|that|her|his|their|its|my|our|your|[\w.-]+['\u2019]s|signed|latest|last|final|new|original|updated|scanned))*\s+(?:offer|letter|r[e\u00e9]sum[e\u00e9]|cv|sow|contract|agreement|i-?9|w-?2|w-?9|paystub|payslip|passport|licen[cs]e|i-?797|ead|transcript|certificate|attachment|nda|msa|invoice|timesheet|jd|job\s+description|rtr|document|doc|file)(?![\w\u00c0-\u024f]))`;
+  const ASK_SAID_FORMAT = new RegExp(ASK_AS_FORMAT.source + "|" + ASK_LEAD_FORMAT + String.raw`|\b` + ASK_FMT + String.raw`\s+(?:please|pls|plz)\b|\b(?:a|an)\s+` +
     ASK_FMT + ASK_FMT_THING + String.raw`\s+(?:of|with|for|listing)\b|\b(?:give|send|make|create|export|download|generate|prepare|email)\s+(?:me\s+|us\s+)?(?:an?\s+)?` +
     ASK_FMT + ASK_FMT_THING + String.raw`(?:\s*[.?!]*\s*$|\s+(?:of|with|for)\b)|\b` + ASK_FMT + String.raw`\s+(?:format|version|copy|export)\b`, "i");
   // A format right after a sending verb ("was the resume attached in word?") or, in a question, right after a
@@ -2753,15 +2756,33 @@
   const ASK_SENT_VERB = /^(?:sent|send|sends|sending|attached|attach|attaches|attaching|signed|sign|signs|signing|uploaded|upload|uploads|uploading|forwarded|forward|forwards|forwarding|shared|share|shares|sharing|saved|scanned|scan|scans|submitted|submit|submits|submitting|emailed|email|emailing|mailed|mail|mailing|received|came|come|arrived)$/i;
   const ASK_ASKS_FOR = /^\s*(?:please\s+|pls\s+|can\s+you\s+|could\s+you\s+|i\s+(?:want|need)\s+|i'?d\s+like\s+)?(?:give|make|export|download|put|create|generate|prepare|write|summari[sz]e|list|show|compile|draft|get|build|produce|turn|convert|save|send\s+(?:me|us)|email\s+(?:me|us))\b/i;
   const ASK_ASKS_IF = /^\s*(?:did|does|do|is|was|were|has|have|had|can|could|will|would|should|are|am|which|what|who|whom|whose|when|where|why|how)\b/i;
+  // "could you share the tracker as an excel sheet?", "can I get the details as a pdf?": the answer, unless a
+  // document a person sends comes right before the format ("can I get Rhea's resume as a pdf?"), as the server reads it
+  const ASK_ASKS_POLITE = /^\s*(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:share|send|email|forward|mail)|(?:can|could|may)\s+(?:i|we)\s+(?:please\s+)?(?:get|have|see))\b/i;
+  const ASK_SENT_DOC = /^(?:resumes?|r[eé]sum[eé]s?|cvs?|sows?|letters?|contracts?|agreements?|i-?9s?|w-?2s?|w-?9s?|paystubs?|payslips?|passports?|licen[cs]es?|i-?797s?|eads?|transcripts?|certificates?|attachments?|ndas?|msas?|invoices?)$/i;
+  // "placements in 2024 excel": a format that ends the question, not after "with", "a", "any" or a document
+  const ASK_LAST_FORMAT = /(?<![\w-])(?:pdf|excel|csv|word|docx?|xlsx?|spreadsheet|json|txt|html?|markdown)(?:\s+(?:file|format|version|copy))?\s*[.?!]*\s*$/i;
+  const ASK_KIND_BEFORE = new Set("with a an any or and nor has have had having attached containing contains including the that their his her its our my your some no".split(" "));
   function askSaidFormat(text) {
     const t = String(text || ""), re = new RegExp(ASK_SAID_FORMAT.source, "gi");
+    const found = [];
     for (let m = re.exec(t); m; m = re.exec(t)) {
       if (!m[0]) { re.lastIndex++; continue; }
+      found.push(m);
+    }
+    const last = ASK_LAST_FORMAT.exec(t);
+    if (last) {
+      const prior = t.slice(0, last.index).match(/[\w'-]+/g) || [];
+      const w = prior.length ? prior[prior.length - 1] : "";
+      if (w && !ASK_KIND_BEFORE.has(w.toLowerCase()) && !ASK_DOC_NOUN.test(w)) found.push(last);
+    }
+    for (const m of found) {
       const before = t.slice(0, m.index);
       const clause = before.split(/[,;:?!.\n]/).pop();
       const every = clause.match(/[\w'-]+/g) || [];
       const words = every.slice(-3);
       if (!words.length || ASK_ASKS_FOR.test(clause)) return true;
+      if (ASK_ASKS_POLITE.test(clause) && !ASK_SENT_DOC.test(words[words.length - 1])) return true;
       const sentence = before.split(/[?!.\n]/).pop();
       const asksIf = ASK_ASKS_IF.test(sentence) || /^[^.!\n]*\?/.test(t.slice(m.index + m[0].length));
       // a sending verb with a document after it, however far: "did Selma send the rate sheet as an excel?"
@@ -2778,7 +2799,8 @@
     const files = d.route === "files" || d.kind === "files";
     let w = askWants(text);
     if (files && w && w !== "emails" && w !== "attachments" && !ASK_AS_FORMAT.test(String(text || ""))) w = null;
-    if (d.route === "answer" && w && w !== "emails" && w !== "attachments" && w !== "zip" && !askSaidFormat(text)) w = null;
+    // a list of emails or a table too: "emails Marcus sent with a spreadsheet attached" downloads nothing by itself
+    if (!files && w && w !== "emails" && w !== "attachments" && w !== "zip" && !askSaidFormat(text)) w = null;
     // "send it as exel": the AI that looked the answer up read the format the words rules missed (and the server
     // keeps a format typed while it was looked up)
     w = w || (d.answer && d.answer.agent && d.answer.file) || null;
@@ -2878,6 +2900,8 @@
   const ASK_BR = /<\s*br\s*\/?\s*>/i;
   // the Start card when a read needs more than this browser's share has left today (askjob.OVER_SHARE)
   const ASK_OVER_SHARE = "That is more than your share has left today: the reading would stop part-way.";
+  // under a typed "add their visa status" whose reading waits for Start (r4-product-3)
+  const ASK_COLUMN_WAITS = "Filling this column is a big read. Nothing is read for it until you press Start reading on the card above.";
   // "[the email](https://…)" as its words (and the address, when it is not them), "\$70" as "$70": never the
   // markdown as text. A cite ("[1]") is never a link: a link has "(" and an address right after its "]".
   const ASK_MD_LINK = /\[([^\]\n]{1,200})\]\(\s*((?:https?:\/\/|mailto:)[^\s()<>]{1,500})\s*\)/gi;
@@ -3143,7 +3167,7 @@
     },
     watching(info) {
       return info.loaded && (info.pending > 0 || !ASK_FINAL.has(info.st && info.st.state) || this.chatBusy(info) ||
-        this.waitingNew(info).length > 0);
+        this.waitingNew(info).length > 0 || info.outbox.some((x) => x.state === "held"));
     },
     /** Every second while something is being read, every 5 s while waiting, not at all when all is finished. */
     delay() {
@@ -3152,7 +3176,14 @@
         if (!i.loaded) continue;
         const s = i.st && i.st.state;
         if (i.pending > 0 || i.previewDue || ASK_RUNNING.has(s) || (this.chatBusy(i) && !ASK_WAITING.has(s))) return 1000;
-        if (ASK_WAITING.has(s) || !s || this.chatBusy(i) || this.waitingNew(i).length) ms = 5000;
+        if (s === "queued" && !(i.st.ahead > 0)) {
+          // starting now, nobody ahead (a lookup answers in a second or two): every second, then 2 s, then 5 s
+          const since = Date.now() - (i.queuedAt || Date.now());
+          const q = since < 10000 ? 1000 : since < 30000 ? 2000 : 5000;
+          ms = ms ? Math.min(ms, q) : q;
+          continue;
+        }
+        if (ASK_WAITING.has(s) || !s || this.chatBusy(i) || this.waitingNew(i).length || i.outbox.some((x) => x.state === "held")) ms = ms ? Math.min(ms, 5000) : 5000;
       }
       return ms || (this.indexBusy() ? 5000 : 0);
     },
@@ -3211,6 +3242,7 @@
       }
       info.st = r.state || info.st;
       const now = info.st && info.st.state;
+      if (now === "queued" && was !== "queued") info.queuedAt = Date.now();
       // After a POST that queued the question, keep looking for a few seconds until the server shows it moving.
       info.pending = ASK_FINAL.has(now) ? Math.max(0, info.pending - 1) : 0;
       if (now !== was) detail = true;
@@ -3241,12 +3273,28 @@
     /** "… as a PDF", "… as markdown": the one file a question asked for starts downloading by itself once its
      *  answer is there; a list that found nothing has nothing to download. */
     autoFile(info) {
-      const want = askWantFor(info);
-      if (!want || info.downloaded.has("q")) return;
       const c = (info.preview && info.preview.counts) || {};
       const listed = info.d && (ASK_STATIC.has(info.d.route) || ASK_STATIC.has(info.d.kind));
       const found = listed ? Number((info.d.answer || {}).count) > 0 : !!(info.d && info.d.answer);
-      if ((this.hasTable(info) && c.answer) || (found && (listed || this.hasTable(info)))) this.download(info, want, null);
+      const any = (this.hasTable(info) && c.answer) || (found && (listed || this.hasTable(info)));
+      // "as excel" typed while the question waited for Start or was read (the server kept it): that file now, in
+      // place of the one the question named. Only while nothing but replies ("yes go ahead": Started reading) came
+      // after it: a change made since, or another file asked for, is newer than it.
+      const chat = (info.d && info.d.chat) || [];
+      let later = null;
+      for (let k = chat.length - 1; k >= 0; k--) {
+        if (chat[k].later) { later = chat[k]; break; }
+        if (chat[k].state !== "said") break;
+      }
+      if (later && ASK_FILE_NAMES[later.later]) {
+        if (!info.downloaded.has(later.n) && (any || !!(info.d && info.d.answer)) && askZipHolds(info.d, later.later)) {
+          this.download(info, later.later, null, later.n);
+        }
+        return;
+      }
+      const want = askWantFor(info);
+      if (!want || info.downloaded.has("q")) return;
+      if (any) this.download(info, want, null);
     },
 
     /** Conversations read at this moment, kept for the last 3 minutes, to show how many are read a minute. */
@@ -3351,6 +3399,7 @@
           setTimeout(() => this.askFrom(info, e), 0);
         }
       }
+      if (info.outbox.some((x) => x.state === "held")) setTimeout(() => this.releaseHeld(info), 0);
     },
 
     async loadPreview(info, gen = this.gen) {
@@ -3422,9 +3471,47 @@
       const el = this.el, text = el.input.value.trim();
       if (!text || this.sending) return;
       const target = this.forceNew ? null : this.target();
+      const early = target || this.forceNew ? null : this.understanding();
       this.forceNew = false;
       el.input.value = "";
+      if (early) { this.hold(early, text); return; }
       await this.sendWith(text, () => (target ? this.follow(target, text) : this.ask(text)));
+    },
+
+    /** The newest question while it is still being understood (no route yet, not finished): a message typed now
+     *  is about it ("as excel", a correction), never a second question the server refuses (one at a time). */
+    understanding() {
+      const list = this.ordered();
+      const last = list[list.length - 1];
+      return last && last.loaded && !(last.d && last.d.route) && !ASK_FINAL.has(last.st && last.st.state) ? last : null;
+    },
+    /** Keeps a message with its question until that question is understood; then it is sent to it (releaseHeld). */
+    hold(info, text) {
+      info.outbox.push({ text, state: "held", reply: "" });
+      this.stick = true;
+      this.onInput();
+      this.renderInfo(info);
+      this.scrollEnd();
+      this.schedule(0);
+    },
+    /** The messages kept while their question was understood, sent to it now, in order. A question that ended
+     *  with no reading of it (stopped, failed) gives the message back to the box. */
+    async releaseHeld(info) {
+      if (info.releasing || !info.outbox.some((x) => x.state === "held")) return;
+      const understood = !!(info.d && info.d.route);
+      if (!understood && !ASK_FINAL.has(info.st && info.st.state)) return;
+      info.releasing = true;
+      try {
+        for (const f of info.outbox.filter((x) => x.state === "held")) {
+          info.outbox = info.outbox.filter((x) => x !== f);
+          if (understood) await this.follow(info, f.text);
+          else {
+            const box = this.el && this.el.input;
+            if (box && !box.value.trim()) { box.value = f.text; this.onInput(); }
+            this.renderInfo(info);
+          }
+        }
+      } finally { info.releasing = false; }
     },
 
     /** One message on its way: the box waits meanwhile; if it fails, the message is back in the box. */
@@ -3479,6 +3566,7 @@
         this.status = Object.assign({}, this.status, {
           asks: [a].concat(((this.status && this.status.asks) || []).filter((x) => x.id !== r.id)) });
         const info = this.ensure(a);
+        info.queuedAt = Date.now();
         this.renderTurns();
         this.scrollEnd();
         await this.load(info);
@@ -3506,8 +3594,12 @@
           await this.loadDetail(info);        // changed meanwhile (in the table tab): once more, on the answer as it is now
           r = await post();
         }
-        if (r.kind === "queued" || r.queued) info.pending = 5;
+        // "yes go ahead" typed under another answer pressed Start on the question still waiting for it (r.ask)
+        const other = r.started && r.ask && r.ask !== info.aid ? this.info.get(r.ask) : null;
+        if (other) other.pending = 5;
+        else if (r.kind === "queued" || r.queued || r.started) info.pending = 5;
         await this.reload(info);
+        if (other) await this.reload(other);
         drop();
         if (r.kind === "file" || r.download) this.download(info, (r.download && r.download.format) || r.fmt, r.download && r.download.url, r.n);
         if (r.kind === "new") await this.askFrom(info, { n: r.n, text, reply: r.question });
@@ -3821,7 +3913,8 @@
         if (list[i].state === "done") { lastDone = i; break; }
         if (!["said", "error", "file"].includes(list[i].state)) break;
       }
-      const fsig = JSON.stringify([list, info.askErr, [...info.busyWait], info.preview && info.preview.v, d && d.current_v, this.waitNote(info),
+      // the rows themselves: a new column's cells fill in with no new version of the table
+      const fsig = JSON.stringify([list, info.askErr, [...info.busyWait], info.previewSig, d && d.current_v, this.waitNote(info),
         [...info.help], [...info.downloaded], this.status && this.status.allowance && this.status.allowance.tokens_per_day]);
       if (fsig !== info.fsig) {
         info.fsig = fsig;
@@ -4013,7 +4106,8 @@
       if (e.share_left_pct) facts.push(["This read needs", `about ${num(e.share_left_pct)}% of your share left today`]);
       const key = (x) => ({ key: `${x}-${info.aid}` });
       return [this.readAsNode(info), h("section", { class: "chat-confirm", "aria-label": "Check before reading" },
-        h("p", { class: "chat-confirm-title" }, e.deep ? "Waiting for you: In depth reads the whole mailbox"
+        h("p", { class: "chat-confirm-title" }, e.column ? "Waiting for you: filling the new column is a big read"
+          : e.deep ? "Waiting for you: In depth reads the whole mailbox"
           : e.more ? "Waiting for you: reading the rest is a big read"
           : e.widen ? "Waiting for you: your change found more to read" : "Waiting for you: this is a big read"),
         h("dl", { class: "chat-confirm-facts" }, ...facts.map(([k, v]) => h("div", null, h("dt", null, k), h("dd", null, v)))),
@@ -4278,6 +4372,7 @@
     /** The reply to one message typed after an answer. */
     followNodes(info, f, i, last) {
       const key = `f${f.n || "o" + i}`;
+      if (f.state === "held") return [h("p", { class: "chat-status" }, crocDots(), "Waiting until your question is understood…")];
       if (f.state === "working") {
         const wait = this.waitNote(info);
         return [h("p", { class: "chat-status" }, crocDots(), "Working on it…"), wait ? h("p", { class: "chat-stats" }, plainDates(wait)) : null].filter(Boolean);
@@ -4309,8 +4404,19 @@
           : `Here it is as ${ASK_FILE_A[f.fmt] || "a file"}.`), this.fileButtons(info, f.fmt, key, false, false, (f.download && f.download.v) || null)];
       }
       const rows = f.rows !== null && f.rows !== undefined && f.state === "done" ? ` Now ${plural(f.rows, "row")}.` : "";
+      if (f.later && ASK_FINAL.has((info.st || {}).state) && !(info.d || {}).confirm && ASK_FILE_NAMES[f.later]) {
+        // the file it asked for before the answer was read: the answer is here now
+        return [h("p", { class: "chat-answer" }, info.downloaded.has(f.n)
+          ? `Downloading the ${ASK_FILE_NAMES[f.later]} of “${info.a.shown || info.a.request}”. If it does not start, use the button below.`
+          : `The answer is ready. Here it is as ${ASK_FILE_A[f.later] || "a file"}.`), this.fileButtons(info, f.later, key)];
+      }
       const out = [h("p", { class: "chat-answer" }, plainDates(f.reply || "Done."), rows)];
       if (f.note) out.push(h("p", { class: "chat-stats" }, plainDates(f.note)));
+      // the column it added waits for Start on the card above: its empty cells are not read yet
+      const card = (info.d || {}).confirm;
+      if (last && f.state === "done" && card && card.column && (info.d || {}).stopped && (info.st || {}).state === "partial") {
+        out.push(h("p", { class: "chat-answer" }, ASK_COLUMN_WAITS));
+      }
       if (last && f.state === "done" && this.hasTable(info)) {
         const p = info.preview;
         if (p && p.rows && p.rows.length) out.push(...this.previewNodes(info, "The changed answer"));

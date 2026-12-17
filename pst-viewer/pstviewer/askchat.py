@@ -39,7 +39,7 @@ _FILLER = frozenset("""
 give me send download export save get make put turn convert it this that these those the answer table list results
 result rows row data as an a in to into file format please pls plz can could you i want need would like now also of
 all them with version copy same one for us here just same thing want wanted again too and same please thanks thank
-same version format formatted type print printable open let have
+same version format formatted type print printable open let have share forward email mail may
 """.split())
 # A follow-up that leans on the question before it: short, or opening with a joining word.
 _LEANS = re.compile(r"(?i)^\s*(?:and|also|plus|but|what about|how about|same|now|only|just|for|in|from|since|before|"
@@ -98,8 +98,19 @@ _FMT = r"(?:pdf|excel|csv|word|docx?|xlsx?|spreadsheet|sheet|json|txt|text|html?
 # A format said as the answer's format in a question answered in words: "as a pdf", "in excel", "pdf please", "a
 # pdf of …", "give me an excel", "excel format". Not a kind of document the question is about ("what does the pdf
 # resume say", "the excel timesheet Selma sent", "did they sign the SOW pdf?", "which sheet has the rates?").
+# A request that opens with the format ("excel of all placements in 2024", "pdf of emails from Rhea in May", "need
+# excel of submissions"): the answer's format, unless a document a person sends comes right after it ("pdf of the
+# offer letter", "pdf of Rhea's resume": that attachment, never a PDF of the answer). Not "word"/"text"/"sheet"
+# ("text of the email from Rhea" asks what it says).
+_LEAD_FORMAT = (r"^\s*(?:(?:i\s+)?need\s+(?:an?\s+)?|an?\s+)?(?:pdf|excel|csv|docx?|xlsx?|spreadsheet|json|txt|html?|"
+                r"markdown|word\s+(?:doc|document|file))(?:\s+(?:file|sheet|list|report|export|version|copy|document|"
+                r"doc))?(?:\s+(?:of|with|for|listing)\b|\s*:)(?!(?:\s+(?:the|this|that|her|his|their|its|my|our|your|"
+                r"[\w.-]+['\u2019]s|signed|latest|last|final|new|original|updated|scanned))*\s+(?:offer|letter|"
+                r"r[e\u00e9]sum[e\u00e9]|cv|sow|contract|agreement|i-?9|w-?2|w-?9|paystub|payslip|passport|licen[cs]e|"
+                r"i-?797|ead|transcript|certificate|attachment|nda|msa|invoice|timesheet|jd|job\s+description|rtr|"
+                r"document|doc|file)(?![\w\u00c0-\u024f]))")
 _SAID_FORMAT = re.compile(
-    r"(?i)" + _AS_FORMAT.pattern + r"|"
+    r"(?i)" + _AS_FORMAT.pattern + r"|" + _LEAD_FORMAT + r"|"
     r"\b" + _FMT + r"\s+(?:please|pls|plz)\b|"
     r"\b(?:a|an)\s+" + _FMT + r"(?:\s+(?:file|sheet|document|doc|copy|version|report))?\s+(?:of|with|for|listing)\b|"
     r"\b(?:give|send|make|create|export|download|generate|prepare|email)\s+(?:me\s+|us\s+)?(?:an?\s+)?" + _FMT +
@@ -127,6 +138,20 @@ _ASKS_FOR = re.compile(
     r"build|produce|turn|convert|save|send\s+(?:me|us)|email\s+(?:me|us))\b")
 _ASKS_IF = re.compile(r"(?i)^\s*(?:did|does|do|is|was|were|has|have|had|can|could|will|would|should|are|am|which|what|"
                       r"who|whom|whose|when|where|why|how)\b")
+# A polite request for a file: "could you share the placements tracker as an excel sheet?", "can I get the rate
+# confirmation details as a pdf?" (r4-fixed-a-4). Asked of the answer, unless what comes before the format is a
+# document a person sends ("can I get Rhea's resume as a pdf?": that attachment, never the answer as a PDF).
+_ASKS_POLITE = re.compile(r"(?i)^\s*(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:share|send|email|"
+                          r"forward|mail)|(?:can|could|may)\s+(?:i|we)\s+(?:please\s+)?(?:get|have|see))\b")
+_SENT_DOC = re.compile(r"(?i)^(?:resumes?|r[eé]sum[eé]s?|cvs?|sows?|letters?|contracts?|agreements?|i-?9s?|w-?2s?|w-?9s?|"
+                       r"paystubs?|payslips?|passports?|licen[cs]es?|i-?797s?|eads?|transcripts?|certificates?|"
+                       r"attachments?|ndas?|msas?|invoices?)$")
+# "placements in 2024 excel": a format word that ends the question is the answer's, unless it follows "with", "a",
+# "any" (a kind of file: "emails from Marcus with a pdf") or a document ("show me Rhea's resume pdf")
+_LAST_FORMAT = re.compile(r"(?i)(?<![\w-])" + r"(?:pdf|excel|csv|word|docx?|xlsx?|spreadsheet|json|txt|html?|markdown)" +
+                          r"(?:\s+(?:file|format|version|copy))?\s*[.?!]*\s*$")
+_KIND_BEFORE = frozenset("with a an any or and nor has have had having attached containing contains including the that their his "
+                         "her its our my your some no".split())
 
 
 def _sent_doc(words: list[str]) -> bool:
@@ -138,11 +163,18 @@ def _sent_doc(words: list[str]) -> bool:
 def _said_as_answer(text: str) -> bool:
     """A format said as the answer's (_SAID_FORMAT) anywhere in text, and not as how a document was sent."""
     text = text or ""
-    for m in _SAID_FORMAT.finditer(text):
+    last = _LAST_FORMAT.search(text)
+    if last:
+        before = re.findall(r"[\w'-]+", text[:last.start()])
+        if before and (before[-1].lower() in _KIND_BEFORE or _DOC_NOUN.match(before[-1])):
+            last = None
+    for m in [*_SAID_FORMAT.finditer(text), *([last] if last else [])]:
         clause = re.split(r"[,;:?!.\n]", text[:m.start()])[-1]
         every = re.findall(r"[\w'-]+", clause)
         words = every[-3:]
         if not words or _ASKS_FOR.match(clause):
+            return True
+        if _ASKS_POLITE.match(clause) and not _SENT_DOC.match(words[-1]):
             return True
         sentence = re.split(r"[?!.\n]", text[:m.start()])[-1]
         asks_if = bool(_ASKS_IF.match(sentence)) or re.match(r"[^.!\n]*\?", text[m.end():]) is not None
@@ -167,7 +199,9 @@ def wants_for(text: str, route: str | None) -> str | None:
     fmt = wants(text)
     if route == "files" and fmt and fmt not in ("emails", "attachments") and not _AS_FORMAT.search(text or ""):
         return None
-    if route == "answer" and fmt and fmt not in ("emails", "attachments", "zip") and not _said_as_answer(text):
+    if route != "files" and fmt and fmt not in ("emails", "attachments", "zip") and not _said_as_answer(text):
+        # a list of emails or a table too: "emails Marcus sent with a spreadsheet attached" asks for those emails,
+        # never an Excel file of them (r4-product-5)
         return None
     if fmt == "zip":
         return "attachments" if route == "files" else "emails"
@@ -182,6 +216,36 @@ def file_only(text: str) -> str | None:
         return None
     words = re.findall(r"[a-z0-9@.]+", (text or "").lower())
     return fmt if all(w in _FILLER or _FILE_WORD.match(w) for w in words) else None
+
+
+# A message that only reshapes the answer above ("put that in a table", "shorter", "as bullet points", "in table
+# format", "can you put it in a list"): every word is a shape or a word around one, and one is a shape. A word of
+# anything else ("put that in a table with their rates", "list the emails from Ravi") is not only a reshaping.
+_SHAPE = frozenset("""
+table tables tabular grid list lists bullet bullets bulleted points numbered chart graph summary summarize summarise
+summarized shorter short brief briefer briefly concise simpler simple sentence sentences paragraph paragraphs line
+lines column columns tldr tabulate tabulated shorten shortened condense condensed simplify simplified simply plain
+""".split())
+_AROUND_SHAPE = frozenset("""
+put make turn convert show give format formatted write rewrite redo display present lay out it that this them those
+these the answer above results result counts numbers figures data info in into as a an one please pls plz can could
+would will you me us i want need like now instead form way again just more less keep so ok okay thanks thank also
+and same be is version style view its of but better with total totals explain english words
+""".split())
+# "by month", "per sender", "weekly": the answer's own counts laid out by a key, a reshaping too
+_BY_KEY = re.compile(r"(?i)\b(?:by|per|for\s+each|each)\s+(?:week|month|day|year|quarter|sender|client|vendor|domain|"
+                     r"person|company|companie)s?\b|\b(?:weekly|monthly|daily|yearly|quarterly)\b")
+
+
+def reworks(text: str) -> bool:
+    """A message that asks for the answer above in another shape ("put that in a table", "make it shorter", "as
+    bullet points", "by month in a table"): answered again from that answer (with the AI that looked it up),
+    never planned alone into a read of every conversation."""
+    said = re.sub(r"\btl\W{0,2}dr\b", "tldr", _BY_KEY.sub(" ", text or "").lower().replace("'", ""))
+    # a year ("put the 2023 numbers in a table") is a new period; "in 3 bullet points" is still a shape
+    words = re.findall(r"[a-z]+|(?<!\d)(?:19|20)\d\d(?!\d)", said)
+    return bool(words) and len(words) <= 14 and any(w in _SHAPE for w in words) and \
+        all(w in _SHAPE or w in _AROUND_SHAPE for w in words)
 
 
 _ADDRESS = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")

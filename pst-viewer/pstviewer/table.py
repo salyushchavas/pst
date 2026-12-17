@@ -46,6 +46,10 @@ TABS = ("answer", "review", "outside", "unread")
 
 NOT_STATED = "Not stated"
 READING = "Reading…"
+# the empty cells of a column waiting for Start (its tasks held): nothing is read for it until Start is pressed;
+# held by Stop after Start, until Continue
+WAITING = "Waiting for Start"
+NOT_READ_YET = "Not read yet"
 MULTI_FIELDS = frozenset({"candidate_email", "candidate_phone"})
 CHANGE_FIELDS = ("start_date", "end_date", "rate", "rate_terms")
 DATE_FIELDS = frozenset({"event_date", "start_date", "end_date", "first_seen", "last_seen", "email_date",
@@ -144,7 +148,11 @@ def _cell(v: str, norm, src: list, flag: str, also: list | None = None) -> dict:
     return {"v": v, "norm": norm, "src": src, "also": also or [], "flag": flag}
 
 
-def _missing(pending: bool) -> dict:
+def _missing(pending: bool | str) -> dict:
+    """An empty cell: "Not stated", or one not read yet ("pending"): "Reading…", or "Waiting for Start" for a
+    column held for Start (pending == "held")."""
+    if pending in ("held", "stopped"):
+        return _cell(WAITING if pending == "held" else NOT_READ_YET, None, [], "pending")
     return _cell(READING if pending else NOT_STATED, None, [], "pending" if pending else "missing")
 
 
@@ -978,10 +986,19 @@ def columns(store, v: int) -> list[dict]:
 
 
 def _pending_fields(store) -> frozenset[str]:
-    """Fields an add_field request is still reading (their empty cells show "Reading…")."""
-    out: set[str] = set()
+    """Fields an add_field request is still reading (their empty cells show "Reading…"). A column waiting for
+    Start (its tasks held) is not read yet either: never "Not stated" before its emails are read (r4-product-3)."""
+    return _reading_fields(store)[0]
+
+
+def _reading_fields(store) -> tuple[frozenset[str], frozenset[str]]:
+    """(every field an add_field request has not read yet, the ones of them only waiting for Start): a held
+    column's empty cells say "Waiting for Start", never "Reading…" while nothing is read (r5-product-5); once
+    its tasks are pending or running, "Reading…"."""
+    by_status: dict[str, set[str]] = {}
     try:
-        for status in ("pending", "running"):
+        for status in ("pending", "running", "held"):
+            out = by_status.setdefault(status, set())
             for t in store.tasks(status=status, kinds=("extract", "ops")):
                 payload = t.payload if isinstance(t.payload, dict) else {}
                 if t.kind == "extract" and payload.get("add_field"):
@@ -991,8 +1008,9 @@ def _pending_fields(store) -> frozenset[str]:
                         if isinstance(op, dict) and op.get("op") == "add_field" and op.get("field"):
                             out.add(str(op["field"]))
     except (sqlite3.Error, AttributeError, TypeError):
-        return frozenset()
-    return frozenset(out)
+        return frozenset(), frozenset()
+    reading = by_status["pending"] | by_status["running"]
+    return frozenset(reading | by_status["held"]), frozenset(by_status["held"] - reading)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1000,11 +1018,14 @@ def _pending_fields(store) -> frozenset[str]:
 
 class _Ctx:
     def __init__(self, store, plan: Plan | None, filters: Filters, pending: frozenset[str],
-                 rows: list[Row] | None = None):
+                 rows: list[Row] | None = None, held: frozenset[str] = frozenset()):
         self.plan = plan
         self.kind = plan.row_kind if plan else "candidate"
         self.filters = filters
         self.pending = pending
+        self.held = held            # of pending: the fields only waiting for Start ("Waiting for Start")
+        # held at the Start card ("held"), or by Stop after Start ("stopped": "Not read yet", until Continue)
+        self.held_as = "stopped" if held and store.get("confirmed") else "held"
         events = set(filters.events or [])
         if "placed" in events:
             events |= cues.PLACED_OR_WORKING
@@ -1278,7 +1299,7 @@ def _compose_row(row: Row, cols: list[dict], cx: _Ctx, by_conv: _ByConv) -> dict
 def _field_cell(field: str, row: Row, win: dict | None, evidence: list[list], cx: _Ctx) -> dict:
     info = row.info
     groups = info.get("groups", [])
-    pending = field in cx.pending
+    pending = cx.held_as if field in cx.held else field in cx.pending
     if win is None:
         return _missing(pending)
     if field == "last_email":
@@ -1854,9 +1875,9 @@ _CACHE_SIZE = 8
 def _composed(store, v: int) -> dict:
     plan = store.plan()
     rows_rev = int(store.get("rows_rev", 0) or 0)
-    pending = _pending_fields(store)
+    pending, held = _reading_fields(store)
     skey = _store_key(store)
-    key = (skey, v, rows_rev, pending) if skey else None
+    key = (skey, v, rows_rev, pending, held, bool(held) and bool(store.get("confirmed"))) if skey else None
     if key is not None:
         with _CACHE_LOCK:
             hit = _CACHE.get(key)
@@ -1873,7 +1894,7 @@ def _composed(store, v: int) -> dict:
             cells = r.info.get("cells", {}) if isinstance(r.info, dict) else {}
             state["answer"].append({"id": r.row_id, "cells": cells, "reason": None})
     else:
-        cx = _Ctx(store, plan, filters, pending, rows)
+        cx = _Ctx(store, plan, filters, pending, rows, held)
         by_conv = _companies_by_conv(rows)
         for r in rows:
             if not r.anchored or not r.info.get("groups"):

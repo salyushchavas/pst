@@ -203,7 +203,9 @@ def parse_search(q: str, query: Query, *, has_index: bool = False) -> None:
         if fld == "in" and not neg and value.lower() in _ATTACHMENT_WORDS:
             continue    # attachment mode, handled below
         if fld in ("folder", "in"):
-            query.where.append("i.folder_id IN (SELECT id FROM folders WHERE lower(name) LIKE ?)")
+            # -in:sent leaves that folder's emails out (a folder there is not: nothing left out)
+            query.where.append("(i.folder_id IS NULL OR i.folder_id NOT IN (SELECT id FROM folders WHERE lower(name) "
+                               "LIKE ?))" if neg else "i.folder_id IN (SELECT id FROM folders WHERE lower(name) LIKE ?)")
             query.params.append(f"%{value.lower()}%")
             continue
         if fld in ("category", "tag", "topic"):

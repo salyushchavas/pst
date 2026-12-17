@@ -595,6 +595,143 @@ def _also_called(info: dict, plan: Plan) -> str:
             f"{listed}; the {column} column shows which.")
 
 
+# What a search-box condition adds to a list of emails, said in words (r4-product-4): (said, said when negated)
+_IS_SAID = {"unanswered": ("that we have not replied to", "that we have replied to"),
+            "awaiting": ("still waiting for a reply", "that got a reply"),
+            "unread": ("that are unread", "that were read"), "read": ("that were read", "that are unread"),
+            "flagged": ("that are flagged", "that are not flagged"),
+            "important": ("marked important", "not marked important"),
+            "encrypted": ("that are encrypted", "that are not encrypted")}
+_SEARCH_TOKEN = re.compile(r'(-?)(?:([a-zA-Z]+):)?(?:"([^"]*)"|(\S+))')
+_FIELD_GROUP = re.compile(r'(?i)(-?)\b([a-z]+):\(([^()]*)\)')
+
+
+def _search_said(plan: Plan) -> tuple[list[str], str, list[str], str]:
+    """The AI's search-box query of a list (plan.search), in words: (conditions: "that we have not replied to",
+    "with attachments", "with “invoice” in the subject"; its dates when the plan has none; the words it looks
+    for; what it cannot say in words, kept as typed for "(searched: …)"). The person, the direction and the plan's
+    own dates are said elsewhere: a from:/to: of the person, or dates the plan holds, are not said twice."""
+    q = " ".join(str(getattr(plan, "search", "") or "").split())
+    if not q:
+        return [], "", [], ""
+    # from:(a OR b) -> from:a OR from:b (the Gmail habit); bare parentheses only group
+    q = _FIELD_GROUP.sub(lambda m: " ".join(w if w.upper() == "OR" else f"{m.group(1)}{m.group(2)}:{w}"
+                                            for w in m.group(3).split()), q)
+    q = re.sub(r"(?<![\w:])\(|\)(?!\w)", " ", q)
+    person = " ".join(str(plan.person or "").casefold().split())
+    have_dates = bool(plan.date_from or plan.date_to)
+    items: list[tuple[str, bool, str, str]] = []          # (kind, negated, value, raw), "OR" between
+    for m in _SEARCH_TOKEN.finditer(q):
+        neg, fld, phrase, word = bool(m.group(1)), (m.group(2) or "").lower(), m.group(3), m.group(4)
+        value = (phrase if phrase is not None else word or "").strip()
+        if not fld and phrase is None and value == "OR":
+            items.append(("OR", False, "", "OR"))
+            continue
+        items.append((fld, neg, value, m.group(0)))
+    conds: list[str] = []
+    words: list[str] = []
+    after = before = year = ""
+    left: list[str] = []
+    k = 0
+    while k < len(items):
+        group = [items[k]]
+        while k + 2 < len(items) and items[k + 1][0] == "OR":
+            group.append(items[k + 2])
+            k += 2
+        k += 1
+        kinds = {g[0] for g in group}
+        if "OR" in kinds:
+            continue
+        fld, neg, value = group[0][0], group[0][1], group[0][2]
+        values = [g[2] for g in group]
+        same = len(kinds) == 1 and len({g[1] for g in group}) == 1
+        raw = " OR ".join(g[3] for g in group)
+        if not same or not value:
+            left.append(raw)
+            continue
+        either = " or ".join(values)
+        if fld in ("from", "sender", "to") and len(group) == 1 and person and value.casefold().strip("<>") in person:
+            continue                                     # the person, said already
+        if fld in ("from", "sender"):
+            conds.append(f"{'not ' if neg else ''}from {either}")
+        elif fld == "to":
+            conds.append(f"{'not ' if neg else ''}sent to {either}")
+        elif fld in ("cc", "bcc"):
+            conds.append(f"{'without' if neg else 'with'} {either} in {fld.capitalize()}")
+        elif fld == "subject":
+            conds.append(f"{'without' if neg else 'with'} " + " or ".join(f"“{v}”" for v in values) + " in the subject")
+        elif fld in ("file", "attachment", "filename") and not neg:
+            conds.append("with an attachment named " + " or ".join(f"“{v}”" for v in values))
+        elif fld == "has" and len(group) == 1 and value.lower().startswith("attach"):
+            conds.append("with no attachments" if neg else "with attachments")
+        elif fld == "has" and len(group) == 1 and value.lower().rstrip("s") in ("resume", "tracker"):
+            conds.append(f"{'without' if neg else 'with'} a {value.lower().rstrip('s')} attached")
+        elif fld == "is" and len(group) == 1 and value.lower() in _IS_SAID:
+            conds.append(_IS_SAID[value.lower()][1 if neg else 0])
+        elif fld in ("after", "before", "year") and len(group) == 1 and not neg and \
+                re.fullmatch(r"\d{4}(?:-\d{2}(?:-\d{2})?)?", value):
+            if fld == "after":
+                after = value
+            elif fld == "before":
+                before = value
+            elif len(value) == 4:
+                year = value
+            else:
+                left.append(raw)
+        elif fld == "skill" and not neg:
+            conds.append("about " + either)
+        elif fld == "in" and not neg and len(group) == 1 and value.lower() in ("attachments", "attachment"):
+            words.insert(0, "\x00")                     # the words are looked for in the attachments
+        elif fld in ("in", "folder") and not neg and len(group) == 1:
+            conds.append(f"in the “{value}” folder")
+        elif fld in ("", "body") and not neg:
+            words.append(" or ".join(f"“{v}”" for v in values) if len(values) > 1 else values[0])
+        elif fld in ("", "body") and neg and len(group) == 1:
+            conds.append(f"that do not mention “{value}”")
+        else:
+            left.append(raw)
+    dates = ""
+    if not have_dates:
+        last = ""
+        if len(before) == 10:
+            try:
+                last = (date.fromisoformat(before) - timedelta(days=1)).isoformat()
+            except ValueError:
+                left.append(f"before:{before}")
+        elif before:
+            left.append(f"before:{before}")
+        if after and last and after[:4] == last[:4] and after[4:] == "-01-01" and last[4:] == "-12-31":
+            dates = f" in {after[:4]}"                  # a whole year, said as _when says one
+        elif after and last:
+            dates = f" from {after} to {last}"
+        elif after:
+            dates = f" since {after}"
+        elif last:
+            dates = f" until {last}"
+        if year:
+            dates += f" in {year}"
+    return conds, dates, words, " ".join(left)
+
+
+def _with_search(text: str, plan: Plan, when: str) -> str:
+    """The list's sentence (up to its end) with what its search adds: "133 emails we received" -> "133 emails we
+    received that we have not replied to"; what cannot be said in words, as searched."""
+    conds, dates, words, left = _search_said(plan)
+    if not when and dates:
+        text += dates
+    in_files = "\x00" in words
+    mention = [f"“{t}”" for t in (plan.extra_terms or [])] + \
+        [w if w.startswith("“") else f"“{w}”" for w in words
+         if w != "\x00" and w.casefold() not in {str(t).casefold() for t in plan.extra_terms or []}]
+    lead = "whose attachments mention " if in_files else "that mention "
+    said = ([lead + " and ".join(mention)] if mention else ["with attachments"] if in_files else []) + conds
+    if said:
+        text += " " + ", ".join(said)
+    if left:
+        text += f" (searched: {left})"
+    return text
+
+
 def headline(info: dict, plan: Plan) -> str:
     """The answer in one sentence: "17 emails we sent to Rhea Castellan <rhea@…> from 2023-10-02 to 2024-05-08,
     about invoice." Dates stay ISO; the page shows them in the viewer's format."""
@@ -625,9 +762,7 @@ def _headline(info: dict, plan: Plan) -> str:
     noun = "email" if n == 1 else "emails"
     if info.get("owner_to"):
         # "emails to dana", Dana owning this mailbox: every email we received was sent to her
-        text = f"{n:,} {noun} sent to {info['owner_to']}{when}"
-        if plan.extra_terms:
-            text += " that mention " + " and ".join(f"“{t}”" for t in plan.extra_terms)
+        text = _with_search(f"{n:,} {noun} sent to {info['owner_to']}{when}", plan, when)
         mine = f" that have {info['to_email']} among the recipients" if info.get("to_email") else ""
         text += f". {info['owner_to']} owns this mailbox, so these are the ones we received{mine}."
         if n == 0:
@@ -645,8 +780,7 @@ def _headline(info: dict, plan: Plan) -> str:
         side = {"sent": "to", "received": "from"}.get(plan.direction, "with")
         text = f"{n:,} {noun}" + (f" {verb}" if verb else "") + \
             f" {side} anyone whose name has the word “{word}” ({len(group):,} people){when}"
-        if plan.extra_terms:
-            text += " that mention " + " and ".join(f"“{t}”" for t in plan.extra_terms)
+        text = _with_search(text, plan, when)
         listed = "All of them were checked." if n == 0 else {
             "sent": "The To column shows who each one went to.",
             "received": "The From column shows who sent each one."}.get(
@@ -666,9 +800,7 @@ def _headline(info: dict, plan: Plan) -> str:
         link = f"sent to {who}"
     text = f"{n:,} {noun}" + (f" {link}" if link else "")
     text += when
-    if plan.extra_terms:
-        text += " that mention " + " and ".join(f"“{t}”" for t in plan.extra_terms)
-    text += "."
+    text = _with_search(text, plan, when) + "."
     if info.get("own_to"):
         text += (" It is an address at this mailbox's own domain that we never sent to, so these are the ones we "
                  "received addressed to it.")

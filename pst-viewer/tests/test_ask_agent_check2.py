@@ -141,8 +141,8 @@ NEVER_EVIDENCE = [
     # the ends of a period said there (a lookup's own bounds): never an event's date here
     ("Q: How many emails did we get in March 2024?\nA: We received 20 emails from 2024-03-01 to 2024-03-31.",
      "Rohan Talwarkar joined Northwind Bank on 2024-03-31 [#27].", "2024-03-31"),
-    # the answer cut short at the end: "$7" of "$70/hr" is no value
-    ("Q: Who joined?\nA: Rohan Talwarkar joined Northwind Bank on 03/18/2024 at $7",
+    # the answer cut short at the end (askjob marks the cut: askagent.CUT_SHORT): "$7" of "$70/hr" is no value
+    ("Q: Who joined?\nA: Rohan Talwarkar joined Northwind Bank on 03/18/2024 at $7 " + askagent.CUT_SHORT,
      "Rohan Talwarkar's rate is $7/hr [#27].", "$7"),
 ]
 

@@ -36,12 +36,12 @@ log = logging.getLogger("pstviewer.askagent")
 
 TOOLS = ("search", "count", "read", "thread", "files", "read_file", "answer", "show_emails")
 LOOKUPS = TOOLS[:6]                 # what Mailbox.run does; "show_emails" ends the lookup with a list of emails
-GROUPS = ("sender", "sender_domain", "recipient", "recipient_domain", "cc", "day", "week", "month", "year",
-          "direction")
+GROUPS = ("sender", "sender_domain", "recipient", "recipient_domain", "cc", "day", "weekday", "week", "month",
+          "year", "direction")
 SERIES = ("day", "week", "month", "year")      # count's groups that are days, in date order
 ORDERS = ("best", "newest", "oldest")
 FILE_KINDS = ("resume", "tracker", "pdf", "word", "excel", "email")
-ARGS = ("query", "order", "group_by", "ids", "page", "kind", "part")      # a step's arguments, as stored
+ARGS = ("query", "order", "group_by", "ids", "page", "kind", "part", "then_by", "brief")  # a step's arguments
 FORMATS = ("none", "xlsx", "csv", "pdf", "docx", "json", "txt", "html", "md")
 MAX_ANSWER_CHARS = 8000
 MAX_COLUMNS = 12
@@ -103,18 +103,19 @@ def sizes(paid: bool, request_tokens: int, answer_tokens: int, tpm: int = 0) -> 
 # ------------------------------------------------------------------------------------------------ the prompt
 
 SYSTEM = """\
-You answer questions about one company's mailbox (a US IT staffing business) like an assistant who has it open.
-Work in steps: one function call a step; the next message shows each step's RESULT. When you know the answer,
-reply with it as text (no function). Use as few steps as the question needs. Ids: the numbers after # or @.
+You answer questions about a US IT staffing company's mailbox like an assistant who has it open. Work in steps:
+one function call a step; the next message shows its RESULT. When you know the answer, reply with it as text (no
+function), in as few steps as the question needs. Ids: the numbers after # or @.
 
 Looking up:
-- count gives exact numbers of EMAILS: for how many emails, who sent or got the most, per day, week or month;
-  say them as it gives them, never count emails by hand. A thing sent in one email each (a requirement or
-  submission): count those emails, with -is:reply, and say "N requirement emails" / "N submission emails". People
-  and placements run over several emails: read and count the different ones, saying from how many emails.
+- count gives exact numbers of EMAILS: for how many emails, who sent or got the most, per day, weekday, week or
+  month (then_by only for two groupings: per vendor per month is group_by sender_domain, then_by month); say them
+  as it gives them, never count emails by hand. A thing sent in one email each (a requirement or submission):
+  count those emails, with -is:reply, and say "N requirement emails" / "N submission emails". People and
+  placements run over several emails: read and count the different ones, saying from how many emails.
 - The first, last, latest or current status: search with order oldest or newest; its first row is the answer.
   A RESULT may show only some matches: for a list or the highest, ask the next page; else say what it covers
-  ("the 8 newest of 60").
+  ("the 8 newest of 60"). A list of what subject lines name (submissions, requirements): search with brief true.
 - A search shows a snippet: read the emails you answer from (what one says, asks, offers or decides) unless the
   snippet shows it or the question is only who sent what, when, or how many. A reply ("RE:") is not the email it
   replies to.
@@ -122,10 +123,10 @@ Looking up:
 Search-box query: plain words (an email must hold each; a word also matches longer words it starts), "exact
 phrase", a OR b, -word (leave out), from:x, to:x (any recipient), cc:x (Cc only), bcc:x (x: a name, address or
 domain, e.g. from:"ravi kumar"), subject:word, file:word (attachment name), has:attachment, has:resume,
-has:tracker, in:attachments word, after:YYYY-MM-DD, before:YYYY-MM-DD (the day after the last), year:YYYY,
-folder:name, type:calendar, is:unread, is:flagged, is:reply (RE:), is:forward (FW:), is:unanswered (to us, no
-reply from us), is:awaiting (ours, no reply). "" is every email. Our side: is:sent ("we sent") or is:received
-("sent to us"); add it whenever the question is about one side. A company or person both ways: from:x OR to:x.
+has:tracker, in:attachments word, after:YYYY-MM-DD (the first day), before:YYYY-MM-DD (the day after the last),
+year:YYYY, folder:name, type:calendar, is:reply (RE:), is:forward (FW:), is:unanswered (to us, no reply from us),
+is:awaiting (ours, no reply). "" is every email. Our side: is:sent ("we sent") or is:received ("sent us", "we
+got"); add it whenever the question is about one side. A company or person both ways: from:x OR to:x.
 Today, this week, last month: from Today (if the mailbox ends before, from its last day; say so). Join a thing's
 words with OR: placed OR onboard OR joined OR joining OR start OR "offer accepted" OR "accepted the offer";
 requirement OR "req"; submission OR submitted. Dates are when an email was sent: news of a start may come weeks
@@ -156,6 +157,8 @@ def schema() -> dict:
         "query": dict(prompts._STR_OR_NULL),
         "order": prompts._nullable_enum(ORDERS),
         "group_by": prompts._nullable_enum(GROUPS),
+        "then_by": prompts._nullable_enum(SERIES),
+        "brief": {"type": ["boolean", "null"]},
         "page": {"type": ["integer", "null"]},
         "kind": prompts._nullable_enum(FILE_KINDS),
         "part": {"type": ["integer", "null"]},
@@ -172,8 +175,10 @@ def functions() -> tuple:
     """The lookups as functions (the same bytes every time, for the cache). The answer is the reply's text: a long
     answer packed into a call's JSON is what gpt-oss most often breaks."""
     def fn(name: str, desc: str, props: dict, required: list[str]) -> dict:
+        # no "additionalProperties": false (seven times 29 characters of a request with little room): a key the
+        # model adds is left out when the call is read (_normal), never refused by the service as a bad call
         return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
-            "type": "object", "properties": props, "required": required, "additionalProperties": False}}}
+            "type": "object", "properties": props, "required": required}}}
 
     # what SYSTEM says of a function is not said again here (the free plan's whole request is about 6,500 tokens)
     query = {"type": "string"}          # SYSTEM's "Search-box query" says how to write it
@@ -182,17 +187,19 @@ def functions() -> tuple:
     page = {"type": "integer"}
     return (
         fn("search", "Find emails: how many match, and one page of them.",
-           {"query": query, "order": {"type": ["string", "null"], "enum": [*ORDERS, None]}, "page": page}, ["query"]),
-        fn("count", "Exact counts of the emails a query finds: a total, or grouped.",
-           {"query": query, "group_by": {"type": ["string", "null"], "enum": [*GROUPS, None]}}, ["query"]),
+           {"query": query, "order": {"type": ["string", "null"], "enum": [*ORDERS, None]}, "page": page,
+            "brief": {"type": "boolean"}}, ["query"]),
+        fn("count", "Exact counts of emails a query finds: a total, or grouped.",
+           {"query": query, "group_by": {"type": ["string", "null"], "enum": [*GROUPS, None]},
+            "then_by": {"type": ["string", "null"], "enum": [*SERIES, None]}}, ["query"]),
         fn("read", "Open emails by their #ids: full text and attachments.", {"ids": many}, ["ids"]),
         fn("thread", "The conversation of one email (#id), oldest first.", {"id": one}, ["id"]),
-        fn("files", "The attachments of the emails a query finds, by kind.",
+        fn("files", "Attachments of the emails a query finds, by kind.",
            {"query": query, "kind": {"type": ["string", "null"], "enum": [*FILE_KINDS, None]}, "page": page},
            ["query"]),
-        fn("read_file", "The text inside one attachment (@id); part 2, 3… of a long one.", {"id": one, "part": page},
+        fn("read_file", "The text of one attachment (@id); part 2, 3… of a long one.", {"id": one, "part": page},
            ["id"]),
-        fn("show_emails", "Ends the lookup: the app lists exactly the emails a query finds.",
+        fn("show_emails", "Ends the lookup: the app lists the emails a query finds.",
            {"query": {"type": "string"}}, ["query"]),
     )
 
@@ -268,16 +275,36 @@ def _draft_lines(s: dict) -> list[str]:
     # said to be a number of candidates ("26 candidates (an email count)"), or of requirements; a count said of a
     # key count gave another number for; the question's own value said as an email's
     shown, moved, strange, counted, each, paired, yours = [], [], [], [], [], [], []
+    dated, whose, crossed = [], [], []
+    spanned, listed = [], []
+    nouns: list[str] = []
     for b in s.get("bad") or []:
-        b = prompts._plain(b, 80)
+        b = prompts._plain(b, 120)
         if (m := _MOVED_NOTE.fullmatch(b)):
             moved.append(f'"{m.group(1)}" is in #{m.group(2)}, not in #{m.group(3)}')
         elif (m := _ABOUT_NOTE.fullmatch(b)):
             strange.append(f'"{m.group(1)}" (#{m.group(2)} is not about {m.group(3)})')
         elif b.endswith(_EMAIL_COUNT_NOTE):
-            (each if _ONE_EACH.search(b) else counted).append(f'"{b[:-len(_EMAIL_COUNT_NOTE)]}"')
+            said_as = b[:-len(_EMAIL_COUNT_NOTE)]
+            if (m := _ONE_EACH.search(said_as)):
+                each.append(f'"{said_as}"')
+                nouns.append(_one_each_noun(m.group(0)))
+            else:
+                counted.append(f'"{said_as}"')
+        elif (m := _SENT_DAY_NOTE.fullmatch(b)):
+            dated.append(f'"{m.group(1)}" (the day #{m.group(2)} was sent; it says {m.group(3)})')
+        elif (m := _SAYS_NOTE.fullmatch(b)):
+            dated.append(f'"{m.group(1)}" (#{m.group(2)} says {m.group(3)})')
+        elif (m := _WHOSE_NOTE.fullmatch(b)):
+            whose.append(f'"{m.group(1)}" (the emails about {m.group(2)} say {m.group(3)})')
         elif (m := _PAIR_NOTE.fullmatch(b)):
-            paired.append(f'"{m.group(1)}" for {m.group(2)} (count gave {m.group(3)})')
+            # a count of a part of a period ("2 weekend emails") is never to take a period's or a key's own number
+            (crossed if " in " in m.group(2) or _WEEKDAY_PART.search(m.group(1)) else paired).append(
+                f'"{m.group(1)}" for {m.group(2)} (count gave {m.group(3)})')
+        elif (m := _SPAN_NOTE.fullmatch(b)):
+            spanned.append(f'"{m.group(1)}" ({m.group(2)})')
+        elif (m := _LISTS_NOTE.fullmatch(b)):
+            listed.append(f'"{m.group(1)}" (it lists {m.group(2)})')
         elif b.endswith(_YOURS_NOTE):
             yours.append(f'"{b[:-len(_YOURS_NOTE)]}"')
         else:
@@ -292,15 +319,33 @@ def _draft_lines(s: dict) -> list[str]:
     if strange:
         said.append(f"these values are cited to an email about someone else: {'; '.join(strange)}. Write what an "
                     "email about that person says, with its [#id], or leave the value out.")
+    if dated:
+        said.append(f"these dates are not what the cited email says: {'; '.join(dated)}. A start, interview or "
+                    "offer date is one an email's text gives, never the day it was sent: write that date with its "
+                    "[#id].")
+    if whose:
+        said.append(f"these values are said of someone whose emails show another: {'; '.join(whose)}. Write what "
+                    "an email about that person says, with its [#id], or leave the value out.")
     if counted:
         said.append(f"these are numbers of emails, not of what they name: {'; '.join(counted)}. count counts emails: "
-                    "count candidates, placements or submissions by reading the emails, saying from how many.")
+                    "count candidates or placements by reading the emails, saying from how many.")
     if each:
-        said.append(f"these are numbers of emails: {'; '.join(each)}. Say each as \"N requirement emails\" (one "
-                    "email each), never as a number of requirements.")
+        kinds = list(dict.fromkeys(nouns))
+        forms = " / ".join('"N ' + k + ' emails"' for k in kinds)
+        said.append(f"these are numbers of emails: {'; '.join(each)}. Say each as {forms} (one email each), never "
+                    f"as a number of {' or '.join(k + 's' for k in kinds)}.")
     if paired:
         said.append(f"these counts are not what count gave for what they are said of: {'; '.join(paired)}. Copy "
                     "each key's own number from its line.")
+    if crossed:
+        said.append(f"these counts are not what count gave for that key in that period: {'; '.join(crossed)}. Give "
+                    "the number a count of both gave, never the key's or the period's own total.")
+    if spanned:
+        said.append(f"these counts are said of other days than their lookup covered: {'; '.join(spanned)}. Say the "
+                    "days each count covered, or count the days you name (before: is the day after the last one).")
+    if listed:
+        said.append(f"these numbers are not how many the answer lists under them: {'; '.join(listed)}. Say how many "
+                    "it lists, or list them all.")
     if yours:
         said.append(f"no RESULT shows these values of the draft, which come from the question: {'; '.join(yours)}. "
                     "Say them only as the user's (\"above your $60/hr\", \"if you pay $55/hr\"), with no [#id] "
@@ -317,6 +362,17 @@ def _draft_lines(s: dict) -> list[str]:
 _MOVED_NOTE = re.compile(r"(.+) \(in #(\d+), not in #(\d+)\)")
 _ABOUT_NOTE = re.compile(r"(.+) \(#(\d+) is not about (.+)\)")
 _EMAIL_COUNT_NOTE = " (an email count)"
+# an event's date that is the cited email's sent day, or a program date, while its text gives another; a value
+# said of one person whose emails show another of its kind
+_SENT_DAY_NOTE = re.compile(r"(.+) \(the day #(\d+) was sent; it says (.+)\)")
+_SAYS_NOTE = re.compile(r"(.+) \(#(\d+) says (.+)\)")
+_WHOSE_NOTE = re.compile(r"(.+) \(the emails about (.+) say (.+)\)")
+
+
+def _one_each_noun(word: str) -> str:
+    """The noun of a thing sent in one email each, as "N <noun> emails" says it: requirements -> requirement."""
+    w = word.lower()
+    return "requirement" if w.startswith("req") else re.sub(r"s$", "", w)
 
 
 # ------------------------------------------------------------------------------------------------ the tools
@@ -354,6 +410,9 @@ _WIDE = "i.parent_item_id IS NULL AND i.dup_of IS NULL"      # with type:calenda
 _MIN_EMAIL_CHARS = 350          # less than this of each email is not worth showing: fewer emails are shown
 _CUT_LIST = ('A To, Cc or Bcc list above that ends "+N more" is cut: count with group_by recipient (or cc) and a '
              'query finding only that email (subject:"its subject" on:its day) lists them all.')
+_NAMESAKE_LINES = ('Lines of a count that share a name ("1 of 2 lines with this name") are different addresses, '
+                   "often different people: give each line's count with its address or company, never their sum as "
+                   "one person's.")
 _MAX_NAMED = 15
 
 
@@ -486,7 +545,9 @@ class Mailbox:
         self.took: list[int] = []           # the emails the last read opened: the step is kept with these
         self.app: list[str] = []            # the app's own notes on the last step (APP NOTE, outside DATA): what
                                             # to do with a RESULT, never mailbox text
+        self.named: frozenset = frozenset()     # the days the question names (run() sets them): _windows
         self._att_ids: dict[int, list[int]] = {}
+        self._owner: set[str] | None = None
 
     # ---- helpers
     def mask(self, text: str) -> str:
@@ -558,7 +619,7 @@ class Mailbox:
         match=False: without the words' FTS clause (the caller joins fts). What the search box has no filter for
         (our side, the user's days, …) is read first (_filters), and the model's query habits as it means them
         (_plain_query)."""
-        q = " ".join(_plain_query(query).split())[:500]
+        q = " ".join(_plain_query(query, self.named).split())[:500]
         conds, args, rest, wide = self._filters(q)
         base = " AND ".join([_WIDE if wide else mails._BASE, *conds])
         if not rest:
@@ -625,6 +686,8 @@ class Mailbox:
         value = (phrase if phrase is not None else word or "").strip()
         if fld in ("is", "has", "type", "kind", *_DAY_FIELDS):
             value = value.rstrip(".")
+        if fld in ("in", "folder", "label") and not neg and value.lower() not in ("attachments", "attachment"):
+            self._folder_named(value)
         found = self._filter_sql(fld, value)
         if found is None:
             return None
@@ -679,6 +742,23 @@ class Mailbox:
         if fld in _NOT_FILTERS or (fld not in _KNOWN and (_span(value) or _ago(value, self.today))):
             raise search.SearchError(f"{fld}: is not a filter here; for dates write {_DATES}")
         return None
+
+    def _folder_named(self, value: str) -> None:
+        """in:, folder: and label: find the emails of the folders whose name holds the value (as the search box reads
+        them): a value no folder's name holds is told back with the folders there are (never a silent 0 the
+        answer would give as none in the mailbox). A folder left out (-in:spam) with no such folder leaves out
+        nothing."""
+        v = value.strip().lower()
+        if not v or self.conn.execute("SELECT 1 FROM folders WHERE lower(name) LIKE ? LIMIT 1",
+                                      (f"%{v}%",)).fetchone() is not None:
+            return
+        names = [re.sub(r"[^\w &.'-]", "", " ".join(str(r[0] or "").split()))[:40] for r in self.conn.execute(
+            f"SELECT f.name FROM folders f JOIN items i ON i.folder_id = f.id WHERE {mails._BASE} GROUP BY f.id "
+            "ORDER BY COUNT(*) DESC LIMIT 12")]
+        shown = re.sub(r"[^\w &.'-]", "", " ".join(value.split()))[:40]
+        raise search.SearchError(f'no folder here is named "{shown}"; the folders are '
+                                 f'{", ".join(n for n in names if n) or "none"}; for every email leave in: out; '
+                                 "for our side write is:sent or is:received")
 
     def _sql_of(self, text: str) -> tuple[str, list]:
         """A piece of a query, as the search box reads it, as one SQL condition."""
@@ -792,10 +872,20 @@ class Mailbox:
         return " | ".join(parts)
 
     def _snippet(self, r, hit: str = "", chars: int = 220) -> str:
-        """A short piece of the email's text (the text read uses): around the first word the search found, else its
-        start. Cut out of text masked with room on both sides, so an ID number is never parted from its label
-        ("SSN: 512…", "Date of birth") before the masker sees it."""
-        text = _body(r)
+        """A short piece of the email's own text: around the first word the search found, else its start. A reply's
+        quoted original (or a forward's) is the email it replies to, never what this one says: a snippet from it,
+        where the word is found only there (or the email has no text of its own), starts "[quoted earlier text]",
+        as read shows it."""
+        own, quoted = textutil.split_quoted(_body(r))
+        found = (lambda t: bool(hit) and re.search(r"(?<!\w)" + re.escape(hit), t, re.I) is not None)
+        if quoted.strip() and (not own.strip() or (found(quoted) and not found(own))):
+            piece = self._piece(quoted, hit, chars - 22)
+            return f"[quoted earlier text] {piece}" if piece else ""
+        return self._piece(own, hit, chars)
+
+    def _piece(self, text: str, hit: str, chars: int) -> str:
+        """A piece of `text` around `hit` (else its start), cut out of text masked with room on both sides, so an ID
+        number is never parted from its label ("SSN: 512…", "Date of birth") before the masker sees it."""
         pos = 0
         if hit:
             m = re.search(r"(?<!\w)" + re.escape(hit), text, re.I)
@@ -940,25 +1030,31 @@ class Mailbox:
                             "or words joined with OR, may find some.")
 
     # ---- tools
-    def search(self, query: str, order: str = "best", page: int = 1) -> str:
-        query = _plain_query(query)
+    def search(self, query: str, order: str = "best", page: int = 1, brief: bool = False) -> str:
+        """One page of the emails a query finds. brief: a list's page, three times the rows or more, each its id,
+        day, who and subject only (no snippet): "which candidates did we submit" whole in a step or two, where
+        the subject lines name what is listed."""
+        query = _plain_query(query, self.named)
         where, args, parsed = self._where(query)
         total = self._total(where, args)
+        self._short_period(query)
         if not total:
             self._none_found(query)
-            return "0 emails match."
-        per = self.size.rows
+            return self._matched(0, query, "{n} emails match")
+        per = self._brief_rows() if brief else self.size.rows
         last = -(-total // per)
         if page > last:
             return f"{total:,} emails match, {per} a page: page {page} is past the last one ({last})."
         cols = ("i.id, i.date, i.item_type, i.start_at, i.end_at, i.location, i.sender_name, i.sender_email, "
-                "i.subject, i.body_text, i.body_full, i.body_kind, i.raw_html, i.body_html")
+                f"i.subject, i.body_text, i.body_full, i.body_kind, i.raw_html, i.body_html, {self.sent} AS ours")
         by_date = "i.date ASC, i.id ASC" if order == "oldest" else "i.date DESC, i.id DESC"
         words = parsed is not None and bool(parsed.match)
         # every match on one page: by date (relevance adds nothing to a whole set, and its first row would be read
-        # as the latest)
-        best = order == "best" and words and total > per
+        # as the latest); a brief list by date too
+        best = order == "best" and words and total > per and not brief
         how = "the oldest" if order == "oldest" else "the most relevant" if best else "the newest"
+        matched = self._matched(total, query, "{n} emails match")
+        kind = "; brief rows: who and subject (To: on an email we sent)" if brief else ""
         if words:
             plain, pargs, _ = self._where(query, match=False)
             rank = f"bm25(fts, 6, 4, 2, 1, 3, 2), {by_date}" if best else by_date
@@ -970,30 +1066,152 @@ class Mailbox:
             rows = self.conn.execute(f"SELECT {cols}, NULL AS hit FROM items i WHERE {where} ORDER BY {by_date} "
                                      f"LIMIT ? OFFSET ?", [*args, per, (page - 1) * per]).fetchall()
         ids = [r["id"] for r in rows]
-        recips, atts = self._recipients(ids), self._att_list(ids)
         first = (page - 1) * per + 1
 
         def first_line(n: int) -> str:
             if total <= per:
-                return f"{total:,} emails match" + (f", {how} first." if total > 1 else ".")
+                return matched + (f", {how} first" if total > 1 else "") + kind + "."
             # rows by relevance hold the newest email only by chance: said, so "the latest" is not read off them
-            return (f"{total:,} emails match. Showing {first:,}-{first + n - 1:,}, {how} first" +
-                    (" (not by date)." if how == "the most relevant" else ".") +
+            return (f"{matched}. Showing {first:,}-{first + n - 1:,}, {how} first" +
+                    (" (not by date)" if how == "the most relevant" else "") + kind + "." +
                     (f" Page {page + 1} shows more." if page < last else " That is the last page."))
 
-        text = self._fit_rows(first_line, [self._line(r, recips, atts) for r in rows],
-                              [self._snippet(r, _hit(r["hit"])) for r in rows], ids)
+        if brief:
+            text = self._fit_rows(first_line, self._brief_lines(rows, first_line), [""] * len(rows), ids)
+        else:
+            recips, atts = self._recipients(ids), self._att_list(ids)
+            text = self._fit_rows(first_line, [self._line(r, recips, atts) for r in rows],
+                                  [self._snippet(r, _hit(r["hit"])) for r in rows], ids)
         note = self._namesakes(query)
         return self._mark(text + ("\n" + note if note else ""))
 
-    def count(self, query: str, group_by: str | None) -> str:
-        query = _plain_query(query)
+    def _brief_rows(self) -> int:
+        """The rows of a brief page: as many as the result's room holds at about 90 characters a row (27 on the
+        free plan, three times its 8), never fewer than a full page's, at most 60."""
+        return max(self.size.rows, min(60, (self.room() - 400) // 90))
+
+    def _brief_lines(self, rows, first_line: Callable[[int], str]) -> list[str]:
+        """A brief page's rows, "#107 | 2024-03-28 | To: Selma Brightman | Submission - Wendell Abernathy - Java":
+        who sent it (To: whom, for an email we sent) by name, and its subject, each subject cut to an equal share
+        of the room so every row of the page is shown."""
+        ids = [r["id"] for r in rows]
+        to: dict[int, list[tuple[str, str]]] = {}
+        for item_id, name, email in self.conn.execute(
+                "SELECT item_id, name, email FROM recipients WHERE item_id IN (SELECT value FROM json_each(?)) "
+                "AND kind = 'to' ORDER BY rowid", (json.dumps(ids),)):
+            to.setdefault(item_id, []).append((" ".join(str(name or email or "").split())[:40], str(email or "")))
+
+        def firm(who: str, email: str) -> str:
+            # the company the person writes from, by their address's domain ("which vendor" read off the row);
+            # free mail is no company
+            d = email.rsplit("@", 1)[1].strip().lower()[:40] if "@" in email and "@" not in who else ""
+            return "" if not d else " (personal email)" if classify.is_public_domain(d) else f" ({d})"
+
+        parts = []          # each row: (its id and day, To:/From:, the person, their company, " +N")
+        for r in rows:
+            if r["ours"]:
+                got = [p for p in to.get(r["id"], []) if p[0]]
+                who, email = got[0] if got else ("(none)", "")
+                parts.append((f"#{r['id']} | {self._day(r['date'])}", "To", who, firm(who, email),
+                              f" +{len(got) - 1}" if len(got) > 1 else ""))
+            else:
+                who = " ".join(str(r["sender_name"] or r["sender_email"] or "").split())[:40] or "(unknown)"
+                parts.append((f"#{r['id']} | {self._day(r['date'])}", "From", who,
+                              firm(who, str(r["sender_email"] or "")), ""))
+        subjects = [self.mask(r["subject"] or "(no subject)") for r in rows]
+        room = self.room() - 160 - len(first_line(len(rows)))
+        need = min(60, max((len(s) for s in subjects), default=0))
+
+        firms: dict[str, set[str]] = {}
+        for _, _, who, co, _ in parts:
+            firms.setdefault(who, set()).add(co)
+
+        def lines(every: bool) -> tuple[int, list[str]]:
+            seen: set[tuple[str, str]] = set()
+            heads = []
+            for day, side, who, co, more in parts:
+                # a person's company on each row, or (when that leaves the subjects too little room) on their first
+                # row only; on every row of one name at two companies (two Owen Partridges)
+                shown = every or (who, co) not in seen or len(firms[who]) > 1
+                heads.append(f"{day} | {side}: {who}{co if shown else ''}{more}")
+                seen.add((who, co))
+            # each row: its head, " | ", its subject (" …" when cut) and the line's end
+            share = max(30, min(120, _share([len(s) for s in subjects], room - sum(len(h) + 6 for h in heads))))
+            return share, [f"{h} | {_cut(s, share)}" for h, s in zip(heads, subjects)]
+
+        share, out = lines(True)
+        return out if share >= need else lines(False)[1]
+
+    def _days_said(self, query: str) -> str:
+        """The days a query's own date filters keep, as a RESULT says them ("2026-01-01 to 2026-01-31", "from
+        2026-01-01", "up to 2025-12-31", one day alone), so a count is read as of the days it really covers (a
+        month window off by one day shows); "" when it has no date filter, or leaves days out inside its span."""
+        first, end, gaps = self._period_gaps(query)
+        if gaps:
+            return ""
+        last = end - timedelta(days=1) if end is not None else None
+        if first is not None and last is not None:
+            if first > last:
+                return ""           # dates that leave no day: never a span whose first day is after its last
+            return first.isoformat() if first == last else f"{first.isoformat()} to {last.isoformat()}"
+        if first is not None:
+            return f"from {first.isoformat()}"
+        return f"up to {last.isoformat()}" if last is not None else ""
+
+    def _short_period(self, query: str) -> None:
+        """An APP NOTE when a query's own dates keep exactly a calendar month, quarter or year but its last day, and
+        the query finds an email on that day (Gmail's before:<the month's last day>, which leaves it out): the
+        dates for all of it. The query is run as written ("before April 30" may be meant); the RESULT says its
+        days."""
+        first, end, gaps = self._period_gaps(query)
+        if gaps or first is None or end is None or first.day != 1 or (end + timedelta(days=1)).day != 1:
+            return
+        after = end + timedelta(days=1)             # the first day of the period after
+        months = (after.year - first.year) * 12 + after.month - first.month
+        if months == 1:
+            name = f"{calendar.month_name[first.month]} {first.year}"
+        elif months == 3 and first.month % 3 == 1:
+            name = f"Q{(first.month + 2) // 3} {first.year}"
+        elif months == 12 and first.month == 1:
+            name = str(first.year)
+        else:
+            return
+        # the query's emails on the day left out: its own date filters (not OR'd) give way to that day
+        terms = list(_TERM.finditer(query))
+        rest = [m.group(0) for k, m in enumerate(terms)
+                if (m.group(2) or "").lower() not in _DAY_FIELDS
+                or any(0 <= j < len(terms) and terms[j].group(0) == "OR" for j in (k - 1, k + 1))]
+        try:
+            where, args, _ = self._where(" ".join([*rest, f"on:{end.isoformat()}"]))
+            if not self._total(where, args):
+                return
+        except (search.SearchError, sqlite3.Error):
+            return
+        self.app.append(f"These dates leave out {end.isoformat()}, the last day of {name} (before: is the day after "
+                        f"the last day): for all of {name} write after:{first.isoformat()} before:{after.isoformat()}.")
+
+    def _matched(self, total: int, query: str, words: str) -> str:
+        """A count's or a search's first words: "Total: 186 emails, 2026-01-01 to 2026-01-31" (words "Total: {n}
+        emails"), with the days its dates cover; none found keeps its own sentence ("Total: 0 emails.") first."""
+        days = self._days_said(query)
+        said = words.format(n=f"{total:,}")
+        if not total:
+            return f"{said}." + (f" Days searched: {days}." if days else "")
+        return f"{said}, {days}" if days else said
+
+    def count(self, query: str, group_by: str | None, then_by: str | None = None) -> str:
+        query = _plain_query(query, self.named)
+        group_by, then_by = _keys(group_by, then_by)
         where, args, _ = self._where(query)
         total = self._total(where, args)
-        lines = [f"Total: {total:,} emails."]
+        self._short_period(query)
+        lines = [self._matched(total, query, "Total: {n} emails") + ("" if not total else ".")]
         if not total:
             self._none_found(query)
             return lines[0]
+        if then_by:
+            return self.fits("\n".join(lines + self._by_two(query, where, args, group_by, then_by)),
+                             "count with a narrower query")
         if not group_by:
             # one name that is more than one person (the same full name at two companies): said, and whose emails
             # are whose when the query is of a sender, so "Owen Partridge sent 13" is never one person's
@@ -1011,20 +1229,21 @@ class Mailbox:
         # days and weeks in date order, as many as a result shows well (the rest are said, never dropped unsaid)
         most = {"day": 62, "week": 60}.get(group_by, 240)
         if group_by in ("sender", "recipient", "cc"):
-            pairs = self._by_person(group_by, where, args, top + 1)
+            pairs = self._namesake_lines(self._by_person(group_by, where, args, top + 1))
         elif group_by == "recipient_domain":
             rows = self.conn.execute(
                 f"""SELECT lower(substr(r.email, instr(r.email, '@') + 1)) k, COUNT(DISTINCT i.id) c FROM items i
                     JOIN recipients r ON r.item_id = i.id WHERE {where} AND r.email LIKE '%_@_%'
                     GROUP BY k ORDER BY c DESC, k LIMIT ?""", [*args, top + 1]).fetchall()
             pairs = [(r["k"], r["c"]) for r in rows]
+        elif group_by == "weekday":
+            # the seven days, Monday to Sunday, a day with no email as 0 (the user's own days, as day and month)
+            got = {str(r["k"]): r["c"] for r in self.conn.execute(
+                f"SELECT {self._item_key(group_by)} k, COUNT(*) c FROM items i WHERE {where} GROUP BY k",
+                [self.tz_min, *args])}
+            pairs = [(name, got.get(d, 0)) for d, name in zip(_DOW, _WEEKDAY_NAMES)]
         else:
-            expr = {"sender_domain": "lower(coalesce(nullif(i.sender_domain, ''), '(none)'))",
-                    "day": "ask_day(i.date, ?)",
-                    # the Monday each week starts on (the user's own days)
-                    "week": "date(ask_day(i.date, ?), '-6 days', 'weekday 1')",
-                    "month": "substr(ask_day(i.date, ?), 1, 7)", "year": "substr(ask_day(i.date, ?), 1, 4)",
-                    "direction": f"CASE WHEN {self.sent} THEN 'sent by us' ELSE 'received' END"}[group_by]
+            expr = self._item_key(group_by)
             pre = [self.tz_min] if "?" in expr else []
             sql = (f"SELECT {expr} k, COUNT(*) c FROM items i WHERE {where} GROUP BY k "
                    f"ORDER BY {'k' if series else 'c DESC, k'} LIMIT ?")
@@ -1040,14 +1259,22 @@ class Mailbox:
         lines.append(f"By {name}:" if shown else f"By {name}: none (no email it finds has one).")
         if group_by == "week":
             # each week as its days, both ends written (within the query's own dates): "4  2024-04-01 to
-            # 2024-04-07" is read as the week it is, never as its Monday alone
-            first, end = self._period(query)
+            # 2024-04-07" is read as the week it is, never as its Monday alone. The weeks of the query's own
+            # dates with no email are shown too, as 0 (as days are): "which week had none" is read off the RESULT
+            first, end, gaps = self._period_gaps(query)
+            if first is not None and end is not None and end > first and len(shown) == len(pairs) and not gaps:
+                monday = first - timedelta(days=first.weekday())
+                weeks = [(monday + timedelta(days=7 * n)).isoformat()
+                         for n in range(((end - timedelta(days=1)) - monday).days // 7 + 1)]
+                if len(weeks) <= most:
+                    got = dict(shown)
+                    shown = [(w, got.get(w, 0)) for w in weeks]
             shown = [(_week_span(str(k), first, end), c) for k, c in shown]
         elif group_by == "day" and len(shown) == len(pairs):
             # the days of the query's own dates (a month at most) with no email are shown too, as 0: "which days
             # had no email" is read off the RESULT, never worked out from the days it leaves out
-            first, end = self._period(query)
-            if first is not None and end is not None and 0 < (end - first).days <= 31:
+            first, end, gaps = self._period_gaps(query)
+            if first is not None and end is not None and 0 < (end - first).days <= 31 and not gaps:
                 got = dict(shown)
                 shown = [(d, got.get(d, 0)) for d in ((first + timedelta(days=n)).isoformat()
                                                       for n in range((end - first).days))]
@@ -1057,35 +1284,44 @@ class Mailbox:
 
     def _period(self, query: str) -> tuple[date | None, date | None]:
         """The days a query's own date filters keep, as [first, end) (None: open), read as _filters reads them;
-        a date filter OR'd with another term bounds nothing."""
+        a date filter OR'd with another term bounds nothing. A left-out bound is the other end (-after:D: before D)."""
+        return self._period_gaps(query)[:2]
+
+    def _period_gaps(self, query: str) -> tuple[date | None, date | None, bool]:
+        """_period, and whether the query leaves days out inside it (-on:, -month:, -year: …): then its days are no
+        one span (none is said, and no day or week is shown as 0 that was only left out)."""
         toks = [(m.group(1), (m.group(2) or "").lower(), m.group(3) if m.group(3) is not None else m.group(4) or "")
                 for m in _TERM.finditer(query)]
         first = end = None
+        gaps = False
         for k, (neg, fld, value) in enumerate(toks):
-            if neg or fld not in _DAY_FIELDS or any(0 <= j < len(toks) and toks[j][1:] == ("", "OR")
-                                                    for j in (k - 1, k + 1)):
+            if fld not in _DAY_FIELDS or any(0 <= j < len(toks) and toks[j][1:] == ("", "OR")
+                                             for j in (k - 1, k + 1)):
                 continue
             value = value.strip().rstrip(".")
             if fld in ("newer_than", "older_than"):
                 day = _ago(value, self.today)
-                lo, hi = (day, None) if fld == "newer_than" else (None, day)
+                lo, hi = (day, None) if (fld == "newer_than") != bool(neg) else (None, day)
             else:
                 span = _span(value)
                 if span is None:
                     continue
                 a, b = span
-                lo, hi = {"after": (a, None), "since": (a, None), "newer": (a, None), "before": (None, a),
-                          "older": (None, a), "until": (None, b)}.get(fld, (a, b))
+                if neg:
+                    lo, hi = {"after": (None, a), "since": (None, a), "newer": (None, a), "before": (a, None),
+                              "older": (a, None), "until": (b, None)}.get(fld, (None, None))
+                    gaps |= lo is None and hi is None
+                else:
+                    lo, hi = {"after": (a, None), "since": (a, None), "newer": (a, None), "before": (None, a),
+                              "older": (None, a), "until": (None, b)}.get(fld, (a, b))
             if lo is not None and (first is None or lo > first):
                 first = lo
             if hi is not None and (end is None or hi < end):
                 end = hi
-        return first, end
+        return first, end, gaps
 
-    def _by_person(self, side: str, where: str, args: list, limit: int) -> list[tuple[str, int]]:
-        """Emails by sender, by recipient (To, Cc and Bcc) or by Cc recipient, one row a person: the same full
-        name at the same company's domain (never free mail) is one person, as in the directory and the mail lists
-        (people._person_ids); a row names every address it holds."""
+    def _person_sql(self, side: str) -> tuple[str, str, str, str, str, str]:
+        """(FROM, the person key, its label, the address, the count, more WHERE) of a count by person."""
         if side == "sender":
             src, email, name, count, extra = "items i", "i.sender_email", "i.sender_name", "COUNT(*)", ""
             alone = "lower(coalesce(nullif(i.sender_email, ''), i.sender_name))"
@@ -1101,18 +1337,136 @@ class Mailbox:
             key = (f"CASE WHEN instr(p.name_key, ' ') > 0 AND p.kind NOT IN ('freemail', 'role', 'owner') "
                    f"THEN 'n:' || p.name_key || '|' || coalesce(p.domain, '') ELSE 'e:' || {alone} END")
             label = f"max(coalesce(nullif(p.name, ''), {name}))"
+        return src, key, label, email, count, extra
+
+    def _by_person(self, side: str, where: str, args: list, limit: int, keyed: bool = False) -> list[tuple]:
+        """Emails by sender, by recipient (To, Cc and Bcc) or by Cc recipient, one row a person: the same full
+        name at the same company's domain (never free mail) is one person, as in the directory and the mail lists
+        (people._person_ids); a row names every address it holds. keyed: (shown, count, the person's key)."""
+        src, key, label, email, count, extra = self._person_sql(side)
         rows = self.conn.execute(
             f"SELECT {key} k, {label} n, group_concat(DISTINCT lower(nullif({email}, ''))) e, {count} c "
             f"FROM {src} WHERE {where}{extra} GROUP BY k ORDER BY c DESC, k LIMIT ?", [*args, limit]).fetchall()
         out = []
+        me = self._owner_emails()
         for r in rows:
             emails = sorted(set((r["e"] or "").split(",")) - {""})
             if len(emails) > 1:
                 shown = f"{' '.join(str(r['n'] or '').split())} <{', '.join(emails[:4])}>".strip()
             else:
                 shown = _person(r["n"], emails[0] if emails else "")
-            out.append((shown or "(unknown)", r["c"]))
+            # the mailbox owner's own line says so, as a domain line says "(our company)": never summed up and named
+            # as the one who "sent us the most"
+            shown = (shown or "(unknown)") + (" (you)" if me & set(emails) else "")
+            out.append((shown, r["c"], r["k"]) if keyed else (shown, r["c"]))
         return out
+
+    def _owner_emails(self) -> set[str]:
+        """The mailbox owner's addresses, as the index read them (ix.meta's owner, ix.people's kind 'owner')."""
+        if self._owner is None:
+            self._owner = set()
+            if self.has_ix:
+                try:
+                    self._owner |= {str(indexdb.owner(self.conn).get("email") or "").strip().lower()}
+                    self._owner |= {str(r[0] or "").strip().lower() for r in self.conn.execute(
+                        "SELECT email FROM ix.people WHERE kind = 'owner'")}
+                except sqlite3.Error:
+                    pass
+                self._owner.discard("")
+        return self._owner
+
+    def _namesake_lines(self, pairs: list[tuple]) -> list[tuple]:
+        """Lines of a count by person that share one name (two Owen Partridges, at two companies): each says so,
+        outside its key's brackets, so the two are never read as one person's emails nor added up as one count
+        ("Owen Partridge sent 13" of 7 and 6); the APP NOTE says what to do."""
+        names: dict[str, int] = {}
+        for p in pairs:
+            names[_line_name(p[0])] = names.get(_line_name(p[0]), 0) + 1
+        if not any(n > 1 for k, n in names.items() if k):
+            return pairs
+        if _NAMESAKE_LINES not in self.app:
+            self.app.append(_NAMESAKE_LINES)
+        return [(p[0] + (f", 1 of {names[_line_name(p[0])]} lines with this name"
+                         if _line_name(p[0]) and names[_line_name(p[0])] > 1 else ""), *p[1:]) for p in pairs]
+
+    def _item_key(self, group_by: str) -> str:
+        """A count's key of each email itself (its sender's domain, its day, week, month or year, our side)."""
+        return {"sender_domain": "lower(coalesce(nullif(i.sender_domain, ''), '(none)'))",
+                "day": "ask_day(i.date, ?)", "weekday": "strftime('%w', ask_day(i.date, ?))",
+                # the Monday each week starts on (the user's own days)
+                "week": "date(ask_day(i.date, ?), '-6 days', 'weekday 1')",
+                "month": "substr(ask_day(i.date, ?), 1, 7)", "year": "substr(ask_day(i.date, ?), 1, 4)",
+                "direction": f"CASE WHEN {self.sent} THEN 'sent by us' ELSE 'received' END"}[group_by]
+
+    def _by_two(self, query: str, where: str, args: list, group_by: str, then_by: str) -> list[str]:
+        """Counts by two keys (then_by a day, week, month or year): "By sender domain and month:", then a line
+        each key and period with emails, "12  larkspurtech.test  2024-03" (each key as its one-key count writes
+        it), a key's periods in date order, the keys with the most emails first, as many keys as fit the RESULT
+        (the header says so when not all do). "Emails per vendor per month" in one step."""
+        e2 = self._item_key(then_by)
+        if group_by in ("sender", "recipient", "cc"):
+            src, k1, _, _, count, extra = self._person_sql(group_by)
+            people = self._by_person(group_by, where, args, 200, keyed=True)
+            shown1 = {k: s for s, _, k in self._namesake_lines(people)}
+            pre1: list = []
+        elif group_by == "recipient_domain":
+            src, k1, count = "items i JOIN recipients r ON r.item_id = i.id", \
+                "lower(substr(r.email, instr(r.email, '@') + 1))", "COUNT(DISTINCT i.id)"
+            extra, shown1, pre1 = " AND r.email LIKE '%_@_%'", None, []
+        else:
+            src, k1, count, extra, shown1 = "items i", self._item_key(group_by), "COUNT(*)", "", None
+            pre1 = [self.tz_min] if "?" in k1 else []
+        rows = self.conn.execute(
+            f"SELECT {k1} k, {e2} k2, {count} c FROM {src} WHERE {where}{extra} GROUP BY k, k2",
+            [*pre1, self.tz_min, *args]).fetchall()
+        per: dict = {}
+        for r in rows:
+            per.setdefault(r["k"], []).append((str(r["k2"] or "(none)"), int(r["c"])))
+        every = len(per)
+        if shown1 is not None:
+            per = {k: v for k, v in per.items() if k in shown1}       # the people _by_person shows (the top 200)
+        series = group_by in SERIES
+        keys = sorted(per, key=lambda k: (str(k),) if series else (-sum(c for _, c in per[k]), str(k)))
+        if group_by == "weekday":
+            keys = sorted(per, key=lambda k: _DOW.index(str(k)) if str(k) in _DOW else 7)     # Monday to Sunday
+        own = set(self._own_domains()) if group_by.endswith("domain") else set()
+        first, end = self._period(query)
+
+        def key1(k) -> str:
+            if group_by == "weekday":
+                return _WEEKDAY_NAMES[_DOW.index(str(k))] if str(k) in _DOW else "(none)"
+            text = shown1.get(k, "(unknown)") if shown1 is not None else str(k if k is not None else "(none)")
+            return self.mask(text)[:160] + (" (our company)" if k in own else "")
+
+        def key2(k2: str) -> str:
+            if then_by == "week":
+                return _week_span(k2, first, end)
+            return k2 + (f" {_weekday(k2)}" if then_by == "day" and _weekday(k2) else "")
+
+        # each key's own total first, in a one-key block of the same keys in the same order ("22  bluepeak.test":
+        # never added up by hand from its lines), then its lines by period; keys are cut whole, in both blocks
+        room = self.room() - 400
+        ones: list[str] = []
+        out: list[str] = []
+        taken = 0
+        for k in keys:
+            one = f"{sum(c for _, c in per[k]):,}  {key1(k)}"
+            block = [f"{c:,}  {key1(k)}  {key2(k2)}" for k2, c in sorted(per[k])]
+            if taken and sum(len(x) + 1 for x in ones + out + block) + len(one) + 1 > room:
+                break
+            ones.append(one)
+            out += block
+            taken += 1
+        names = {"recipient": "recipient", "cc": "Cc recipient"}
+        name = names.get(group_by, group_by.replace("_", " "))
+        notes = [f"the top {taken} of {every}"] if taken < every else []
+        if group_by == "recipient":
+            notes.append("recipients: To, Cc and Bcc")
+        head1 = f"By {name}" + (f" ({'; '.join(notes)})" if notes else "") + ":"
+        if then_by == "week":
+            notes.append("weeks: Monday to Sunday")
+        head2 = f"By {name} and {then_by}" + (f" ({'; '.join(notes)})" if notes else "") + ":"
+        return [head1, *ones, head2, *out]
 
     def read(self, ids: list[int]) -> str:
         """The emails asked for, whole, as many as one step opens. One opened in an earlier step is not sent
@@ -1194,8 +1548,9 @@ class Mailbox:
     def files(self, query: str, kind: str | None = None, page: int = 1) -> str:
         """The attachments of the emails a query finds, counted by kind (resumes and trackers as the index read
         them), one page of them."""
-        query = _plain_query(query)
+        query = _plain_query(query, self.named)
         where, args, _ = self._where(query)
+        self._short_period(query)
         cond, more = self._kind_sql(kind)
         join = " LEFT JOIN ix.att_text t ON t.blob = a.blob" if self.has_ix else ""
         base = f"FROM attachments a JOIN items i ON i.id = a.item_id{join} WHERE a.inline = 0 AND {where}{cond}"
@@ -1310,11 +1665,13 @@ class Mailbox:
         self.took = []
         self.app = []
         try:
-            query = _plain_query(action.get("query"))
+            query = _plain_query(action.get("query"), self.named)
             if tool == "search":
-                return self.search(query, _order(action.get("order")), _number(action.get("page")))
+                return self.search(query, _order(action.get("order")), _number(action.get("page")),
+                                   _brief(action.get("brief")))
             if tool == "count":
-                return self.count(query, _group(action.get("group_by")))
+                group_by, then_by = _two_keys(action.get("group_by"), action.get("then_by"))
+                return self.count(query, _group(group_by), _then(then_by))
             if tool == "read":
                 out = self.read(_ints(action.get("ids")))
                 if self.took:
@@ -1361,12 +1718,13 @@ _OR = frozenset({"OR", "or", "Or", "|", "||"})
 _ME = re.compile(r"(?i)(-?)(from|to):(me|us|we|myself|ourselves|our|ours)")
 
 
-def _plain_query(value) -> str:
+def _plain_query(value, named: frozenset = frozenset()) -> str:
     """A query as the model means it: gpt-oss's non-breaking hyphens and dashes in dates (2024‑03‑01) and its
-    curly quotes as plain ones, and its boolean habits as the search box reads them (_habits). The same text
-    every time it is read again (a stored step, a repeated call, the list an answer shows)."""
+    curly quotes as plain ones, its boolean habits as the search box reads them (_habits), and Gmail's month
+    windows (_windows; named: the days the question names). The same text every time it is read again (a stored
+    step, a repeated call, the list an answer shows), with or without `named`."""
     q = _DASH_IN_NUMBER.sub("-", plain_chars(_text(value)).translate(_QUOTES))
-    return _habits(" ".join(q.split()))
+    return _windows(_habits(" ".join(q.split())), named)
 
 
 def _habits(q: str) -> str:
@@ -1395,8 +1753,67 @@ def _habits(q: str) -> str:
             t, k = toks[k], k + 1
             out.append(("-" + t) if t.startswith("(") else _negated(_me(t)))
             continue
+        if _EVERY_FOLDER.fullmatch(t):
+            # Gmail's "in every folder" (in:anywhere, in:all, label:all): every email is searched here, so it is
+            # left out, with an OR beside it (that OR would join nothing)
+            if out and out[-1] == "OR":
+                out.pop()
+            elif k < len(toks) and toks[k] in _OR:
+                k += 1
+            continue
         out.append(_me(t))
     return " ".join(out)
+
+
+# Gmail's every folder: never a folder named so (a search that found nothing, said as none in the mailbox)
+_EVERY_FOLDER = re.compile(r'(?i)(?:in|label|folder):"?(?:anywhere|all|everywhere|all[ _-]?mail|all[ _-]?folders)"?')
+# a day bound of a query, as the model writes it: after:/newer: (the first day) and before:/older: (the day after the
+# last)
+_BOUND_TERM = re.compile(r'(after|newer|before|older):"?([^"\s]+?)[.,;)]*"?', re.I)
+
+
+def _windows(q: str, named: frozenset = frozenset()) -> str:
+    """after:D read as the day after D only in a Gmail window of whole months: gpt-oss writes a month as
+    "after:2025-12-31 before:2026-02-01" (or before: on the month's last day), meaning after: as Gmail's
+    "after that day", but after: keeps its own day, so that count held Dec 31's emails too. A rule of the whole
+    query: D is a month's last day AND a before: of the same query is the first or the last day of a later month,
+    more than 7 days on. Every other after: keeps its day, as SYSTEM says (after: is the first day): with no
+    before: ("since May 31"), a one-day or one-week window ("yesterday" asked on the 1st, "on June 30", "April 30 to
+    May 3", a week whose Monday is Sept 30), or a day the question itself names (named: "from April 30 to May 31"),
+    written since:D so that, read again, it stays. A date filter OR'd with another term bounds nothing. The agent's
+    queries only: the app's search box reads after: as Gmail does."""
+    terms = list(_TERM.finditer(q))
+
+    def bound(k: int) -> tuple[str, date] | None:
+        m = terms[k]
+        if m.group(1) or any(0 <= j < len(terms) and terms[j].group(0) == "OR" for j in (k - 1, k + 1)):
+            return None
+        b = _BOUND_TERM.fullmatch(m.group(0))
+        span = _span(b.group(2)) if b else None
+        return (b.group(1).lower(), span[0]) if span and span[1] - span[0] == timedelta(days=1) else None
+
+    bounds = [(k, b) for k in range(len(terms)) if (b := bound(k)) is not None]
+    ends = [day for _, (fld, day) in bounds if fld in ("before", "older")]
+    if not ends:
+        return q
+    end = min(ends)
+    whole = end.day == 1 or (end + timedelta(days=1)).day == 1
+    out, pos = [], 0
+    for k, (fld, day) in bounds:
+        nxt = day + timedelta(days=1)
+        if fld not in ("after", "newer") or nxt.day != 1 or not whole or (end - day).days <= 7:
+            continue
+        m = terms[k]
+        kept = (day.year, day.month, day.day) in named or (0, day.month, day.day) in named
+        out += [q[pos:m.start()], f"since:{day.isoformat()}" if kept else f"{fld.lower()}:{nxt.isoformat()}"]
+        pos = m.end()
+    return "".join(out) + q[pos:] if out else q
+
+
+def _named_days(question: str) -> frozenset:
+    """The days a question names ("April 30", "June 30, 2024"), as (year or 0, month, day): such a day is kept in a
+    lookup's dates (_windows), never read as the Gmail habit."""
+    return frozenset(o for _, _, _, opts in _date_hits(plain_chars(question or "")) for o in opts)
 
 
 # a term, or a whole bracketed group (one with no group inside) as one: what _groups could not make plain terms
@@ -1522,6 +1939,8 @@ def _names_searched(query: str) -> list[str]:
 
 
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_DOW = ("1", "2", "3", "4", "5", "6", "0")         # SQLite's strftime('%w') of each, Monday to Sunday
 
 
 def _weekday(day) -> str:
@@ -1560,12 +1979,58 @@ def _group(value) -> str | None:
     g = re.sub(r"^(?:per|by|each)_", "", g)
     g = {"domain": "sender_domain", "from": "sender", "senders": "sender", "to": "recipient",
          "recipients": "recipient", "days": "day", "daily": "day", "date": "day", "weeks": "week",
-         "weekly": "week", "months": "month", "monthly": "month", "years": "year", "yearly": "year"}.get(g, g)
+         "weekly": "week", "months": "month", "monthly": "month", "years": "year", "yearly": "year",
+         "weekdays": "weekday", "day_of_week": "weekday", "day_of_the_week": "weekday", "days_of_week": "weekday",
+         "dow": "weekday", "weekday_name": "weekday", "day_name": "weekday"}.get(g, g)
     if g not in GROUPS:
         company = " (a company: sender_domain or recipient_domain)" if g.rstrip("s") in (
             "company", "companie", "vendor", "client", "organization", "org") else ""
         raise BadCall(f"group_by takes {', '.join(GROUPS)}{company}")
     return g
+
+
+def _keys(group_by: str | None, then_by: str | None) -> tuple[str | None, str | None]:
+    """count's two keys as the model may write them: then_by a day, week, month or year after a key of another
+    kind; group_by month with then_by sender_domain is the same count, keyed the other way round."""
+    if not then_by or then_by == group_by:
+        return group_by, None
+    if not group_by:
+        return then_by, None
+    if group_by in SERIES and then_by not in SERIES:
+        group_by, then_by = then_by, group_by
+    if then_by not in SERIES or group_by in SERIES:
+        raise BadCall("then_by takes day, week, month or year, a second key after a group_by of another kind "
+                      "(group_by sender_domain, then_by month)")
+    return group_by, then_by
+
+
+_KEYS_JOIN = re.compile(r"\s*(?:[,+&/]|\b(?:and|then|by|per)\b)\s*", re.I)
+
+
+def _two_keys(group_by, then_by) -> tuple:
+    """Two keys written in group_by alone, as the model may ("sender_domain, month", ["sender_domain", "month"],
+    "sender_domain by month"): group_by and then_by."""
+    if then_by not in (None, "") or not group_by:
+        return group_by, then_by
+    if isinstance(group_by, (list, tuple)):
+        parts = [str(p) for p in group_by if str(p or "").strip()]
+        return (parts[0], parts[1]) if len(parts) == 2 else (group_by, None)       # one in a list: told back
+    parts = [p for p in _KEYS_JOIN.split(str(group_by).strip()) if p]
+    return (parts[0], parts[1]) if len(parts) == 2 else (parts[0] if len(parts) == 1 else group_by, None)
+
+
+def _then(value) -> str | None:
+    """count's then_by as the model writes it ("monthly", "per month"); a key count has no name for is told back."""
+    try:
+        return _group(value)
+    except BadCall:
+        raise BadCall("then_by takes day, week, month or year (a second key after group_by)") from None
+
+
+def _line_name(key: str) -> str:
+    """The name a count line's person is shown by ("Owen Partridge <owen@…>"), compared case aside; "" for an
+    address alone."""
+    return " ".join(key.split(" <", 1)[0].split()).casefold() if " <" in key else ""
 
 
 def _kind(value) -> str | None:
@@ -1578,6 +2043,12 @@ def _kind(value) -> str | None:
     if k not in FILE_KINDS:
         raise BadCall(f"kind takes {', '.join(FILE_KINDS)}")
     return k
+
+
+def _brief(value) -> bool:
+    """search's brief, as the model writes it: true, "true", "yes", 1."""
+    return value is True or (isinstance(value, (int, str)) and not isinstance(value, bool) and
+                             str(value).strip().lower() in ("1", "true", "yes", "brief"))
 
 
 def _number(value, default: int = 1) -> int:
@@ -1661,10 +2132,11 @@ _RATE_BEFORE = re.compile(r"(?:\b(?:rates?|bill(?:ing|s|ed)?|pay(?:s|ing)?|paid|
 _PEOPLE_AFTER = re.compile(r"[ \t]+(?:[\w-]+[ \t]+)?(?:consultants?|candidates?|openings?|positions?|roles?|people|"
                            r"resources?|profiles?|reqs?|requirements?|hires?|placements?|contractors?|employees?|"
                            r"developers?|engineers?|resumes?|submissions?|folks|heads?)\b", re.I)
-# "8 requirement emails", "8 new Java requirement emails": numbers of emails (SYSTEM's own wording)
+# "8 requirement emails", "8 new Java requirement emails", "14 candidate submission emails": numbers of emails
+# (SYSTEM's own wording)
 _ONE_EACH_EMAILS = re.compile(r"(?<![\w.,#@/$₹£€-])(\d+(?:,\d{3})*)[ \t]+(?:[A-Za-z][\w'’-]*[ \t]+){0,2}"
-                              r"(?:requirements?|reqs?|positions?|openings?|roles?|jobs?)[ \t]+(?:e-?mails?|messages?|"
-                              r"mails)\b", re.I)
+                              r"(?:requirements?|reqs?|submissions?|positions?|openings?|roles?|jobs?)[ \t]+"
+                              r"(?:e-?mails?|messages?|mails)\b", re.I)
 _ISO = re.compile(r"\b(\d{4})([-/])(\d{1,2})\2(\d{1,2})\b")
 _SLASH = re.compile(r"\b(\d{1,2})([/.-])(\d{1,2})\2(\d{4}|\d{2})\b")    # 03/11/2024, 11.03.2024, 03-11-24
 _MON = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|"
@@ -1675,6 +2147,10 @@ _MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun",
 # Mar-11, the 3rd of March
 _WORD_DATE = re.compile(rf"\b(?:(\d{{1,2}})(?:st|nd|rd|th)?[ \t-]+(?:of[ \t]+)?)?({_MON})\b\.?"
                         rf"(?:[ \t-]+(\d{{1,2}})(?:st|nd|rd|th)?\b)?(?:(?:,?[ \t]+|-)(\d{{4}}))?", re.I)
+# the last day of "June 24–30, 2024" after its first (with the year after it): never a time, a share or a count
+_DAY_RANGE = re.compile(r"[ \t]*(?:[-–—]|to|through|thru|until|till)[ \t]*(\d{1,2})(?!\d|[/:.]\d|(?:st|nd|rd|th)?[ \t]*"
+                        r"(?:[ap]\.?m\b|%|e-?mails?|messages?|hours?|hrs?|days?))(?:st|nd|rd|th)?(?:,?[ \t]+(\d{4})\b)?",
+                        re.I)
 # Letters of a name: plain and accented (José, Zoë)
 _UP = "A-ZÀ-ÖØ-Þ"
 _LO = "a-zA-Zß-öø-ÿÀ-ÖØ-Þ"
@@ -1684,7 +2160,7 @@ _JOIN = re.compile(r"[ \t]+(?:&|of|and)[ \t]+")                     # "Ravi Kuma
 # The people RESULTs name in From/To/Cc lines and count lines: "Ravi Kumar <ravi@…>", "Kumar, Ravi <…>"
 _PERSON = re.compile(rf"\b({_WORD}(?:[ \t]+(?:[{_UP}]\.|{_WORD})){{1,3}})[ \t]*<[^<>\s]*@")
 _PERSON_LF = re.compile(rf"\b({_WORD}),[ \t]*({_WORD})(?:[ \t]+[{_UP}]\.?)?[ \t]*<[^<>\s]*@")
-_PERSON_HDR = re.compile(rf"\b(?:From|To|Cc|Bcc):[ \t]*({_WORD}(?:[ \t]+{_WORD}){{1,3}})(?=[ \t]*(?:\||,|<|\+|$))", re.M)
+_PERSON_HDR = re.compile(rf"\b(?:From|To|Cc|Bcc):[ \t]*({_WORD}(?:[ \t]+{_WORD}){{1,3}})(?=[ \t]*(?:\||,|<|\+|\(|$))", re.M)
 # a person a tracker or a table names: "Consultant: Lucas Ferrante", a Name or Candidate column's cell
 _PERSON_HEAD = re.compile(r"\b(?:name|candidate|consultant|employee|resource|contact|recruiter|manager)\b", re.I)
 _PERSON_LABEL = re.compile(rf"\b(?:Name|Candidate|Consultant|Employee|Resource|Contact)(?: name)?:[ \t]*"
@@ -1702,6 +2178,9 @@ _CUE = re.compile(r"\b(?:total|sum|together|combined|altogether|overall|in all|a
                   r"fewer|less|higher|lower|than|times|plus|minus|that is|that's|comes to|works out|margin|markup|"
                   r"spread|leaves?|net)\b|[+×*÷=−]", re.I)
 _READ_SAID = re.compile(r"\b(?:I|we)[ \t]+(?:read|opened|looked at|went through|reviewed)\b", re.I)
+# "6 consultants, from 4 emails", "(read from 4 emails)", "across 4 emails": how many emails a count of different
+# things was read from (as SYSTEM asks it said); never "in 4 emails" (a claim about the emails)
+_FROM_READ = re.compile(r"\b(?:from|across)[ \t]+\Z", re.I)
 _AGG = re.compile(r"\b(?:total|sum|together|combined|altogether|overall|in all|average[sd]?|avg|mean)\b", re.I)
 # a value the user typed may stand where the answer denies that very value ("$68/hr, not $90/hr")
 _DENIED = re.compile(r"\b(?:not|no|never|isn't|wasn't|weren't|aren't|didn't|doesn't|don't|hasn't|haven't|"
@@ -1908,6 +2387,12 @@ def _program_counts_out(text: str) -> str:
                   " ", text)
 
 
+# the days a RESULT's first line says its lookup covered: "Total: 186 emails, 2026-01-01 to 2026-01-31", "12 emails
+# match, from 2026-01-01", "Total: 0 emails. Days searched: 2026-01-01 to 2026-01-31." (Mailbox._matched)
+_SPAN_SAID = re.compile(r"(?m)^((?:Total: [\d,]+ emails?|[\d,]+ emails? match))(?:,|\. Days searched:) "
+                        r"(?:(?:from|up to) )?\d{4}-\d\d-\d\d(?: to \d{4}-\d\d-\d\d)?(?=[.,;]|$)")
+
+
 def _series_sums(text: str) -> set[float]:
     """Totals of whole calendar spans of a count RESULT's days, weeks, months or years, said with no key ("that
     week", "that quarter", "both years"): days by week (Monday to Sunday) and by month, weeks by the month their
@@ -1963,14 +2448,36 @@ def _date_hits(text: str) -> list[tuple[int, int, str, set]]:
         day = d1 or d2
         if not free(m) or not day or not 1 <= int(day) <= 31 or (mon == "may" and not y):
             continue            # "these 2 may join": the verb, not the month
-        hits.append((m.start(), m.end(), m.group(0).strip(), {(int(y) if y else 0, _MONTHS[mon[:3].lower()],
-                                                                int(day))}))
+        month = _MONTHS[mon[:3].lower()]
+        # "June 24–30, 2024", "Jun 24-30", "March 1 to 31": two days of the month, the year written after the last
+        to = _DAY_RANGE.match(text, m.end()) if d2 and not d1 and not y else None
+        if to and int(day) < int(to.group(1)) <= 31:
+            yy = int(to.group(2)) if to.group(2) else 0
+            hits.append((m.start(), m.end(), m.group(0).strip(), {(yy, month, int(day))}))
+            hits.append((to.start(1), to.end(), text[to.start(1):to.end()].strip(), {(yy, month, int(to.group(1)))}))
+            continue
+        hits.append((m.start(), m.end(), m.group(0).strip(), {(int(y) if y else 0, month, int(day))}))
     return hits
 
 
 def _dates(text: str) -> set[tuple]:
     """(year or 0, month, day) for every date written in the text."""
     return {d for _, _, _, opts in _date_hits(text) for d in opts}
+
+
+def _said_dates(text: str) -> tuple[set[tuple], set[str]]:
+    """The dates an email's own text gives, and as it writes them: not those of an email it quotes ("Sent: Monday,
+    April 29, 2024", "On Mon, Apr 29, 2024 at 9:00 AM Ivy wrote:")."""
+    out: set[tuple] = set()
+    written: set[str] = set()
+    for a, b, w, opts in _date_hits(text):
+        if re.search(r"\b(?:Sent|Date):[ \t]*(?:[A-Za-z]{3,9}\.?,?[ \t]+)?\Z", text[max(0, a - 30):a]) or (
+                re.search(r"\bOn[ \t]+(?:[A-Za-z]{3,9}\.?,?[ \t]+)?\Z", text[max(0, a - 20):a])
+                and re.match(r"[^\n]{0,80}?\bwrote:", text[b:])):
+            continue
+        out |= opts
+        written.add(w)
+    return out, written
 
 
 def _blank_dates(text: str) -> str:
@@ -2043,12 +2550,13 @@ def _blocks(text: str):
         yield int(item), text[m.start():end], int(att) if att else None
 
 
-def _head_parts(text: str) -> tuple[str, str, list[str]]:
+def _head_parts(text: str, counts: set | None = None) -> tuple[str, str, list[str]]:
     """head()'s own facts (today, the owner, our company, the mailbox's size and days, the time zone: the
     program's, so evidence), the rest (the earlier chat, the search hint, the question: typed by the user, or read
     from what was typed), and the lines of the earlier answer that were checked when it was given (evidence: see
-    _earlier_evidence). Every head line before the first fenced block is a fact, in any order, but a line holding
-    a search (the hint): so a line head() adds is never what stops the facts."""
+    _earlier_evidence; counts gets their numbers of emails written with a key). Every head line before the first
+    fenced block is a fact, in any order, but a line holding a search (the hint): so a line head() adds is never
+    what stops the facts."""
     if "\nQuestion:\n<<<" not in text:
         return "", text, []
     lines = text.split("\n")
@@ -2059,12 +2567,101 @@ def _head_parts(text: str) -> tuple[str, str, list[str]]:
                                   (k + 1 < len(lines) and lines[k + 1] == "<<<")):
         (typed if _TYPED_LINE.search(lines[k]) else facts).append(lines[k])
         k += 1
-    return "\n".join(facts), "\n".join(typed + lines[k:]), _earlier_evidence(lines[k:])
+    rest = "\n".join(typed + lines[k:])
+    earlier = _earlier_answer(text)
+    if earlier and _unchecked(earlier):
+        rest = _users_own(rest)     # an answer the check never read: neither evidence nor what the user typed
+    return "\n".join(facts), rest, _earlier_evidence(lines[k:], counts)
+
+
+def _users_own(typed: str) -> str:
+    """Of head()'s typed part (_head_parts), only what the user typed: the question, the search read from it, the
+    earlier question, and the earlier table's cells the user changed (EDITED, MERGED). Never the earlier answer's
+    own words or rows: what the AI wrote is evidence only where the check read it (_earlier_evidence), and never
+    the user's own value in a draft (an In depth or nothing-looked-up answer's made-up rate)."""
+    m = re.search(r"(?m)^Earlier in this chat[^\n]*\n<<<\n(.*?)\n>>>$", typed, re.S)
+    if not m:
+        return typed
+    block = m.group(1).split("\n")
+    a_at = next((k for k, ln in enumerate(block) if ln.startswith("A: ")), len(block))
+    kept = block[:a_at] + _changed_cells("\n".join(block[a_at:]))
+    return typed[:m.start(1)] + "\n".join(kept) + typed[m.end(1):]
+
+
+# a clause that asks what is so ("Is Kavya's rate $85/hr", "are we paying him $60/hr", "did she start on 06/10/2024",
+# "check whether we pay Arjun $60/hr", "can you tell me if …"): its values are a premise to look up, never what the
+# user says. A modal question proposes ("Can we offer Kavya $85/hr?", "Would $80/hr work?"): its values are the user's
+_ASKS = re.compile(r"^\W*(?:(?:and|but|so|also|ok|okay|now|then|hi|hey|please|pls|kindly)\b[ \t,]*)*"
+                   r"(?:(?:can|could|would|will)[ \t]+(?:you|u)[ \t]+(?:please[ \t]+)?)?"
+                   r"(?:what|when|where|which|who|whom|whose|why|how|did|does|do|is|are|was|were|has|have|had|"
+                   r"isn['’]t|aren['’]t|wasn['’]t|weren['’]t|didn['’]t|doesn['’]t|don['’]t|hasn['’]t|haven['’]t|any|"
+                   r"whether|check|verify|confirm|validate|see|find[ \t]+out|tell[ \t]+me|let[ \t]+me[ \t]+know)\b", re.I)
+# ... a what-if is the user's own wherever it stands ("What's our margin if we pay her $55/hr?"), never a check's
+# "if" ("check if we pay Arjun $60/hr")
+_WHAT_IF = re.compile(r"^\W*(?:what[ \t]+)?(?:if|assuming|suppose|supposing)\b", re.I)
+_IF_CLAUSE = re.compile(r"(?<!\bcheck)(?<!\bsee)(?<!\bknow)(?<!\bverify)(?<!\bconfirm)(?<!\bwonder)(?<!\bask)"
+                        r"(?<!\bme)[ \t]+(?=(?:if|assuming|suppose|supposing)\b)", re.I)
+_PROPOSES = re.compile(r"^\W*(?:(?:and|but|so|also|ok|okay|now|then)\b[ \t,]*)*(?:can|could|should|shall|may|might|would|"
+                       r"will)[ \t]+(?:we|i|us|our|[$₹£€]?\d)", re.I)
+# a question tag after a statement ("…, right?", "…, correct?", "…, can you check?"): the whole sentence asks
+_TAG = re.compile(r"^\W*(?:right|correct|yes|no|true|ok|okay|agreed|yeah|isn['’]t (?:it|that so)|is (?:that|it) "
+                  r"(?:right|correct|true|so)|am i right|(?:(?:can|could) you |please )?(?:check|verify|confirm)"
+                  r"(?: (?:that|it|this))?)\W*$", re.I)
+
+
+def _statements(text: str) -> list[str]:
+    """The clauses of what the user typed that state something ("We pay Arjun $60/hr W2", "Arjun is on $60/hr W2
+    with us" before ", what margin are we making?"), propose it ("Can we offer Kavya $85/hr?", "if we pay her
+    $55/hr") or ask for something written ("Can you draft a reply offering $70/hr?"): never one that only asks what
+    is so (_ASKS, and every clause after it but a what-if; in a sentence ending in "?" with no clause that asks, its
+    last clause unless it proposes, and all of it before a question tag: "Kavya's rate is $85/hr?", "We pay him
+    $60/hr, right?"), but for the days it names that are no event's (what it is about: "the week of June 10")."""
+    out = []
+    for s in re.split(r"(?<=[.!?])\s+|\n+", text or ""):
+        if not s.strip():
+            continue
+        if _WRITE.search(s):
+            out.append(s)
+            continue
+        clauses = [c for part in re.split(r"[,;:]|[ \t][-–—][ \t]", s) for c in _IF_CLAUSE.split(part)]
+        asks = next((k for k, c in enumerate(clauses) if _ASKS.match(c)), None)
+        if len(clauses) > 1 and _TAG.match(clauses[-1]):
+            asks = 0
+        elif asks is None and re.search(r"\?[\s)\"'”]*$", s) and not (
+                _PROPOSES.match(clauses[-1]) or _WHAT_IF.match(clauses[-1])):
+            asks = len(clauses) - 1
+        for k, c in enumerate(clauses):
+            if asks is None or k < asks or _WHAT_IF.match(c):
+                out.append(c)
+            elif not _EVENT.search(c):
+                # a day a question names that is no event's ("his timesheet for the week of June 10"): what it is
+                # about, not a premise ("did she start on 06/10/2024?" is one)
+                out += [w for _, _, w, _ in _date_hits(c)]
+    return [c.strip() for c in out if c.strip()]
+
+
+def _stated(typed: str) -> tuple[list[str], list[str]]:
+    """Of the user's own words (_users_own, or a question as typed), what they state (_statements): (this message's
+    and the cells the user changed, an earlier message's: the question a follow-up was glued onto, the earlier Q:
+    lines). A value only a premise holds ("Is Kavya's rate $85/hr? (follow-up: draft a reply confirming her rate)")
+    is never the user's own in what they asked to have written."""
+    q = re.search(r"\nQuestion:\n<<<\n(.*)\n>>>\s*\Z", typed, re.S)
+    question = (q.group(1) if q else "") if "\nQuestion:\n<<<" in typed else typed
+    parts = [p.rstrip().removesuffix(")") if k else p for k, p in enumerate(question.split(_FOLLOW_UP))]
+    before = [c for p in parts[:-1] for c in _statements(p)]
+    m = re.search(r"(?m)^Earlier in this chat[^\n]*\n<<<\n(.*?)\n>>>$", typed, re.S)
+    block = m.group(1).split("\n") if m else []
+    a_at = next((k for k, ln in enumerate(block) if ln.startswith("A: ")), len(block))
+    q_lines = [ln for ln in block[:a_at] if not _CHANGED_CELL.search(ln)]
+    if q_lines:
+        before += _statements("\n".join(q_lines)[3:] if q_lines[0].startswith("Q: ") else "\n".join(q_lines))
+    # the cells the user changed: _users_own keeps them alone on their lines (a row's, when not read through it)
+    changed = [ln for ln in block if _CHANGED_CELL.search(ln) and not _PIPE.match(ln)] + _changed_cells("\n".join(block))
+    return _statements(parts[-1]) + changed, before
 
 
 _NEGATED = re.compile(r"\b(?:not|no|never|none|neither|nor|without|instead|rather than|other than|unlike)\b|n['’]t\b",
                       re.I)
-_ENDED = re.compile(r"(?:[.!?:;)\]*_\"'”|]|\[#?\d+\])\s*$")
 
 
 # what earlier_answer (askjob) writes into the earlier answer: an answer the check never read (In depth, the rules,
@@ -2072,6 +2669,9 @@ _ENDED = re.compile(r"(?:[.!?:;)\]*_\"'”|]|\[#?\d+\])\s*$")
 UNCHECKED = "(not checked against the emails)"
 EDITED = "(edited by you)"
 MERGED = "(merged by you)"
+# ... and where it cut a text to fit (askjob._cut_words): the words before it may end in half a value. Nothing else
+# marks a cut: an answer's own last line with no full stop ("**Week of 2026-09-28 to 2026-09-30:** 34 emails") is whole
+CUT_SHORT = "[…]"
 _CHANGED_CELL = re.compile(r"\((?:edited|merged) by you\)")
 # file formats and apps, never who a follow-up asks about ("put that in Excel")
 _FORMAT_WORDS = frozenset("excel word pdf csv json html markdown docx xlsx txt zip outlook gmail teams".split())
@@ -2123,7 +2723,7 @@ def _without_changed_cells(row: str) -> str:
     return "|" + "|".join(kept) + "|" + tail if kept else ""
 
 
-def _earlier_evidence(lines: list[str]) -> list[str]:
+def _earlier_evidence(lines: list[str], counts: set | None = None) -> list[str]:
     """The earlier answer's sentences and rows (head's "Earlier in this chat" block) that were checked when it was
     given, so a follow-up that reworks it ("put that in a table", "and the second one's rate?") keeps their values.
     Never its Q: line (the user typed it). Only what the check took as fact: its cited sentences and rows ([#id]);
@@ -2133,7 +2733,9 @@ def _earlier_evidence(lines: list[str]) -> list[str]:
     asks about, only what the earlier answer says of them (a sentence with no name is of the one named before it),
     and nothing when it names someone the earlier answer never does ("and Sanjay?" after Kavya's rate). Without
     what a sentence denies ("$68/hr, not $90/hr": the user's value), without a date the earlier question typed in
-    a sentence of a period, and without a last sentence cut short."""
+    a sentence of a period, and without a sentence the app cut short (CUT_SHORT; an answer's own last line with no
+    full stop is whole). counts: gets the numbers of emails it wrote with their key and no "emails" ("Week of April
+    1: 7", "Bluepeak (22)", a count column's cells: _keyed_counts), which a rework restates as counts."""
     try:
         start = next(k for k, ln in enumerate(lines) if ln.startswith("Earlier in this chat"))
     except StopIteration:
@@ -2142,6 +2744,9 @@ def _earlier_evidence(lines: list[str]) -> list[str]:
         return []
     end = next((k for k in range(start + 2, len(lines)) if lines[k] == ">>>"), len(lines))
     block = lines[start + 2:end]
+    if block and len("\n".join(block)) >= _HEAD_EARLIER:
+        # head() kept only its first 2,000 characters: its last line may end in half a value, as where the app cuts
+        block = block[:-1] + ([] if _PIPE.match(block[-1]) else [f"{block[-1].rstrip()} {CUT_SHORT}"])
     if any(_UNLOOKED in " ".join(ln.split()) for ln in block):
         return []                   # an answer made with nothing looked up (NOT_LOOKED_UP) is no evidence
     a_at = next((k for k, ln in enumerate(block) if ln.startswith("A: ")), None)
@@ -2169,20 +2774,24 @@ def _earlier_evidence(lines: list[str]) -> list[str]:
     def of(u: str) -> set[str]:
         return set(re.findall(r"[^\W\d_]+", u.casefold())) & (names | about)
 
-    units: list[tuple[str, set]] = []
+    units: list[tuple[str, set, str]] = []
     who = of(question)
     for line in text_lines:
         item = _ITEM.match(line)
         body = line[item.end():] if item else line
         for u in _SENTENCE.split(body.strip()):
-            if u.strip():
+            u = _uncut(u)           # the app cut the answer here: a value cut in half is no value
+            if u is not None and u.strip():
                 who = of(u) or who
-                units.append((u, who))
-    if units and not _ENDED.search(units[-1][0]):
-        units.pop()                 # the answer was cut here: a value cut in half is no value
-    units += [(r, of(r)) for r in map(_without_changed_cells, rows)]
+                units.append((u, who, ""))
+    units += [(r, of(r), raw) for raw in rows if (r := _without_changed_cells(raw))]
+    # the earlier answer's own count columns ("| Week | Emails |"): its rows' numbers there are numbers of emails
+    emails_q = _about_emails_q(question)
+    heads = _cells(rows[0]) if rows and not _cite_ids(rows[0]) else []
+    counting = [k for k, c in enumerate(heads) if _COUNT_HEAD.search(c) or (
+        emails_q and _COUNT_COL.fullmatch(c.replace("**", "").strip()))]
     out = []
-    for u, who in units:
+    for u, who, raw in units:
         if about and not (who & about):
             continue                # of another person than the one asked about
         u = _emphasis(u).replace("**", "")         # "**20** emails" is "20 emails"
@@ -2196,6 +2805,14 @@ def _earlier_evidence(lines: list[str]) -> list[str]:
             # only the clauses that deny nothing, with the cites the sentence gives them
             kept = "".join(seg for seg, bl in segs if not _NEGATED.search(bl))
             u = kept if _CITE.search(kept) else kept + " " + " ".join(m.group(0) for m in _CITE.finditer(u))
+        if counts is not None:
+            if raw and raw is not rows[0]:
+                cells = _cells(raw)
+                counts |= {float(n.group(1).replace(",", "")) for k in counting if k < len(cells)
+                           and not _CHANGED_CELL.search(cells[k])
+                           and (n := _WHOLE_NUMBER.fullmatch(_CITE.sub(" ", cells[k]).replace("**", "").strip()))}
+            elif not raw and (emails_q or _COUNT_HEAD.search(u)):
+                counts |= _keyed_counts(u)
         hits = sorted(_date_hits(u), reverse=True)
         if hits and (_SPAN_WORDS.search(u) or _date_range(u, hits)):
             # a sentence of a period ("from 2024-03-01 to 2024-03-31", "since …"): its ends may be the question's
@@ -2208,6 +2825,61 @@ def _earlier_evidence(lines: list[str]) -> list[str]:
     return out
 
 
+_HEAD_EARLIER = 2000        # the characters of the earlier chat head() keeps
+# a sentence's end before CUT_SHORT: a full stop (its bold or quote closed), or a fact's cite
+_WHOLE_END = re.compile(r"(?:[.!?][)\]*_\"'”]*|\[\s*[#@]?\d{1,12}(?:\s*[,;]?\s*[#@]?\d{1,12})*\s*\])\s*\Z")
+
+
+def _uncut(unit: str) -> str | None:
+    """A sentence of the earlier answer as evidence: None where the app cut the answer in it (CUT_SHORT: what it
+    says may end in half a value), the sentence without the mark where the cut came right after its end."""
+    t = unit.rstrip()
+    if not t.endswith(CUT_SHORT):
+        return unit
+    t = t[:-len(CUT_SHORT)].rstrip()
+    return t if _WHOLE_END.search(t) else None
+
+
+def _about_emails_q(question: str) -> bool:
+    """A question about numbers of emails (as Check._about_emails reads the question): "How many emails …", "which
+    vendor sent us the most", never one about placements or rates."""
+    return bool(re.search(r"\b(?:e-?mails?|messages?|mails?|inbox)\b", question, re.I) or (
+        _EMAILS_VERB.search(question) and not _NOT_EMAILS.search(question)))
+
+
+# a number written with its key and no "emails" ("Week of April 1: 7", "Bluepeak – 22", "Bluepeak (22)",
+# "Bluepeak: 22, Quillon Partners: 20"): right after the key's colon, dash or bracket, ending its clause
+_KEYED_N = re.compile(r"(?:(?<=\S):|(?<=\S)[ \t]+[-–—])[ \t]+(\d{1,3}(?:,\d{3})*)(?=[ \t]*(?:[,;.(]|\band\b|$))|"
+                      r"(?<=\S)[ \t]*\([ \t]*(\d{1,3}(?:,\d{3})*)[ \t]*\)(?=[ \t]*(?:[,;.]|\band\b|$))", re.I)
+# ... never a key that is no count's ("Bill rate: 68", "Phone (201)", "Interviews: 3", "Rank: 1", "Hours: 40")
+_NOT_A_KEY = re.compile(r"\b(?:phone|mobile|cell|fax|tel|ext|zip|pin|id|ssn|age|score|rank|ranking|position|top|"
+                        r"hours?|hrs?|days?|years?|experience|exp|notice|percent|share)\b|%", re.I)
+
+
+def _keyed_counts(unit: str) -> set[float]:
+    """The numbers of emails a checked earlier answer's sentence (of a question about emails) writes with their key
+    and no "emails" ("Week of April 1: 7", "2024-04-01 to 2024-04-07: 7", "**Bluepeak** (22)"): what a rework
+    restates as counts ("| Week of April 1 | 7 |"). Never a list's numbering, "the top 3", a day of a date, a year,
+    an amount, a phone's digits, nor a number of something else ("Bill rate: 68", "Interviews: 3")."""
+    text = unit
+    for rx in (textutil.EMAIL_RE, _MONEY):
+        text = rx.sub(lambda m: " " * len(m.group(0)), text)
+    text = textutil.PHONE_RE.sub(lambda m: " " * len(m.group(0)) if textutil.norm_phone(m.group(0)) else m.group(0),
+                                 text)
+    text = _CITE.sub(lambda m: " " * len(m.group(0)), text)
+    dated = [(a, b) for a, b, _, _ in _date_hits(text)]
+    out: set[float] = set()
+    for m in _KEYED_N.finditer(text):
+        g = 1 if m.group(1) else 2
+        a, b = m.span(g)
+        key = re.split(r"[,;:]|\band\b", text[:m.start()])[-1]
+        if _YEAR.fullmatch(m.group(g)) or any(x < b and a < y for x, y in dated) or not re.search(r"[^\W_]", key) \
+                or _MONEY_HEAD.search(key) or _NOT_EMAILS.search(key) or _NOT_A_KEY.search(key):
+            continue
+        out.add(float(m.group(g).replace(",", "")))
+    return out
+
+
 # a period's words (not "through": "through Quillon Partners" is the vendor)
 _SPAN_WORDS = re.compile(r"\b(?:since|after|before|until|till|between|as of|from|during|starting|beginning|up to)\b",
                          re.I)
@@ -2216,8 +2888,7 @@ _SPAN_WORDS = re.compile(r"\b(?:since|after|before|until|till|between|as of|from
 def _date_range(text: str, hits: list) -> bool:
     """Two dates written as a range: "2024-03-01 to 2024-03-31", "March 1 – March 31"."""
     hits = sorted(hits)
-    return any(re.fullmatch(r"[ \t]*(?:to|through|thru|until|till|and|-|–|—)[ \t]*", text[b1:a2], re.I)
-               for (_, b1, _, _), (a2, _, _, _) in zip(hits, hits[1:]))
+    return any(_RANGE_JOIN.fullmatch(text[b1:a2]) for (_, b1, _, _), (a2, _, _, _) in zip(hits, hits[1:]))
 
 
 def _listed(text: str) -> set[float]:
@@ -2282,8 +2953,60 @@ def _filter_span(text: str, today: date | None = None) -> tuple[date, date] | No
     return (lo, hi) if seen else None
 
 
+def _said_days(said: str) -> tuple[date, date] | None:
+    """The days a RESULT's first line says its lookup covered ("Total: 16 emails, 2024-04-01 to 2024-04-29", "…,
+    from 2024-06-01", "…, up to 2023-12-31", one day): first to last, open ends date.min and date.max."""
+    days = [date.fromisoformat(d) for d in re.findall(r"\d{4}-\d\d-\d\d", said)]
+    if not days:
+        return None
+    if re.search(r"\bfrom \d", said):
+        return days[0], date.max
+    if re.search(r"\bup to \d", said):
+        return date.min, days[0]
+    return days[0], days[-1]
+
+
+# a count by two keys' kind ("sender domain and month") and a count by weekday's keys (Monday … Sunday)
+_WHOLE_AFTER = re.compile(r"[ \t]*(?:e-?mails?[ \t]+)?(?:in[ \t]+(?:total|all)|overall|altogether|all[ \t]+told|total|"
+                          r"in[ \t]+the[ \t]+whole|for[ \t]+the[ \t]+(?:whole|full|entire)?[ \t]*(?:year|period))\b", re.I)
+_A_NUMBER = re.compile(r"(?<![\w.,#@/$₹£€-])\d{1,3}(?:,\d{3})*(?![\w@]|[.,]\d)")     # a count's number, no year
+_YOU_SENT = re.compile(r"\byou\b(?=(?:[ \t]*\([^()\n]{0,60}\))?[ \t]+(?:have[ \t]+|had[ \t]+|yourself[ \t]+)?(?:sent|wrote|"
+                       r"e-?mailed)\b)|(?<=\bfrom[ \t])you\b|(?<=\bby[ \t])you\b", re.I)
+_YOU_GOT = re.compile(r"(?<=\bto[ \t])you\b|(?<=\bcc'd[ \t])you\b|\byou\b(?=[ \t]+(?:were|got|received)\b)", re.I)
+_TWO_KEYS = re.compile(r"(.+?) and (day|week|month|year)")
+_WEEKDAY_KEYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_NAMESAKE = re.compile(r", 1 of \d+ lines with this name")     # a count line one of two people of one name
+# a table column's header that names a period: "2024", "March 2024", "Mar", "2024-03", "Q1 2024"
+_PERIOD_COL = re.compile(rf"(?:{_MON})\.?(?:,?[ \t]+(?:19|20)\d\d)?|(?:19|20)\d\d(?:-\d\d)?|Q[1-4](?:[ \t]+(?:19|20)\d\d)?|"
+                         r"(?:19|20)\d\d[ \t]+Q[1-4]", re.I)
+# the words that join a count to the one before it, of the same key or period ("Bluepeak: Jan 2, Feb 7", "22 emails
+# in 2023 and 6 in 2024", "20 emails (Rhea Castellan: 6)", "20 emails, 5 of them from Rhea")
+_GOES_ON = {"and", "or", "then", "vs", "versus", "but", "while", "whereas", "with", "including", "incl", "of", "them",
+            "those", "these", "which", "in", "for", "during", "over", "across", "on", "by", "from", "to", "up", "down",
+            "compared", "the", "email", "emails", "each", "respectively", "plus", "more", "fewer", "less", "than",
+            "sent", "received", "got", "had", "came", "arrived", "brought", "wrote", "emailed", "a", "an", "just",
+            "only", "about", "around", "roughly", "it", "its", "they", "their", "he", "she", "his", "her", "was",
+            "were", "is", "are", "after", "before", "next", "followed", "lower", "higher", "drop", "rise", "rising",
+            "falling", "dropped", "rose", "fell", "at", "peaking", "peaked", "high", "highest", "low", "lowest", "max",
+            "maximum", "min", "minimum", "reaching", "reached", "topping", "out"}
+# words before a month, quarter or year that say a part of it ("the second half of April 2024", "mid-April")
+_PART_OF_PERIOD = re.compile(r"\b(?:half|part|rest|remainder|end|start|beginning|middle|mid|late|early|weeks?|days?|"
+                             r"first|last|second|third|fourth|so far)\b[ \t-]*(?:of[ \t]+)?(?:the[ \t]+)?\Z", re.I)
+
+
+def _same_key(a: str, b: str) -> bool:
+    """One key as two counts show it (a two-key count's and a one-key count's line)."""
+    def norm(x: str) -> str:
+        return " ".join(re.sub(r"[ \t]*\((?:our company|you)\)[ \t]*$", "", _NAMESAKE.sub("", x)).split()).casefold()
+    return norm(a) == norm(b)
+
+
+# a number of emails right after a "<Month> N" (so that is a day): "March 5 had 3 emails", "March 5: 3 emails"
+_COUNT_AFTER = re.compile(r"[ \t]*(?:[:=–—]|-(?!\d)|,)?[ \t]*(?:(?:had|with|saw|got|brought|received)[ \t]+)?"
+                          r"(?:only[ \t]+|just[ \t]+)?\d+(?:,\d{3})*[ \t]+(?:[A-Za-z][\w'’-]*[ \t]+)?(?:e-?mails?|messages?)\b",
+                          re.I)
 # a count RESULT's grouped lines: "By month:" then "15  2024-01" …
-_BY = re.compile(r"^By ([a-z][a-z ]*?)(?: \([^\n]*\))?:[ \t]*$", re.M)
+_BY = re.compile(r"^By ((?:Cc )?[a-z][a-z ]*?)(?: \([^\n]*\))?:[ \t]*$", re.M)      # "By Cc recipient:" too
 _COUNT_LINE = re.compile(r"[ \t]*(\d+(?:,\d{3})*)  (\S.*?)[ \t]*")
 
 
@@ -2321,6 +3044,8 @@ def _key_span(kind: str, key: str) -> tuple[date, date] | None:
             to = re.match(r"\d{4}-\d\d-\d\d to (\d{4})-(\d\d)-(\d\d)$", key) if kind == "week" else None
             if to:
                 return first, date(int(to.group(1)), int(to.group(2)), int(to.group(3)))
+            if kind == "week" and first.weekday() != 0:
+                return first, first         # a week cut to its one day ("2024-05-05", a Sunday): that day alone
             return first, first + timedelta(days=6 if kind == "week" else 0)
     except ValueError:
         return None
@@ -2336,13 +3061,27 @@ def _days_between(first: date, last: date) -> list[date]:
 _PERIOD_BEFORE = re.compile(r"\b(?:since|after|before|until|till|through|thru|between|as of|from|during|starting|"
                             r"beginning|up to|prior to)[ \t,]+(?:(?:the|a|week|month|year|day|of|on|end|start|"
                             r"beginning|close|early|late|mid|middle|(?:mon|tues|wednes|thurs|fri|satur|sun)day),?"
-                            r"[ \t]+){0,3}\Z", re.I)
+                            r"[ \t]+){0,3}\Z|"
+                            # "for the week of 2024-06-24", "the week starting June 24": the week's first day
+                            r"\bweek[ \t]+(?:of|starting|beginning|commencing)(?:[ \t]+on)?[ \t,]+(?:(?:mon|tues|"
+                            r"wednes|thurs|fri|satur|sun)day,?[ \t]+)?\Z", re.I)
 # a value of the user's said as theirs: a what-if or the user's own right before it ("if we pay her $55/hr",
 # "paying her $55/hr", "your $60/hr") or after it ("the $60/hr threshold", "the $60/hr you gave"); a comparison
 # ("above $60/hr", "fewer than 100 emails") next to a value the emails show, or in a denial ("no one bills over
 # $90/hr"): never "Arjun's rate is over $90/hr" alone, which says what the emails do not
-_YOURS_BEFORE = re.compile(r"\b(?:if|paying|minus|assuming|suppose|threshold|cut-?off|cap|limit|your|you (?:said|"
+_YOURS_BEFORE = re.compile(r"\b(if|paying|minus|assuming|suppose|threshold|cut-?off|cap|limit|your|you (?:said|"
                            r"gave|mentioned|asked about|set))\W+(?:[\w$₹£€./'’-]+\W+){0,4}\Z", re.I)
+# ... but "paying" as what is so ("We are paying Arjun $60/hr", "we're paying him"): a statement, no what-if
+# ... "pay" itself: a statement ("We pay Arjun $60/hr W2", "since you pay him $60/hr"), as "we are paying"
+_PAY_SAID = re.compile(r"\b(?:pay|pays|paid)\W+(?:[\w$₹£€./'’-]+\W+){0,4}\Z", re.I)
+# an amount said as a person's bill rate ("Kavya's rate is $85/hr", "Kavya bills $85/hr C2C"), not a pay rate or a new
+# rate the user offers ("we pay her", "offer her $70/hr from July 1")
+_BILL_SAID = re.compile(r"\b(?:rates?|bill|bills|billed|billing|c2c|charges?|charging)\b", re.I)
+_OWN_RATE = re.compile(r"\b(?:pay|pays|paid|paying|payroll|salary|wages?|w-?2|1099|cost|offer(?:s|ed|ing)?|propos\w*|"
+                       r"counter\w*|raise|increas\w*|bump\w*|new|revised|going[ \t]+forward|from|starting|effective|"
+                       r"negotiat\w*)\b", re.I)
+_PAYING_SAID = re.compile(r"(?:\b(?:are|is|am|was|were|been|currently|now|already|still|we|you|they|i)|['’]re)"
+                          r"[ \t]+\Z", re.I)
 _YOURS_AFTER = re.compile(r"\A(?:[ \t]*(?:C2C|W-?2|1099|hourly))*[ \t]+(?:threshold|cut-?off|cap|limit|budget|target|"
                           r"figure|mark|you (?:said|gave|mentioned|asked about|proposed|offered|set))\b", re.I)
 _THAN_BEFORE = re.compile(r"\b(?:above|below|over|under|than|exceed(?:s|ed|ing)?|vs|versus|compared (?:with|to)|"
@@ -2366,7 +3105,9 @@ _LOGGED = re.compile(r"\b(?:logged|worked|submitted|approved|recorded|clocked|re
 _NO_EMAILS = re.compile(r"\b(?:no|zero|not any|none of the)[ \t]+(?:[\w-]+[ \t]+)?(?:e-?mails?|messages?|mails)\b|"
                         r"\bcount:?[ \t]*0\b|\bnothing[ \t]+(?:came|arrived|was)\b", re.I)
 # a thing sent in one email each: its number of emails said as "N requirement emails" (SYSTEM), never "N requirements"
-_ONE_EACH = re.compile(r"\b(?:requirements?|reqs?|positions?|openings?|roles?|jobs?)\b", re.I)
+_ONE_EACH = re.compile(r"\b(?:requirements?|reqs?|submissions?|positions?|openings?|roles?|jobs?)\b", re.I)
+# a count lookup of such emails: replies left out ("requirement -is:reply"), as SYSTEM asks
+_ONE_EACH_QUERY = re.compile(r"(?:^|\s)(?:-|NOT[ \t]+)is:reply\b", re.I)
 # the key of a count's grouped lines that a unit names: a month, a quarter, a year, the first or last few of them
 _MONTH_KEY = re.compile(rf"\b(\d{{4}})-(\d\d)\b(?!-\d)|\b({_MON})\b\.?(?:,?[ \t]+(\d{{4}})\b)?", re.I)
 _QUARTER = re.compile(r"\bQ([1-4])(?:[ \t]+(?:of[ \t]+)?(\d{4}))?\b|\b(first|second|third|fourth|1st|2nd|3rd|4th)"
@@ -2377,12 +3118,180 @@ _EDGE = re.compile(r"\b(first|last|past|final|opening|closing)[ \t]+(?:(\d{1,2}|
 _WEEK_OF = re.compile(r"\bweek[ \t]+(?:of|starting|beginning|from|commencing)(?:[ \t]+on)?[ \t,]+(?:(?:mon|tues|"
                       r"wednes|thurs|fri|satur|sun)day,?[ \t]+)?\Z", re.I)
 _SPAN_JOIN = re.compile(r"[ \t]*(?:to|through|thru|until|till|-|–|—)[ \t]*", re.I)
+# the days after "September 5" in "September 5, 6, 12 and 13" (each a day of its month), never "September 5, 2
+# emails" or "September 5, 2 on September 6"
+_MORE_DAYS = re.compile(r"(?:,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)(\d{1,2})(?=[ \t]*(?:,|\band\b|[.;:)\]]|\(|$))", re.I)
+# a period's bound, not the period a count is of ("since March 2024", "until 2024")
+_BOUND_BEFORE = re.compile(r"\b(?:since|after|before|until|till|as of|up to|starting|beginning|prior to|from)[ \t]+"
+                           r"(?:the[ \t]+)?(?:(?:start|end|beginning)[ \t]+of[ \t]+)?\Z", re.I)
+# a question about numbers of emails though it names none ("Which vendor sent us the most?"), not of placements
+_EMAILS_VERB = re.compile(r"\b(?:sent|send|sends|sending|received|receive|receives|cc'?d|cc|busiest|quietest|"
+                          r"traffic|volume)\b", re.I)
+_NOT_EMAILS = re.compile(r"\b(?:placements?|placed|candidates?|consultants?|hires?|hired|interviews?|joiners?|"
+                         r"profiles?|people|starts?|started|rates?|resumes?)\b", re.I)
+# an event's date ("joined on", "interview on", "start date", "offer accepted"): the day an email's text gives
+_EVENT = re.compile(r"\b(?:join(?:s|ed|ing)?|start(?:s|ed|ing)?|onboard(?:s|ed|ing)?|interview(?:s|ed|ing)?|"
+                    r"offer(?:s|ed)?|accept(?:s|ed|ance)?|effective|DOJ|begin(?:s|ning)?|began|scheduled|resign(?:s|ed)?|"
+                    r"placed|hired|signed|kick-?off)\b", re.I)
+# an event's word right before a period ("joined in March 2024"): no period a count is said of
+_EVENT_BEFORE = re.compile(_EVENT.pattern + r"(?:\W+\w+){0,2}\W*\Z", re.I)
+# ... and after it, words of the email itself: the date is the email's ("the offer email came on", "confirmed on")
+_MAIL_WORD = re.compile(r"\b(?:e-?mail(?:s|ed)?|wrote|written|sent|message|mail|came|arrived|received|repl(?:y|ied)|"
+                        r"confirm(?:s|ed|ation)?|told|said|news|note|dated|letter|announced)\b", re.I)
+# the joint of two dates written as a range: "2024-03-01 to 2024-03-31", "June 24 – Sun June 30", "Monday, June 24 –
+# Sunday, June 30, 2024" (a weekday name before the last one too)
+_RANGE_JOIN = re.compile(r"[ \t]*(?:to|through|thru|until|till|and|-|–|—)[ \t]*(?:(?:mon|tues?|wed(?:nes)?|"
+                         r"thu(?:rs?)?|fri|sat(?:ur)?|sun)(?:day)?\.?,?[ \t]+)?", re.I)
+# a weekday's short name ("Mon June 24", "Sun 2024-06-30"): never a name
+_COMMON |= {"mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun"}
+# a table column whose dates are the emails' own days ("Sent", "Received", "Date sent", "Last contact"), one whose
+# dates are a plain "Date" (an event's when its row is one: "| Interview | 2024-02-16 |"), and the columns of a list
+# of emails (whose plain "Date" is the day each was sent)
+_SENT_HEAD = re.compile(r"\b(?:sent|received|dated|e-?mail(?:s|ed)?|messages?|last[ \t]+(?:contact|reply|replied))\b",
+                        re.I)
+_DATE_HEAD = re.compile(r"[ \t]*(?:dates?|when|day|on)(?:[ \t]*\([^()]*\))?[ \t]*", re.I)
+_LIST_HEAD = re.compile(r"\b(?:subjects?|from|senders?|to|recipients?|cc|e-?mails?|messages?)\b", re.I)
+# a no-email statement of one day: "Rhea did not email us on Friday, June 28, 2024", "Selma didn't send anything
+# on June 12", "Selma sent nothing on 2024-06-12", "we did not hear from her on …" (its date may be a day a lookup
+# found no email on; never any other date the user typed)
+_MAIL_VERB = (r"(?:e-?mail(?:s|ed)?|writes?|wrote|written|sen[dt]s?|repl(?:y|ied|ies)|hear[ds]?|heard|got|gets?|"
+              r"receive[ds]?|c[ao]mes?|messaged|contacted|reached)")
+_NO_MAIL_BEFORE = re.compile(rf"(?:(?:\b(?:not|never|nobody)\b|\bno[ \t]+one\b|n['’]t\b)[ \t]+(?:[\w'’]+[ \t]+){{0,3}}?"
+                             rf"{_MAIL_VERB}\b|\b{_MAIL_VERB}[ \t]+(?:(?:us|me|you|them|her|him)[ \t]+)?(?:nothing|"
+                             rf"none|no[ \t]+e-?mails?|no[ \t]+messages?)\b)(?:[ \t]+[\w'’]+){{0,3}}?[ \t]+(?:on|for)"
+                             rf"[ \t]+(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day,?[ \t]+)?\Z", re.I)
+# a company's slot, where one word is a company's name: "vendor Zentrix", "client: Kestrel", "Kestrel (vendor)",
+# "submitted Sofia Delacroix to Zentrix", "placed at Kestrel", "joined Kestrel", "went to Kestrel"; never "via
+# LinkedIn", "on Zoom", "from Indeed". A company named by two words or more is a name (_NAME) already
+_FIRM_NOUN = r"(?:vendor|client|end[ -]client|prime(?:[ -]vendor)?|employer|company|customer)"
+# ("Vendor Ranking", a title, is two words with a capital: a name's check, never this one's)
+_FIRM_SLOT = re.compile(rf"(?:\b{_FIRM_NOUN}(?:[ \t]+(?:is|was|named|called))?[ \t]*[:,]?[ \t]+|"
+                        rf"\b(?i:{_FIRM_NOUN})[ \t]*:[ \t]*|"
+                        rf"\b(?i:submitted|submitting|submits?|submissions?)\b[^.;:!?\n]{{0,60}}?\b(?i:to)[ \t]+|"
+                        rf"\b(?i:placed)[ \t]+(?i:at|with)[ \t]+|\b(?i:joined)[ \t]+|\b(?i:went)[ \t]+(?i:to)[ \t]+)"
+                        rf"(?:the[ \t]+)?({_WORD})(?![\w'’-]|[ \t]*[{_UP}&])|"
+                        rf"(?<![\w'’-])({_WORD})[ \t]+\((?:the[ \t]+)?(?i:{_FIRM_NOUN})\)")
+# a column of companies (a cell of one word is a company's name there)
+_FIRM_HEAD = re.compile(r"\b(?:vendors?|clients?|end[ -]?clients?|compan(?:y|ies)|employers?|primes?|partners?|"
+                        r"customers?|agenc(?:y|ies)|suppliers?)\b", re.I)
+# ... never these words, which say there is none or that it is not known, nor a job board's or a meeting app's
+_NO_FIRM = frozenset("direct internal unknown none tbd tba various multiple mixed self independent confidential "
+                     "undisclosed same pending other others n/a na nil zoom teams webex meet skype slack linkedin "
+                     "indeed dice monster glassdoor gmail outlook".split())
+# "4 requirements each", "tie with 4", "the most requirements: 4": a number every key named has
+_EACH_WORDS = re.compile(r"\b(?:each|apiece|both|tie[ds]?|tying|the[ \t]+most|the[ \t]+fewest|the[ \t]+least)\b", re.I)
+_EACH_NOUN = re.compile(r"\b(requirements?|reqs?|submissions?|positions?|openings?)\b", re.I)
+# "February 20" of a run of months, a count (Check._month_prose); a date word before it makes it a date
+_PROSE = re.compile(rf"\b({_MON})\.?[ \t]+(\d{{1,2}})\b(?!(?:st|nd|rd|th)\b|,?[ \t]+\d{{4}}|[ \t]*[-–—/:.]\d|"
+                    rf"[ \t]*(?:to|through|thru|until|till)[ \t]+\d|[ \t]*(?:[ap]\.?m\b|%))", re.I)
+_DATE_WORD_BEFORE = re.compile(r"\b(?:on|dated|sent|due|by|of|until|till|since|from|before|after|through|between|"
+                               r"starting|beginning|effective|as of|is|was|were|be|date|day|until)[ \t]*[:,]?[ \t]+\Z",
+                               re.I)
+# a number of emails written with its key and no "emails": "Rhea Castellan: 4", "Larkspur Tech – 28", "January
+# had 15", "Larkspur Tech (28)", "4 from Rhea Castellan", "15 in January"
+_N_END = r"(?=[ \t]*(?:[,.;:!?)\]]|\b(?:and|or|each|apiece|in|from|during|on|over)\b|[–—]|-(?!\d)|\(|\n|$))"
+_KEY_THEN_N = re.compile(r"(?:[ \t]*\([^()\n]{1,40}\))?[ \t]*(?:[:=]|[–—]|-(?!\d)|['’]s(?=[ \t])|[ \t](?:sent(?:[ \t]+us)?|had|"
+                         r"received|got|with|brought|wrote|saw|totaled|totalled|accounted[ \t]+for))[ \t]*"
+                         r"(\d{1,3}(?:,\d{3})*)" + _N_END, re.I)
+_KEY_PAREN_N = re.compile(r"[ \t]*\([ \t]*(\d{1,3}(?:,\d{3})*)[ \t]*\)")
+_KEY_SPACE_N = re.compile(r"[ \t]+(\d{1,3}(?:,\d{3})*)(?=[ \t]*(?:[,;)]|\band\b|\.(?!\d)|\n|$))", re.I)   # "Rhea Castellan 18, …"
+_N_THEN_KEY = re.compile(r"(?<![\w.,#@/$₹£€-])(\d{1,3}(?:,\d{3})*)[ \t]+(?:of[ \t]+(?:them|those|these|which)[ \t]+"
+                         r"(?:(?:came|were|was)[ \t]+)?)?(?:in|from|for|by|during|on|over)[ \t]+(?:the[ \t]+)?\Z", re.I)
+# a count joined to the key it is of: "15 emails in January", "4 emails from Rhea Castellan"
+_JOINED = re.compile(r"[ \t]*(?:\([^()\n]{0,40}\)[ \t]*)?(?:in|from|for|by|during|on|over|of|at|to|across|through)"
+                     r"[ \t]+(?:the[ \t]+)?(?:(?:month|week|year|day)[ \t]+of[ \t]+)?", re.I)
+# a part of a period a count may be of (never the period's own count): its weekends, weekdays, Saturdays …, the
+# busiest day, a day of it, mornings
+_WEEKDAY_PART = re.compile(r"\b(?:week-?ends?|week-?days|business[ \t]+days|working[ \t]+days|work[ \t]?days|"
+                           r"(?:mon|tues|wednes|thurs|fri|satur|sun)days?)\b", re.I)
+_PART = re.compile(_WEEKDAY_PART.pattern + r"|\b(?:week-?day|business[ \t]+day|working[ \t]+day|mornings?|"
+                   r"afternoons?|evenings?|nights?|overnight|after[ \t]+hours|(?:busiest|quietest|slowest|biggest|"
+                   r"peak|best|worst|top)[ \t]+(?:day[ \t]+of[ \t]+the[ \t]+week|week-?day)|(?:busiest|quietest|"
+                   r"slowest|biggest|peak|best|worst|single|that|same|one|each|every|per|a|an)[ \t]+(?:day|week|month)|"
+                   r"daily|weekly|monthly|averag(?:e[sd]?|ing)|avg)\b", re.I)
+# the busiest day (week, month) of a period: what a count by day (week, month) gives for it ("the first 10 days
+# of …" is a period: Check._span_mentions)
+_RANKED = re.compile(r"\b(busiest|biggest|peak|best|top|quietest|slowest|worst)[ \t]+(day|week|month)\b", re.I)
+_WEEK_RANKED = re.compile(r"\b(?:busiest|biggest|peak|best|top|quietest|slowest|worst)[ \t]+(?:day[ \t]+of[ \t]+the[ \t]+"
+                          r"week|week-?day)\b", re.I)
+# a count's own part: "9 emails on weekends", "9 came over the weekends", "5 of them came in over the weekend",
+# "2 arrived on a weekend"
+_ON_PART = re.compile(r"[ \t]*(?:\*\*)?(?:[ \t]*e-?mails?)?(?:[ \t]+of[ \t]+(?:them|those|these|which))?[ \t]+"
+                      r"(?:(?:came|arrived|were|was|fell|received|sent)(?:[ \t]+in)?[ \t]+)?"
+                      r"(?:on|during|over|across|at|in)[ \t]+(?:the[ \t]+|an?[ \t]+)?", re.I)
+# "230 on weekdays", "9 over the weekends", "5 of them came on weekends": a number of emails written with the part
+# of a period it is of
+_N_PART = re.compile(r"(?<![\w.,#@/$₹£€-])(\d{1,3}(?:,\d{3})*)[ \t]+(?:of[ \t]+(?:them|those|these|which)[ \t]+)?"
+                     r"(?:(?:came|arrived|were|was|fell)(?:[ \t]+in)?[ \t]+)?(?:on|during|over|across|at)[ \t]+"
+                     r"(?:the[ \t]+|an?[ \t]+)?(?=" + _WEEKDAY_PART.pattern + ")", re.I)
+# "Only 2 of the 20 emails … on a weekend": the part is the first number's, the second the period's own
+_N_OF_M = re.compile(r"(?<![\w.,#@/$₹£€-])(\d{1,3}(?:,\d{3})*)[ \t]+(?:out[ \t]+)?of[ \t]+(?:the|our|all|those|these)"
+                     r"[ \t]+(?:\*\*)?(\d{1,3}(?:,\d{3})*)(?:\*\*)?[ \t]+(?:[A-Za-z][\w'’-]*[ \t]+)?(?:e-?mails?|messages?)\b",
+                     re.I)
+# "Monday: 41", "Saturdays (9)", "Sunday had 3": a number of emails written with its weekday
+_WEEKDAY_N = re.compile(r"\b(?:mon|tues|wednes|thurs|fri|satur|sun)days?\b[ \t]*(?:[:=–—]|-(?!\d)|\(|[ \t](?:had|with|"
+                        r"saw|got|brought|received))[ \t]*(\d{1,3}(?:,\d{3})*)" + _N_END, re.I)
+# a quantifier between a count and a part: the part says how the count's emails spread ("21 emails, mostly on
+# weekdays"), never what it is a count of
+_SPREAD = re.compile(r"\b(?:mostly|mainly|largely|primarily|chiefly|almost|nearly|virtually|predominantly|most|all|"
+                     r"majority)\b", re.I)
+_SPREAD_BEFORE = re.compile(_SPREAD.pattern + r"(?:[ \t]+(?:of[ \t]+)?(?:them|those|these|the[ \t]+rest))?[ \t]+"
+                            r"(?:(?:came|arrived|were|was|fell)[ \t]+)?(?:on|during|over|across|at|in)[ \t]+"
+                            r"(?:the[ \t]+)?\Z", re.I)
+
+
+def _part_unit(words: str) -> str:
+    """What a part of a period is a part of it by: "day" (its weekends, Saturdays, the busiest day, mornings),
+    "week", "month", or "avg" (an average: no part at all)."""
+    w = words.lower()
+    if _WEEKDAY_PART.fullmatch(w) or re.search(r"day|daily|morning|afternoon|evening|night|hours", w):
+        return "day"
+    return "week" if "week" in w else "month" if "month" in w else "avg"
+
+
+def _fits(days: tuple, unit: str) -> bool:
+    """A period named is one of the parts a count is said of ("the busiest week was the week of April 8")."""
+    s, e = days
+    if unit == "day":
+        return s == e
+    if unit == "week":
+        return 1 <= (e - s).days <= 6
+    return unit == "month" and s.day == 1 and (e + timedelta(days=1)).day == 1 and (s.year, s.month) == (e.year, e.month)
+
+
+# a day an email tells by the day it was sent ("joined today", "starts Monday"; not "Monday, April 22, 2024")
+_RELATIVE_RX = re.compile(rf"\b(?:today|tomorrow|yesterday|tonight)\b|\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b"
+                          rf"(?!,?[ \t]+(?:\d|{_MON}\b))", re.I)
+# "8 requirements", "**8** new Java requirements": a number of a thing sent in one email each (Check.say_emails);
+# "requirements: 4 each"
+_ONE_EACH_SAID = re.compile(r"(?<![\w.,#@/$₹£€-])(?:\*\*|__)?(\d+(?:,\d{3})*)(?:\*\*|__)?[ \t]+"
+                            r"(?:(?!(?:of|those|these|them|the|which|that)\b)[A-Za-z][\w'’-]*[ \t]+){0,2}?"
+                            r"(requirements?|reqs?|submissions?|positions?|openings?)\b"
+                            r"(?![ \t]+(?:e-?mails?|messages?|mails)\b)", re.I)
+_ONE_EACH_LABEL = re.compile(r"\b(requirements|reqs|submissions|positions|openings)(?=(?:\*\*|__)?[ \t]*[:(][ \t]*"
+                             r"(?:\*\*|__)?(\d+(?:,\d{3})*))", re.I)
+
+
+def _days_said(days: set) -> str:
+    """Dates as the repair note names them: 2024-06-03 (a date with no year: 06-03)."""
+    return " or ".join(f"{y:04d}-{m:02d}-{d:02d}" if y else f"{m:02d}-{d:02d}" for y, m, d in sorted(days)[:3])
+
+
 _SMALL = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
           "eleven": 11, "twelve": 12}
 # the repair note's kinds of finding (review() writes them): the user's own value said as an email's; a count
 # said of a key that count gave another number for
 _YOURS_NOTE = " (the question's own value)"
 _PAIR_NOTE = re.compile(r"(.+) \(the count for (.+) is ([\d,]+)\)")
+# a number of things the answer lists itself ("7 consultants", "these 4 vendors"): never "N emails", a RESULT's
+_OWN_LIST = re.compile(r"(?<![\w.,#@/$₹£€-])(\d+(?:,\d{3})*)[ \t]+(?:[A-Za-z][\w'’-]*[ \t]+)?(?:candidates?|consultants?|"
+                       r"placements?|submissions?|requirements?|reqs|positions?|openings?|roles?|jobs?|interviews?|"
+                       r"hires?|joiners?|profiles?|vendors?|clients?|compan(?:y|ies)|people|persons?|senders?|"
+                       r"recipients?|contacts?|firms?|partners?|suppliers?|agenc(?:y|ies)|accounts?|employees?|"
+                       r"colleagues?|threads?|conversations?|attachments?|files?|documents?|resumes?|invoices?|"
+                       r"timesheets?|names?|starts?|offers?)\b", re.I)
+_SPAN_NOTE = re.compile(r"(.+) \(((?:the count|no count) covered .+)\)")        # Check._span_note
+_LISTS_NOTE = re.compile(r"(.+) \(the answer lists (\d+)\)")                   # Check._listing
 
 
 def _domain_labels(text: str) -> set[str]:
@@ -2436,13 +3345,15 @@ def _near(text: str, run: list[str]) -> bool:
     return len(run) == 2 and bool(re.search(rf"\b{parts[1]},?[ \t]+{parts[0]}\b", text))
 
 
-def _derived(v: float, money: bool, near: tuple, far: tuple, cue: bool) -> bool:
+def _derived(v: float, money: bool, near: tuple, far: tuple, cue: bool, tol: float = 0.0) -> bool:
     """v follows from values the answer itself writes (each one shown): a sum, difference, product, quotient or
     average of the ones in the same sentence (or row), of the whole answer when the sentence says so ("in total",
     "more than"), and the total or average of a column or of all the answer's amounts. Never of everything the
-    results hold: with hundreds of numbers there, any invented value is some a + b."""
+    results hold: with hundreds of numbers there, any invented value is some a + b. tol: how far a value written
+    rounded may be from what it rounds ("about $137K": $500, _rounding)."""
     def close(r: float) -> bool:          # as precise as v is written: $2.23 to the cent, $2,640 to the dollar
-        return abs(r - v) <= max(0.51 if v == round(v) else 0.051 if v == round(v, 1) else 0.0051, abs(v) / 2000)
+        return abs(r - v) <= max(0.51 if v == round(v) else 0.051 if v == round(v, 1) else 0.0051, abs(v) / 2000,
+                                 tol)
 
     def kind(ops: tuple) -> list[float]:
         return [x for x in (ops[0] if money else ops[1]) if x != v]
@@ -2465,6 +3376,34 @@ def _derived(v: float, money: bool, near: tuple, far: tuple, cue: bool) -> bool:
                 return True
     whole = kind(far)
     return len(whole) >= 2 and (close(sum(whole)) or close(sum(whole) / len(whole)))
+
+
+# a value said as rounded: "about $137K", "roughly 140K", "~$2.6K"
+_APPROX = re.compile(r"(?:\b(?:about|approximately|approx\.?|roughly|around|nearly|almost|close to|some|just "
+                     r"(?:under|over))|[~≈])[ \t]*[$₹£€]?[ \t]*\Z", re.I)
+
+
+def _rounding(written: str, before: str) -> float:
+    """How far a worked-out amount written with a scale may be from the exact result: half a unit of its last
+    written digit times the scale ($137K: $500, $137.3K: $50, $2.6K: $50); after "about", "roughly" … of its last
+    digit that is not a zero ("roughly 140K": $5,000). Never more than 5% of it; 0 for a value written in full,
+    whatever word is before it ("about $11,000" is $11,000)."""
+    m = re.search(_AMOUNT, written)
+    if not m:
+        return 0.0
+    word = re.match(r"[ \t]*([a-zA-Z]+)", written[m.end():])
+    scale = _SCALE_OF.get(word.group(1).lower(), 1.0) if word else 1.0
+    if scale == 1.0:
+        return 0.0
+    approx = bool(_APPROX.search(before))
+    digits = m.group(0).replace(",", "")
+    whole, _, frac = digits.partition(".")
+    if frac:
+        unit = 10.0 ** -len(frac)
+    else:
+        kept = whole.rstrip("0") if approx else whole
+        unit = 10.0 ** (len(whole) - len(kept)) if kept else 1.0
+    return min(unit * scale / 2, float(digits) * scale * 0.05)
 
 
 def _no_values() -> dict:
@@ -2498,13 +3437,31 @@ class Check:
     loose: dict = field(default_factory=dict)        # the values the program says outside any email (head, counts)
     today: date | None = None
     asked: Check | None = None                       # what the user typed
+    users: Check | None = None                       # of that, only the user's own words (_users_own): their values
     writes: bool = False                             # the question asks for something written (a draft, a reply)
+    stated: Check | None = None                      # of the user's own words, what they state (never a premise)
+    statements: list = field(default_factory=list)   # ... each clause: (it, of an earlier message, its amounts)
+    earlier: list = field(default_factory=list)      # the earlier answer's checked lines (_earlier_evidence)
     totals: set = field(default_factory=set)         # the numbers of emails a RESULT gives that are no grouped line
     series: list = field(default_factory=list)       # (day/week/month/year, [(first day, last day, count)], the
     #                                                  days it covers): a grouped count's lines, each its key's
     keyed: list = field(default_factory=list)        # (sender, sender domain …, [(key as shown, count)])
     filter_days: set = field(default_factory=set)    # the ends of the periods the lookups searched (their own)
     zero_days: set = field(default_factory=set)      # the days a lookup shows no email on
+    series_q: list = field(default_factory=list)     # the query of each of series' lookups, in its order
+    keyed_q: list = field(default_factory=list)      # ... and of keyed's
+    keyed_t: list = field(default_factory=list)      # ... and each of keyed's lookup's own totals
+    keyed_s: list = field(default_factory=list)      # ... and the days each of keyed's lookups covered (or None)
+    total_spans: dict = field(default_factory=dict)  # a total -> the days of each lookup it is of (None: not known)
+    key_series: list = field(default_factory=list)   # a two-key count's lines of one key: (its kind, the key as
+    #                                                  shown, day/week/month/year, [(first day, last day, count)],
+    #                                                  the days it covers, the query)
+    weekdays: list = field(default_factory=list)     # a count by weekday: ({0 (Monday) … 6: count}, its days, query)
+    one_each: set = field(default_factory=set)       # numbers of emails of a thing sent in one email each (-is:reply)
+    each_counts: list = field(default_factory=list)  # ... each such count's (the things it counts, its totals, its
+    #                                                  grouped lines (kind, key, count))
+    means: set = field(default_factory=set)          # each RESULT's emails' amounts (each email's once), in order
+    relative_ids: set = field(default_factory=set)   # emails that tell a day by when they were sent ("today")
     _memo: dict = field(default_factory=dict, repr=False, compare=False)
 
     def add(self, text: str, asked: bool = False, query: str = "") -> None:
@@ -2513,7 +3470,8 @@ class Check:
         whose date filters bound a period it may be said of (Check._take_counts)."""
         text = plain_chars(text)
         if asked:
-            facts, typed, earlier = _head_parts(text)
+            keyed: set[float] = set()
+            facts, typed, earlier = _head_parts(text, keyed)
             if facts:
                 m = re.search(r"(?m)^Today: (\d{4}-\d\d-\d\d)", facts)
                 if m:
@@ -2524,6 +3482,17 @@ class Check:
                     self.asked = Check()
                 self.asked.add(typed)
                 self.asked.dates |= _filter_days(typed, self.today)
+                mine = _users_own(typed)
+                if self.users is None:
+                    self.users = Check()
+                self.users.add(mine)
+                self.users.dates |= _filter_days(mine, self.today)
+                now, before = _stated(mine)
+                if self.stated is None:
+                    self.stated = Check()
+                self.stated.add("\n".join(now + before))
+                self.statements += [(c, k >= len(now), frozenset(_amounts(c) | _numbers(_blank_dates(c))))
+                                    for k, c in enumerate(now + before)]
                 # what the question asks for: the question itself, never the earlier chat (whose answer may have
                 # a line that starts "Send …")
                 if "\nQuestion:\n<<<" in text:
@@ -2538,6 +3507,8 @@ class Check:
             if earlier:
                 self._take("\n".join(earlier), program=False)
                 self.totals |= _counts("\n".join(earlier))
+                self.counts |= keyed            # "Week of April 1: 7", a count column's "7": numbers of emails
+                self.earlier += earlier
                 for u in earlier:
                     for kind, _, _, _, v, ids in self._values_cited(u):
                         for i in ids:
@@ -2546,21 +3517,53 @@ class Check:
                             if kind == "dates":
                                 got["says_dates"] |= v
             return
+        # the days a count or a search covered, as its first line says them ("Total: 186 emails, 2026-01-01 to
+        # 2026-01-31", " Days searched: …"): the lookup's own filter (query, read by _take_counts as period bounds),
+        # never dates an email gives, so never evidence of an event's day
+        said = _SPAN_SAID.search(text)
+        text = _SPAN_SAID.sub(r"\1", text)
         self._take(text)
-        self._take_counts(text, query)
+        self._take_counts(text, query, _said_days(said.group(0)) if said else None)
 
-    def _take_counts(self, text: str, query: str = "") -> None:
+    def _take_counts(self, text: str, query: str = "", said: tuple[date, date] | None = None) -> None:
         """A RESULT's numbers of emails: its totals (said of the period or the emails it found), its grouped lines
         (each said of its own key: Check._expect), and the lookup's own period. query: the lookup's query, whose
-        date filters bound a period it may be said of; never the user's dates, and never an event's date."""
-        self.totals |= _counts(_GROUP_LINE.sub(" ", text))
+        date filters bound a period it may be said of; never the user's dates, and never an event's date. said:
+        the days its first line says it covered ("Total: 6 emails, 2024-06-01 to 2024-06-30" of after:2024-05-31
+        before:2024-07-01: the lookup ran from June 1), over what its query's dates read as."""
+        totals = _counts(_GROUP_LINE.sub(" ", text))
+        self.totals |= totals
         span = _filter_span(query, self.today) if query else None
+        span = said if said is not None and span is not None else span
+        for v in totals:        # the days each total is of: a count said of a narrower period is no such total
+            self.total_spans.setdefault(v, []).append(span)
         if query:
             self.filter_days |= _filter_days(query, self.today)
+            if said is not None:            # its first and last day as it says them: bounds of its period too
+                self.filter_days |= {(d.year, d.month, d.day) for d in said if date.min < d < date.max}
+            if _ONE_EACH_QUERY.search(query):
+                self.one_each |= _counts(text)      # requirement or submission emails, one each
+                self.each_counts.append((self._each_nouns(query), totals,
+                                         [(kind, key, c) for kind, _, lines in _grouped(text) for key, c in lines]))
         short = span is not None and (span[1] - span[0]).days <= 62
-        for kind, cut, lines in _grouped(text):
+        grouped = _grouped(text)
+        for kind, cut, lines in grouped:
+            if (two := _TWO_KEYS.fullmatch(kind)) is not None:
+                # "By sender domain and month:": each key's own run of periods, apart from the period's own count
+                self._take_two(two.group(1), two.group(2), cut, lines, query, span, totals,
+                               {k for k, _, _ in grouped})
+                continue
+            if kind == "weekday":
+                days = {_WEEKDAY_KEYS.index(key.split()[0].lower()): c for key, c in lines
+                        if key.split() and key.split()[0].lower() in _WEEKDAY_KEYS}
+                if days:
+                    self.weekdays.append((days, span or (date.min, date.max), query))
+                continue
             if kind not in SERIES:
                 self.keyed.append((kind, lines))
+                self.keyed_q.append(query)
+                self.keyed_t.append(totals)
+                self.keyed_s.append(span)
                 continue
             entries = [(s[0], s[1], c) for key, c in lines if (s := _key_span(kind, key))]
             if not entries:
@@ -2569,12 +3572,41 @@ class Check:
             if cut:
                 hi = min(hi, entries[-1][1])        # past the lines shown, nothing is known
             self.series.append((kind, [(max(a, lo), min(b, hi), c) for a, b, c in entries], (lo, hi)))
+            self.series_q.append(query)
             if kind == "day" and short:
                 listed = {a for a, _, _ in entries}
                 self.zero_days |= {(d.year, d.month, d.day) for d in _days_between(*span) if d not in listed}
         if short and re.match(r"(?:Total: 0 emails\.|0 emails match\.)", text.strip()):
             self.zero_days |= {(d.year, d.month, d.day) for d in _days_between(*span)}
         self._memo.clear()
+
+    def _take_two(self, kind: str, per: str, cut: bool, lines: list, query: str, span: tuple | None, totals: set,
+                  kinds: set) -> None:
+        """A count by two keys ("12  bluepeak.test  2024-03"): each key's run of periods (key_series), apart from
+        the period's own count so "In March we got 8" is never one vendor's March; each key's total (the one-key
+        block above it gives them, else the sum of its lines: each shown key's lines are all there); and, of a
+        count by sender or sender domain shown whole (every email has one sender), the period's own count."""
+        lo, hi = span or (date.min, date.max)
+        keys: dict[str, list] = {}
+        for key, c in lines:
+            k1, sep, k2 = key.rpartition("  ")
+            s = _key_span(per, k2.strip()) if sep and k1.strip() else None
+            if s is not None:
+                keys.setdefault(k1.strip(), []).append((max(s[0], lo), min(s[1], hi), c))
+        for k1, entries in keys.items():
+            self.key_series.append((kind, k1, per, sorted(entries), (lo, hi), query))
+        if keys and kind not in kinds:
+            self.keyed.append((kind, [(k1, sum(c for _, _, c in e)) for k1, e in keys.items()]))
+            self.keyed_q.append(query)
+            self.keyed_t.append(totals)
+            self.keyed_s.append(span)
+        if keys and not cut and kind in ("sender", "sender domain"):
+            sums: dict = {}
+            for entries in keys.values():
+                for a, b, c in entries:
+                    sums[(a, b)] = sums.get((a, b), 0.0) + c
+            self.series.append((per, [(a, b, c) for (a, b), c in sorted(sums.items())], (lo, hi)))
+            self.series_q.append(query)
 
     def _take(self, text: str, program: bool = True) -> None:
         """What one RESULT shows. program: it is the program's own text (a RESULT, head's facts), whose values
@@ -2596,6 +3628,19 @@ class Check:
         self.counts |= _counts(text)
         if 2 <= len(amounts) <= 12:
             self.money_sums |= {round(sum(amounts), 2), round(sum(amounts) / len(amounts), 2)}
+        # the amounts of one RESULT's emails, each email's once, a reply that repeats its email's once ("the
+        # average of the 22 placements")
+        seen: set = set()
+        each = []
+        for _, block, att in _blocks(text):
+            got = frozenset(_amounts(block)) if att is None else frozenset()
+            m = re.search(r"\| Subject: ([^\n|]*)", block)
+            talk = re.sub(r"^(?:(?:re|fw|fwd|aw|wg|sv|tr|rv)\s*:\s*)+", "", m.group(1).strip().casefold()) if m else ""
+            if got and (talk, got) not in seen:
+                seen.add((talk, got))
+                each += sorted(got)
+        if 2 <= len(each) <= 60:
+            self.means.add(tuple(each))
         self.count_sums |= _series_sums(text)
         opened = set(re.findall(r"^#(\d+) \| \d{4}-\d\d-\d\d \d\d:\d\d \|", text, re.M))
         if opened:
@@ -2612,8 +3657,14 @@ class Check:
             got["phones"] |= set(textutil.phones_in(_blank_dates(block)))     # "2024-06-05 09:00" is no phone
             got["money"] |= _amounts(block)
             got["dates"] |= _dates(block)
-            # what the email says of dates: not the day it was sent (its header's, or a files line's "in #12 <day>")
-            got["says_dates"] |= _dates(re.sub(r"\A(?:#\d+ \| |@\d+ \|[^\n]*?\| in #\d+ )[\d-]+(?: [\d:]+)?", " ", block))
+            # what the email says of dates: not the day it was sent (its header's, or a files line's "in #12 <day>"),
+            # nor a quoted email's ("On Mon, Apr 29, 2024 … wrote:", "Sent: …")
+            own_text = re.sub(r"\A(?:#\d+ \| |@\d+ \|[^\n]*?\| in #\d+ )[\d-]+(?: [\d:]+)?", " ", block)
+            says, said_as = _said_dates(own_text)
+            got["says_dates"] |= says
+            got.setdefault("said_as", set()).update(said_as)
+            if _RELATIVE_RX.search(own_text):
+                self.relative_ids.add(i)        # "joined today", "starts Monday": its sent day may be the event's
             if att is not None:
                 self.att_of[att] = i
             for group in _ATT_LIST.findall(block):
@@ -2662,7 +3713,7 @@ class Check:
         asked = self.asked
         missing = [w for w in words if not self._seen(w) and not (asked is not None and asked._seen(w))]
         if loose and any(w in self.people for w in words):
-            loose = False           # "Mahesh Kumar:" is a person's name, read as strictly as in a sentence
+            loose = False           # "Ravi Kumar:" is a person's name, read as strictly as in a sentence
         missing = [w for w in missing if not _ORDINARY.search(w) and not (loose and (
             _ORDINARY_LOOSE.search(w) or w in _HEAD_WORDS or w.rstrip("s") in _HEAD_WORDS))]
         if missing:
@@ -2715,7 +3766,7 @@ class Check:
         a draft the user asked for, or an amount or number with a comparison or a what-if next to it ("above your
         $60/hr", "if we pay her $55/hr", "fewer than 100 emails"). Never in a "Yes, …" whose only value of its kind
         it is (that confirms the premise). cell_cited: a table cell whose row cites emails (its own cite unknown)."""
-        asked = self.asked
+        asked = self.users                  # the user's own words: never an earlier answer's (_users_own)
         if asked is None:
             return frozenset()
         key = ("own", text, cell_cited)
@@ -2745,24 +3796,73 @@ class Check:
             k = (kind, written if kind == "dates" else v)
             if self._cited_next(t, b):
                 cited.add(k)
-            elif draft or (kind in many and not (yes and many[kind] == 1) and (
-                    _YOURS_BEFORE.search(t[:a]) or _YOURS_AFTER.match(t[b:]) or
-                    (_THAN_BEFORE.search(t[:a]) and (beside[kind] or denies)))):
+            elif draft and self._stated_ok(kind, v):
+                out.add(k)                  # a draft's value the user states (never a premise they only asked)
+            elif kind in many and not (yes and many[kind] == 1) and (
+                    (yours := self._yours_before(t[:a])) or _YOURS_AFTER.match(t[b:]) or
+                    (_THAN_BEFORE.search(t[:a]) and (beside[kind] or denies)) or
+                    (yours is None and self._stated_ok(kind, v))):
                 out.add(k)
         self._memo[key] = frozenset(out - cited)
         return self._memo[key]
 
+    @staticmethod
+    def _yours_before(before: str) -> bool | None:
+        """True: a what-if or the user's own right before a value ("if we pay her", "paying her", "your"). None:
+        "paying" or "pay" said as what is so ("We are paying Arjun $60/hr", "since you pay him"): the user's own
+        only where the user states it (Check._stated_ok), never a premise they asked ("Are we paying him $60/hr?").
+        False: neither."""
+        m = _YOURS_BEFORE.search(before)
+        if m and (m.group(1).lower() != "paying" or not _PAYING_SAID.search(before[:m.start(1)])):
+            return True
+        # "If you are paying him $60/hr …": a what-if all the same
+        if m and re.search(r"\b(?:if|assuming|suppose|supposing|whether)\b",
+                           re.split(r"[.;:!?\n]", before[:m.start(1)])[-1], re.I):
+            return True
+        return None if m or _PAY_SAID.search(before) else False
+
+    def _stated_ok(self, kind: str, v) -> bool:
+        """A value the user states (_statements: in this message, or in an earlier one where nothing checked refutes
+        it, Check._refuted), never one only a premise they asked holds ("Is Kavya's rate $85/hr?")."""
+        st = self.stated
+        if st is None:
+            return False
+        if kind == "dates":
+            return any(_date_in(d, st.dates) for d in v)
+        bag = {"money": st.money | st.numbers, "numbers": st.numbers | st.counts, "phones": st.phones,
+               "emails": st.emails}.get(kind, set())
+        return v in bag and not (kind == "money" and self._refuted(v))
+
+    def _refuted(self, v: float) -> bool:
+        """The user's amount v, stated only in an earlier message as a person's bill rate, is one the checked earlier
+        answer or a shown RESULT gives that person another of ("Kavya Raghunathan's rate is $85/hr, can you
+        check?", answered "Kavya Raghunathan's rate is $66/hr C2C [#24]"). Never one said with a pay rate's or a new
+        rate's words ("We pay Arjun $60/hr W2", "offer her $70/hr from July 1"): no email's bill rate refutes it."""
+        held = [c for c, before, amounts in self.statements if v in amounts and before]
+        if not held or any(v in amounts and not before for _, before, amounts in self.statements):
+            return False
+        for clause in held:
+            who = _named(clause) - _FORMAT_WORDS - _NOT_NAME - _HEAD_WORDS
+            if not who or not _BILL_SAID.search(clause) or _OWN_RATE.search(clause):
+                return False
+            shown = {x for u in self.earlier if who & set(re.findall(r"[^\W\d_]+", u.casefold())) for x in _amounts(u)}
+            shown |= {x for i in self._emails_of(sorted(who)) if i in self.by_id for x in self.by_id[i]["money"]}
+            if not shown or v in shown:
+                return False
+        return True
+
     def _the_users(self, written: str) -> bool:
-        """A value as review() reports it is one the question holds (the repair note says how to say it)."""
-        asked = self.asked
+        """A value as review() reports it is one the question holds (the repair note says how to say it); in a
+        draft, one the user states (a premise's value is no offer to write: the note names it as no RESULT's)."""
+        asked = self.users
         if asked is None or written.endswith(")"):
             return False                    # a finding of another kind ("$69 (in #36, not in #24)")
         if (v := next((_money_value(m.group(0)) for m in _MONEY.finditer(written)), None)) is not None:
-            return v in asked.money or v in asked.numbers
+            return self._stated_ok("money", v) if self.writes else v in asked.money or v in asked.numbers
         if (ds := _dates(written)):
-            return any(_date_in(d, asked.dates) for d in ds)
+            return self._stated_ok("dates", ds) if self.writes else any(_date_in(d, asked.dates) for d in ds)
         v = _num(written)
-        return v is not None and v in asked.numbers
+        return v is not None and (self._stated_ok("numbers", v) if self.writes else v in asked.numbers)
 
     def _operands(self, text: str, own: frozenset = frozenset(), extra: tuple = ()) -> tuple[tuple, tuple]:
         """The values written in a text that may be worked with: (amounts, other numbers), as written (a value
@@ -2815,24 +3915,32 @@ class Check:
                 if hit:
                     out.add(hit[0])
                     continue
-            if s < lo or e > hi:
+            # as far as any email can be: "2024" of a count to the mailbox's last day is the days it has
+            cs, ce = self._clip((s, e))
+            if cs > ce or cs < lo or ce > hi:
                 continue
             total = 0.0
             for a, b, c in entries:
-                if b < s or a > e:
+                a, b = self._clip((a, b))
+                if b < cs or a > ce:
                     continue
-                if a < s or b > e:
+                if a < cs or b > ce:
                     break
                 total += c
             else:
                 out.add(total)
         return out
 
-    def _span_mentions(self, text: str) -> list[tuple[int, int, str, set]]:
+    def _span_mentions(self, text: str, every: bool = False) -> list[tuple]:
         """The days, weeks, months, quarters and years a text names (and spans of them: "Apr 1 - Apr 7", "January
-        to March", "the week of March 11", "the first two weeks"), with what count's series give for each."""
+        to March", "the week of March 11", "the first two weeks"; each day of "September 5, 6, 12 and 13"), with
+        what count's series give for each: (start, end, as said, the counts, first day, last day, {the series'
+        place in self.series: its count}). every: those no series gives a count for too (empty counts)."""
         years = {int(y) for y in _YEAR_KEY.findall(text)}
         known = {x.year for _, entries, _ in self.series for a, b, _ in entries for x in (a, b)}
+        known |= {x.year for *_, entries, _, _ in self.key_series for a, b, _ in entries for x in (a, b)}
+        known |= {sp[0].year for sp in self.keyed_s if sp is not None
+                  and date.min < sp[0] and sp[1] < date.max and sp[0].year == sp[1].year}
 
         def year_of(y: int) -> int:
             return y or (next(iter(years)) if len(years) == 1 else next(iter(known)) if len(known) == 1 else 0)
@@ -2848,6 +3956,16 @@ class Check:
             if len(days) == 1:          # 03/04/2024 read both ways is no key here
                 day = days.pop()
                 items.append((a, b, written, day, day + timedelta(days=6) if _WEEK_OF.search(text[:a]) else day))
+                if re.fullmatch(rf"{_MON}\.?[ \t]+\d{{1,2}}", written, re.I):
+                    pos = b             # "September 5, 6, 12 and 13": the days after it, of its month
+                    while (more := _MORE_DAYS.match(text, pos)) and 1 <= int(more.group(1)) <= 31:
+                        try:
+                            other = day.replace(day=int(more.group(1)))
+                        except ValueError:
+                            break
+                        items.append((more.start(1), more.end(1), f"{written.split()[0]} {more.group(1)}", other,
+                                      other))
+                        pos = more.end(1)
         taken = [(a, b) for a, b, _, _, _ in items]
 
         def free(a: int, b: int) -> bool:
@@ -2898,12 +4016,16 @@ class Check:
             if of is not None:
                 spans.remove(of)
             edges.append((m, of))
-        out = [(a, b, label, exp) for a, b, label, s, e in spans if (exp := self._expect(s, e))]
+        out = []
+        for a, b, label, s, e in spans:
+            per = {k: x for k, one in enumerate(self.series) for x in self._expect(s, e, one)}
+            if per or every:
+                out.append((a, b, label, set(per.values()), s, e, per))
         for m, of in edges:
             n = int(m.group(2)) if (m.group(2) or "").isdigit() else _SMALL.get((m.group(2) or "").lower(), 1)
             unit = m.group(3).lower().rstrip("s")
-            exp = set()
-            for one in self.series:
+            per, days = {}, None
+            for k, one in enumerate(self.series):
                 _, entries, (lo, hi) = one
                 lo = entries[0][0] if lo == date.min else lo
                 hi = entries[-1][1] if hi == date.max else hi
@@ -2917,26 +4039,55 @@ class Check:
                     e = hi
                     s = _shift((e.year, e.month, e.day), -n, unit) or (0, 1, 1)
                     s = date(*s) + timedelta(days=1) if s[0] else lo
-                exp |= self._expect(s, e, one)
-            if exp:
-                out.append((m.start(), of[1] if of is not None else m.end(), m.group(0), exp))
+                for x in self._expect(s, e, one):
+                    per[k] = x
+                    days = days or (s, e)
+            if per and days:
+                out.append((m.start(), of[1] if of is not None else m.end(), m.group(0), set(per.values()), *days, per))
         return out
 
-    def _key_mentions(self, text: str) -> list[tuple[int, int, str, set]]:
+    def _key_mentions(self, text: str) -> list[tuple]:
         """The keys of count's grouped lines a text names, with the counts they were given: (start, end, the key as
-        the text says it, the counts). Days, weeks, months, quarters, years (Check._span_mentions); a sender by
-        full name or address, a domain or the company it names ("Northwind Bank" of northwindbank.test)."""
-        out = self._span_mentions(text) if self.series else []
-        for kind, lines in self.keyed:
+        the text says it, the counts, its kind ("period", or the grouping's: "sender", "sender domain", "cc
+        recipient" …), a period's first and last day (else None), {where each count is from: the count}, the key
+        as count shows it). Days, weeks, months, quarters, years (Check._span_mentions), never a period's bound
+        alone ("since March 2024"); a sender by full name or address, a domain or the company it names ("Northwind
+        Bank" of northwindbank.test)."""
+        # a period no series gives a count for too (empty counts): a count of a key in it, a total said of it
+        out = [(a, b, label.rstrip("."), exp, "period", (s, e), per, "", text[max(0, a - 30):a]) for a, b, label, exp,
+               s, e, per in self._span_mentions(text, every=True) if " to " in label or not _BOUND_BEFORE.search(text[:a])]
+        for n, (kind, lines) in enumerate(self.keyed):
             for key, c in lines:
                 for rx in self._key_patterns(kind, key):
-                    out += [(m.start(), m.end(), " ".join(key.split(" <")[0].split()), {c}) for m in rx.finditer(text)]
-        return out
+                    out += [(m.start(), m.end(), " ".join(_NAMESAKE.sub("", key).split(" <")[0].split()), {c}, kind,
+                             None, {("k", n): c}, key, "") for m in rx.finditer(text)]
+        # a namesake's line named with its company ("Owen Partridge (Bluepeak)", "Owen Partridge at bluepeak.test"):
+        # that line's alone; the bare name (or its address) inside it is no other line's mention
+        # and one key's shorter form inside its longer one ("bluepeak" in "bluepeak.test") is the same mention
+        whole = [k for k in out if k[4] != "period" and _NAMESAKE.search(k[7])]
+        return [k for k in out if not any(w is not k and w[0] <= k[0] and k[1] <= w[1] and (w[1] - w[0]) > (k[1] - k[0])
+                                          for w in whole + [w for w in out if w[4] == k[4] != "period" and w[7] == k[7]])]
 
     def _key_patterns(self, kind: str, key: str) -> list[re.Pattern]:
         memo = ("keyrx", kind, key)
         if memo not in self._memo:
             rxs = [re.compile(re.escape(a), re.I) for a in textutil.emails_in(key)]
+            if (same := _NAMESAKE.search(key)) is not None and "domain" not in kind:
+                # one of two lines of one name: the name with its own company or domain right after it ("Owen
+                # Partridge (Bluepeak)", "Owen Partridge at bluepeak.test"), or before it ("Bluepeak's Owen …")
+                who = r"[ \t]+".join(map(re.escape, " ".join(re.sub(r"<[^>]*>", " ", key[:same.start()]).split()).split()))
+                firms = []
+                for a in textutil.emails_in(key):
+                    dom = a.split("@")[-1].lower()
+                    label = re.sub(r"[^a-z0-9]", "", dom.split(".")[-2]) if "." in dom else ""
+                    firms.append(re.escape(dom))
+                    if len(label) >= 4:
+                        firms.append(r"[ \t.-]?".join(map(re.escape, label)))
+                if who and firms:
+                    firm = "(?:" + "|".join(firms) + ")"
+                    rxs.append(re.compile(rf"\b{who}\b[ \t]*(?:\([ \t]*(?:of[ \t]+|at[ \t]+)?{firm}\b[^()\n]{{0,20}}\)|,?[ \t]+"
+                                          rf"(?:at|of|from|with)[ \t]+(?:the[ \t]+)?{firm}\b)", re.I))
+                    rxs.append(re.compile(rf"\b{firm}(?:['’]s)?[ \t]+{who}\b", re.I))
             name = " ".join(re.sub(r"<[^>]*>|\([^)]*\)", " ", key).split())
             if "domain" in kind and (m := re.fullmatch(r"((?:[\w-]+\.)+)[a-z]{2,10}", name.lower())):
                 rxs.append(re.compile(rf"(?<![\w.@-]){re.escape(name)}\b", re.I))
@@ -2945,59 +4096,736 @@ class Check:
                     rxs.append(re.compile(r"\b" + r"[ \t.-]?".join(map(re.escape, label)) + r"\b", re.I))
             elif "domain" not in kind and len(name.split()) >= 2 and "@" not in name:
                 rxs.append(re.compile(r"\b" + r"[ \t]+".join(map(re.escape, name.split())) + r"\b", re.I))
+            if "domain" not in kind and re.search(r"\(you\)[ \t]*\Z", key):
+                # the owner's own line: "you" where the unit says the owner sent (or got) them ("You sent 31")
+                rxs.append(_YOU_SENT if "recipient" not in kind else _YOU_GOT)
             self._memo[memo] = rxs
         return self._memo[memo]
 
-    def _paired(self, plain: str, near: str = "") -> tuple[dict, set]:
-        """The numbers of emails a unit says ("N emails") next to a key of count's grouped lines (in a row: near, its
-        other cells): those that are not what count gave that key ({N: "the count for <key> is <M>"}), and those
-        that are. Each is said of the key closest to it; a total (of any lookup) is never paired."""
-        scan = plain + ("\n" + near if near else "")
-        memo = ("paired", scan)
+    def column_period(self, col: str, row: list[str]) -> str:
+        """A column whose header names what a count of the row's key counted ("Submissions to them" of a
+        subject:submission count): " (<the header>)", for its cells to be read as that count's. Else the period
+        a table column's header names ("2024 emails", "Emails (March 2024)", a bare "2024" or "Q1"
+        where the row's first cell is a key of count's lines and the question is about emails, or about nothing
+        else: "Which vendors grew in 2024 vs 2023?"): " in <it>", for its cells to be read as counts of that
+        period; "" else."""
+        words = " ".join(re.sub(r"\b(?:e-?mails?|messages?|counts?|totals?|no|number|of|sent|received|in)\b|"
+                                r"[()\[\]:#.]", " ", col, flags=re.I).split())
+        heads = {w.rstrip("s") for w in re.findall(r"[a-z]{4,}", col.lower())}
+        if heads and row and any(n < len(self.keyed_q) and self._query_words(self.keyed_q[n]) & heads
+                                 for k in self._key_mentions(row[0]) if k[4] != "period" for (_, n) in k[6]):
+            return f" ({col.strip()})"  # "| 13 |" under "Submissions to them": the subject:submission count's
+        if not words or not _PERIOD_COL.fullmatch(words) or not (self.keyed or self.key_series or self.series):
+            return ""
+        if not (_COUNT_HEAD.search(col) or _COUNT_COL.search(col)) and not (
+                (self._about_emails("") or not _NOT_EMAILS.search(self.asked.text if self.asked else "")) and row
+                and any(k[4] != "period" for k in self._key_mentions(row[0]))):
+            return ""
+        return f" in {words}"
+
+    def _about_emails(self, unit: str) -> bool:
+        """The unit, or the question, is about numbers of emails: a bare number next to a key of count's lines is
+        a number of emails then ("Rhea Castellan: 4"), never in "Rhea Castellan: 4" of placements."""
+        if _COUNT_HEAD.search(unit):
+            return True
+        q = self.asked.text if self.asked is not None else ""
+        return bool(re.search(r"\b(?:e-?mails?|messages?|mails?|inbox)\b", q, re.I) or (
+            _EMAILS_VERB.search(q) and not _NOT_EMAILS.search(q)))
+
+    def _month_prose(self, marked: str, bare: str) -> list[tuple[int, int, str]]:
+        """The "<Month> N" of a run of months a unit writes as counts ("January had 15, February 20, March 20"):
+        with a count by month, no year, no ordinal, no date word before it (on, dated, by, of …), no cite right
+        after it and no event (a start, an interview) in the unit. (the number's start, its end, as written)."""
+        if not (any(kind == "month" for kind, _, _ in self.series) or any(k[2] == "month" for k in self.key_series)) \
+                or _EVENT.search(bare):
+            return []
+        days = {(a.month, a.day) for kind, entries, _ in self.series if kind == "day" for a, _, _ in entries}
+        days |= {(a.month, a.day) for k in self.key_series if k[2] == "day" for a, _, _ in k[3]}
+        found = [m for m in _PROSE.finditer(bare) if m.group(1)[0].isupper() and
+                 not _DATE_WORD_BEFORE.search(bare[:m.start()]) and not self._cited_next(marked, m.end())]
+        # "March 5 and March 12" (one month twice), "March 5 had 3 emails", "- March 5: 3 emails", a day a count by
+        # day shows: days, never a run of months' counts
+        runs: list[list[re.Match]] = []
+        for m in found:
+            if runs and re.fullmatch(r"[ \t]*(?:,[ \t]*(?:and[ \t]+)?|and[ \t]+)", bare[runs[-1][-1].end():m.start()],
+                                     re.I):
+                runs[-1].append(m)
+            else:
+                runs.append([m])
+        out = []
+        for run in runs:
+            months = [_MONTHS[m.group(1)[:3].lower()] for m in run]
+            if len(set(months)) < len(months):
+                continue
+            for m, mo in zip(run, months):
+                if (mo, int(m.group(2))) in days or _COUNT_AFTER.match(bare, m.end()):
+                    continue
+                out.append((m.start(2), m.end(2), m.group(0)))
+        return out
+
+    def _bare_counts(self, bare: str, keytext: str, mentions: list, prose: list) -> list[tuple]:
+        """The numbers a unit writes with a key of count's lines but with no "emails": "Rhea Castellan: 4",
+        "Larkspur Tech (28)", "Rhea Castellan sent 4 and …", "4 from Rhea Castellan", "15 in January", "January had
+        15", a run of months' "February 20". Never a list's numbering, "the top 3", an amount, a date, a time, a
+        share, or a number of something else ("Bluepeak: 3 placements"). (start, end, value, as written, its key,
+        the number as written)."""
+        text = bare
+        for rx in (textutil.EMAIL_RE, _MONEY):
+            text = rx.sub(lambda m: " " * len(m.group(0)), text)
+        text = textutil.PHONE_RE.sub(lambda m: " " * len(m.group(0)) if textutil.norm_phone(m.group(0)) else
+                                     m.group(0), text)
+        keep = {(a, b) for a, b, _ in prose}
+        for a, b, _, _ in _date_hits(text):
+            if not any(a <= x and y <= b for x, y in keep):
+                text = text[:a] + " " * (b - a) + text[b:]
+        for a, b, _ in prose:               # the month's own name stays a key
+            text = text[:a] + bare[a:b] + text[b:]
+        out = []
+        for k in mentions:
+            if k[1] > len(bare):
+                continue                    # a row's other cells: not this unit's
+            if (m := _KEY_THEN_N.match(text, k[1]) or _KEY_PAREN_N.match(text, k[1]) or (
+                    _KEY_SPACE_N.match(text, k[1]) if k[4] != "period" else None)) is not None:
+                end = m.end() if m.re is _KEY_PAREN_N else m.end(1)
+                out.append((m.start(1), m.end(1), _num(m.group(1)), bare[k[0]:end].strip(), k, m.group(1)))
+            if (m := _N_THEN_KEY.search(text[:k[0]])) is not None and \
+                    not re.search(r"\b(?:top|first|last|past|next|only|of|than|over|under)[ \t]+\Z", text[:m.start(1)],
+                                  re.I):
+                out.append((m.start(1), m.end(1), _num(m.group(1)), bare[m.start(1):k[1]].strip().rstrip("."), k,
+                            m.group(1)))
+        for a, b, written in prose:
+            key = [k for k in mentions if k[4] == "period" and k[1] <= a and not keytext[k[1]:a].strip()]
+            if key:
+                out.append((a, b, _num(bare[a:b]), written, key[0], bare[a:b]))
+        return out
+
+    def _part_counts(self, stretch: str, scopes: list) -> tuple[set, float | None, str]:
+        """What a count of days gives for the part of a period a count is said of ("on weekends", "on Saturdays and
+        Sundays", "on weekdays"): the days of those weekdays in each period named (scopes), else in the count's
+        own days; with each week's and month's of them. (the counts, the whole period's when the words are plural
+        ("weekends": all of them), the words)."""
+        named: set[int] = set()
+        plural = False
+        words = []
+        for m in _WEEKDAY_PART.finditer(stretch):
+            w = m.group(0).lower()
+            if w.startswith("week") and "end" in w:
+                named |= {5, 6}
+            elif w.startswith(("week", "business", "work")):
+                named |= {0, 1, 2, 3, 4}
+            else:
+                named.add(_WEEKDAYS.index(w[:3].title()))
+            plural = plural or w.endswith("s")
+            words.append(m.group(0))
+        if not named:
+            return self._ranked_counts(stretch, scopes)
+        out: set[float] = set()
+        whole: float | None = None
+        label = " and ".join(dict.fromkeys(words))
+        # a count by weekday: its lines of those weekdays (each a weekday's every day, "Saturday" too), over its own
+        # days (said of them, or of no period)
+        for days, span, _ in self.weekdays:
+            for said in [p[2] for p in scopes if self._same_days(span, p[5])] or ([] if scopes else [""]):
+                total = sum(days.get(d, 0.0) for d in named)
+                out.add(total)
+                if whole is None:
+                    whole, label, plural = total, label + (f" in {said}" if said else ""), True
+        for entries, first, last in self._day_runs():
+            for s, e, said in [(*self._clip(p[5]), p[2]) for p in scopes] or [(first, last, "")]:
+                if s < first or e > last:
+                    continue                # not every day of it is known
+                days = [(a, c) for a, _, c in entries if s <= a <= e and a.weekday() in named]
+                total = sum(c for _, c in days)
+                out.add(total)
+                weeks: dict = {}
+                months: dict = {}
+                for a, c in days:
+                    weeks[a - timedelta(days=a.weekday())] = weeks.get(a - timedelta(days=a.weekday()), 0.0) + c
+                    months[(a.year, a.month)] = months.get((a.year, a.month), 0.0) + c
+                out |= set(months.values()) | (set() if plural and scopes else set(weeks.values()))
+                if whole is None:
+                    whole, label = total, label + (f" in {said}" if said else "")
+        return out, (whole if plural or scopes else None), f"the days of {label} add up to"
+
+    def _ranked_counts(self, stretch: str, scopes: list) -> tuple[set, float | None, str]:
+        """Part_counts' for "the busiest (quietest) day, week or month" of each period named (scopes), else of the
+        count's own days: the most (least) of a count by day's (week's, month's) lines, where every day of it is
+        known."""
+        out: set[float] = set()
+        whole: float | None = None
+        label = ""
+        if (wk := _WEEK_RANKED.search(stretch)) is not None and self.weekdays:
+            # "the busiest day of the week": the most (least) of a count by weekday's lines
+            low = re.match(r"quietest|slowest|worst", wk.group(0), re.I) is not None
+            for days, span, _ in self.weekdays:
+                for said in [p[2] for p in scopes if self._same_days(span, p[5])] or ([] if scopes else [""]):
+                    x = min(days.get(d, 0.0) for d in range(7)) if low else max(days.values())
+                    out.add(x)
+                    if whole is None:
+                        whole, label = x, f"the {wk.group(0)}" + (f" in {said}" if said else "") + " had"
+            return out, whole, label
+        m = _RANKED.search(stretch)
+        if m is None:
+            return set(), None, ""
+        kind, low = m.group(2).lower(), m.group(1).lower() in ("quietest", "slowest", "worst")
+        for k, entries, (lo, hi) in self.series:
+            if k != kind or not entries:
+                continue
+            first = entries[0][0] if lo == date.min else lo
+            last = entries[-1][1] if hi == date.max else hi
+            for s, e, said in [(*self._clip(p[5]), p[2]) for p in scopes] or [(first, last, "")]:
+                if s < first or e > last:
+                    continue                # not every day of it is known
+                got = [c for a, b, c in entries if s <= a and b <= e]
+                if not got:
+                    continue
+                x = min(got) if low else max(got)
+                out.add(x)
+                if whole is None:
+                    whole, label = x, f"the {m.group(0)}" + (f" of {said}" if said else "") + " had"
+        return out, whole, label
+
+    def _day_runs(self) -> list[tuple[list, date, date]]:
+        """The counts by day, those of one query but for its dates that follow on from each other as one run (a
+        year counted 62 days at a time): (its (first day, last day, count) lines, its first day, its last day)."""
+        runs: list[list] = []
+        got = []
+        for (kind, entries, (lo, hi)), q in zip(self.series, self.series_q + [""] * len(self.series)):
+            if kind == "day" and entries:
+                words = sorted(re.sub(r"(?<![\w-])-?(?:" + "|".join(_DAY_FIELDS) + r"|newer_than|older_than):\S+",
+                                      " ", q or "", flags=re.I).lower().split())
+                got.append((entries[0][0] if lo == date.min else lo, entries[-1][1] if hi == date.max else hi,
+                            entries, words))
+        for first, last, entries, words in sorted(got, key=lambda g: (g[0], g[1])):
+            run = runs[-1] if runs else None
+            if run is not None and run[3] == words and run[1] < first <= run[2] + timedelta(days=1):
+                seen = {a for a, _, _ in run[0]}
+                run[0] = run[0] + [x for x in entries if x[0] not in seen]
+                run[2] = max(run[2], last)
+            else:
+                runs.append([list(entries), first, last, words])
+        return [(r[0], r[1], r[2]) for r in runs]
+
+    @staticmethod
+    def _names_key(query: str, kind: str, key: str) -> bool:
+        """A lookup's query is of one key of a grouping ("from:rhea" of Rhea Castellan, "from:bluepeak.test" of
+        bluepeak.test): its count by month is that key's."""
+        words = set(re.findall(r"[a-z0-9]+", (query or "").casefold()))
+        if "domain" in kind:
+            m = re.match(r"\s*((?:[\w-]+\.)+)[a-z]{2,10}", key.lower())
+            return bool(m) and re.sub(r"[^a-z0-9]", "", m.group(1).split(".")[0]) in words
+        own = {w for w in _name_words(re.sub(r"<[^>]*>|\([^)]*\)", " ", key)) if len(w) >= 3}
+        own |= {p for a in textutil.emails_in(key) for p in re.findall(r"[a-z0-9]+", a.split("@")[0].casefold())
+                if len(p) >= 3}
+        return bool(own & words)
+
+    @staticmethod
+    def _parts_of(keytext: str, end: int, counts: list, mentions: list) -> dict:
+        """The parts of a period each count of a unit is said of ("9 emails on weekends", "On Saturdays and Sundays
+        in September 2026 we got 9 emails", "the busiest day … 11 emails"): each part to the count nearest it with no
+        other number, no sentence's end and at most 10 words between them (a period named between counts as no
+        number). {the count's start: [the parts' words]}."""
+        quiet = keytext
+        for k in mentions:
+            quiet = quiet[:k[0]] + " " * (k[1] - k[0]) + quiet[k[1]:]
+        out: dict = {}
+        last: tuple | None = None           # the part before: (its end, its count's start)
+        for m in _PART.finditer(keytext[:end]):
+            if last is not None and re.fullmatch(r"[ \t]*(?:,[ \t]*)?(?:and|or|&|/|plus|,)[ \t]*", keytext[last[0]:m.start()],
+                                                re.I):
+                out.setdefault(last[1], []).append(m.group(0))      # "on Saturdays or Sundays": one count's
+                last = (m.end(), last[1])
+                continue
+            last = None
+            if _SPREAD_BEFORE.search(keytext[max(0, m.start() - 40):m.start()]):
+                continue                    # "mostly on weekdays": how emails spread, no count's part
+            best = None
+            for c in counts:
+                of = c[4] if isinstance(c[4], tuple) and c[4][:3] == (-1, -1, "of") else None
+                if c[0] <= m.start() and m.end() <= c[1]:
+                    far = -1                # "2 weekend emails": the count's own words
+                elif of is not None and of[3] <= m.start():
+                    # "Only 2 of the 20 emails in March arrived on a weekend": the first number's part
+                    gap = quiet[of[3]:m.start()]
+                    if re.search(r"[\d.,;!?]", gap) or len(gap.split()) > 10 or _SPREAD.search(gap):
+                        continue
+                    far = 0
+                elif c[1] <= m.start():
+                    # after a count, only its own "on" ("9 emails on weekends", "5 of them came in over the weekend",
+                    # "6 emails a week"), never across a comma or a quantifier ("21 emails, mostly on weekdays": how
+                    # they spread)
+                    gap = quiet[c[1]:m.start()]
+                    if not (_ON_PART.fullmatch(gap) or re.fullmatch(r"[ \t]*(?:\*\*)?[ \t]*", gap)):
+                        continue
+                    far = 0
+                elif m.end() <= c[0]:
+                    gap = quiet[m.end():c[0]]
+                    if re.search(r"[\d.;!?]", gap) or len(gap.split()) > 10 or _SPREAD.search(gap):
+                        continue
+                    far = len(gap) + 1
+                else:
+                    continue
+                if best is None or far < best[0]:
+                    best = (far, c[0])
+            if best is not None:
+                out.setdefault(best[1], []).append(m.group(0))
+                last = (m.end(), best[1])
+        return out
+
+    def _split_total(self, v: float, before: list, adj: tuple | None) -> bool:
+        """v is the total of a grouped count, said right of one of its own keys that count gave another number:
+        "Rhea Castellan of Bluepeak with 22 emails" from:bluepeak's "Total: 22" and "18  Rhea Castellan". Never a
+        sentence's other number ("Rhea Castellan sent 18 of the 22 emails")."""
+        bound = [k for k in before + ([adj] if adj is not None else []) if k[4] != "period"]
+        people = [k for k in bound if "domain" not in k[4]]
+        return any(v in self.keyed_t[n] and v not in k[3] for k in (people or bound) for (_, n) in k[6]
+                   if n < len(self.keyed_t))
+
+    def _box_days(self) -> tuple[date | None, date | None]:
+        """The mailbox's first and last day, as head() says them ("Mailbox: 216 emails from 2023-01-09 to …")."""
+        if ("box",) not in self._memo:
+            m = re.search(r"(?m)^Mailbox: [\d,]+ emails from (\d{4}-\d\d-\d\d) to (\d{4}-\d\d-\d\d)\.", self.text)
+            try:
+                self._memo[("box",)] = (date.fromisoformat(m.group(1)), date.fromisoformat(m.group(2))) if m else \
+                    (None, None)
+            except ValueError:
+                self._memo[("box",)] = (None, None)
+        return self._memo[("box",)]
+
+    def _clip(self, days: tuple) -> tuple:
+        """Days as far as any email can be: from the mailbox's first day to today or its last day."""
+        first, last = self._box_days()
+        ends = [d for d in (self.today, last) if d is not None]
+        return (max(days[0], first) if first else days[0], min(days[1], min(ends)) if ends else days[1])
+
+    def _same_days(self, a: tuple, b: tuple) -> bool:
+        """Two spans of days hold the same emails: equal, or equal as far as any email can be ("2024" and a count
+        after:2024-01-01; "June 2024" and a count of June so far)."""
+        return a == b or self._clip(a) == self._clip(b)
+
+    def _days_text(self, days: tuple) -> str:
+        s, e = self._clip(days)
+        return (f"{s.isoformat()} to {e.isoformat()}" if date.min < s and e < date.max else
+                f"{s.isoformat()} on" if date.min < s else f"up to {e.isoformat()}")
+
+    def _span_note(self, sp: tuple | None, p: tuple) -> str:
+        """A count of the days sp said of the period p (as the unit names it: whole months, a quarter, a year; a
+        date the unit writes is checked as a date), when they are clearly not the same days: none in common ("22
+        emails in 2023" from a 2024 count), p inside sp ("91 emails in March" from the year's), or sp short of p
+        where today and the mailbox's last day do not cut it short (before:2024-04-30 leaves out April 30). The
+        note says what the count covered; "" else."""
+        (s, e) = p[5]
+        if sp is None or s.day != 1 or (e + timedelta(days=1)).day != 1 or self._same_days(sp, p[5]):
+            return ""
+        said = f"the count covered {self._days_text(sp)}"
+        if sp[1] < s or sp[0] > e:
+            return f"{said}, not {p[2]}"
+        if sp[0] <= s and e <= sp[1]:
+            return f"{said}, not {p[2]} alone"
+        if s <= sp[0] and sp[1] <= e and not _PART_OF_PERIOD.search(p[8] if len(p) > 8 else ""):
+            return f"{said}, not all of {p[2]}"
+        return ""
+
+    def _total_note(self, v: float, periods: list) -> str:
+        """v is a total of lookups whose days each clearly differ from a period the unit says it of: the note."""
+        spans = self.total_spans.get(v)
+        if not spans or any(sp is None for sp in spans):
+            return ""
+        for p in periods:
+            notes = list(dict.fromkeys(self._span_note(sp, p) for sp in spans))
+            if all(notes):
+                return notes[0] if len(notes) == 1 else f"no count covered just {p[2]}"
+        return ""
+
+    @staticmethod
+    def _query_words(query: str) -> set[str]:
+        """The words a lookup's query counts by besides its dates and parties ("submission" of
+        subject:submission): what a unit names to say which of two counts of one key it means."""
+        out = set()
+        for m in _TERM.finditer(query or ""):
+            neg, fld, value = m.group(1), (m.group(2) or "").lower(), m.group(3) or m.group(4) or ""
+            if neg or fld not in ("", "subject", "has", "label", "filename", "in", "category", "body", "text"):
+                continue
+            out |= {w.rstrip("s") for w in re.findall(r"[a-z]{4,}", value.lower())} - {"from", "after", "before",
+                                                                                     "received", "sent", "reply"}
+        return out
+
+    def _narrowed(self, ks: list, keytext: str, unit: str, at: tuple[int, int]) -> list:
+        """Of the mentions of one key at one place (a key of two counts: by sender domain and by recipient domain,
+        of 2023 and of 2024 …), those the unit says it of: "to X", "for X", "cc'd X" a recipient's; "from X", "X
+        sent" a sender's; the counts whose own query words the unit says ("submission emails"). All of them when
+        it says neither. unit: the text of the count, to the counts beside it; at: the count's start and end. A
+        word of another count's is never this one's: "we sent 13 submissions to Bluepeak and got 22 emails from
+        them" (the "to" is the 13's), "Bluepeak sent us 22 emails and we sent them 13" (the "sent" is the 22's)."""
+        if len({k[6] and next(iter(k[6])) for k in ks}) < 2:
+            return ks
+        a, b = ks[0][0], ks[0][1]
+        ca, cb = at
+        pre = keytext[max(0, a - 30):a]
+        to = re.search(r"\b(?:to|for|cc['’]?d|cced|copied|copying)[ \t]+(?:the[ \t]+)?\Z", pre, re.I)
+        frm = re.search(r"\bfrom[ \t]+(?:the[ \t]+)?\Z", pre, re.I)
+        if b <= ca and _A_NUMBER.search(keytext[max(0, a - 40):a]):
+            to = frm = None             # "… 13 submissions to Bluepeak and got 22 …": the 13's "to"
+        frm = frm or (not _A_NUMBER.search(keytext[b:ca]) if b <= ca else True) and re.match(
+            r"(?:[ \t]*\([^()\n]{0,40}\))?[ \t]+(?:has[ \t]+|had[ \t]+)?(?:sent|e-?mailed|wrote)\b", keytext[b:b + 60],
+            re.I)
+        out = ks
+        if bool(to) != bool(frm):
+            want = [k for k in out if ("recipient" in k[4]) == bool(to)]
+            out = want or out
+        said = {w.rstrip("s") for w in re.findall(r"[a-z]{4,}", unit.lower())}
+        named = [k for k in out if any(n < len(self.keyed_q) and self._query_words(self.keyed_q[n]) & said
+                                       for (_, n) in k[6])]
+        return named or out
+
+    def _facts(self, parties: list, periods: list, told: bool, keytext: str, unit: str,
+               at: tuple[int, int]) -> list[tuple[float, str]]:
+        """What the lookups gave for a key in a period: a count by period of that key's (a two-key count's run, a
+        count whose query names it), a count by that key whose own days are the period's. (count, what it is the
+        count for, as the note says it)."""
+        out: list[tuple[float, str]] = []
+        places: dict = {}
+        for k in parties:
+            places.setdefault(k[:2], []).append(k)
+        for ks in places.values():
+            ks = self._narrowed(ks, keytext, unit, at)
+            spans = {self.keyed_s[n] for k in ks for (_, n) in k[6] if n < len(self.keyed_s)}
+            values = {x for k in ks for x in k[3]}
+            for p in periods:
+                for k in ks:
+                    said = f"{k[2]} in {p[2]}"
+                    for si, x in p[6].items():
+                        if si < len(self.series_q) and self._names_key(self.series_q[si], k[4], k[7]):
+                            out.append((x, said))
+                    for kind, key1, per, entries, lohi, _ in self.key_series:
+                        if kind == k[4] and _same_key(key1, k[7]):
+                            out += [(x, said) for x in self._expect(p[5][0], p[5][1], (per, entries, lohi))]
+                    for (_, n), x in k[6].items():
+                        q = self.keyed_q[n] if n < len(self.keyed_q) else ""
+                        # a count with no date filter: the whole mailbox's
+                        sp = (self.keyed_s[n] or (date.min, date.max)) if q else None
+                        if sp is not None and self._same_days(sp, p[5]):
+                            # the key's own count: named with its period, or its query, only where the key has
+                            # counts of other days, or of other things
+                            out.append((x, said if len(spans) > 1 else
+                                        f"{k[2]} ({q})" if len(values) > 1 else k[2]))
+        return out
+
+    def _key_span_note(self, v: float, parties: list, periods: list) -> str:
+        """v is a key's count from a lookup whose days clearly differ from the period the unit says it of."""
+        for k in parties:
+            for (_, n), x in k[6].items():
+                q = self.keyed_q[n] if n < len(self.keyed_q) else ""
+                if x == v and q:
+                    for p in periods:
+                        if self.keyed_s[n] is not None and (note := self._span_note(self.keyed_s[n], p)):
+                            return note
+        return ""
+
+    def _goes_on(self, gap: str) -> bool:
+        """A count goes on from the one before it, of the same key or period where it names none: between them only
+        joining words ("Bluepeak: Jan 2, Feb 7", "22 emails in 2023 and 6 in 2024", "20 emails (Rhea Castellan:
+        6)", "20 emails, 5 of them from Rhea"); never "we", "overall" or another subject."""
+        return all(w.lower() in _GOES_ON for w in re.findall(r"[A-Za-z]+", gap))
+
+    def _paired(self, text: str, near: str = "") -> dict:
+        """The numbers of emails a unit says next to a key of count's grouped lines (in a row: near, its other
+        cells): "N emails" anywhere, and, where the unit or the question is about emails, a number written with its
+        key ("Rhea Castellan: 4", "Larkspur Tech (28)", "4 from Rhea", "15 in January", "January had 15", a run of
+        months' "February 20"). Each is said of the keys before it, back to the count before it, or of the key it
+        is joined to ("15 emails in January"); one that names no key or period goes on from the count before it
+        ("Bluepeak: Jan 2, Feb 7", "20 emails (Rhea Castellan: 6)"). A period and a sender or domain together: a
+        count of both, checked only against a count of both (a by-month count of that sender's, a two-key count's
+        line, a by-sender count of that period); a sender and its own domain: the sender's. A key two counts gave
+        numbers for: the one the unit says ("to X": a recipient's; its query's words). A part of a period ("on
+        weekends", "on Saturdays", "the busiest day"): never the period's own count, but a count by day's or by
+        weekday's of those days. A total (of any lookup) is never paired, unless said of other days than its
+        lookup's. Where the unit says too little to tell which count a number is of, it is not paired (no note
+        points at another count). text: the unit with its cites.
+        {"bad": {N: "the count for <key> is <M>"}, "ok": {N}, "found": [(N, a bare number not so, as review()
+        writes it)], "prose": {"February 20": True (a count, as count gave it) or False (in found)}, "parts": {the
+        counts of the parts of periods the unit names}}."""
+        bare = _CITE.sub(lambda m: " " * len(m.group(0)), text)
+        other = _CITE.sub(lambda m: " " * len(m.group(0)), near) if near else ""
+        memo = ("paired", bare, other)
         if memo in self._memo:
             return self._memo[memo]
-        bad: dict[float, str] = {}
-        ok: set[float] = set()
-        mentions = self._key_mentions(scan) if (self.series or self.keyed) else []
-        for m in _SAID_COUNT.finditer(plain) if mentions else ():
-            v = _num(m.group(1))
-            if v is None or _YEAR.fullmatch(m.group(1)) or v in self.totals:
-                continue
-            ms = [k for k in mentions if k[1] <= m.start() or k[0] >= m.end()]
-            if not ms:
-                continue
-            # its key: the nearest one before it ("Priya Shah sent 12 emails"), unless another count stands between
-            # ("20 emails in March, up from 15 emails in January"): then the nearest after it
-            between = [(c.start(), c.end()) for c in _SAID_COUNT.finditer(scan) if c.start() != m.start()]
+        res: dict = {"bad": {}, "ok": set(), "found": [], "prose": {}, "parts": set()}
+        self._memo[memo] = res
+        if not (self.series or self.keyed or self.weekdays or any(
+                sp is not None for sps in self.total_spans.values() for sp in sps)):
+            return res
+        scan = bare + ("\n" + other if other else "")
+        about = self._about_emails(bare)
+        prose = self._month_prose(text, bare) if about else []
+        keytext = scan
+        for a, b, _ in prose:           # "February 20" of a run of months: the month, then its count
+            keytext = keytext[:a] + " " * (b - a) + keytext[b:]
+        mentions = self._key_mentions(keytext)
+        if not mentions and not (about and _PART.search(scan)):
+            return res
+        counts = [(m.start(), m.end(), _num(m.group(1)), m.group(0), None, m.group(1)) for m in _SAID_COUNT.finditer(bare)]
+        if about:
+            taken = {(c[0], c[1]) for c in counts}
+            counts += [c for c in self._bare_counts(bare, keytext, mentions, prose) if (c[0], c[1]) not in taken]
+        if about:                       # "230 on weekdays", "9 over the weekends": a part's count
+            taken = {(c[0], c[1]) for c in counts}
+            counts += [(m.start(1), m.end(1), _num(m.group(1)), bare[m.start(1):_PART.match(bare, m.end()).end()],
+                        (-1, -1), m.group(1)) for m in _N_PART.finditer(bare) if (m.start(1), m.end(1)) not in taken]
+            taken = {(c[0], c[1]) for c in counts}
+            if self.weekdays or any(kind == "day" for kind, _, _ in self.series):
+                # "Monday: 41", "Saturdays (9)": a weekday's count
+                counts += [(m.start(1), m.end(1), _num(m.group(1)), bare[m.start():m.end(1)].strip(), (-1, -1),
+                            m.group(1)) for m in _WEEKDAY_N.finditer(bare) if (m.start(1), m.end(1)) not in taken]
+            # "Only 2 of the 20 emails … on a weekend": the part's count is the 2 (the 20 is the period's)
+            counts += [(m.start(1), m.end(1), _num(m.group(1)), m.group(0), (-1, -1, "of", m.end()), m.group(1))
+                       for m in _N_OF_M.finditer(bare) if (m.start(1), m.end(1)) not in taken and
+                       _PART.search(bare, m.end())]
+        counts = sorted({c[0]: c for c in counts}.values(), key=lambda c: c[0])
+        parts_of = self._parts_of(keytext, len(bare), counts, mentions)
+        if about and other and (row := _PART.fullmatch(other.split(" ; ")[0].strip().strip("*_ "))) is not None:
+            for c in counts:            # "| Saturday | 4 |": a row's own part of a period
+                parts_of.setdefault(c[0], [row.group(0)])
+        seps = sorted([(c[0], c[1]) for c in counts] +
+                      [(m.start() + len(bare) + 1, m.end() + len(bare) + 1) for m in _SAID_COUNT.finditer(other)])
+        prose_at = {a: written for a, _, written in prose}
+        quiet = keytext
+        for k in mentions:
+            quiet = quiet[:k[0]] + " " * (k[1] - k[0]) + quiet[k[1]:]
 
-            def alone(a: int, b: int) -> bool:
-                return not any(a <= x and y <= b for x, y in between)
+        def nearest(ks: list, after: bool) -> list:
+            if after:
+                first = min(k[0] for k in ks)
+                return [k for k in ks if k[0] == first]
+            last = max(k[1] for k in ks)
+            return [k for k in ks if k[1] == last]
 
-            before = [k for k in ms if k[1] <= m.start() and alone(k[1], m.start())]
-            after = [k for k in ms if k[0] >= m.end() and alone(m.end(), k[0])]
-            if before:
-                closest = [k for k in before if k[1] == max(x[1] for x in before)]
-            elif after:
-                closest = [k for k in after if k[0] == min(x[0] for x in after)]
+        def counted(k: tuple, ca: int, cb: int, key) -> bool:
+            """A period no series gives a count for is one a count is said of where it is joined to it ("22
+            emails in 2023", "Jan 2"), is a row's, or names a month, quarter or year with no event before it
+            ("joined in March 2024" is no period of a count)."""
+            if k[4] != "period" or k[3] or k[0] > len(bare) or k is key or k[0] >= cb and _JOINED.fullmatch(
+                    keytext[cb:k[0]]):
+                return True
+            return k[5][0] != k[5][1] and not _EVENT_BEFORE.search(keytext[max(0, k[0] - 40):k[0]])
+
+        prev: tuple | None = None       # the count before: (its end, its parties, its periods)
+        for ca, cb, v, written, key, num in counts:
+            if v is None or _YEAR.fullmatch(num):
+                continue
+            if isinstance(key, tuple) and key[:3] == (-1, -1, "of") and ca not in parts_of:
+                continue                # "6 of the 20 emails …" with no part: no count of its own here
+            ms = [k for k in mentions if (k[1] <= ca or k[0] >= cb) and counted(k, ca, cb, key)]
+            if not ms and ca not in parts_of:
+                prev = (cb, [], [])
+                continue
+            seg = max((y for _, y in seps if y <= ca), default=0)
+            nxt = min((x for x, _ in seps if x >= cb), default=len(scan))
+            before = [k for k in ms if k[0] >= seg and k[1] <= ca]
+            adj = key if key is not None and key[0] >= cb else next(
+                (k for k in sorted(ms) if k[0] >= cb and _JOINED.fullmatch(keytext[cb:k[0]])), None)
+            weak = False                # said of the key nearest it across other counts only
+            if adj is not None:
+                same = [k for k in ms if k[:2] == adj[:2]]
+                # "8 emails from Bluepeak in March": the period (key) joined right after the key too
+                chain = next((k for k in sorted(ms) if k[0] >= adj[1] and (k[4] == "period") != (adj[4] == "period")
+                              and _JOINED.fullmatch(keytext[adj[1]:k[0]])), None)
+                if chain is not None:
+                    same += [k for k in ms if k[:2] == chain[:2]]
+                before = [k for k in before if (k[4] == "period") != (adj[4] == "period")]
+                group, close = before + same, same
+            elif before:
+                group = before
+                close = nearest(before, False)
             else:
-                far = [max(k[0] - m.end(), m.start() - k[1]) for k in ms]
-                closest = [k for k, d in zip(ms, far) if d == min(far)]
-            if v in set().union(*(k[3] for k in closest)) or (
-                    len(ms) > 1 and all(len(k[3]) == 1 for k in ms) and v == sum(min(k[3]) for k in ms)):
-                ok.add(v)
+                after = [k for k in ms if k[0] >= cb and not any(cb <= x and y <= k[0] for x, y in seps)]
+                if after:
+                    close = nearest(after, True)
+                else:
+                    far = [max(k[0] - cb, ca - k[1]) for k in ms] if ms else []
+                    close = [k for k, d in zip(ms, far) if d == min(far)]
+                    weak = True
+                group = close
+            if other and ca < len(bare):
+                # a row's cells: its key and its period (its other cells, before any other count), each kind once
+                for period in (True, False):
+                    row = [k for k in ms if k[0] > len(bare) and (k[4] == "period") == period
+                           and not any(cb <= x and y <= k[0] for x, y in seps)]
+                    if row and not any((k[4] == "period") == period for k in group):
+                        group = group + nearest(row, True)
+                        close = close + nearest(row, True)
+            periods = [k for k in group if k[4] == "period"]
+            parties = [k for k in group if k[4] != "period"]
+            told = bool(periods)
+            # a count that goes on from the one before it, naming no key or no period of its own: that count's
+            kept = periods
+            if prev is not None and (not parties or not periods) and (prev[1] or prev[2]) and \
+                    self._goes_on(quiet[prev[0]:ca]):
+                parties = parties or prev[1]
+                # "8 in March and 22 in total": the whole's, never the period before it
+                kept = periods or ([] if _WHOLE_AFTER.match(keytext, cb) else prev[2])
+            prev = (cb, parties, kept)
+            verdict: tuple | None = None        # (True,) or (False, what count gave: the note)
+            stretch = keytext[seg:nxt]
+            # the count's own clause: the words it is said with ("22 submission emails to …", "Requirement emails: 9")
+            # (from the count on where another number's words come before it: "13 submissions to X and got 22 …")
+            head = [m.end() for m in re.finditer(r"[.;!?](?=\s)|\n", keytext[seg:ca])]
+            lo = seg + (head[-1] if head else 0)
+            lo = ca if _A_NUMBER.search(keytext[lo:ca]) else lo
+            tail = re.search(r"[,.;!?](?=\s|\Z)|\n|" + _A_NUMBER.pattern, keytext[cb:nxt])
+            unit = keytext[lo:cb + tail.start() if tail else nxt]
+            mine = parts_of.get(ca, [])
+            units = {_part_unit(w) for w in mine}
+            late = self._total_note(v, kept) if v in self.totals else ""         # its own or the one before's
+            if not ms or units and not any(k[4] == "period" and _fits(k[5], u) for k in close for u in units):
+                # a part of a period: a weekend's, a weekday's (a count by day's or by weekday's), never the period's
+                if parties:
+                    continue
+                got, whole, words = self._part_counts(" ".join(mine), kept)
+                res["parts"] |= got
+                if v in got:
+                    verdict = (True,)
+                elif whole is not None:
+                    verdict = (False, f"{words} {whole:,.0f}")
+                else:
+                    continue
+            elif v in self.totals and not late and not self._split_total(
+                    v, [k for k in before if not re.search(r"\d", keytext[k[1]:ca])], adj):
+                continue
+            elif kept and parties and (facts := self._facts(parties, kept, told, keytext, unit, (ca, cb))):
+                # a count of a key in a period: only a count of both says it
+                vals = {x for x, _ in facts}
+                if v in vals:
+                    verdict = (True,)
+                elif len(vals) == 1:
+                    verdict = (False, f"the count for {facts[0][1]} is {facts[0][0]:,.0f}")
+                else:
+                    continue            # counts of more than one thing: not told which (no note to mislead)
+            elif kept and parties:
+                # no lookup counted that key in that period ("February: 20 emails (Rhea Castellan: 6)" with only
+                # her year's count): not told, never her year's number
+                note = late or self._key_span_note(v, parties, periods)
+                if not note:
+                    continue
+                verdict = (False, note)
             else:
-                k = closest[0]
-                bad.setdefault(v, f"the count for {k[2]} is {min(k[3]):,.0f}")
-        self._memo[memo] = (bad, ok)
-        return bad, ok
+                verdict = self._by_keys(v, ms, group, close, parties, keytext, scan, cb, stretch, before, ca, unit)
+                named = [k for k in ms if k[4] != "period"] if periods and not parties else []
+                if verdict is not None and not verdict[0] and named and (
+                        facts := self._facts(named, periods, told, keytext, unit, (ca, cb))):
+                    # "Bluepeak sent 22 emails, peaking at 8 in March": a period's count in a unit that names a key
+                    # may be that key's: a key's count of it stands, another number is not told (no note)
+                    if v not in {x for x, _ in facts}:
+                        continue
+                    verdict = (True,)
+                if verdict is None:
+                    if not late:
+                        continue
+                    verdict = (False, late)
+            others = [c[2] for c in counts if c[0] != ca and c[2] is not None]
+            if weak and not verdict[0] and (v == sum(others) or any(
+                    v == a + b for i, a in enumerate(others) for b in others[i + 1:])):
+                continue                # "13 emails (7 from owen@… and 6 from opartridge@…)": its operands
+            if key is None:
+                if verdict[0]:
+                    res["ok"].add(v)
+                else:
+                    res["bad"].setdefault(v, verdict[1])
+                continue
+            dates = _dates(written) if ca in prose_at else set()
+            if verdict[0]:
+                res["ok"].add(v)
+                if ca in prose_at:
+                    res["prose"][written] = True
+            elif not (dates and any(self._date_ok(d) for d in dates)):
+                res["found"].append((v, f"{written} ({verdict[1]})"))
+                if ca in prose_at:
+                    res["prose"][written] = False
+        return res
+
+    def _by_keys(self, v: float, ms: list, group: list, close: list, parties: list, keytext: str, scan: str,
+                 cb: int, stretch: str, before: list, ca: int, unit: str) -> tuple | None:
+        """A count said of keys (or periods) alone: what count gave each (each key's own, "each" of several, two
+        periods together, the days a unit lists). None where nothing is told, or where one key has counts of
+        more than one thing and the unit does not say which."""
+        group = [k for k in group if k[4] != "period" or k[3]]
+        close = [k for k in close if k[4] != "period" or k[3]]
+        if not close:
+            return None
+        if len({k[4] for k in parties}) > 1:
+            # "Rhea Castellan of Bluepeak": the sender, not her domain's count
+            people = [k for k in parties if "domain" not in k[4]]
+            mine = [d for d in parties if "domain" in d[4] and any(
+                a.lower().endswith(("@" + d[7].split()[0].lower(), "." + d[7].split()[0].lower()))
+                for p in people for a in textutil.emails_in(p[7]))]
+            if mine:
+                group = [k for k in group if k not in mine]
+                left = [k for k in close if k not in mine]
+                if not left and (earlier := [k for k in group if k[1] <= ca]):
+                    left = [k for k in earlier if k[1] == max(x[1] for x in earlier)]
+                close = left or close
+        # the mentions of one place (a key of two counts) as one: the ones the unit says it of
+        places: dict = {}
+        for k in group:
+            places.setdefault(k[:2], []).append(k)
+        places = {at: (self._narrowed(ks, keytext, unit, (ca, cb)) if ks[0][4] != "period" else ks)
+                  for at, ks in places.items()}
+        close = [k for k in close if k in places.get(k[:2], [])]
+        if not close:
+            return None
+        exp = set().union(*(k[3] for k in close))
+        kind = close[0][4] == "period"
+        # "March 5 and March 12 had 3 emails each" (in 2024): each of the periods inside the others
+        kin = {at: set().union(*(k[3] for k in ks)) for at, ks in places.items() if (ks[0][4] == "period") == kind
+               and not (kind and any(o[0][4] == "period" and ks[0][5][0] <= o[0][5][0] and o[0][5][1] <= ks[0][5][1]
+                                     and o[0][5] != ks[0][5] for o in places.values()))}
+        each = bool(re.match(r"[ \t)]*(?:each|apiece)\b", scan[cb:], re.I) or
+                    re.search(r"\b(?:each|both|apiece)\b(?![ \t]+(?:day|week|month|year))", stretch, re.I))
+        good = all(v in vs for vs in kin.values()) if each and len(kin) > 1 else v in exp
+        listed = sorted(at for at in kin if at[1] <= ca)
+        if not good and not each and len(listed) > 1 and all(re.fullmatch(
+                r"[ \t*_]*(?:\([^()\n]*\)[ \t*_]*)?(?:,|and|&|or|\+|/)(?:[ \t]*and)?[ \t*_]*", keytext[a[1]:b[0]], re.I)
+                for a, b in zip(listed, listed[1:])):
+            good = None                 # "Rhea Castellan and Owen Partridge sent 20": of them together, not one's
+        # the unit's keys and periods, one number each place: never a place's two counts, nor two lines of one
+        # name, added up
+        every: dict = {}
+        for k in ms:
+            if k[4] != "period" or k[3]:
+                every.setdefault(k[:2], []).append(k)
+        # one key named twice ("Bluepeak, bluepeak.test, sent …"): one place, its number once
+        ident: dict = {}
+        for at, ks in every.items():
+            ident.setdefault(frozenset((k[4], k[7]) if k[4] != "period" else (k[4], k[5]) for k in ks), at)
+        every = {at: every[at] for at in ident.values()}
+        alone = {at: next(iter(vs)) for at, ks in every.items() if len(vs := set().union(*(k[3] for k in ks))) == 1
+                 and not any(_NAMESAKE.search(k[7]) for k in ks)}
+        if not good and len(every) > 1 and len(alone) == len(every) and v == sum(alone.values()):
+            good = True                 # "March and April together: 37 emails"
+        least = [at for at, ks in every.items() if ks[0][4] == "period" and not any(
+            o[0][4] == "period" and ks[0][5][0] <= o[0][5][0] and o[0][5][1] <= ks[0][5][1] and o[0][5] != ks[0][5]
+            for o in every.values())]
+        if not good and len(least) > 1 and all(at in alone for at in least) and v == sum(alone[at] for at in least):
+            good = True                 # "9 emails on September 5, 6, 12 and 13": the days it names
+        if good:
+            return (True,)
+        if good is None:
+            return None
+        wrong_at = next((at for at, vs in kin.items() if v not in vs), close[0][:2]) if each else close[0][:2]
+        wrong = places.get(wrong_at) or close
+        vals = set().union(*(k[3] for k in wrong))
+        if len(vals) != 1:
+            return None                 # a key two counts gave numbers for, the unit not saying which
+        return (False, f"the count for {wrong[0][2]} is {next(iter(vals)):,.0f}")
 
     def unsupported(self, text: str, around: str = "", cited: bool | None = None, loose: bool = False,
-                    near: str = "", row_ids: list[int] | None = None, agg: bool = False) -> list[str]:
+                    near: str = "", row_ids: list[int] | None = None, agg: bool = False, event: str = "") -> list[str]:
         """Values in `text` (a sentence, list item, heading or cell) that nothing the AI was shown holds, as the
         answer writes them. around: the whole answer (or a table column), whose values a worked-out total or
         average may come from; near: more of the same unit (a table row). cited: whether the text cites an email
         (None: read from its [#id] marks). loose: a heading, where a title-case word is a name only when two are
-        unknown. row_ids: a cell's emails (its row's cites); agg: a cell under a total or average column."""
+        unknown. row_ids: a cell's emails (its row's cites); agg: a cell under a total or average column. event: a
+        cell's column or row label that makes its date an event's ("Start date", "| Interview | 2024-02-16 |")."""
         bad: list[str] = []
         ids = _cite_ids(text) or list(row_ids or [])
         cited = bool(_cite_ids(text)) if cited is None else cited
@@ -3023,6 +4851,7 @@ class Check:
                     listed_after.setdefault(v, []).append(got)
         unit_ids = self._ids_of(text) or ids
         free_dates = {w for kind, w, _, b, _, _ in spans if kind == "dates" and not self._cited_next(marked, b)}
+        pairs = self._paired(marked, near)
 
         for m in textutil.EMAIL_RE.finditer(plain):
             e = m.group(0).lower().strip(".'")
@@ -3048,12 +4877,13 @@ class Check:
             v = _money_value(m.group(0))
             if v is None or self._amount_ok(v, ("money", v) in own or self._denied(m)):
                 return " "
-            if (agg and (v in self.money_sums or any(self._cited_sum(v, r) for r in after.get(v) or [unit_ids])))\
-                    or _derived(v, True, ops, far, cue) or \
+            tol = _rounding(m.group(0), m.string[:m.start()])       # "about $137K": as rounded as it is written
+            if (agg and (v in self.money_sums or any(self._cited_sum(v, r) for r in after.get(v) or [unit_ids])
+                         or self._a_mean(v, plain))) or _derived(v, True, ops, far, cue, tol) or \
                     any(_derived(v, True, (got, ()), ((), ()), False) for got in listed_after.get(v, [])):
                 worked.append(v)
             else:
-                pending.append((m.group(0).strip(), v))
+                pending.append((m.group(0).strip(), v, tol))
             return " "
 
         def tax(m: re.Match) -> str:
@@ -3066,12 +4896,12 @@ class Check:
         if _RATE_WORDS.search(plain):
             rest = _TAX_RATE.sub(tax, rest)
         steps = (ops[0] + tuple(worked), ops[1])
-        bad += [w for w, v in pending if not _derived(v, True, steps, far, cue)]
+        bad += [w for w, v, tol in pending if not _derived(v, True, steps, far, cue, tol)]
         hits = sorted(_date_hits(rest))
         # "2024-03-01 to 2024-03-31": a period too, its ends the question's or a lookup's
         ranged: dict[int, set] = {}
         for (a1, b1, _, o1), (a2, _, _, o2) in zip(hits, hits[1:]):
-            if re.fullmatch(r"[ \t]*(?:to|through|thru|until|till|and|-|–|—)[ \t]*", rest[b1:a2], re.I):
+            if _RANGE_JOIN.fullmatch(rest[b1:a2]):
                 ranged[a1], ranged[a2] = o2, o1          # each end, with the other end's readings
         # "6 months from March 11, 2024": a shown date moved by a span the sentence writes
         moves = [(int(n), u.lower()) for n, u in re.findall(r"\b(\d{1,3})[ \t-]+(day|week|month|year)s?\b", plain,
@@ -3081,28 +4911,45 @@ class Check:
         # lookup's own days may be its period, and a day the lookup shows no email on its day
         counted = bool(_SAID_COUNT.search(plain) or _NO_EMAILS.search(plain) or (near and _SAID_COUNT.search(near_plain)))
         period_days = self.filter_days | (asked.dates if asked is not None else set())
+        # where each date is written in the unit (with its cites), each time it is, in order: "came on 2024-06-04
+        # [#24]: Kavya started on 2024-06-04" is two dates, each read by its own words
+        dated: dict[str, list[tuple[int, int]]] = {}
+        for kind, w, a, b, _ in sorted(self._scan(marked), key=lambda f: f[2]):
+            if kind == "dates":
+                dated.setdefault(w, []).append((a, b))
         for start, _, written, opts in hits:
+            places = dated.get(written) or []
+            at = places.pop(0) if len(places) > 1 else places[0] if places else None   # the last one stays
+            if written in pairs["prose"]:
+                continue                    # "February 20" of a run of months: a count (Check._paired)
             before = rest[:start]
             bound = start in ranged or bool(_PERIOD_BEFORE.search(before))      # a period's end, not an event's day
             mine = ("dates", written) in own or self._denied(before=before)
             free = written in free_dates
             other = ranged.get(start)
+            # "Rhea did not email us on Friday, June 28, 2024": a day a lookup found no email on (never another
+            # date the user typed)
+            no_mail = bool(_NO_MAIL_BEFORE.search(before))
 
             def ok(d: tuple) -> bool:
-                if self._date_ok(d) or any(_shift(b, k * n, u) in (d, (0, *d[1:])) for b in bases for n, u in moves
-                                           for k in (1, -1)):
+                if (self._date_ok(d) and not (not free and self._program_day(d, marked, at))) or \
+                        any(_shift(b, k * n, u) in (d, (0, *d[1:])) for b in bases for n, u in moves for k in (1, -1)):
                     return True
                 if asked is not None and asked._date_ok(d) and (mine or bound or (counted and not cited)):
                     return True                 # the user's own date: a period's end, or the day asked about
                 if _date_in(d, self.filter_days) and free and bound and (counted or (
                         other is not None and any(_date_in(x, period_days) for x in other))):
                     return True                 # the lookup's own period: of emails, never an event's date
-                return counted and not cited and _date_in(d, self.zero_days)   # "no emails on 2024-06-05"
+                return (counted or no_mail) and not cited and _date_in(d, self.zero_days)   # "no emails on 2024-06-05"
 
             if not any(ok(d) for d in opts):
-                bad.append(written)
+                bad.append(self._program_day_note(written, opts, marked, at))
+            elif not mine and at is not None and (note := self._event_day(written, opts, marked, at, near, row_ids,
+                                                                          event, around)):
+                bad.append(note)            # an event's day that the email's text does not give (its sent day)
         rest = _RANGE.sub(" to ", _blank_dates(rest))
-        pair_bad, pair_ok = self._paired(plain, near_plain)
+        bad += self._whose_amounts(marked, near, spans, own, row_ids, ops, far, cue)
+        pair_bad, pair_ok = pairs["bad"], pairs["ok"] | pairs["parts"]
         # a number right before the cites of what it counts ("6 placements [#24][#25]…"): those cites' number
         blank = _CITE.sub(lambda m: " " * len(m.group(0)), marked)
         for _, _, a, b, _, _ in spans:
@@ -3116,19 +4963,27 @@ class Check:
             v = _num(m.group(1))
             if v is None or _YEAR.fullmatch(m.group(1)):
                 return m.group(0)
-            if v in self.totals or (ids and v == len(ids)) or v in tallied or (
-                    v in self.read_sizes and _READ_SAID.search(plain)) or ("numbers", v) in own or (
+            if v in pair_bad and v in self.totals and ("numbers", v) not in own and not (
+                    cue and _derived(v, False, ops, far, cue)):
+                bad.append(f"{m.group(0)} ({pair_bad[v]})")     # a total said of a narrower period or one key
+                return " "
+            if v in self.totals or (ids and v == len(ids)) or v in tallied or (v in self.read_sizes and (
+                    _READ_SAID.search(plain) or (_FROM_READ.search(m.string[:m.start()]) and
+                                                 _SAID_ENTITY.search(plain)))) or ("numbers", v) in own or (
                     self._denied(m) and asked is not None and (v in asked.counts or v in asked.numbers)):
                 return " "
             if v in pair_bad and not (cue and _derived(v, False, ops, far, cue)):
                 # said of a key count gave another number for: another key's number (a row swapped) says which
-                bad.append(f"{m.group(0)} ({pair_bad[v]})" if v in self.counts else m.group(0))
+                bad.append(f"{m.group(0)} ({pair_bad[v]})" if v in self.counts or not pair_bad[v].startswith(
+                    "the count for") else m.group(0))
             elif not (v in pair_ok or v in self.counts or v in self.count_sums or _derived(v, False, ops, far, cue)):
                 bad.append(m.group(0))
             return " "
 
         rest = _ONE_EACH_EMAILS.sub(count, rest)        # "8 new requirement emails": emails, so a count
         rest = _SAID_COUNT.sub(count, rest)
+        # "Rhea Castellan: 4", "15 in January": a number of emails written with its key, not what count gave it
+        bad += [f for v, f in pairs["found"] if not (cue and _derived(v, False, ops, far, cue))]
         listed = _listed(around) if around else set()
 
         def entity(m: re.Match) -> str:
@@ -3138,17 +4993,21 @@ class Check:
             v = _num(m.group(1))
             if v is None or _YEAR.fullmatch(m.group(1)) or not (v in self.counts or v in self.count_sums):
                 return m.group(0)
+            if (g := _ONE_EACH_SAID.match(m.group(0))) and self._each_ok(v, _one_each_noun(g.group(2)), plain):
+                return " "      # "8 requirements" of a count of requirement emails: said so (Check.say_emails)
             if not (v in self.said or v in self.read_sizes or (ids and v == len(ids)) or v in tallied or v in listed
                     or _derived(v, False, ops, far, cue)
                     or ((("numbers", v) in own or self._denied(m)) and v in asked.numbers)):
                 bad.append(m.group(0) + _EMAIL_COUNT_NOTE)
             return " "
 
+        rest = self._listing(rest, text, around, bad)       # "(7 consultants)" over the answer's own 6 rows
         rest = _SAID_ENTITY.sub(entity, rest)
         logged = bool(_LOGGED.search(plain))
+        paired = pairs["ok"] | pairs["parts"] | {v for v, _ in pairs["found"]}
         for m in _NUMBER.finditer(rest):
             v = _num(m.group(0))
-            if v is None or v < 100 or _YEAR.fullmatch(m.group(0)):
+            if v is None or v < 100 or _YEAR.fullmatch(m.group(0)) or v in paired:
                 continue            # small numbers and years: too common to check this way
             if not (v in self.numbers or _derived(v, False, ops, far, cue)
                     or ((("numbers", v) in own or self._denied(m)) and v in asked.numbers)
@@ -3162,7 +5021,400 @@ class Check:
                 words = _name_words(seg)
                 if words and self._name_problem(words, lead and start == m.start(), loose or start < label_end):
                     bad.append(_unpossessive(seg))
+        # a company named by one word where only a company stands ("submitted Sofia Delacroix to Zentrix",
+        # "vendor Kestrel"): shown nowhere, it is made up (never in a draft the user asked for)
+        for m in _FIRM_SLOT.finditer(names_text) if not (self.writes or loose) else ():
+            word = _unpossessive(m.group(1) or m.group(2))
+            if m.group(2) and re.search(rf"{_WORD}[ \t]+\Z", names_text[:m.start(2)]):
+                continue            # "Kestrel Dynamics (vendor)": a name of two words
+            if self._firm_unseen(word) and not any(word in b.split() for b in bad):
+                bad.append(word)
         return list(dict.fromkeys(bad))
+
+    @staticmethod
+    def _listed_under(unit: str, around: str) -> int | None:
+        """How many items or rows the list or table right under a heading, a bold label or a lead-in ending in ":"
+        has (blank lines between them allowed; its sub-items not counted); None when the unit heads none."""
+        at = around.find(unit) if unit.strip() else -1
+        end = around.find("\n", at + len(unit)) if at >= 0 else -1
+        if end < 0 or around[at + len(unit):end].strip():
+            return None
+        line = around[around.rfind("\n", 0, at) + 1:end]
+        bare = re.sub(r"\*\*|__|\[#?\d+[^\]]*\]", "", line).strip()
+        if not (_HEADING.match(line) or bare.endswith(":") or re.fullmatch(r"[ \t]*(?:\*\*|__)[^*_\n]+(?:\*\*|__)[ \t:]*",
+                                                                         line)):
+            return None
+        lines = around[end + 1:].split("\n")
+        k = 0
+        while k < len(lines) and not lines[k].strip():
+            k += 1
+        if k == len(lines):
+            return None
+        first = lines[k]
+        if first.strip() == TABLE_MARK or _PIPE.match(first):
+            if first.strip() == TABLE_MARK:     # the answer's table, written back after its text (_with_table)
+                rules = [i for i, ln in enumerate(lines) if _PIPE.match(ln) and _RULE.match(ln)]
+                if not rules:
+                    return None
+                k = rules[-1] - 1
+            rows = 0
+            for ln in lines[k:]:
+                if not _PIPE.match(ln):
+                    break
+                rows += not _RULE.match(ln)
+            return rows - 1 if rows > 1 else None
+        item = _ITEM.match(first)
+        if item is None:
+            return None
+        base, n = len(item.group(1)), 0
+        for ln in lines[k:]:
+            if not ln.strip():
+                continue
+            got = _ITEM.match(ln)
+            ind = len(ln) - len(ln.lstrip())
+            if got and len(got.group(1)) == base:
+                n += 1
+            elif ind <= base or _HEADING.match(ln):
+                break
+        return n
+
+    def _listing(self, rest: str, unit: str, around: str, bad: list) -> str:
+        """A number of things a heading or lead-in says over the answer's own list or table ("## Placements (7
+        consultants)", "These 4 vendors sent the most:"): how many that list has, as the answer itself shows it.
+        Only its last number of things, never one it lists out of ("of the 12 candidates"). rest: the unit with
+        the values checked so far blanked; it is returned with this one blanked too."""
+        n = self._listed_under(unit, around) if around else None
+        if n is None:
+            return rest
+        hits = [m for m in _OWN_LIST.finditer(rest) if not re.search(r"\b(?:of|from|out of)[ \t]+(?:the[ \t]+|our[ \t]+|all[ \t]+)?\Z",
+                                                                     rest[:m.start()], re.I)
+                # "In 2024 these vendors …": a year, never a number of things; "1 of the vendors" neither
+                and not _YEAR.fullmatch(m.group(1))
+                and not re.match(r"[ \t]+(?:these|those|the|our|their|of|in|from|by|to|for|at)\b", rest[m.end(1):], re.I)]
+        if not hits or any(not _YEAR.fullmatch(x) for x in re.findall(r"\d+(?:,\d{3})*", rest[hits[-1].end():])):
+            return rest
+        m = hits[-1]
+        v = _num(m.group(1))
+        if v is not None and v != n:
+            bad.append(f"{m.group(0).strip()} (the answer lists {n})")
+        return rest[:m.start()] + " " * len(m.group(0)) + rest[m.end():]
+
+    def _firm_unseen(self, word: str) -> bool:
+        """One word said as a company's name that nothing shown (nor the question) names: no word of a RESULT, no
+        shown domain's label it starts ("Bluepeak" of bluepeak.test), no common word."""
+        w = _unpossessive(word).casefold()
+        if len(w) < 3 or w in _NO_FIRM or _common(w) or w in _NOT_NAME or w in _HEAD_WORDS or _ORDINARY.search(w):
+            return False
+        if self._seen(w) or (self.asked is not None and self.asked._seen(w)):
+            return False
+        labels = self.labels | (self.asked.labels if self.asked is not None else set())
+        return not any(lb.startswith(w) for lb in labels)
+
+    def _a_mean(self, v: float, plain: str) -> bool:
+        """v is the average (or the total) of the amounts one RESULT's emails show (each email's once), the unit
+        writing how many they are ("across the 22 placements the average bill rate is $69.05/hr"); to the cent,
+        of all of them but one too (one email the answer leaves out, as a placement that is not ours). Never of any
+        other choice of them: with 22 amounts, almost any value is the average of some."""
+        if not self.means:
+            return False
+        ns = {x for m in _NUMBER.finditer(_MONEY.sub(" ", plain)) if (x := _num(m.group(0))) is not None}
+        tol = 0.5 if v == round(v) else 0.05 if v == round(v, 1) else 0.005
+        for amounts in self.means:
+            t, total = len(amounts), sum(amounts)
+            if t in ns and (abs(total / t - v) <= tol + 1e-9 or abs(total - v) <= tol):
+                return True
+            if tol < 0.01 and t - 1 in ns and any(abs((total - x) / (t - 1) - v) <= tol + 1e-9 for x in set(amounts)):
+                return True
+        return False
+
+    def _next_ids(self, marked: str, end: int) -> list[int]:
+        """The emails of the first cites after a value that ends at `end`."""
+        g = next((g for g in self._cite_groups(marked) if g[0] >= end), None)
+        return list(dict.fromkeys(g[2])) if g is not None else []
+
+    def _program_day(self, d: tuple, marked: str, at: tuple | None) -> bool:
+        """A date only the program says (today, the mailbox's first or last day, a count's day), cited right after
+        to emails whose text does not give it: no email's date ("works there from 2024-06-30 [#24]")."""
+        if at is None or not _date_in(d, self.loose.get("dates", set())) or \
+                any(_date_in(d, got["dates"]) for got in self.by_id.values()):
+            return False
+        ids = self._next_ids(marked, at[1])
+        return bool(ids) and all(i in self.by_id for i in ids)
+
+    def _program_day_note(self, written: str, opts: set, marked: str, at: tuple | None) -> str:
+        """A date as review() reports it: a program's date cited to an email that gives another says which."""
+        if not any(self._program_day(d, marked, at) for d in opts):
+            return written
+        ids = self._next_ids(marked, at[1])
+        says = set().union(*(self.by_id[i]["says_dates"] for i in ids))
+        return f"{written} (#{ids[0]} says {self._said_as(ids, says)})" if says else written
+
+    def _relative(self, ids: list[int]) -> bool:
+        """The emails tell a day by the day they were sent ("joined today", "starts Monday"): their sent day may be
+        the event's."""
+        return any(i in self.relative_ids for i in ids)
+
+    def _said_as(self, ids: list[int], says: set) -> str:
+        """The dates emails give, as they write them ("06/03/2024"), for the repair note."""
+        written = set().union(*(self.by_id[i].get("said_as", set()) for i in ids if i in self.by_id))
+        return " or ".join(sorted(written)[:3]) if written else _days_said(says)
+
+    def _event_day(self, written: str, opts: set, marked: str, at: tuple, near: str,
+                   row_ids: list[int] | None, event: str = "", around: str = "") -> str | None:
+        """An event's date (a start, an interview, an offer) that the email's own text does not give, while it gives
+        another: the day the cited email was sent ("joined on June 4, 2024 [#24]": #24 was sent that day and says
+        06/03/2024), or, cited to none, a day the emails about its one person do not give (the unit naming no one:
+        the one person the whole answer (around) names, else the question's, and then only the day one of their
+        emails was sent: "- Interview: 2024-02-16" under "Nikhil Varmaan's timeline"). None when it is not an
+        event's date, the emails give none (or tell days as "today", "Monday"), or the email gives it. An event word
+        inside the subject of the email it is said of is that email's title, no event ("- **Rafael Montbrun -
+        onboarding** – 2024-01-09 [#106]" lists #106 by the day it was sent); "scheduled on D1 for D2": D1 is the
+        day it was scheduled. event: a table cell's column or row label ("Start date", "| Interview | 2024-02-16 |"),
+        read as the words before the cell's date. A cite to an email never shown is read as no cite."""
+        bare = _CITE.sub(lambda m: " " * len(m.group(0)), marked)
+        before = bare[:at[0]]
+        if _PERIOD_BEFORE.search(before):
+            return None
+        ids = [i for i in self._next_ids(marked, at[1]) if i in self.by_id] or \
+            [i for i in row_ids or [] if i in self.by_id]
+        lead = ([m.start() for m in re.finditer(r"\S+", before)][-7:] or [len(before)])[0]    # its 7 words before
+        words = before[lead:]
+        events = self._events(before, ids, lead)
+        labels = self._events(event, ids) if event else []
+        if events:
+            last, tail = events[-1], before[events[-1].end():]
+            if _MAIL_WORD.search(tail) or (_MAIL_WORD.search(before[lead:last.start()]) and
+                                           not re.fullmatch(r"\s*(?:on|for)\s*", tail)):
+                return None     # the email's own date: "the email that she joined came on", "confirmed the start dates on"
+        elif labels:
+            last = labels[-1]
+            if _MAIL_WORD.search(words) or _MAIL_WORD.search(event[last.end():]):
+                return None     # "sent 2024-06-04" under "Start date", a "Start confirmed" column: the email's own
+        else:
+            return None
+        if any(m.group(0).lower() == "scheduled" for m in events or labels) and self._scheduled_for(bare, at[1]):
+            return None         # "scheduled on 2024-05-06 [#23] for 05/09/2024": the day it was set up
+
+        def held(bag: set) -> bool:
+            return any(_date_in(d, bag) for d in opts)
+
+        if ids:
+            says = set().union(*(self.by_id[i]["says_dates"] for i in ids))
+            if not says or held(says) or self._relative(ids):
+                return None
+            sent = next((i for i in ids if held(self.by_id[i]["dates"])), None)
+            return None if sent is None else f"{written} (the day #{sent} was sent; it says {self._said_as(ids, says)})"
+        who = self._value_person(marked, at[0], near, firms=True)
+        nobody = who is None and not self._unit_people(bare + "\n" + near)
+        if nobody:
+            runs = {tuple(r[2]) for r in self._people_runs(_CITE.sub(" ", around))} if around else set()
+            who = list(runs.pop()) if len(runs) == 1 else None if runs else self._question_person()
+        mails = [i for i in self._emails_of(who) if i in self.by_id] if who else []
+        says = set().union(*(self.by_id[i]["says_dates"] for i in mails)) if mails else set()
+        if not says or held(says) or self._relative(mails):
+            return None
+        if nobody and not any(held(self.by_id[i]["dates"]) and not held(self.by_id[i]["says_dates"]) for i in mails):
+            return None         # not the day one of their emails was sent: whose it is is not known
+        return f"{written} (the emails about {' '.join(w.title() for w in who)} say {self._said_as(mails, says)})"
+
+    def _events(self, text: str, ids: list[int], start: int = 0) -> list[re.Match]:
+        """The event words of a text from `start` on ("joined", "Interview"), but those inside the subject of an
+        email it is said of, written as that subject: the cited emails' (of two words or more), else any shown
+        email's that has a dash or a colon in it ("Rafael Montbrun - onboarding")."""
+        found = [m for m in _EVENT.finditer(text) if m.start() >= start]
+        if not found:
+            return found
+        shown = self._emails_words()
+        subjects = [shown[i][1] for i in ids if i in shown] if ids else \
+            [s for _, s in shown.values() if re.search(r"[-–—:|]", s)]
+        spans = []
+        for sub in dict.fromkeys(subjects):
+            if len(re.findall(r"[^\W\d_]{2,}", sub)) < 2:
+                continue
+            key = ("subject", sub)
+            if key not in self._memo:
+                self._memo[key] = re.compile(r"\s+".join("".join("[-–—]" if ch in "-–—" else re.escape(ch) for ch in t)
+                                                         for t in sub.split()), re.I)
+            spans += [(m.start(), m.end()) for m in self._memo[key].finditer(text)]
+        return [m for m in found if not any(a <= m.start() and m.end() <= b for a, b in spans)]
+
+    @staticmethod
+    def _scheduled_for(bare: str, end: int) -> bool:
+        """Another date follows the one that ends at `end`, after "for" in the same clause ("scheduled on
+        2024-05-06 for 05/09/2024", "for the interview on May 9")."""
+        after = bare[end:end + 80]
+        f = re.match(r"[ \t,]*for\b", after)
+        return bool(f) and any(a >= f.end() and not re.search(r"[.;!?\n]", after[f.end():a]) and
+                               len(after[f.end():a].split()) <= 4 for a, _, _, _ in _date_hits(after))
+
+    def _question_person(self) -> list[str] | None:
+        """The one person the question names by full name, as the RESULTs show them (their name words), else None."""
+        if self.asked is None:
+            return None
+        q = re.findall(r"\nQuestion:\n<<<\n(.*?)\n>>>", self.asked.text, re.S)
+        runs = {tuple(r[2]) for r in self._people_runs(q[-1] if q else self.asked.text)}
+        return list(runs.pop()) if len(runs) == 1 else None
+
+    def _people_runs(self, text: str) -> list[tuple[int, int, list[str]]]:
+        """The people a text names by full name, as the RESULTs show them: (start, end, their name words)."""
+        out = []
+        for m in _NAME.finditer(text):
+            for start, seg in _segments(m):
+                words = [w for w in _name_words(seg) if w in self.people]
+                if words:
+                    out.append((start, start + len(seg), words))
+        return out
+
+    def _companies(self, text: str) -> bool:
+        """The text names something by name that is no person the RESULTs show ("Northwind Bank", "Quillon
+        Partners"): a value next to it may be its own."""
+        for m in _NAME.finditer(text):
+            for _, seg in _segments(m):
+                words = _name_words(seg)
+                if words and not any(w in self.people for w in words) and not all(w in _NOT_NAME for w in words):
+                    return True
+        return False
+
+    def _value_person(self, marked: str, a: int, near: str = "", firms: bool = False) -> list[str] | None:
+        """The one person a value at `a` is said of: the one its clause names (back to the value or the cites before
+        it), else the one its unit (and row) names; None when that is no one, two people, or a company stands
+        between them ("Sanjay Brightwater went to Northwind Bank, whose budget is $75/hr"). firms: an event's date,
+        which a company between does not take ("Kavya joined Northwind Bank on …" is Kavya's)."""
+        bare = _CITE.sub(lambda m: " " * len(m.group(0)), marked)
+        stops = [e for _, _, _, e, _ in self._scan(marked) if e <= a]
+        stops += [g[1] for g in self._cite_groups(marked) if g[1] <= a]
+        start = max(stops, default=0)
+        runs = self._people_runs(bare[start:a])
+        if len(runs) > 1:
+            return None
+        if runs:
+            between = bare[start + runs[0][1]:a]
+            if (not firms and self._companies(between)) or re.search(
+                    r"\b(?:whose|which|where|while|whereas|but|unlike|versus|vs)\b", between, re.I):
+                return None
+            return runs[0][2]
+        whole = bare + ("\n" + _CITE.sub(" ", near) if near else "")
+        runs = self._people_runs(whole)
+        if len({tuple(r[2]) for r in runs}) != 1:
+            return None
+        rest = whole
+        for s, e, _ in sorted(runs, reverse=True):
+            rest = rest[:s] + " " * (e - s) + rest[e:]
+        return None if self._companies(rest) and not firms else runs[0][2]
+
+    def _emails_of(self, who: list[str]) -> list[int]:
+        """The emails shown that name a person (any word of the name: "Sanjay" of Sanjay Brightwater too)."""
+        return [i for i, (words, _) in self._emails_words().items() if any(w in words for w in who)]
+
+    def _whose_amounts(self, marked: str, near: str, spans: list, own: frozenset, row_ids: list[int] | None,
+                       ops: tuple, far: tuple, cue: bool) -> list[str]:
+        """Amounts a unit says of one person with no cite after them ("Sanjay Brightwater bills $66/hr", a row
+        "| Sanjay Brightwater | $66/hr |"), that none of the emails naming that person show while they show others
+        of their kind: "$66 (the emails about Sanjay Brightwater say $69)". A cite is no way past the check."""
+        if row_ids:
+            return []                       # a row with its emails: Check._placed and _strangers read it
+        groups = self._cite_groups(marked)
+        bare = _CITE.sub(lambda m: " " * len(m.group(0)), marked)
+        out = []
+        for kind, written, a, b, v, _ in spans:
+            if kind != "money" or v not in self.money or ("money", v) in own or any(g[0] >= b and g[2] for g in groups):
+                continue
+            if self._denied(before=bare[:a]) or (cue and _derived(v, True, ops, far, cue)):
+                continue
+            who = self._value_person(marked, a, near)
+            mails = [i for i in self._emails_of(who) if i in self.by_id] if who else []
+            shown = set().union(*(self.by_id[i]["money"] for i in mails)) if mails else set()
+            if not shown or v in shown:
+                continue
+            sym = written.strip()[0] if written.strip()[:1] in ("$", "₹", "£", "€") else "$"
+            said = " or ".join(f"{sym}{x:,.0f}" if x == int(x) else f"{sym}{x:,.2f}" for x in sorted(shown)[:3])
+            out.append(f"{written} (the emails about {' '.join(w.title() for w in who)} say {said})")
+        return out
+
+    def say_emails(self, text: str) -> str:
+        """The answer with "N requirements" of a count of requirement emails (replies left out: one email each)
+        said as what it is, "N requirement emails" (submissions, positions, openings too), and "the most
+        requirements: 4 each" as "the most requirement emails: 4 each". Only the thing that count counts (the noun
+        its query names, else the question), only its total or the number of a line whose key the sentence names
+        (or says "each", "the most"); never a number an email the sentence cites writes itself ("Northwind has 3
+        openings [#55]"), never "2 of those positions", never in a table's row. review() reads the answer so too."""
+        if not self.each_counts:
+            return text
+        lines = text.split("\n")
+        for n, line in enumerate(lines):
+            if _PIPE.match(line):
+                continue
+            cuts = list(_SENTENCE.finditer(line))
+            starts, ends = [0] + [m.end() for m in cuts], [m.start() for m in cuts] + [len(line)]
+            parts = []
+            for k, (a, b) in enumerate(zip(starts, ends)):
+                parts.append(self._said_as_emails(line[a:b]))
+                if k + 1 < len(starts):
+                    parts.append(line[b:starts[k + 1]])
+            lines[n] = "".join(parts)
+        return "\n".join(lines)
+
+    def _said_as_emails(self, unit: str) -> str:
+        """One sentence as say_emails() says it (own: the numbers the emails it cites write themselves)."""
+        own = set().union(*(self._email_numbers(i) for i in self._ids_of(unit)))
+
+        def ok(v: float | None, noun: str) -> bool:
+            return v is not None and v not in own and self._each_ok(v, noun, unit)
+
+        def one(m: re.Match) -> str:
+            v, noun = _num(m.group(1)), _one_each_noun(m.group(2))
+            if not ok(v, noun):
+                return m.group(0)
+            return m.group(0)[:m.start(2) - m.start()] + noun + (" email" if v == 1 else " emails")
+
+        def label(m: re.Match) -> str:
+            noun = _one_each_noun(m.group(1))
+            return noun + " emails" if ok(_num(m.group(2)), noun) else m.group(0)
+
+        return _ONE_EACH_LABEL.sub(label, _ONE_EACH_SAID.sub(one, unit))
+
+    def _each_ok(self, v: float, noun: str, unit: str) -> bool:
+        """v is how many emails of that thing (requirement, submission …) a count of one email each gave: its
+        total, or the number of one of its lines whose key the unit names ("Larkspur Tech sent 4 requirements") or
+        that every key named has ("4 requirements each", "the most requirements: 4")."""
+        for nouns, totals, lines in self.each_counts:
+            if noun not in nouns:
+                continue
+            if v in totals:
+                return True
+            keys = [(kind, key) for kind, key, c in lines if c == v]
+            if keys and (_EACH_WORDS.search(unit) or any(self._line_named(kind, key, unit) for kind, key in keys)):
+                return True
+        return False
+
+    def _line_named(self, kind: str, key: str, unit: str) -> bool:
+        """The unit names a count line's key: its sender or company ("Larkspur Tech" of larkspurtech.test), or
+        its day, week, month or year."""
+        if kind in SERIES:
+            span = _key_span(kind, key)
+            return span is not None and any((x[4], x[5]) == span for x in self._span_mentions(unit))
+        return any(rx.search(unit) for rx in self._key_patterns(kind, key))
+
+    def _each_nouns(self, query: str) -> frozenset:
+        """What a count of one email each counts: the things its query names (requirement, submission, position,
+        opening), else the one the question names (none when it names several, or none)."""
+        got = {_one_each_noun(m.group(1)) for m in _EACH_NOUN.finditer(query)}
+        if not got and self.asked is not None:
+            q = re.findall(r"\nQuestion:\n<<<\n(.*?)\n>>>", self.asked.text, re.S)
+            got = {_one_each_noun(m.group(1)) for m in _EACH_NOUN.finditer(q[-1] if q else self.asked.text)}
+            got = got if len(got) == 1 else set()
+        return frozenset(got)
+
+    def _email_numbers(self, i: int) -> set[float]:
+        """The numbers email #i writes itself (its date and time aside)."""
+        memo = ("email numbers",)
+        if memo not in self._memo:
+            got: dict[int, set] = {}
+            for j, block, _ in _blocks(self.text):
+                own = re.sub(r"\A(?:#\d+ \| |@\d+ \|[^\n]*?\| in #\d+ )[\d-]+(?: [\d:]+)?", " ", block)
+                got.setdefault(j, set()).update(_numbers(_blank_dates(own)))
+            self._memo[memo] = got
+        return self._memo[memo].get(i, set())
 
     def _ids_of(self, text: str) -> list[int]:
         """The emails a text cites, a file's [@7] as the email it came in."""
@@ -3255,8 +5507,7 @@ class Check:
         own = self._own(text)
         bare = _CITE.sub(lambda m: " " * len(m.group(0)), text)
         hits = sorted(_date_hits(bare))
-        ranged = {x for (a1, b1, _, _), (a2, _, _, _) in zip(hits, hits[1:])
-                  if re.fullmatch(r"[ \t]*(?:to|through|thru|until|till|and|-|–|—)[ \t]*", bare[b1:a2], re.I)
+        ranged = {x for (a1, b1, _, _), (a2, _, _, _) in zip(hits, hits[1:]) if _RANGE_JOIN.fullmatch(bare[b1:a2])
                   for x in (a1, a2)}
         for kind, written, a, at, v, ids in self._values_cited(text):
             if any(i not in self.by_id for i in ids):
@@ -3270,8 +5521,11 @@ class Check:
             def holds(bag: set, v=v, kind=kind) -> bool:
                 return any(_date_in(d, bag) for d in v) if kind == "dates" else v in bag
 
-            if holds(set().union(*(self.by_id[i][kind] for i in ids))) or holds(self.loose.get(kind, set())):
+            if holds(set().union(*(self.by_id[i][kind] for i in ids))):
                 continue
+            if holds(self.loose.get(kind, set())) and not (kind == "dates" and any(self.by_id[i]["says_dates"]
+                                                                                   for i in ids)):
+                continue        # the program's own (today, the mailbox's days), unless the cited email gives another
             before = re.sub(r"\*\*|__", "", bare[:a])
             if asked is not None and (self._denied(before=before) or (kind == "dates" and (
                     a in ranged or _PERIOD_BEFORE.search(before)))) and \
@@ -3586,6 +5840,31 @@ def _plain_label(check: Check, unit: str, found: list[str], under: list[str]) ->
     return bool(set(_name_words(rest)) & people) and _plain_title(check, lab.group(1), found, [rest], [])
 
 
+def _heading_without(title: str, found: list[str]) -> str:
+    """A heading's words without the values found in it, when each stands apart from them: in a parenthetical
+    ("Placements by client (6 consultants, from 4 emails)") or after a dash or a colon ("Northwind Bank – 2
+    placements"). "" when a value is part of its words ("6 placements by client": the heading goes, what is under it
+    stays) or no word is left."""
+    t = title
+    for f in found:
+        w = f if f in t else f.split(" (")[0]
+        at = t.find(w)
+        if not w or at < 0:
+            return ""
+        par = next((m for m in re.finditer(r"[ \t]*\([^()\n]*\)", t) if m.start() <= at < m.end()), None)
+        seps = list(re.finditer(r"[ \t]+[-–—|][ \t]+|[ \t]*:[ \t]+", t))
+        before = [m for m in seps if m.end() <= at]
+        if par is not None:
+            t = t[:par.start()] + t[par.end():]
+        elif before:
+            after = next((m.start() for m in seps if m.start() >= at + len(w)), len(t))
+            t = t[:before[-1].start()] + t[after:]
+        else:
+            return ""
+    t = re.sub(r"[ \t]{2,}", " ", t).strip()
+    return t if re.search(r"[^\W\d_]{2}", re.sub(r"[*_`]", "", t)) else ""
+
+
 def _without_empty_tables(lines: list[str]) -> list[str]:
     """The lines without a table left with no row under its header (every row was left out: its "| a | b |" and
     "|---|" would show as written), and without the lead-in line ending in ":" right above it ("The others:"; never
@@ -3672,7 +5951,10 @@ def _walk(text: str, check: Check, bad: list[str] | None = None, *, around: str 
         if cut is not None:
             if cut[0] == "section":
                 if not (head and len(head.group(1)) <= cut[1]):
-                    dropped += bool(s)
+                    # a detail left out with its heading; never a table's header line or rule, nor where its grid
+                    # stood (no detail of its own)
+                    dropped += bool(s) and s != TABLE_MARK and not _RULE.match(line) and not (
+                        _PIPE.match(line) and n + 1 < len(lines) and "-" in lines[n + 1] and _RULE.match(lines[n + 1]))
                     continue
             elif not s and cut[0] == "label":
                 out.append(line)
@@ -3695,6 +5977,15 @@ def _walk(text: str, check: Check, bad: list[str] | None = None, *, around: str 
                 check, head.group(2), found, section(n, level), siblings))
             if got is None:
                 dropped += 1
+                # a value of the heading no email shows ("## Placements by client (6 consultants)", "### Notes (as
+                # of 2024-08-15)"): the heading stays without it, or goes, and what is under it is checked line by
+                # line. A name or a company no email shows takes its section: the rows filed under it
+                found = check.unsupported(head.group(2), around=whole, loose=True)
+                if found and all(re.search(r"\d", f) for f in found):
+                    words = _heading_without(head.group(2), found)
+                    if words and keep(words, loose=True) is not None:
+                        out.append(line[:head.start(2)] + words)
+                    continue
                 cut = ("section", level)
                 continue
             out.append(line[:head.start(2)] + got)
@@ -3751,6 +6042,38 @@ def _without_bare_yes(lines: list[str]) -> tuple[list[str], int]:
     return out, n
 
 
+import html as _html  # noqa: E402  (the model's answer, read once as the chat shows it: _tidy)
+
+# what gpt-oss writes that the chat, the grid and the files would show as written: a code fence around a block or a
+# draft (```text), an HTML entity (&amp;, &nbsp;), a markdown escape (\_ \* \$), *x* or _x_ around a table cell
+_FENCE = re.compile(r"^[ \t]*(?:```|~~~)[^`\n]*$\n?", re.M)
+_ESCAPED = re.compile(r"\\([_*$])")
+_CELL_EM = re.compile(r"(?<![*\w\\])\*(?![*\s])([^*\n|]*?[^*\s|]|[^*\s|])\*(?![*\w])|"
+                      r"(?<![_\w\\])_(?![_\s])([^_\n|]*?[^_\s|]|[^_\s|])_(?![_\w])")
+
+
+def _tidy(text, cell: bool = False) -> str:
+    """The model's answer as the chat, the grid and the files show it, read so before anything checks it: a code
+    fence's own lines left out (the lines inside kept as written), HTML entities read once ("Smith &amp; Co": "Smith
+    & Co", &nbsp; a space), the escapes \\_ \\* \\$ as their characters, and a table cell's single *x* or _x_ as x (a
+    grid cell shows no marks; **bold** stays). cell: the text is one cell (the action's own rows)."""
+    t = plain_chars(_ESCAPED.sub(r"\1", _html.unescape(_FENCE.sub("", str(text or "")))))
+    return "\n".join(_CELL_EM.sub(lambda m: m.group(1) or m.group(2), ln) if cell or _PIPE.match(ln) else ln
+                     for ln in t.split("\n"))
+
+
+def _tidy_action(action: dict) -> dict:
+    """The answer action with its text, its columns and its rows' cells tidied (_tidy)."""
+    if action.get("answer"):
+        action["answer"] = _tidy(action["answer"])
+    if isinstance(action.get("columns"), list):
+        action["columns"] = [_tidy(c, cell=True) if isinstance(c, str) else c for c in action["columns"]]
+    for r in action.get("rows") if isinstance(action.get("rows"), list) else []:
+        if isinstance(r, dict) and isinstance(r.get("cells"), list):
+            r["cells"] = [_tidy(c, cell=True) if isinstance(c, str) else c for c in r["cells"]]
+    return action
+
+
 def _drop_unsupported(text: str, check: Check) -> tuple[str, int]:
     """Sentences (or list items, headings, table rows) that still hold a value nothing shown holds are left out."""
     return _walk(text, check)
@@ -3789,27 +6112,57 @@ def _cell_text(cell: str, seen: set[int] | None = None) -> str:
     return t
 
 
-def _count_column(check: Check, col: str) -> bool:
-    """A column of numbers of emails: "Emails", "Replies"; "Count", "Total", "#" when count grouped them."""
-    return bool(_COUNT_HEAD.search(col) or ((check.series or check.keyed) and _COUNT_COL.fullmatch(col.strip())))
+def _count_column(check: Check, col: str, cols: list[str] | None = None, values: list[str] | None = None) -> bool:
+    """A column of numbers of emails: "Emails", "Replies"; "Count", "Total", "#" when count grouped them. A "#" or
+    "No." column is the rows' ranks, no count, where another column is of emails or its cells are 1, 2, 3 … in
+    order (cols: the table's columns; values: this column's cells)."""
+    if not (_COUNT_HEAD.search(col) or ((check.series or check.keyed) and _COUNT_COL.fullmatch(col.strip()))):
+        return False
+    if cols is None or not re.fullmatch(r"[ \t]*(?:#|no\.?|s\.?[ \t]?no\.?|sr\.?[ \t]?no\.?)[ \t]*", col, re.I):
+        return True
+    ranks = [v.strip() for v in values or [] if v.strip()]
+    return not (any(c.strip() != col.strip() and _COUNT_HEAD.search(c) for c in cols) or
+                (ranks and ranks == [str(n) for n in range(1, len(ranks) + 1)]))
+
+
+def _event_context(cols: list[str], k: int, cells: list[str]) -> str:
+    """What makes a table cell's date an event's (Check._event_day): its column's name ("Start date", "Joined",
+    "Interview"), or, under a plain "Date" column of a table that is no list of emails (no Subject, From or To
+    column: there a date is the day each was sent), the row's label ("| Interview | 2024-02-16 |"). Never a
+    "Sent" or "Received" column."""
+    head = cols[k] if k < len(cols) else ""
+    if _SENT_HEAD.search(head) or _MAIL_WORD.search(head):
+        return ""
+    if _EVENT.search(head):
+        return head
+    if not _DATE_HEAD.fullmatch(head) or any(_LIST_HEAD.search(c) for c in cols):
+        return ""
+    return " ; ".join(c for j, c in enumerate(cells) if j != k and c and len(c.split()) <= 6 and _EVENT.search(c))
 
 
 def _cell_problems(check: Check, col: str, cell: str, row: list[str], column: str, cited: bool,
-                   ids: list[int] | None = None) -> list[str]:
+                   ids: list[int] | None = None, counting: bool | None = None, event: str = "") -> list[str]:
     """A cell's unsupported values. A bare number under a rate column is an amount ("| 85 |" under "Rate ($/hr)",
     "| 95 C2C |" under "Bill Rate"), under an emails column a number of emails (count's for the row's key); a
     total or average may come from its column, a product from its row, and under an "Average rate" column from the
-    row's emails (ids)."""
+    row's emails (ids). counting: whether the column is of numbers of emails (_count_column); event: what makes
+    its date an event's (_event_context). A cell of one word under a company column is a company's name."""
     said = cell
+    if counting is None:
+        counting = _count_column(check, col)
     if _MONEY_HEAD.search(col) and not re.match(r"\s*[$₹£€]", cell) and (
             _BARE.fullmatch(cell.strip()) or re.fullmatch(rf"\s*{_AMOUNT}[ \t]*(?:/[ \t]?hr[ \t]*)?"
                                                          rf"(?:C2C|W-?2|1099|corp[ -]to[ -]corp)\s*", cell, re.I)):
         said = "$" + cell.strip()
-    elif _BARE.fullmatch(cell.strip()) and _count_column(check, col) and re.fullmatch(r"\s*\d+(?:,\d{3})*\s*", cell):
-        said = cell.strip() + " emails"
+    elif _BARE.fullmatch(cell.strip()) and (counting or check.column_period(col, row)) and \
+            re.fullmatch(r"\s*\d+(?:,\d{3})*\s*", cell):
+        said = cell.strip() + " emails" + check.column_period(col, row)      # "| 78 |" under "2024": of 2024
     found = check.unsupported(said, around=column, cited=cited, near=" ; ".join(row), row_ids=ids,
-                              agg=bool(_AGG.search(col)))
-    return [cell if f == said else f for f in found]
+                              agg=bool(_AGG.search(col)), event=event)
+    if _FIRM_HEAD.search(col) and not check.writes and re.fullmatch(rf"[ \t*_]*{_WORD}[ \t*_]*", cell) and \
+            check._firm_unseen(cell.strip(" \t*_")):
+        found.append(cell.strip(" \t*_"))      # "| Sofia Delacroix | Kestrel |" under "Vendor": shown nowhere
+    return list(dict.fromkeys(cell if f == said else f for f in found))
 
 
 def _check_rows(cols: list[str], rows: list, check: Check, seen: set[int] | None, atts: dict[int, int],
@@ -3830,7 +6183,7 @@ def _check_rows(cols: list[str], rows: list, check: Check, seen: set[int] | None
                   and any(_CITE.search(rw[k]) or _cited([rw[k]], atts, seen) for _, rw, _ in built)]
     out, dropped = [], 0
     columns = ["\n".join(b[2][k] for b in built) for k in range(n)]      # a cell's own value is never its operand
-    counting = [_count_column(check, c) for c in cols]
+    counting = [_count_column(check, c, cols, [b[2][k] for b in built]) for k, c in enumerate(cols)]
     for row, raw, cells in built:
         every = [str(c or "") for c in (row.get("cells") or [])]
         ids = [i for i in (_ints(row.get("ids")) if row.get("ids") else _cited(every, atts, seen))
@@ -3838,15 +6191,20 @@ def _check_rows(cols: list[str], rows: list, check: Check, seen: set[int] | None
         cited = bool(ids) or bool(_CITE.search(" ".join(every)))
         # the row as its other cells read it: a count column's "4" is "4 emails" (a day's row of a count)
         said = [c + " emails" if counting[k] and re.fullmatch(r"\d+(?:,\d{3})*", c) else c for k, c in enumerate(cells)]
-        found = _cell_problems(check, cols[0], cells[0], said[1:], columns[0], cited, ids) if cells[0] else []
+        found = _cell_problems(check, cols[0], cells[0], said[1:], columns[0], cited, ids, counting[0],
+                               _event_context(cols, 0, cells)) if cells[0] else []
         if bad is not None:
             bad.extend(found)
-        if found:
+        if found and re.fullmatch(r"\d{1,3}", cells[0]):
+            cells[0] = ""           # a rank's number: the row's name is in another cell
+            dropped += 1
+        elif found:
             dropped += 1
             continue                # the row's own name is not in the emails: the row is not shown
         for k in range(1, n):
             if cells[k]:
-                found = _cell_problems(check, cols[k], cells[k], said[:k] + said[k + 1:], columns[k], cited, ids)
+                found = _cell_problems(check, cols[k], cells[k], said[:k] + said[k + 1:], columns[k], cited, ids,
+                                       counting[k], _event_context(cols, k, cells))
                 if bad is not None:
                     bad.extend(found)
                 if found:
@@ -3920,7 +6278,7 @@ def finish(action: dict, box: Mailbox, check: Check, *, steps: int) -> Final:
     (after the repair) is cited to the one that does, or left out."""
     final = Final(steps=steps, file=action.get("file") if action.get("file") in FORMATS else "none")
     text, cols_raw, rows = _parts(action)
-    text, cut = _cap(text)
+    text, cut = _cap(check.say_emails(text))           # "8 requirements" of requirement emails: "8 requirement emails"
     atts = _att_items(box, [text, json.dumps([r.get("cells") for r in rows if isinstance(r, dict)])])
     for a, i in atts.items():
         check.att_of.setdefault(a, i)
@@ -3949,8 +6307,50 @@ def finish(action: dict, box: Mailbox, check: Check, *, steps: int) -> Final:
             final.emails_query = q
         except search.SearchError:
             pass
+    nums = [k for k in range(1, len(final.columns)) if any(c[k] for c, _ in final.rows)
+            and all(_WHOLE_NUMBER.fullmatch(c[k]) for c, _ in final.rows if c[k])]
+    if final.emails_query and final.rows and len(nums) == 1 and not any(ids for _, ids in final.rows):
+        # a table of counts (its emails_query: the count it comes from): each number opens the emails it counts
+        final.rows = _count_row_ids(box, final.emails_query, final.rows, nums[0])
+    elif final.rows and not any(_count_column(check, final.columns[k]) for k in nums):
+        final.rows = _row_emails(check, box, final.rows)       # a row the model left without its cites
     final.failed = not final.text and not final.rows and not final.emails_query
     return final
+
+
+def _row_emails(check: Check, box: Mailbox, rows: list[tuple[list[str], list[int]]]) -> list:
+    """The rows, each kept row that cites no email (gpt-oss often leaves cites out of a table) with the shown emails
+    it comes from: those that name its one person and show another of its values (a date, an amount, a company),
+    the ones that show the most of them, when they are 1 to 3. Never by the name alone (a person's submission email
+    is no source of their start date), nor for a row that names no one person shown or a value left out."""
+    shown = check._emails_words()
+    out = []
+    for cells, ids in rows:
+        text = " ; ".join(c for c in cells if c)
+        runs = check._people_runs(text)
+        if ids or len({tuple(r[2]) for r in runs}) != 1:
+            out.append((cells, ids))
+            continue
+        who = runs[0][2]
+        rest = text
+        for a, b, _ in runs:
+            rest = rest[:a] + " " * (b - a) + rest[b:]
+        dates = [opts for _, _, _, opts in _date_hits(rest)]
+        money = _amounts(rest)
+        firms = [ws for m in _NAME.finditer(_MONEY.sub(" ", rest)) for _, seg in _segments(m)
+                 if (ws := [w for w in _name_words(seg) if w not in _NOT_NAME])]
+        scores: dict[int, int] = {}
+        for i, (words, _) in shown.items():
+            got = check.by_id.get(i)
+            if got is None or i not in box.ids or not all(w in words for w in who):
+                continue
+            n = sum(any(_date_in(d, got["dates"]) for d in opts) for opts in dates) + len(money & got["money"]) + \
+                sum(all(w in words for w in ws) for ws in firms)
+            if n:
+                scores[i] = n
+        best = [i for i, n in scores.items() if n == max(scores.values(), default=0)]
+        out.append((cells, sorted(best) if 1 <= len(best) <= 3 else []))
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ the loop
@@ -3986,6 +6386,19 @@ def _cells(ln: str) -> list[str]:
         c = _INLINE_TAG.sub("", _BR.sub(CELL_BREAK, c.replace("\\|", "|").replace(CELL_BREAK.strip(), " ")))
         out.append(CELL_BREAK.join(p.strip() for p in c.split(CELL_BREAK.strip()) if p.strip()))
     return out
+
+
+# A group's label as gpt-oss often writes it: numbered ("### 1. Northwind Bank", "**2) Bluepeak**") or with its count
+# ("**Northwind Bank (2)**", "### Northwind Bank – 2 placements", "Northwind Bank: 2"). The number is no part of the
+# group: its words are (r4-product-7). A period is a group of its own ("### 2024", "**Q1 2024**", "### Week of
+# 2024-06-24"); any other number ("$68/hr", "Rate 70") makes it no label.
+_GROUP_ORDINAL = re.compile(r"^\s*\d{1,2}\s*[.)]\s+")
+_GROUP_COUNT = re.compile(r"\s*(?:\(\s*\d[\d,]*(?:\s+[^\W\d_][\w\s'-]{0,30})?\s*\)|(?:\s[–—-]|:)\s*\d[\d,]*"
+                          r"(?:\s+[^\W\d_][\w\s'-]{0,30})?)\s*$")
+_GROUP_PERIOD = re.compile(r"(?i)\b(?:(?:19|20)\d\d(?:-\d{1,2}(?:-\d{1,2})?)?|q[1-4]|h[12]|\d{1,2}/\d{1,2}(?:/\d{2,4})?|"
+                           r"(?:week|wk)\s+\d{1,2}|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|"
+                           r"oct|nov|dec)[a-z]*|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}"
+                           r"(?:st|nd|rd|th)?)\b")
 
 
 def _split_table(text: str) -> tuple[str, list[str], list[list[str]]]:
@@ -4032,18 +6445,24 @@ def _split_table(text: str) -> tuple[str, list[str], list[list[str]]]:
             return None
         ln = lines[k - 1].strip()
         head = _HEADING.match(ln)
-        bold = re.fullmatch(r"\*\*([^*\n]+?)\*\*\s*:?((?:\s*\[[^\]\n]{1,40}\])*)\s*:?", ln)
+        bold = re.fullmatch(r"(?:\d{1,2}[.)]\s+)?\*\*([^*\n]+?)\*\*\s*:?((?:\s*\[[^\]\n]{1,40}\])*)\s*"
+                            r"(?:\(\s*\d[\d,]*[^()\n]{0,30}\)|[–—-]?\s*\d[\d,]*(?:\s+[^\W\d_][\w'-]*){0,3})?\s*:?", ln)
         if head:
             kind, words = "#" * len(head.group(1)), head.group(2).strip()
         elif bold:
             kind, words = "**", (bold.group(1).strip().rstrip(":").strip() + " " + bold.group(2).strip()).strip()
         else:
             return None
-        bare = _CITE.sub("", words).replace("*", "").strip()
-        if not bare or len(bare) > 60 or re.search(r"\d", bare) or bare[-1] in ".!?" or \
-                not re.search(r"[^\W\d_]", bare):
+        cites = " ".join(m.group(0) for m in _CITE.finditer(words))
+        bare = _CITE.sub("", words).replace("*", "").strip().rstrip(":").strip()
+        # "1. Northwind Bank (2)": its words, "Northwind Bank"
+        bare = _GROUP_COUNT.sub("", _GROUP_ORDINAL.sub("", bare)).strip().rstrip(":").strip()
+        if not bare or len(bare) > 60 or bare[-1] in ".!?":
             return None
-        return k - 1, kind, words.replace("**", "").strip()
+        period = bool(_GROUP_PERIOD.search(bare))
+        if re.search(r"\d", _GROUP_PERIOD.sub(" ", bare)) or not (period or re.search(r"[^\W\d_]", bare)):
+            return None
+        return k - 1, kind, f"{bare} {cites}".strip()
 
     first = blocks[0]
     group = [(first, label(first))]
@@ -4099,6 +6518,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
     their results are as they were. `save` keeps the steps after each one, `label` shows the step being taken,
     `checkpoint` stops or yields between steps (raising)."""
     size = box.size
+    box.named = _named_days(question)       # a day the question names stays in a lookup's dates (_windows)
     check = Check()
     check.add(question, asked=True)         # what the user typed is no evidence of what the emails say
     check.add(head_text, asked=True)
@@ -4111,10 +6531,12 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             if s.get("answer"):
                 best = {"tool": "answer", "answer": str(s["answer"])}
             continue
+        act = s.get("action") or {}
         if not s.get("note"):
-            act = s.get("action") or {}
             check.add(s.get("result") or "", query=str(act.get("query") or "") if act.get("tool") in (
                 "search", "count", "files") else "")
+        elif s.get("zero"):            # a show_emails that found none: as it was checked (run())
+            check.add(box._matched(0, str(act.get("query") or ""), "{n} emails match"), query=str(act.get("query") or ""))
         _replay_ids(box, s)
     repaired = any(s.get("draft") for s in steps)
     sys_text, sch, fns = SYSTEM, schema(), functions()
@@ -4177,6 +6599,8 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         # a call that could not run, or that repeats one done above, uses up no lookup: two of them at most, so a
         # model that keeps repeating itself still runs out
         looked = len(ran) - min(2, len([s for s in ran if s.get("refused") or s.get("repeat")]))
+        # a show_emails that found none looked the mailbox up (its days are checked), though no lookup is used up
+        seen = looked or any(s.get("zero") for s in ran)
         # the lookups the room still holds, each result as large as it may be, with the answer's room after them
         by_room = (size.request_tokens - used - size.answer_tokens - 400) // max(1, size.result_tokens)
         left = max(0, min(size.steps - looked, by_room))
@@ -4246,11 +6670,12 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             continue
         except Refused:
             return give_up("refused")
-        action = _normal(data)
+        action = _normal(data, box.named)
         tool = action.get("tool")
         if action.get("answer"):
             action["answer"] = _norm_cites(action["answer"])
-        more = [m for m in (_normal(x) for x in (data.get("_more") or []) if isinstance(x, dict))
+        action = _tidy_action(action)       # as the chat shows it, before anything reads it: fences, &amp;, \_
+        more = [m for m in (_normal(x, box.named) for x in (data.get("_more") or []) if isinstance(x, dict))
                 if m.get("tool") in LOOKUPS]
         if tool == "answer" and not str(action.get("answer") or "").strip() and not action.get("rows") \
                 and not action.get("emails_query"):
@@ -4274,9 +6699,15 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             if not problem:
                 label(LABELS["answer"])
                 return finish({"tool": "answer", "answer": "", "emails_query": q}, box, check, steps=len(steps))
+            zero = problem.startswith(_NONE_TO_SHOW)
+            if zero:
+                # none found: checked as a search that found none (the days it searched: "none last week")
+                check.add(box._matched(0, q, "{n} emails match"), query=q)
             if not must_answer:
+                # told back, never a lookup used up (as a call that could not run)
                 steps.append({"action": {"tool": tool, "query": q, "order": None, "group_by": None, "ids": None},
-                              "result": problem, "note": True, "shown": [], "atts": [], "opened": []})
+                              "result": problem, "note": True, "refused": True, "shown": [], "atts": [],
+                              "opened": [], **({"zero": True} if zero else {})})
                 save(steps[-MAX_STORED_STEPS:])
                 continue
         if must_answer and tool != "answer":
@@ -4296,14 +6727,13 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             queued = more
             continue
         # the answer
-        if not asked and not looked and left > 0 and best is None and \
+        if not asked and not seen and left > 0 and best is None and \
                 not _no_lookup_needed(head_text, str(action.get("answer") or "")):
             asked = True            # an answer from nothing looked up: sent back once
-            note = ("You have not looked anything up: call a function first, and answer only from what the "
-                    "RESULTs show.")
+            note = _look_first(head_text)
             continue
         label(LABELS["check"])
-        bad = review(action, check)         # read as finish() reads it: headings too, a table's header never
+        bad = review({**action, "answer": check.say_emails(_norm_cites(str(action.get("answer") or "")))}, check)
         if bad and not repaired and size.steps > 0:
             repaired = True
             best = action
@@ -4319,10 +6749,13 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
                 action = {**action, "emails_query": q}
         final = finish(action, box, check, steps=len(steps))
         stated = "\n".join([final.text, *(" | ".join(cells) for cells, _ in final.rows)])
-        if not looked and _states(stated) and not _no_lookup_needed(head_text, str(action.get("answer") or "")):
-            # nothing was looked up, even when asked to: what it states (its table's rows too) is never shown as
-            # from the emails
-            final.text = f"{final.text}\n\n{NOT_LOOKED_UP}".strip()
+        if not seen and _states(stated) and not _no_lookup_needed(head_text, stated) and not _from_earlier(
+                head_text, [*final.sources, *(i for _, ids in final.rows for i in ids)]):
+            # nothing was looked up, even when asked to: what it states as it is kept (its table's rows too) is never
+            # shown as from the emails. Said apart from a draft the user asked for, before it on a line of its own:
+            # never inside the email text they will send
+            final.text = (f"{NOT_LOOKED_UP}\n\n{final.text}" if _request_words(*_asked_now(head_text)) else
+                          f"{final.text}\n\n{NOT_LOOKED_UP}").strip()
         return final
 
 
@@ -4336,7 +6769,11 @@ def _same(a: dict) -> str:
     kind = (a.get("kind") or None) if tool == "files" else None
     page = a.get("part") if tool == "read_file" else a.get("page") if tool in ("search", "files") else None
     page = page if isinstance(page, int) and page > 1 else 1       # page 1 is the same call written without it
-    return json.dumps([tool, query, order, group, kind, page, sorted(set(_ints(a.get("ids"))))])
+    key = [tool, query, order, group, kind, page, sorted(set(_ints(a.get("ids"))))]
+    # a count by a second key, a brief page: another call (a call stored before has neither: its key as it was)
+    then = (a.get("then_by") or None) if tool == "count" else None
+    brief = _brief(a.get("brief")) if tool == "search" else False
+    return json.dumps(key + ([then, brief] if then or brief else []))
 
 
 def _shown_name(name) -> str:
@@ -4359,7 +6796,12 @@ def _list_problem(box: Mailbox, query: str) -> str:
         return ""
     words = " Each plain word must be in the email: fewer words, or OR, may find some." \
         if _required_terms(query) >= 2 else ""
-    return f"0 emails match that query: nothing to show.{words} Change the query, or answer."
+    days = box._days_said(_plain_query(query, box.named))
+    return f"{_NONE_TO_SHOW}{f' (days searched: {days})' if days else ''}: nothing to show.{words} Change the " \
+        "query, or answer."
+
+
+_NONE_TO_SHOW = "0 emails match that query"
 
 
 def _whole_lines(text) -> str:
@@ -4382,18 +6824,80 @@ def _no_lookup_needed(head_text: str, answer: str) -> bool:
     """An answer given before any lookup that may stand (neither sent back to look first nor marked NOT_LOOKED_UP):
     one that states only what head()'s own facts give (the mailbox's size and days, today, the owner), never what
     the question typed ("Did he have 3 interviews?" "Yes, 3 interviews."); or, in any later message of a chat, a
-    rework of the earlier answer ("put that in a table") stating nothing it does not. An earlier answer that was
-    itself made with nothing looked up gives nothing: a rework of it is told so again."""
+    rework of the earlier answer ("put that in a table") stating nothing it does not. An earlier answer the check
+    never read (In depth, the rules, one made with nothing looked up) gives nothing: a rework of it is told to look
+    first. Something written the user asked for ("Write to Rhea asking for Arjun's timesheet for the week of June
+    10", "draft a reply to Ivy offering $70/hr") may also say what the request itself typed (its values, whom it
+    goes to) and the cells the user changed: never an earlier question's premise."""
     facts, _, _ = _head_parts(head_text)
     earlier = _earlier_answer(head_text)
-    if earlier and _UNLOOKED not in " ".join(earlier.split()):
-        new, _ = _unsaid(answer, earlier, facts)
+    typed = _request_words(*_asked_now(head_text))
+    if typed:
+        typed = "\n".join([typed, *_changed_cells(earlier)])
+    if earlier and not _unchecked(earlier):
+        new, _ = _unsaid(answer, earlier, f"{facts}\n{typed}")
         return not new
-    new, old = _unsaid(answer, facts)
-    return not new and any(not _YEAR.fullmatch(v) for v in old)       # a year alone ("in 2024") says little
+    new, old = _unsaid(answer, facts, typed)
+    # a year alone ("in 2024") says little; a draft may say only the user's own words
+    return not new and (bool(typed) or any(not _YEAR.fullmatch(v) for v in old))
 
 
 _UNLOOKED = " ".join(NOT_LOOKED_UP.strip("()").split()[:6])       # "Nothing was looked up in your emails"
+
+
+def _unchecked(earlier: str) -> bool:
+    """The earlier answer (its "A:" text, _earlier_answer) is one the check never read: it leads with UNCHECKED
+    (In depth, the rules) or says nothing was looked up for it."""
+    t = " ".join(earlier.split())
+    return _UNLOOKED in t or t.startswith(UNCHECKED)
+
+
+def _asked_now(head_text: str) -> tuple[str, str]:
+    """(the question head() gives, the earlier question of the chat: "" when there is none)."""
+    q = re.search(r"\nQuestion:\n<<<\n(.*)\n>>>\s*\Z", head_text, re.S)
+    prev = re.search(r"(?m)^Earlier in this chat[^\n]*\n<<<\nQ: (.*?)\nA: ", head_text, re.S)
+    return (q.group(1) if q else ""), (prev.group(1) if prev else "")
+
+
+def _request_words(question: str, before: str = "") -> str:
+    """What the user typed for something written they asked for, read as _write_request reads it: the request (a
+    glued follow-up's own part) and, for a rework of a written one ("make it shorter"), that one's request too; ""
+    when the question asks for nothing written. Never a question it follows that asked something (its premise)."""
+    q = question or ""
+    glued = _FOLLOW_UP in q
+    if glued:
+        before, _, q = q.rpartition(_FOLLOW_UP)
+        q = q.rstrip().removesuffix(")")
+    if _WRITE.search(q):
+        return q
+    if not before.strip() or not (_REWORK.search(q) or (glued and not _ASKING.search(q))):
+        return ""
+    got = _request_words(before)
+    return f"{q}\n{got}" if got else ""
+
+
+def _changed_cells(text: str) -> list[str]:
+    """The cells of the earlier answer's rows the user changed (EDITED, MERGED): their values are the user's own."""
+    return [c.strip() for ln in text.split("\n") if _PIPE.match(ln) for c in ln.split("|") if _CHANGED_CELL.search(c)]
+
+
+def _from_earlier(head_text: str, cited: list[int]) -> bool:
+    """Every email an answer cites is one the earlier answer cited in what the check read of it (_earlier_evidence):
+    it restates checked facts, so it is from the emails (never marked NOT_LOOKED_UP)."""
+    ids = {i for u in _head_parts(head_text)[2] for i in _cite_ids(u)}
+    return bool(cited) and set(cited) <= ids
+
+
+def _look_first(head_text: str) -> str:
+    """The APP NOTE that sends back an answer given with nothing looked up, saying why."""
+    earlier = _earlier_answer(head_text)
+    if earlier and _unchecked(earlier):
+        return ("You have not looked anything up, and the earlier answer was not checked against the emails: look up "
+                "what you use of it first (search, count or read), and answer only from what the RESULTs show.")
+    if _request_words(*_asked_now(head_text)):
+        return ("You have not looked anything up: what the draft says beyond the user's own words must come from a "
+                "RESULT. Call a function first for it, or leave it out.")
+    return "You have not looked anything up: call a function first, and answer only from what the RESULTs show."
 
 
 def _earlier_answer(head_text: str) -> str:
@@ -4465,9 +6969,10 @@ def _states(text: str) -> bool:
 def _counted(steps: list[dict], answer: str) -> str:
     """The query of the count (or search) whose total an answer citing no email gives: the exact emails behind its
     number, listed with it (and in its files and zip). "" when there is none."""
-    if not answer or _CITE.search(answer) or re.search(r"(?<![\w\[#])#\d", answer) or \
-            any(_PIPE.match(ln) for ln in answer.split("\n")):
-        return ""               # it cites emails, or is a table: its own rows and Sources say where it comes from
+    if not answer or _CITE.search(answer) or re.search(r"(?<![\w\[#])#\d", answer):
+        return ""               # it cites emails: its own Sources (and its rows' emails) say where it comes from
+    if any(_PIPE.match(ln) for ln in answer.split("\n")):
+        return _counted_table(steps, answer)
     said = _numbers(answer)
     for s in reversed(steps):
         a = s.get("action") or {}
@@ -4478,6 +6983,135 @@ def _counted(steps: list[dict], answer: str) -> str:
         if m and q and int(m.group(1).replace(",", "")) in said - {0}:
             return q
     return ""
+
+
+# a count table's number of emails: "15", "1,204", "15 emails"
+_WHOLE_NUMBER = re.compile(r"(\d{1,3}(?:,\d{3})+|\d+)(?:[ \t]+e-?mails?)?", re.I)
+
+
+def _count_table(answer: str) -> tuple[str, list[list[str]], int] | None:
+    """An answer's one table of counts, citing no email: (its text outside the table, its rows' cells as checked,
+    the column of numbers of emails: the one column whose every cell is a whole number); None when there is no such
+    table (another table too, no column or more than one of numbers)."""
+    text, cols, body = _split_table(answer)
+    if not cols or not body or any(_PIPE.match(ln) for ln in text.split("\n")):
+        return None
+    rows = [[_cell_text(c) for c in (r + [""] * len(cols))[:len(cols)]] for r in body]
+    nums = [k for k in range(1, len(cols)) if all(_WHOLE_NUMBER.fullmatch(r[k]) for r in rows)]
+    return (text, rows, nums[0]) if len(nums) == 1 else None
+
+
+def _counted_table(steps: list[dict], answer: str) -> str:
+    """The query of the one count step a table of counts citing no email comes from ("| January 2024 | 15 |" …): each
+    of its numbers is one of that count's (a grouped line's, or its total), and they add up to its total, or the
+    answer says the total too. "" when there is none, or the numbers fit the counts of more than one query."""
+    got = _count_table(answer)
+    if got is None:
+        return ""
+    text, rows, k = got
+    said = [int(_WHOLE_NUMBER.fullmatch(r[k]).group(1).replace(",", "")) for r in rows]
+    if len(said) > 2 and said[-1] == sum(said[:-1]):
+        said = said[:-1]            # its last row is the total of the others ("| Total | 91 |")
+    outside = _numbers(text)
+    found = set()
+    for s in steps:
+        a = s.get("action") or {}
+        m = re.match(r"Total: ([\d,]+) emails", s.get("result") or "")
+        q = " ".join(str(a.get("query") or "").split())
+        if s.get("draft") or s.get("note") or a.get("tool") != "count" or not m or not q:
+            continue
+        total = int(m.group(1).replace(",", ""))
+        lines = {c for _, _, kept in _grouped(s.get("result") or "") for _, c in kept} | {total}
+        if total and all(v in lines for v in said) and (sum(said) == total or total in outside):
+            found.add(q)
+    return next(iter(found)) if len(found) == 1 else ""
+
+
+def _count_row_ids(box: Mailbox, query: str, rows: list[tuple[list[str], list[int]]], k: int,
+                   cap: int = 200, most: int = 20_000) -> list[tuple[list[str], list[int]]]:
+    """The rows of a table of counts each with the emails its number counts: the query's emails on the row's day,
+    week, month, quarter or year ("January 2024", "2024-04-01 to 2024-04-07"), or from (else to) its domain; only
+    when they are exactly as many as the row says (the newest `cap` of them). k: the column of numbers. A query of
+    more than `most` emails is left as it is (its rows keep no emails)."""
+    try:
+        where, args, _ = box._where(query)
+        got = box.conn.execute(f"SELECT ask_day(i.date, ?), lower(coalesce(i.sender_domain, '')), i.id FROM items i "
+                               f"WHERE {where} ORDER BY i.date DESC LIMIT ?", [box.tz_min, *args, most + 1]).fetchall()
+    except (search.SearchError, sqlite3.Error):
+        return rows
+    if len(got) > most:
+        return rows
+    span = _filter_span(query, box.today)
+    year = span[0].year if span and span[0] != date.min and span[0].year == span[1].year else 0
+    out = []
+    for cells, ids in rows:
+        key, n = cells[0].strip().strip("*_").strip(), cells[k] if k < len(cells) else ""
+        if ids or not key or not _WHOLE_NUMBER.fullmatch(n):
+            out.append((cells, ids))
+            continue
+        want = int(_WHOLE_NUMBER.fullmatch(n).group(1).replace(",", ""))
+        domain = bool(re.fullmatch(r"[\w-]+(?:\.[\w-]+)+", key)) and not re.fullmatch(r"[\d.-]+", key)
+        days = None if domain else _key_days(key, year)
+        if days is not None:
+            first, last = days[0].isoformat(), days[1].isoformat()
+            mine = [i for d, _, i in got if d and first <= d <= last]
+        elif domain:
+            mine = [i for _, dom, i in got if dom == key.lower()]
+            if len(mine) != want:
+                try:
+                    mine = [r[0] for r in box.conn.execute(
+                        f"SELECT i.id FROM items i WHERE {where} AND EXISTS (SELECT 1 FROM recipients r WHERE "
+                        f"r.item_id = i.id AND lower(r.email) LIKE ?) ORDER BY i.date DESC LIMIT ?",
+                        [*args, f"%@{key.lower()}", want + 1])]
+                except sqlite3.Error:
+                    mine = []
+        else:
+            mine = []
+        out.append((cells, mine[:cap] if want and len(mine) == want else []))
+    return out
+
+
+def _key_days(key: str, year: int) -> tuple[date, date] | None:
+    """The first and last day a count table's key names: a day, a week written as its two days, a month, a
+    quarter or a year (a month or quarter with no year: `year`, when there is one); None when it names none."""
+    hits = sorted(_date_hits(key))
+    if hits:
+        if len(hits) > 2 or any(len(opts) != 1 for _, _, _, opts in hits):
+            return None             # 03/04/2024 read both ways, or more than a span: no key
+        days = []
+        for _, _, _, opts in hits:
+            y, mo, d = next(iter(opts))
+            try:
+                days.append(date(y or year, mo, d))
+            except ValueError:
+                return None
+        if len(hits) == 2 and not _SPAN_JOIN.fullmatch(key[hits[0][1]:hits[1][0]]):
+            return None
+        if len(hits) == 1 and _WEEK_OF.search(key[:hits[0][0]]):
+            days.append(days[0] + timedelta(days=6))        # "Week of 2024-04-01"
+        return (days[0], days[-1]) if days[0] <= days[-1] else None
+    m = _MONTH_KEY.fullmatch(key)
+    if m:
+        if m.group(1):
+            y, mo = int(m.group(1)), int(m.group(2))
+        else:
+            y, mo = int(m.group(4)) if m.group(4) else year, _MONTHS[m.group(3)[:3].lower()]
+        if not y:
+            return None
+        first = date(y, mo, 1)
+        return first, (first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+    m = _QUARTER.fullmatch(key)
+    if m and (m.group(1) or m.group(3)):
+        q = int(m.group(1)) if m.group(1) else {"fi": 1, "1s": 1, "se": 2, "2n": 2, "th": 3, "3r": 3, "fo": 4,
+                                                 "4t": 4}[m.group(3)[:2].lower()]
+        y = int(m.group(2) or m.group(4) or 0) or year
+        if not y:
+            return None
+        first = date(y, 3 * q - 2, 1)
+        return first, (first + timedelta(days=95)).replace(day=1) - timedelta(days=1)
+    if _YEAR.fullmatch(key):
+        return date(int(key), 1, 1), date(int(key), 12, 31)
+    return None
 
 
 def _log_bad(e: BadOutput) -> None:
@@ -4493,19 +7127,23 @@ def _log_bad(e: BadOutput) -> None:
 
 
 _SCHEMA_KEYS = ("step", "tool", "query", "order", "group_by", "ids", "page", "kind", "part", "answer", "columns",
-                "rows", "emails_query", "file")
+                "rows", "emails_query", "file", "then_by", "brief")
 
 
-def _normal(data) -> dict:
+def _normal(data, named: frozenset = frozenset()) -> dict:
     """A step as the loop reads it: "tool" names it; "id" (thread, read_file) is the list "ids"; every other key
-    the schema has is there (None when not given)."""
+    the schema has is there (None when not given). named: the days the question names (_windows)."""
     a = dict(data) if isinstance(data, dict) else {}
     if _step_of(a) is None and isinstance(a.get("content"), str):
         a = _text_reply(a["content"])
     out = {k: a.get(k) for k in _SCHEMA_KEYS if k not in ("step", "tool")}
     for k in ("query", "emails_query"):
         if out.get(k) is not None:
-            out[k] = _plain_query(out[k])      # as the model means it, so a repeat is seen as one (_same)
+            out[k] = _plain_query(out[k], named)       # as the model means it, so a repeat is seen as one (_same)
+    # brief and then_by only when given (a step stored, and its STEP line, as before when they are not)
+    out["brief"] = True if _brief(out.get("brief")) else None
+    if str(out.get("then_by") or "").strip().lower() in ("", "none", "null"):
+        out["then_by"] = None
     out["tool"] = _step_of(a)
     if not out.get("ids") and a.get("id") is not None:
         out["ids"] = [a.get("id")]

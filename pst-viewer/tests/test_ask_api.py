@@ -16,7 +16,7 @@ import fake_ai  # noqa: E402
 import synth  # noqa: E402
 from fake_ai import OracleProvider  # noqa: E402
 from pstviewer import app as web  # noqa: E402
-from pstviewer import askstore, config  # noqa: E402
+from pstviewer import askstore, config, sessions  # noqa: E402
 from pstviewer.sessions import FINAL_STATES, Session, manager  # noqa: E402
 
 H = {"X-PSTV": "1"}
@@ -222,8 +222,15 @@ def test_refine_local_then_queued(site):
     r = s.post(aid, "/refine", {"text": "show their visa status too", "base_v": v})
     assert r.status_code == 200 and r.json()["kind"] == "queued", r.text
     deadline = time.monotonic() + WAIT_S
+    started = False
     while not any(r.purpose == "refine" for r in s.provider.requests) or s.get(aid)["state"] != "done":
         assert time.monotonic() < deadline
+        a = s.get(aid)
+        if a["confirm"] and a["confirm"].get("column") and not started:
+            # the new column reads more than this browser's share has left: its cost is shown first
+            # (r4-product-3), and Start reads it
+            assert s.post(aid, "/continue").status_code == 200
+            started = True
         time.sleep(0.05)
     a = s.get(aid)
     assert a["current_v"] > v
@@ -253,8 +260,14 @@ def test_one_typed_change_for_the_ai_at_a_time(site):
     assert len(_refine_tasks(s, aid)) == 1
     s.provider.delay = 0.0
     deadline = time.monotonic() + WAIT_S
+    started = False
     while _refine_tasks(s, aid)[0].status != "done" or s.get(aid)["state"] != "done":
         assert time.monotonic() < deadline
+        a = s.get(aid)
+        if a["confirm"] and a["confirm"].get("column") and not started:
+            # filling the new column needs more than the share left: Start reads it (r4-product-3)
+            assert s.post(aid, "/continue").status_code == 200
+            started = True
         time.sleep(0.05)
     v = s.get(aid)["current_v"]
     s.provider.delay = 0.15
@@ -263,7 +276,8 @@ def test_one_typed_change_for_the_ai_at_a_time(site):
     other = r.json()["id"]
     s.wait(other, states={"reading"})
     r = s.post(aid, "/refine", {"text": "show their notice period too", "base_v": v})
-    assert r.status_code == 409 and r.json()["code"] == "busy" and "another file" in r.json()["error"]
+    # the running question is in this file's own chat: never "another file" (r4-product-6)
+    assert r.status_code == 409 and r.json()["code"] == "busy" and r.json()["error"] == sessions.ONE_ACTIVE_ASK_HERE
     r = s.post(aid, "/ops", {"ops": [{"op": "add_column", "label": "Notice period"}], "base_v": v})
     assert r.status_code in (400, 409)
     assert len(_refine_tasks(s, aid)) == 1 and s.get(aid)["current_v"] == v

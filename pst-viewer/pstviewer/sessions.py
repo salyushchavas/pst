@@ -130,9 +130,17 @@ WHY_STOPPED = "Stopped by you."
 WHY_ENDING = "This mailbox session is ending."
 ONE_ACTIVE_ASK = ("You already have a question being answered, perhaps in another file you have open. Stop it "
                   "there, or wait for it to finish.")
+# the same, when that question is in this file's own chat: never "another file" (r4-product-6)
+ONE_ACTIVE_ASK_HERE = ("A question above is still being answered. Wait for it to finish, or stop it, then ask this "
+                       "one.")
 QUEUE_FULL = "Too many questions are waiting for the AI service right now. Please try again in a few minutes."
 STATIC_BUSY = "A list is still being made for you. Please wait until it is ready, then try again."
 SHARE_LABEL = "Paused: you have used your share of today's AI allowance on this site."
+
+
+def _one_active(busy_sid: str, sid: str) -> str:
+    """Why another question cannot start now: one in this file's own chat, or one perhaps in another file."""
+    return ONE_ACTIVE_ASK_HERE if busy_sid == sid else ONE_ACTIVE_ASK
 
 
 def _in_words(seconds: float) -> str:
@@ -980,8 +988,9 @@ class Manager:
         if s.ask_running == aid or any(e.aid == aid for e in self.ai_queue) or (info and info.waiting_index):
             return True
         self._check_share(s.owner, s.client, time.time())
-        if self._owner_busy(s.owner, except_aid=aid):
-            raise SessionError(ONE_ACTIVE_ASK, 409, "busy")
+        busy = self._owner_busy(s.owner, except_aid=aid)
+        if busy:
+            raise SessionError(_one_active(busy, s.id), 409, "busy")
         if len(self.ai_queue) >= config.AI_QUEUE_MAX:
             raise SessionError(QUEUE_FULL, 429, "queue_full")
         return False
@@ -1028,8 +1037,9 @@ class Manager:
                     raise SessionError("Only a question you stopped can be continued.", 409, "not_stopped")
                 self._check_time_left(s, time.time())
                 self._check_share(s.owner, s.client, time.time())
-                if self._owner_busy(s.owner, except_aid=aid):
-                    raise SessionError(ONE_ACTIVE_ASK, 409, "busy")
+                busy = self._owner_busy(s.owner, except_aid=aid)
+                if busy:
+                    raise SessionError(_one_active(busy, s.id), 409, "busy")
                 st.put("stopped", False)
                 st.put("confirmed", True)      # Start reading after the estimate (askjob.confirm_step)
                 st.release_held()
@@ -1147,16 +1157,18 @@ class Manager:
         self._check_time_left(s, now)
         if kind == "question":
             self._check_share(owner, s.client, now)
-            if self._owner_busy(owner):
-                raise SessionError(ONE_ACTIVE_ASK, 409, "busy")
+            busy = self._owner_busy(owner)
+            if busy:
+                raise SessionError(_one_active(busy, s.id), 409, "busy")
             if len(self.ai_queue) >= config.AI_QUEUE_MAX:
                 raise SessionError(QUEUE_FULL, 429, "queue_full")
         if len(s.asks) >= config.ASK_MAX_ASKS_PER_SESSION:
             raise SessionError(f"This file already has {config.ASK_MAX_ASKS_PER_SESSION} questions. Delete one you "
                                "no longer need (under History), then ask again.", 409, "too_many")
 
-    def _owner_busy(self, owner: str, except_aid: str | None = None) -> bool:
-        """Does this browser already have a question waiting, paused or being answered, on any file?"""
+    def _owner_busy(self, owner: str, except_aid: str | None = None) -> str | None:
+        """Does this browser already have a question waiting, paused or being answered, on any file? The id of the
+        session (file) it is in, else None."""
         queued = {e.aid for e in self.ai_queue}
         for s in self.sessions.values():
             if s.owner != owner:
@@ -1165,10 +1177,10 @@ class Manager:
                 if info.kind != "question" or aid == except_aid:
                     continue
                 if info.waiting_index or aid in queued:
-                    return True
+                    return s.id
                 if s.ask_running == aid and not self._only_exiting(s, aid):
-                    return True
-        return False
+                    return s.id
+        return None
 
     def _remove_if_gone(self, s: Session) -> None:
         """The session ended while its ask was being made, perhaps while its folder was being deleted: delete what

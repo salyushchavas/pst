@@ -1803,7 +1803,8 @@ async def create_ask(request: Request, sid: str):
                 if entry["state"] == "asked" and entry.get("ask"):
                     return entry["ask"], manager.ask_state(sid, entry["ask"]).get("state") or "queued", False
                 given = entry.get("plan")
-                if given is None and (refine.chat_notes(a).get(str(from_n)) or {}).get("lookup"):
+                if given is None and ((refine.chat_notes(a).get(str(from_n)) or {}).get("lookup") or
+                                      _reworks_lookup(a, str(entry.get("text") or ""))):
                     # "add their visa status" on a table the AI wrote: new information, looked up again with that
                     # answer (route "answer"), never planned alone into a table of its own
                     given = askplan.answer_plan(text)
@@ -2042,6 +2043,36 @@ async def ask_refine(request: Request, sid: str, aid: str):
                 if narrowing:
                     raise SessionError(NARROWING, 409, "narrowing")
 
+            if open_ and _start_card(a):
+                said = _said_at_start(text)
+                if said == "yes":
+                    # "yes go ahead", "start", "ok" typed at the Start card: Start reading, as its button does (the
+                    # card above says what the read sends and costs). Never a second question with its own card.
+                    try:
+                        manager.continue_ask(sid, aid)
+                        reply = STARTED
+                    except SessionError as e:
+                        reply = f"Nothing was read yet: {e}"
+                    n = a.add_chat(text, reply, "said")
+                    return {"kind": "said", "reply": reply, "n": n, "started": reply == STARTED}
+                if said == "no":
+                    n = a.add_chat(text, NOT_STARTED, "said")
+                    return {"kind": "said", "reply": NOT_STARTED, "n": n}
+            if open_ and not _start_card(a) and _says_start(text):
+                # "yes go ahead" typed after another question was answered, while an earlier one still waits for
+                # Start: that card's Start (r5-product-3), never a new question "yes go ahead" with a card of its
+                # own. With no card waiting it is a reply to this answer, as before.
+                waiting = _newest_waiting(sid, aid)
+                if waiting is not None:
+                    bid, asked = waiting
+                    try:
+                        manager.continue_ask(sid, bid)
+                        reply = f"Started reading “{asked}”. Its answer shows under that question above once it is read."
+                    except SessionError as e:
+                        reply = f"Nothing was read yet: {e}"
+                    n = a.add_chat(text, reply, "said")
+                    started = reply.startswith("Started")
+                    return {"kind": "said", "reply": reply, "n": n, "started": started, "ask": bid}
             running = open_ and _agent_running(a, plan)
             if open_ and (_agent_words(a, plan) or running):
                 # an answer in words the AI looked up (or is still looking up): a message after it is a file of it
@@ -2081,6 +2112,19 @@ async def ask_refine(request: Request, sid: str, aid: str):
                 fmt = "attachments" if plan.route == "files" else "emails"
             if fmt:
                 not_while_narrowing()
+                later = "start" if _waits_for_start(a) else \
+                    "reading" if manager.ask_state(sid, aid).get("state") not in FINAL_STATES else None
+                if later:
+                    # "as excel" while the question waits for Start or is still being read: its file once it is
+                    # read (the page downloads it then), never one of the 0 or 6 conversations read so far, nor
+                    # "this answer cites no emails" before anything was read (r4-product-1)
+                    name = DOWNLOAD_NAMES.get(fmt, "a file")
+                    reply = (f"Nothing has been read yet. It downloads as {name} once it is read: press Start "
+                             "reading on the card above." if later == "start" else
+                             f"The answer is still being worked out. It downloads as {name} once it is ready.")
+                    n = a.add_chat(text, reply, "said")
+                    refine.note_chat(a, n, later=fmt)
+                    return {"kind": "said", "reply": reply, "n": n, "later": fmt}
                 empty = _nothing_to_zip(s, a, fmt, cur)
                 if empty:
                     n = a.add_chat(text, empty, "said")
@@ -2279,6 +2323,80 @@ def _waits_for_start(a: askstore.AskStore) -> bool:
     return bool(a.get("stopped")) and not a.get("confirmed") and isinstance(est, dict) and not est.get("widen")
 
 
+STARTED = "Started reading. The answer shows under your question above once it is read."
+NOT_STARTED = "Nothing was read, and nothing is sent until you press Start reading on the card above."
+# What may be typed at a Start card to say yes (or no): these words only, and one of them says it. "ok, and what
+# about 2023" or "ok so who sent the most" holds other words: a question of its own (r4-fixed-a-3).
+_YES = frozenset("yes yeah yep yup ya ok okay k sure go start proceed continue read confirm confirmed approve "
+                 "approved alright do".split())
+# "ok" and "alright" say yes alone ("ok", "ok, start"), but beside thanks only take note ("ok thanks", "ok cool")
+_WEAK_YES = frozenset("ok okay k alright".split())
+_NO = frozenset("no nope nah cancel stop dont wait later not never forget leave skip hold nevermind".split())
+# a thank-you or "got it" alone: never Start (it is paid for), never a question of its own (r5-fixed-a-9)
+_ACK = frozenset("thanks thank thx ty cool got see great nice noted understood gotcha".split())
+_AROUND_YES = frozenset("please pls plz ahead it reading now thanks thank you lets let us that the them all emails "
+                        "conversations on just then fine good sounds right sir go do not never mind and this i ill "
+                        "will yet be maybe actually sorry for at the moment today need thats too many much expensive "
+                        "costly big long".split())
+# "yes thats too many", "too expensive", "ok let it be": not to start
+_NO_PHRASE = re.compile(r"\btoo\s+(?:many|much|expensive|costly|big|long)\b|\blet\s+it\s+be\b")
+
+
+def _said_at_start(text: str) -> str | None:
+    """ "yes": a message that only says to start ("yes go ahead", "start", "ok", "yes please", "start reading");
+    "no": one that only says not to ("no", "cancel", "not now", "ok forget it", "not yet"), or only takes note
+    ("thanks", "ok thanks", "ok got it": the card's own line answers it, nothing starts and no question is asked);
+    None: anything else (a question of its own)."""
+    said = re.sub(r"\bno\s+(?:problem|worries)\b|\bwhy\s+not\b", lambda m: " go " if "why" in m.group(0) else " noted ",
+                  text.lower().replace("'", "").replace("\u2019", ""))
+    words = re.findall(r"[a-z]+|\d+", said)
+    if not words or len(words) > 8 or any(w not in _YES and w not in _NO and w not in _AROUND_YES and w not in _ACK
+                                          for w in words):
+        return None
+    if any(w in _NO for w in words) or _NO_PHRASE.search(" ".join(words)):
+        return "no"
+    if any(w in _YES and w not in _WEAK_YES for w in words):
+        return "yes"
+    if any(w in _ACK for w in words):
+        return "no"
+    return "yes" if any(w in _YES for w in words) else None
+
+
+# a yes that says to start, not only "ok", "sure" or "ok I read it" (after another answer those are a reply to it)
+_START_WORD = re.compile(r"(?i)\b(?:yes|yeah|yep|yup|go|start|proceed|continue|confirm|confirmed|approve|approved)\b")
+
+
+def _says_start(text: str) -> bool:
+    """ "yes go ahead", "start reading", "proceed": a message that only says to start a read."""
+    return _said_at_start(text) == "yes" and bool(_START_WORD.search(text))
+
+
+def _newest_waiting(sid: str, aid: str) -> tuple[str, str] | None:
+    """(id, question) of the newest other question of this file whose read waits for Start (its card shown), or
+    None. Read only: no other ask's lock is taken (its Start, sessions.continue_ask, needs none)."""
+    try:
+        listed = manager.list_asks(sid)
+    except SessionError:
+        return None
+    for item in listed:                         # the newest first
+        bid = item.get("id")
+        if not isinstance(bid, str) or bid == aid or item.get("state") != "partial":
+            continue
+        try:
+            with _ask_store(sid, bid) as b:
+                if _start_card(b):
+                    asked = " ".join(str(item.get("shown") or item.get("request") or "").split())
+                    return bid, (asked[:120].rsplit(" ", 1)[0] + "…" if len(asked) > 120 else asked)
+        except (SessionError, OSError, sqlite3.Error):
+            continue
+    return None
+
+
+def _start_card(a: askstore.AskStore) -> bool:
+    """A Start card is shown: a read waits for Start (before the first read, or one a typed change added)."""
+    return bool(a.get("stopped")) and not a.get("confirmed") and isinstance(a.get("estimate"), dict)
+
+
 def _own_question(text: str) -> bool:
     """A chat message that is a question of its own ("everyone in this mailbox", "emails to x@y"), not one
     that leans on the answer above it ("how many did she send", "emails from ben about it": she and it are of
@@ -2370,6 +2488,14 @@ def _agent_words(a: askstore.AskStore, plan) -> bool:
         not ans.get("table")
 
 
+def _reworks_lookup(a: askstore.AskStore, text: str) -> bool:
+    """ "put that in a table", "shorter", "as bullet points" typed after an answer the AI looked up: that answer in
+    another shape, looked up again with it (route "answer", no PLAN call), never planned into a table of its own
+    over every matching conversation (owner-4)."""
+    ans = a.get("answer")
+    return isinstance(ans, dict) and bool(ans.get("agent")) and askchat.reworks(text)
+
+
 def _agent_running(a: askstore.AskStore, plan) -> bool:
     """A question the AI is still looking up itself (askagent): no answer yet. What it will cite is not known, and
     the emails kept with it are never a table to change."""
@@ -2438,7 +2564,13 @@ def _those_emails(a: askstore.AskStore, text: str) -> dict:
     listed = bool(answer.get("listed"))
     question = f"The {len(ids):,} email{'' if len(ids) == 1 else 's'} the answer to “{request}” " \
                f"{'lists' if listed else 'cites'}"
-    plan = askplan.mails_plan(None, source="chat" if listed else askjob.CITED_SOURCE)
+    # its own headline, never the note of a list changed in the chat ("Only the emails shown … were counted"):
+    # the emails an answer in words counted ("52 emails: the ones the answer it was asked after counted.")
+    count = answer.get("count")
+    counted = listed and bool(answer.get("own_text")) and isinstance(count, int) and count == len(ids) and \
+        re.search(rf"(?<![\d,.]){count:,}(?![\d,])|(?<![\d,.]){count}(?![\d,])", str(answer.get("text") or ""))
+    plan = askplan.mails_plan(None, source=askjob.COUNTED_SOURCE if counted else
+                              askjob.LISTED_SOURCE if listed else askjob.CITED_SOURCE)
     return _new_question(a, text, question, plan=plan, within=sorted(ids))
 
 
@@ -2538,6 +2670,8 @@ def _chat_view(a: askstore.AskStore, chat: list[dict], sid: str, aid: str) -> li
             e["note"] = ASKED_NEW
         if isinstance(facts.get("ai_sent"), dict):
             e["ai_sent"] = facts["ai_sent"]
+        if facts.get("later") in askchat.FORMATS and e.get("state") == "said":
+            e["later"] = facts["later"]     # "as excel" typed before the answer was read: it downloads once it is
         if e.get("state") == "file" and e.get("fmt"):
             v = int(facts.get("v") or a.current_v())
             offer = _download_offer(sid, aid, a, e["fmt"], v)

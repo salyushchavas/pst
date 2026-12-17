@@ -199,7 +199,8 @@ def _tokens(n: int) -> str:
 def confirm_label(est: dict) -> str:
     """The line a read waiting for Start shows: "Ready to read every conversation: 3,106 conversations (6,258
     emails, 1,995 attachments), about 15M tokens, about $2.40 and 1 h 50 min. Press Start reading." """
-    what = "every conversation" if est.get("deep") else "what the search found"
+    what = "the conversations again for the new column" if est.get("column") else \
+        "every conversation" if est.get("deep") else "what the search found"
     cost = est.get("cost") or 0
     money = "under $0.01" if cost < 0.01 else f"${cost:,.2f}"
     day = est.get("day_pct")
@@ -470,6 +471,10 @@ class _Job:
                 plan = mails.plan_for(request, self.conn, self.today) or askplan.mails_plan(None)
             elif self.store.get("kind") == "files":
                 plan = _files_plan_for(request, self.conn, self.today)
+            elif self.reworks_earlier(request):
+                # "put that in a table" after an answer the AI looked up: that answer again in another shape, by
+                # the lookup with it (no PLAN call), never a table read over every matching conversation (owner-4)
+                plan = askplan.answer_plan(request)
             else:
                 # the AI reads the question first (config.ASK_AI_FIRST); the rules only without it
                 ai_first = config.ASK_AI_FIRST and self.provider is not None
@@ -725,6 +730,28 @@ class _Job:
             log.info("ask %s lookup stopped: %s", self.tag, e)
             return askagent.Final(failed=True, steps=len(steps))
 
+    def reworks_earlier(self, request: str) -> bool:
+        """A question typed after an answer the AI looked up that only asks for that answer in another shape ("put
+        that in a table", "shorter", "as bullet points"): the message as typed (shown), or the follow-up with_context
+        added to the question before."""
+        aid = self.store.get("earlier_ask")
+        if not isinstance(aid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", aid):
+            return False
+        said = [str(self.store.get("shown") or ""), request]
+        if askchat.FOLLOW_UP in request:
+            said.append(request.rsplit(askchat.FOLLOW_UP, 1)[1].rstrip(")"))
+        if not any(askchat.reworks(x) for x in said if x):
+            return False
+        path = self.dir.parent / aid
+        if not (path / "ask.db").exists():
+            return False
+        try:
+            with AskStore(path) as other:
+                ans = other.get("answer")
+                return bool(ans.get("agent")) if isinstance(ans, dict) else bool(other.get("agent"))
+        except (OSError, sqlite3.Error):
+            return False
+
     def earlier(self) -> tuple[str, list[int]]:
         """The question and answer this one was typed after (a follow-up asked as a new question), for what it
         refers to ("and their rates?"), and the emails that answer cites. Read from that ask's own store; empty
@@ -837,7 +864,8 @@ class _Job:
         if final.file != "none":
             self.store.put("want_format", final.file)
         if not text and listed:
-            text = f"{_count(count or len(listed), 'email')}."
+            # the list alone (show_emails, no words): what it is, said from its query (r5-product-4)
+            text = list_headline(count or len(listed), final.emails_query, cut=(count or 0) > len(listed))
         if not text and final.columns:
             # an answer that is only a table: a line to lead it, so the chat shows it as this answer (with what
             # was left out) and never as "I found 3 emails"
@@ -1556,7 +1584,8 @@ class _Job:
             elif task.kind == "refine":
                 refine.run_ai_refine(self.store, task, self.call, self.plan)
             elif task.kind == "ops":
-                refine.enqueue_ai_ops(self.store, list(task.payload.get("ops") or []), self.plan, self.limits)
+                ids = refine.enqueue_ai_ops(self.store, list(task.payload.get("ops") or []), self.plan, self.limits)
+                self.check_new_column(task, ids)
             elif task.kind == "replan":
                 self.replan(task)
             elif task.kind == "read_more":
@@ -1704,6 +1733,28 @@ class _Job:
         est = self.estimate(convs, answer=False, tried=set())
         if self.big_read(len(convs), est, room):
             self.wait_for_start(est, room, widen=True, **extra)
+
+    def check_new_column(self, task: Task, ids: list[int]) -> None:
+        """A column a typed change adds ("add their visa status") is filled by reading again every conversation
+        that gave rows: a big read shows its cost first, as a widened search does (In depth too, which reads them
+        again), and its reading waits for Start, held (sessions.continue_ask releases it), never begun unasked
+        until the share runs out part-way (r4-product-3)."""
+        if not ids:
+            return
+        new = set(ids)
+        unit_ids = list(dict.fromkeys(u for t in self.store.tasks(kinds=("extract",)) if t.task_id in new
+                                      for u in t.unit_ids))
+        convs = {u.conv for u in self.store.units_by_id(unit_ids)}
+        ranked = [r for r in self.store.ranked() if r.conv in convs]
+        room = self.read_room()
+        if not ranked or (len(ranked) < BIG_READ_MIN and (room is None or len(ranked) < FREE_ESTIMATE_MIN)):
+            return
+        est = self.estimate(ranked, answer=False, tried=set())
+        if not self.big_read(len(ranked), est, room):
+            return
+        self.store.hold_pending(("extract",))
+        self.store.finish_task(task.task_id, "done")       # the column is added: Start reads, never adds it again
+        self.wait_for_start(est, room, widen=True, column=True)
 
     def read_more(self, task: Task) -> None:
         try:
@@ -2275,13 +2326,16 @@ EARLIER_FREE_ROWS_WORDS = 200     # its answer's words beside a table: the rows 
 
 
 def _cut_words(text: str, limit: int) -> str:
-    """At most `limit` characters, cut after a whole word (never inside a cite or a value), "…" when cut."""
+    """At most `limit` characters, cut after a whole word (never inside a cite or a value), ending with
+    askagent.CUT_SHORT when cut: the one mark the next lookup reads as "cut here" (an answer's own last line with no
+    full stop is whole)."""
     text = str(text or "")
     if len(text) <= limit:
         return text
-    cut = text[:max(1, limit - 1)]
+    mark = " " + askagent.CUT_SHORT
+    cut = text[:max(1, limit - len(mark))]
     space = cut.rfind(" ")
-    return (cut[:space] if space > limit // 2 else cut).rstrip() + "…"
+    return (cut[:space] if space > limit // 2 else cut).rstrip() + mark
 
 
 def earlier_answer(store: AskStore) -> tuple[str, list[str], list[int]]:
@@ -2373,6 +2427,38 @@ def _cell_value(v: str) -> str:
         if askagent.CELL_BREAK.strip() in v else v
 
 
+# is:sent / is:received standing alone in a list's query: the side it is of ("emails we sent …"), said as a
+# list of emails says it, never "(searched: is:sent)"
+_OUR_SIDE = re.compile(r"(?i)(?<!\S)is:(sent|received)(?!\S)")
+
+
+def list_headline(n: int, query: str, *, cut: bool = False) -> str:
+    """The line that leads a list of emails the AI asked for with show_emails and wrote no words for: what the
+    list is, said from its query as a list of emails says it (mails.headline: "133 emails since 2024-03-01 that
+    we have not replied to, with attachments."), never a bare "133 emails." that drops what was asked. The bare
+    count when no query is known or it cannot be said."""
+    bare = f"{_count(n, 'email')}."
+    try:
+        q = askagent._plain_query(query or "")
+        if not q.strip():
+            return bare
+        direction = "any"
+        sides = [m for m in _OUR_SIDE.finditer(q)]
+        alone = [m for m in sides if q.count('"', 0, m.start()) % 2 == 0 and
+                 not re.search(r"(?:^|\s)OR\s*$", q[:m.start()]) and not re.match(r"\s*OR(?:\s|$)", q[m.end():])]
+        if alone and len({m.group(1).lower() for m in alone}) == 1 and len(alone) == len(sides):
+            direction = alone[0].group(1).lower()
+            q = " ".join(_OUR_SIDE.sub(" ", q).split())
+        plan = askplan.mails_plan(None, direction=direction)
+        plan.search = q
+        info = {"count": int(n), **({"cut": True} if cut else {})}
+        # "emails we sent sent to kavya@…": the side and its to: said once
+        return mails.headline(info, plan).replace(" we sent sent to ", " we sent to ") or bare
+    except Exception:           # never an answer lost for the line that leads it
+        log.debug("list headline: query not said", exc_info=True)
+        return bare
+
+
 def _agent_table(final: askagent.Final) -> tuple[list[dict], list[Row]]:
     """The AI's own table as a stored list: one column per label (keys c1, c2 …), each cell with the emails its
     row came from. A date or a number is kept sortable (norm); a column of dates or amounts says so (kind: a sort
@@ -2452,9 +2538,11 @@ def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., 
     store.put("searched", {"mails": True})
     store.put("mailbox_dates", mails.mailbox_dates(conn))   # what "in March" means in a message typed after it
     text = mails.headline(info, plan)
-    if getattr(plan, "source", None) == CITED_SOURCE:
-        # "show me those emails" after an answer (app._those_emails): the emails it cites, not a list changed
-        text = f"{_count(info['count'], 'email')}: the ones the answer it was asked after cites."
+    source = getattr(plan, "source", None)
+    if source in _THOSE_WORDS:
+        # "show me those emails" after an answer (app._those_emails): the emails it cites, counts or lists, not a
+        # list changed in the chat (r4-product-10)
+        text = f"{_count(info['count'], 'email')}: the ones the answer it was asked after {_THOSE_WORDS[source]}."
     store.put("answer", {"text": text, "parts": [], "count": info["count"]})
     store.put("empty_label", None if rows else text)
     n = len(rows)
@@ -2474,6 +2562,9 @@ def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., 
 
 
 CITED_SOURCE = "cited"           # a list of the emails an answer cites ("show me those emails"): plan.source
+COUNTED_SOURCE = "counted"       # … the emails an answer in words counted ("We received 52 emails in 2024.")
+LISTED_SOURCE = "listed"         # … the emails an answer lists
+_THOSE_WORDS = {CITED_SOURCE: "cites", COUNTED_SOURCE: "counted", LISTED_SOURCE: "lists"}
 _REPLY_FILTER = re.compile(r"(?i)(?:^|[\s(])is:(?:unanswered|awaiting)\b")
 NO_SENT_MAIL = ("This mailbox holds no email sent by us (it has no Sent folder), so it cannot tell which emails were "
                 "answered and which were not. Open a mailbox file that includes the Sent folder to ask this.")
