@@ -19,7 +19,7 @@ pytest.importorskip("httpx")
 
 import fake_ai  # noqa: E402
 from fake_ai import OracleProvider, ScriptedProvider  # noqa: E402
-from pstviewer import askexport, askjob, table  # noqa: E402
+from pstviewer import askexport, askjob  # noqa: E402
 from pstviewer.aitypes import AuthFailed, ProviderUnavailable, TlsFailed  # noqa: E402
 from pstviewer.askstore import AskStore  # noqa: E402
 from pstviewer.sessions import FINAL_STATES, manager  # noqa: E402
@@ -43,11 +43,17 @@ def _docx_text(content: bytes) -> str:
         return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", z.read("word/document.xml").decode()))
 
 
-def _how(ask_dir) -> dict:
-    """The "How this was made" sheet of the current version, as {item: detail}."""
+def _how(ask_dir) -> str | None:
+    """How the list shown was made (no AI, changed by the AI, sent to it and not changed): what the chat's "Built
+    from" says. (The files no longer carry a How sheet.)"""
     with AskStore(ask_dir) as s:
-        v = s.current_v()
-        return dict(askexport._how_sheet(s, v, table.counts(s, v), tz_offset_min=0)[1:])
+        return askexport._how_built(s, s.current_v())
+
+
+def _file_words(ask_dir) -> list[str]:
+    """The words a file of the list shows above its table."""
+    with AskStore(ask_dir) as s:
+        return [str(b) for b in askexport.document(s, s.current_v()).blocks if not isinstance(b, askexport.Table)]
 
 
 # ---------------------------------------------------------------------------------------------- in the ask child
@@ -91,7 +97,7 @@ def test_a_change_the_ai_cannot_make_now_leaves_the_finished_list_done(indexed_s
         (e,) = s.chat()
         assert e["state"] == "error" and e["reply"].startswith("That change was not made.") and why in e["reply"], e
         assert not s.tasks(status="pending") and not s.tasks(status="running")
-        assert not askexport.is_partial(s) and askexport._status(s).startswith("Complete")
+        assert not askexport.is_partial(s)
         assert "-partial" not in askexport.file_name(s, "docx")
 
 
@@ -142,7 +148,8 @@ def test_a_narrowing_that_cannot_be_made_lists_everyone_and_says_why(indexed_sma
     with AskStore(ask_dir) as s:
         assert s.get("not_narrowed") == {"why": why}
         assert askexport.not_narrowed(s) == st["note"]
-        assert "could not be narrowed" in askexport._status(s) and why in askexport._status(s)
+    words = " ".join(_file_words(ask_dir))
+    assert askjob.FILE_NOT_NARROWED in words and why in words          # the file says so above the list
 
 
 def test_a_narrowing_paused_by_the_allowance_narrows_when_it_returns(indexed_small, ask_runner):
@@ -174,7 +181,7 @@ def test_a_narrowing_made_only_in_part_says_so(indexed_small, ask_runner):
     assert st["note"] == askjob.NOTE_NARROWED_IN_PART
     with AskStore(ask_dir) as s:
         assert s.get("found_v") == s.current_v() == 2
-        assert askjob.NOTE_NARROWED_IN_PART in askexport._status(s)
+    assert askjob.NOTE_NARROWED_IN_PART in _file_words(ask_dir)
 
 
 # ---------------------------------------------------------------------------------------------- through the app
@@ -300,8 +307,7 @@ def test_could_not_be_narrowed_stays_with_the_question_and_its_files(site):
         assert st.get("not_narrowed") == {"why": ""}          # kept in ask.db, not only in state.json
     doc = _docx_text(s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"}).content)
     assert askjob.FILE_NOT_NARROWED in doc
-    how = _how(ask_dir)
-    assert askjob.FILE_NOT_NARROWED in how["Status"] and askjob.FILE_NOT_NARROWED in how["Note"]
+    assert askjob.FILE_NOT_NARROWED in _file_words(ask_dir)
     # a change the AI makes later keeps it (state.json's note is rewritten by every round)
     s.provider.refine_ops[NOT_COLLEAGUES] = NO_ACME
     r = s.post(aid, "/refine", {"text": NOT_COLLEAGUES, "base_v": a["current_v"], "open": True})
@@ -310,24 +316,23 @@ def test_could_not_be_narrowed_stays_with_the_question_and_its_files(site):
     assert a["chat"][-1]["state"] == "done" and a["state"] == "done"
     assert a["not_narrowed"] == askjob.NOTE_NOT_NARROWED and a["note"] == askjob.NOTE_NOT_NARROWED, a
     doc = _docx_text(s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"}).content)
-    assert askjob.FILE_NOT_NARROWED in doc and "Changed after it was found" in doc
+    assert askjob.FILE_NOT_NARROWED in doc and "Changed after it was found" not in doc   # the list, no history
 
 
 def test_files_of_a_list_the_ai_narrowed_or_changed_do_not_say_no_ai(site):
     s = site()
     aid, a = _narrowed(s)
-    how = _how(manager.ask_dir(s.sid, aid))
-    assert how["How"] == how["Note"] == askexport.AI_CHANGED_NOTE
-    assert how["AI requests used"] == "1" and int(how["Tokens used"]) > 0
-    assert "no AI" not in how["What I understood"] and "then changed by the AI" in how["What I understood"]
+    assert _how(manager.ask_dir(s.sid, aid)) == askexport.AI_CHANGED_NOTE
+    with AskStore(manager.ask_dir(s.sid, aid)) as st:
+        chips = askexport.understood(st)
+    assert any(c["v"].endswith(", then changed by the AI") for c in chips if c["k"] == "Built from")
+    # the file is the narrowed list: no "no AI", and none of how it was made (tokens, notes)
     doc = _docx_text(s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"}).content)
-    assert "no AI" not in doc and "then changed by the AI" in doc
-    assert "Narrowed by the AI as the question asks" in doc and "Changed after it was found" not in doc
+    assert "no AI" not in doc and "Tokens" not in doc and "Changed after it was found" not in doc
     assert "no AI" not in json.dumps(a["understood"])
     # a list nobody changed still says so
     everyone = s.ask("Everyone in this mailbox", kind="directory").json()["id"]
-    how = _how(manager.ask_dir(s.sid, everyone))
-    assert how["How"] == askexport.DIRECTORY_NOTE and "AI requests used" not in how
+    assert _how(manager.ask_dir(s.sid, everyone)) == askexport.DIRECTORY_NOTE
 
 
 def test_a_refused_key_during_a_change_switches_ask_off_but_keeps_the_list(site, monkeypatch):

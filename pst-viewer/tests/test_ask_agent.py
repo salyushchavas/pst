@@ -509,30 +509,29 @@ def test_the_earlier_answer_is_given_to_a_follow_up(indexed_small, ask_runner):
 @pytest.mark.agent
 @pytest.mark.ai_first
 def test_files_keep_the_answers_shape_and_numbered_sources(indexed_small, ask_runner):
+    from test_ask_export import sheet_names
+
     from pstviewer import askexport
     prov = _AnswerPlan(indexed_small.truth)
     _, ask_dir = ask_runner(indexed_small, "what did the vendor say about the java role?", prov)
     with AskStore(ask_dir) as st:
         v = st.current_v()
         ans = st.get("answer")
-        doc = askexport._document(st, v)
-        assert doc["rows"] == []                 # an answer in words: no table it never showed
-        assert doc["paragraphs"][0] == "These emails are about it:"
-        assert all(p.startswith("• ") and "**" not in p for p in doc["paragraphs"][1:])
-        assert len(doc["appendix"]) == len(ans["sources"])
-        assert [a[:3] for a in doc["appendix"]] == [f"[{n}]" for n in range(1, len(ans["sources"]) + 1)]
+        doc = askexport.document(st, v)
+        assert doc.tables == []                  # an answer in words: no table it never showed
+        assert doc.blocks[0] == "These emails are about it:"
+        assert all(b.kind == "li" and b.startswith("• ") and "**" not in b for b in doc.blocks[1:])
+        # its Sources: one numbered row per email it cites, in the order of its [1] [2]
+        assert [x["n"] for x in doc.sources] == list(range(1, len(ans["sources"]) + 1))
         md = askexport.build_md(st, v).decode()
-        assert "\\[1\\]" in md and "## Sources" in md
+        assert "## Sources" in md and "| S.No | Date | From | To | Subject |" in md
         txt = askexport.build_txt(st, v).decode()
-        assert "[1] " in txt
-        from pstviewer import table
-        how = {r[0]: r[1] for r in askexport._how_sheet(st, v, table.counts(st, v), tz_offset_min=0)}
-        assert how["How"] == askexport.AGENT_HOW and how["Note"] == askexport.AGENT_NOTE
-        assert "**" not in how["Answer"]
+        assert "Sources\r\n-------" in txt and "S.No   Date" in txt
+        assert sheet_names(askexport.build_xlsx(st, v)) == ["Answer", "Sources"]     # no How sheet, no status
         assert askexport.build_pdf(st, v)[:4] == b"%PDF"
-        assert askexport.build_docx(st, v)[:2] == b"PK" and askexport.build_xlsx(st, v)[:2] == b"PK"
+        assert askexport.build_docx(st, v)[:2] == b"PK"
         html = askexport.build_html(st, v).decode()
-        assert "<p>[1] " not in html and "<li>[1] " in html
+        assert "<h2>Sources</h2>" in html and "<th class=\"c\">S.No</th>" in html
 
 
 # ---------------------------------------------------------------------------------------------- the chat

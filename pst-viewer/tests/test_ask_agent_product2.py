@@ -35,7 +35,7 @@ from pstviewer import askchat, askexport, askjob, prompts, refine, table
 from pstviewer.askstore import AskStore
 from test_ask_agent_product import APP_JS, _ask_dir, _Lookup, _shown, _state, _step, _steps
 from test_ask_api import H, site  # noqa: F401  (site is a fixture)
-from test_ask_export import read_sheet, sheet_names
+from test_ask_export import read_sheet, sheet_names, table_rows, tables_of
 
 COUNT_Q = "how many emails mention java?"
 
@@ -58,15 +58,15 @@ def test_a_count_in_words_keeps_its_emails_but_shows_no_grid(indexed_small, ask_
         assert ans["listed"] == ans["count"] == len(st.rows()) > 2
         v = st.current_v()
         data = askexport.build_xlsx(st, v)
-        assert sheet_names(data) == ["Answer", "Emails", "How this was made"]
-        assert len(read_sheet(data, 2)) == ans["listed"] + 1          # every email it counts, under a header
+        assert sheet_names(data)[0] == "Answer" and "How this was made" not in sheet_names(data)
+        answer = read_sheet(data, 1)
+        assert any(r.get("A", ("", ""))[1].endswith("emails match.") for r in answer)
+        assert len(table_rows(answer)) == ans["listed"] + 1          # every email it counts, under a header
         rows = _csv(askexport.build_csv(st, v))
-        assert rows[0] == ["Answer"] and rows[1][0].endswith("emails match.")
-        head = next(i for i, r in enumerate(rows) if r and r[0] == askexport.SNO)
-        assert len(rows) - head - 1 == ans["listed"]
-        assert json.loads(askexport.build_json(st, v))["row_count"] == ans["listed"]
-        doc = askexport._document(st, v)
-        assert len(doc["rows"]) == ans["listed"]
+        assert rows[0][0] == askexport.SNO and len(rows) == ans["listed"] + 1   # the CSV: the emails, as data
+        assert len(json.loads(askexport.build_json(st, v))["tables"][0]["rows"]) == ans["listed"]
+        doc = askexport.document(st, v)
+        assert str(doc.blocks[0]).endswith("emails match.") and len(doc.tables[0].rows) == ans["listed"]
 
 
 # ---------------------------------------------------------------------------------------------- owner-2
@@ -395,7 +395,7 @@ def test_files_keep_a_drafts_lines_and_drop_markdown_marks(two_tables):
         v = st.current_v()
         ans = st.get("answer")
         assert ans["table"] is True and "Hi there,\nThanks for" in ans["text"]
-        lines = askexport.agent_lines(ans["text"])
+        lines = [str(b) for b in askexport.document(st, v).blocks if not isinstance(b, askexport.Table)]
         assert "Hi there,\nThanks for " in "\n".join(lines) and not any(re.search(r"^-{3}|`|^> |\*", x) for x in lines)
         txt = askexport.build_txt(st, v).decode("utf-8")
         assert "Hi there,\r\nThanks for " in txt and "\r\n---\r\n" not in txt and "|---|" not in txt
@@ -403,8 +403,9 @@ def test_files_keep_a_drafts_lines_and_drop_markdown_marks(two_tables):
         assert "Hi there,  \nThanks for " in md and "\\-\\-\\-" not in md and "\n---\n" not in md
         html = askexport.build_html(st, v).decode("utf-8")
         assert "Hi there,<br>Thanks for " in html
-        pdf = askexport._writer_doc(askexport._document(st, v), lines=True)["paragraphs"]
-        assert "Hi there," in pdf and "Regards" in pdf
+        import pypdf
+        pdf = "\n".join(pg.extract_text() for pg in pypdf.PdfReader(io.BytesIO(askexport.build_pdf(st, v))).pages)
+        assert "Hi there," in pdf and "Regards" in pdf and "`" not in pdf
         import zipfile
         with zipfile.ZipFile(io.BytesIO(askexport.build_docx(st, v))) as z:
             body = z.read("word/document.xml").decode("utf-8")
@@ -423,36 +424,40 @@ def test_a_second_table_is_a_table_in_files_never_raw_pipes(two_tables):
         assert len(second) == 1 and second[0][0] == ["From", "Subject"] and len(second[0]) == 2
         md = askexport.build_md(st, v).decode("utf-8")
         heads = [ln for ln in md.split("\n") if ln.startswith("| ")]
-        assert heads.count("| From | Subject |") == 1 and md.count("\n|---|---|\n") == 1      # the main table's
-        assert "| S.No | From | Subject |" in heads
+        # both tables are Markdown tables with their S.No; the Sources follow as a table of their own
+        assert heads.count("| S.No | From | Subject |") == 2 and "| From | Subject |" not in heads
+        assert md.count("\n|:---:|---|---|\n") == 2
         html = askexport.build_html(st, v).decode("utf-8")
-        assert html.count("<table>") == 2
+        assert html.count("<table>") == 3 and "<h2>Sources</h2>" in html
         txt = askexport.build_txt(st, v).decode("utf-8")
-        points = "\n".join(json.loads(askexport.build_json(st, v))["points"])
-        for data in (txt, points):
-            assert "|---|" not in data and "| From |" not in data
-        paragraphs = askexport._document(st, v)["paragraphs"]
-        assert any(p.startswith("From: ") and " · Subject: " in p for p in paragraphs)
+        data = json.loads(askexport.build_json(st, v))
+        assert [t["columns"] for t in data["tables"]] == [["S.No", "From", "Subject"]] * 2
+        assert "|---|" not in txt and "| From |" not in txt and "S.No   From" in txt
+        assert data["answer"].count("| S.No | From | Subject |") == 2       # Markdown: tables where they stand
+        doc = askexport.document(st, v)
+        assert [len(t.rows) for t in doc.tables] == [2, 1] and doc.tables[1].title == "And one more"
 
 
 @pytest.mark.agent
 @pytest.mark.ai_first
 def test_csv_and_excel_of_a_table_with_words_keep_the_words_and_sources(two_tables):
     """r2-product-5: CSV and Excel of an answer in words that came with a table held the table alone: the written
-    answer and its numbered Sources were dropped."""
+    answer and its numbered Sources were dropped. Now the Excel Answer sheet holds the words and both tables where
+    they stand (each table also on a sheet of its own) and a Sources sheet; the CSV is the main table's data."""
     with AskStore(two_tables) as st:
         v = st.current_v()
         n_rows = len(table.materialize(st, v, "answer", limit=50)["rows"])
         rows = _csv(askexport.build_csv(st, v))
-        assert rows[0][0] == askexport.SNO and len(rows[1:n_rows + 1]) == n_rows      # the table first, as data
-        words = rows[n_rows + 1:]
-        assert words[0] == [] and words[1] == ["Answer"] and words[2][0].startswith("Here is a draft reply [1]")
-        assert ["From", "Subject"] in words                                           # the second table's cells
-        assert "Sources" in [r[0] for r in words if r] and any(r and r[0].startswith("[1] ") for r in words)
+        assert rows[0] == [askexport.SNO, "From", "Subject"] and len(rows) == n_rows + 1   # the main table, as data
         data = askexport.build_xlsx(st, v)
-        assert sheet_names(data) == ["Answer", "Written answer", "Sources", "Needs review", "How this was made"]
-        written = [r.get("A", ("", ""))[1] for r in read_sheet(data, 2)]
-        assert written[0] == "Answer" and any(x.startswith("[1] ") for x in written)
+        assert sheet_names(data) == ["Answer", "The newest emails", "And one more", "Sources"]
+        answer = read_sheet(data, 1)
+        words = [r.get("A", ("", ""))[1] for r in answer]
+        assert any(x.startswith("Here is a draft reply [1]") for x in words)
+        assert len(tables_of(answer)) == 2                                     # both tables where they stand
+        assert len(table_rows(read_sheet(data, 2))) == n_rows + 1
+        sources = table_rows(read_sheet(data, 4))
+        assert [r["A"][1] for r in sources[1:]] == [str(i) for i in range(1, len(sources))]
 
 
 @pytest.mark.agent

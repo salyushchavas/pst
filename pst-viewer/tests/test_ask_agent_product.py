@@ -31,7 +31,7 @@ from pstviewer import app as web
 from pstviewer import askchat, askexport, askjob, askplan, prompts
 from pstviewer.askstore import AskStore
 from test_ask_api import H, site  # noqa: F401  (site is a fixture)
-from test_ask_export import read_sheet, sheet_names
+from test_ask_export import read_sheet, sheet_names, table_rows
 
 APP_JS = Path(askjob.__file__).with_name("static") / "app.js"
 STATS = {"date_from": "2023-01-02", "date_to": "2024-06-30"}
@@ -343,21 +343,21 @@ def test_excel_and_csv_of_an_answer_in_words_hold_the_answer(indexed_small, ask_
         v, ans = st.current_v(), st.get("answer")
         assert ans["agent"] and not ans["table"] and len(ans["items"]) == 2
         data = askexport.build_xlsx(st, v)
-        assert sheet_names(data) == ["Answer", "Emails cited", "How this was made"]
-        lines = [r.get("A", ("", ""))[1] for r in read_sheet(data, 1)]
-        assert lines[0] == "Answer" and lines[1] == "These emails are about it:"
-        assert lines[lines.index("Sources") + 1].startswith("[1] ")
-        assert [x for x in lines if re.match(r"\[\d\] ", x)] == [x for x in askexport._doc_sources(st, [], ans)]
-        cited = read_sheet(data, 2)
-        assert [r["A"][1] for r in cited] == ["Source", "[1]", "[2]"]
+        assert sheet_names(data) == ["Answer", "Sources"]
+        lines = [x for x in (r.get("A", ("", ""))[1] for r in read_sheet(data, 1)) if x]
+        assert lines[0] == st.get("request") and lines[1] == "These emails are about it:"
+        assert "Sources" not in lines                       # the Sources have a sheet of their own
+        cited = table_rows(read_sheet(data, 2))
+        assert [r["A"][1] for r in cited] == ["S.No", "1", "2"]
         subjects = {askexport._row_item(r.info): r.info["cells"]["subject"]["v"] for r in st.rows()}
         col = next(k for k, (_, t) in cited[0].items() if t == "Subject")
         assert [r[col][1] for r in cited[1:]] == [subjects[i] for i in ans["items"]]
         rows = list(csv.reader(io.StringIO(askexport.build_csv(st, v).decode("utf-8-sig"))))
-        assert rows[0] == ["Answer"] and rows[1] == ["These emails are about it:"]
-        assert any(r and r[0].startswith("[1] ") for r in rows)
+        assert rows[0] == ["These emails are about it:"]     # its words, one line each: no title, no Sources
+        assert not any(r and r[0] in ("Answer", "Sources") for r in rows)
         doc = json.loads(askexport.build_json(st, v))
-        assert doc["rows"] == [] and doc["source_emails"][0].startswith("[1] ")
+        assert doc["tables"] == [] and [x["n"] for x in doc["sources"]] == [1, 2]
+        assert doc["sources"][0]["subject"] == subjects[ans["items"][0]]
 
 
 # ---------------------------------------------------------------------------------------------- tables

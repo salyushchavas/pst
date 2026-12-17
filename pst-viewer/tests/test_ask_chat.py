@@ -431,13 +431,15 @@ def test_an_answer_the_ai_would_not_give_is_not_called_answered(indexed_small, a
         assert s.get("answer")["failed"] is True
 
 
-def test_a_file_of_an_unfinished_answer_says_so(indexed_small, ask_runner):
+def test_a_file_of_an_unfinished_answer_is_named_partial(indexed_small, ask_runner):
     code, ask_dir = ask_runner(indexed_small, "what did Ben say about the invoice?",
                                OracleProvider(indexed_small.truth))
     AskStore.write_state(ask_dir, state="reading", label="Searching…")
     with AskStore(ask_dir) as s:
-        assert askexport._status(s) == "Not finished: still being worked on"
-        assert askexport.file_name(s, "pdf").endswith("-partial.pdf")
+        # the file's name says it is not finished; its pages hold the answer as the chat shows it, no status line
+        assert askexport.is_partial(s) and askexport.file_name(s, "pdf").endswith("-partial.pdf")
+        txt = askexport.build_txt(s, s.current_v()).decode("utf-8")
+    assert "Not finished" not in txt and "still being worked on" not in txt
 
 
 def test_a_typed_change_is_not_left_working_when_the_key_is_refused(indexed_small, ask_runner):
@@ -536,15 +538,17 @@ def test_a_question_in_the_plural_finds_emails_in_the_singular(site):
     assert a["state"] == "done" and a["route"] == "answer" and a["answer"]["convs"] >= 1, a
 
 
-def test_a_file_of_a_stopped_answer_says_who_stopped_it(indexed_small, ask_runner):
+def test_a_file_of_a_stopped_answer_is_named_partial(indexed_small, ask_runner):
     code, ask_dir = ask_runner(indexed_small, "what did Ben say about the invoice?",
                                OracleProvider(indexed_small.truth))
     AskStore.write_state(ask_dir, state="partial", label="Read 3 of 9 matching conversations. Stopped by you.")
     with AskStore(ask_dir) as s:
-        assert askexport._status(s) == "Not finished: stopped by you"
+        assert askexport.file_name(s, "pdf").endswith("-partial.pdf")      # its name says it is not finished
+        txt = askexport.build_txt(s, s.current_v()).decode("utf-8")
+    assert "Stopped by you" not in txt and "Not finished" not in txt           # no status line in the file
 
 
-def test_a_file_of_a_changed_list_says_what_changed(site):
+def test_a_file_of_a_changed_list_holds_the_changed_rows(site):
     s = site()
     aid = _people(s)
     r = s.post(aid, "/refine", {"text": "only ben", "base_v": _v(s, aid), "open": True})
@@ -552,7 +556,12 @@ def test_a_file_of_a_changed_list_says_what_changed(site):
     doc = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"})
     with zipfile.ZipFile(io.BytesIO(doc.content)) as z:
         body = z.read("word/document.xml").decode()
-    assert "Changed after it was found: Only rows that mention ben" in body
+    # the file holds the list as the chat shows it now (the rows that mention ben), with no note about it
+    assert "Changed after it was found" not in body
+    data = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "json"}).json()
+    rows = s.c.get(s.url(f"/asks/{aid}/table"), params={"v": _v(s, aid), "tab": "answer", "limit": 500}).json()
+    assert len(data["tables"][0]["rows"]) == len(rows["rows"]) >= 1
+    assert all("ben" in " ".join(str(x) for x in r).lower() for r in data["tables"][0]["rows"])
     pdf = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "pdf"})
     assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF-")
 

@@ -1,5 +1,7 @@
-"""Excel and CSV downloads of an answer (spec 4.4.4 and 14): 4 sheets in order, typed dates, blank missing dates,
-"Not stated" text, traceable Sources, a Status row, -partial names and safe CSV."""
+"""Excel and CSV downloads of an answer: the Answer sheet holds what the chat shows (title, words, every table with
+one S.No column), then a numbered Sources sheet; typed dates and numbers, blanks left blank, -partial names and safe
+CSV. (Rewritten for the document-style downloads: the old Status line, How sheet, Row ID, Notes and "Not stated"
+are gone.)"""
 import csv
 import io
 import re
@@ -14,18 +16,47 @@ from pstviewer import askexport, askjob, table, xlsx
 from pstviewer.askstore import AskStore
 
 NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+DATE_FORMATS = {14, 15, 16, 17, 22, xlsx.DATE_FMT, xlsx.DATETIME_FMT}
 
 
 # ---------------------------------------------------------------------------------------------- reading helpers
 def sheet_names(data: bytes) -> list[str]:
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         wb = z.read("xl/workbook.xml").decode()
-    return [re.sub("&quot;", '"', n) for n in re.findall(r'<sheet name="([^"]*)"', wb)]
+    return [re.sub("&quot;", '"', re.sub("&amp;", "&", n)) for n in re.findall(r'<sheet name="([^"]*)"', wb)]
 
 
-def read_sheet(data: bytes, index: int) -> list[dict[str, tuple[str | None, str]]]:
-    """Rows of sheet `index` (1-based) as {column letter: (type and style, text)}."""
+def cell_styles(data: bytes) -> list[dict]:
+    """Every cell style of the workbook: number format, bold, fill, border, alignment, indent, wrap, italic."""
     import xml.etree.ElementTree as ET
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        root = ET.fromstring(z.read("xl/styles.xml"))
+    m = f"{{{NS['m']}}}"
+    fonts = [{"bold": f.find(f"{m}b") is not None, "italic": f.find(f"{m}i") is not None,
+              "size": float(f.find(f"{m}sz").get("val")) if f.find(f"{m}sz") is not None else 11.0}
+             for f in root.find(f"{m}fonts")]
+    fills = [f.find(f"{m}patternFill") for f in root.find(f"{m}fills")]
+    borders = [b for b in root.find(f"{m}borders")]
+    out = []
+    for xf in root.find(f"{m}cellXfs"):
+        al = xf.find(f"{m}alignment")
+        fill = fills[int(xf.get("fillId", 0))]
+        border = borders[int(xf.get("borderId", 0))]
+        out.append({"fmt": int(xf.get("numFmtId", 0)), **fonts[int(xf.get("fontId", 0))],
+                    "fill": fill is not None and fill.get("patternType") == "solid",
+                    "border": any(e.get("style") for e in border),
+                    "h": al.get("horizontal") if al is not None else None,
+                    "v": al.get("vertical") if al is not None else None,
+                    "indent": int(al.get("indent", 0)) if al is not None else 0,
+                    "wrap": al is not None and al.get("wrapText") == "1"})
+    return out
+
+
+def read_sheet(data: bytes, index: int) -> list[dict[str, tuple[str, str]]]:
+    """Every row of sheet `index` (1-based), blank rows included, as {column letter: (kind, text)}; kind is "str",
+    "num", "date" (a number in a date format) or "bool"."""
+    import xml.etree.ElementTree as ET
+    styles = cell_styles(data)
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         root = ET.fromstring(z.read(f"xl/worksheets/sheet{index}.xml"))
     out = []
@@ -34,14 +65,47 @@ def read_sheet(data: bytes, index: int) -> list[dict[str, tuple[str | None, str]
         for c in row.findall("m:c", NS):
             col = re.match(r"[A-Z]+", c.get("r")).group(0)
             if c.get("t") == "inlineStr":
-                text = "".join(t.text or "" for t in c.iter(f"{{{NS['m']}}}t"))
-                cells[col] = ("str", text)
-            else:
-                v = c.find("m:v", NS)
-                kind = "date" if c.get("s") == "3" else "bool" if c.get("t") == "b" else "num"
-                cells[col] = (kind, v.text if v is not None else "")
+                cells[col] = ("str", "".join(t.text or "" for t in c.iter(f"{{{NS['m']}}}t")))
+                continue
+            v = c.find("m:v", NS)
+            if v is None:
+                continue                                       # a styled empty cell (a border, a merged row)
+            fmt = styles[int(c.get("s", 0))]["fmt"]
+            kind = "bool" if c.get("t") == "b" else "date" if fmt in DATE_FORMATS else "num"
+            cells[col] = (kind, v.text or "")
         out.append(cells)
     return out
+
+
+def sheet_xml(data: bytes, index: int) -> str:
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        return z.read(f"xl/worksheets/sheet{index}.xml").decode()
+
+
+def tables_of(rows: list[dict]) -> list[list[dict]]:
+    """The tables of a sheet: each starts at a header row whose first cell is "S.No" and runs to the next blank
+    row."""
+    out, cur = [], None
+    for r in rows:
+        if r.get("A") == ("str", askexport.SNO):
+            cur = [r]
+            out.append(cur)
+        elif cur is not None and r:
+            cur.append(r)
+        else:
+            cur = None
+    return out
+
+
+def table_rows(rows: list[dict], n: int = 0) -> list[dict]:
+    """The n-th table of a sheet, header first."""
+    found = tables_of(rows)
+    assert len(found) > n, f"no table {n} in the sheet: {rows[:5]}"
+    return found[n]
+
+
+def texts(rows: list[dict]) -> list[str]:
+    return [t for r in rows for _, t in r.values()]
 
 
 def header_index(rows, label: str) -> str:
@@ -72,90 +136,94 @@ def workbook(done_ask):
         return st.current_v(), askexport.build_xlsx(st, st.current_v(), tz_offset_min=-300)
 
 
-def test_xlsx_is_a_zip_with_four_sheets_in_order(workbook):
+def test_xlsx_is_a_zip_with_the_answer_first_and_sources_last(workbook):
     _, data = workbook
     assert zipfile.is_zipfile(io.BytesIO(data))
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         assert z.testzip() is None
         assert "[Content_Types].xml" in z.namelist() and "xl/styles.xml" in z.namelist()
-    assert sheet_names(data) == ["Answer", "Sources", "Needs review", "How this was made"]
+    names = sheet_names(data)
+    assert names[0] == "Answer" and names[-1] == "Sources"
+    assert "How this was made" not in names and "Needs review" not in names
+    assert set(names[1:-1]) <= {"Needs a look", "Outside the dates"}
 
 
-def test_answer_sheet_typed_dates_and_not_stated(workbook, done_ask, indexed_small):
+def test_answer_sheet_starts_with_the_question_and_types_its_dates(workbook, done_ask, indexed_small):
     _, data = workbook
-    rows = read_sheet(data, 1)
+    sheet = read_sheet(data, 1)
     with AskStore(done_ask) as st:
         page = table.materialize(st, st.current_v(), "answer", limit=500)
+        title = st.get("shown") or st.get("request")
+    assert sheet[0]["A"] == ("str", title)
+    rows = table_rows(sheet)
     assert len(rows) == 1 + len(page["rows"])
     labels = {c["field"]: c["label"] for c in page["columns"] if not c.get("hidden")}
+    assert rows[0]["A"][1] == "S.No" and [r["A"] for r in rows[1:]] == [("num", str(i))
+                                                                        for i in range(1, len(rows))]
+    head = texts(rows[:1])
+    assert "Sources" not in head and "Row ID" not in head and "Notes" not in head
     date_col = header_index(rows, labels["event_date"])
     name_col = header_index(rows, labels["candidate_name"])
-    assert header_index(rows, "Sources") and header_index(rows, "Row ID")
     truth = {(synth.name_key(a["candidate"]), a["event_date"])
              for a in indexed_small.truth["questions"][synth.Q_JAVA_2024]["answer"]}
     dates = 0
     for r in rows[1:]:
         if date_col in r:
             kind, serial = r[date_col]
-            assert kind == "date"                                   # a real Excel date, numFmt 14
+            assert kind == "date"                                   # a real Excel date
             assert (synth.name_key(r[name_col][1]), serial_to_date(serial).isoformat()) in truth
             dates += 1
     assert dates == len(rows) - 1
-    # A text column with a missing value says "Not stated"; nothing is left as an empty string.
-    for r in rows[1:]:
-        for kind, text in r.values():
-            assert kind != "str" or text != ""
-    texts = [text for r in rows[1:] for kind, text in r.values() if kind == "str"]
-    missing = sum(1 for row in page["rows"] for c in row["cells"].values() if c["flag"] == "missing")
-    if missing:
-        assert table.NOT_STATED in texts
+    # a value no email showed stays blank: nothing says "Not stated"
+    assert table.NOT_STATED not in texts(sheet)
 
 
-def test_missing_date_is_blank_and_missing_text_is_not_stated(done_ask):
+def test_missing_values_are_blank_and_values_not_read_yet_are_grey_words():
     cols = [{"key": "event_date", "field": "event_date", "label": "Date"},
             {"key": "vendor", "field": "vendor", "label": "Vendor"}]
     missing = {"v": None, "norm": None, "src": [], "also": [], "flag": "missing"}
-    assert askexport._answer_value(cols[0], missing) is None
-    assert askexport._answer_value(cols[1], missing) == table.NOT_STATED
+    assert askexport._cell_text(cols[0], missing) == ""
+    assert askexport._cell_text(cols[1], missing) == ""
+    stated = {"v": table.NOT_STATED, "norm": None, "src": [], "also": [], "flag": "missing"}
+    assert askexport._cell_text(cols[1], stated) == ""
+    pending = {"v": table.WAITING, "norm": None, "src": [], "also": [], "flag": "pending"}
+    shown = askexport._cell_text(cols[1], pending)
+    assert shown == table.WAITING and isinstance(shown, askexport.Muted)
     ok = {"v": "Mar 4, 2024", "norm": "2024-03-04", "src": [], "also": [], "flag": "ok"}
-    assert askexport._answer_value(cols[0], ok) == date(2024, 3, 4)
-    data = xlsx.workbook([("Answer", [["Date", "Vendor"], [None, table.NOT_STATED], [date(2024, 3, 4), "X"]])])
+    assert askexport._cell_text(cols[0], ok) == "Mar 4, 2024"
+    data = xlsx.workbook([("Answer", [["Date", "Vendor"], [None, ""], [date(2024, 3, 4), "X"]])])
     rows = read_sheet(data, 1)
-    assert "A" not in rows[1] and rows[1]["B"] == ("str", table.NOT_STATED)
+    assert "A" not in rows[1] and "B" not in rows[1]
     assert rows[2]["A"] == ("date", str((date(2024, 3, 4) - date(1899, 12, 30)).days))
 
 
-def test_sources_sheet_is_traceable(workbook, done_ask):
+def test_sources_sheet_lists_each_cited_email_once(workbook, done_ask):
     _, data = workbook
-    rows = read_sheet(data, 2)
-    header = [t for _, t in rows[0].values()]
-    assert header == askexport.SOURCE_HEADER
-    for label in ("To", "Folder", "Quote", "Check", "Email date", "From", "Subject", "Attachment"):
-        assert label in header
-    assert len(rows) > 1
-    to_col, folder_col, quote_col = (header_index(rows, x) for x in ("To", "Folder", "Quote"))
-    assert any(to_col in r for r in rows[1:])
-    assert all(folder_col in r for r in rows[1:] if quote_col in r)
+    rows = table_rows(read_sheet(data, len(sheet_names(data))))
+    assert texts(rows[:1]) == ["S.No", "Date", "From", "To", "Subject"]
     with AskStore(done_ask) as st:
-        ids = {r["id"] for r in table.materialize(st, st.current_v(), "answer", limit=500)["rows"]}
-    row_col = header_index(rows, "Row ID")
-    assert {r[row_col][1] for r in rows[1:]} <= {str(i) for i in ids} | ids
+        doc = askexport.document(st, st.current_v())
+    assert len(rows) == 1 + len(doc.sources) and len(doc.sources) > 1
+    assert [r["A"][1] for r in rows[1:]] == [str(i) for i in range(1, len(rows))]
+    assert all(r["B"][0] == "date" for r in rows[1:] if "B" in r)
+    assert any("D" in r for r in rows[1:])                         # who it went to
+    with AskStore(done_ask) as st:
+        ids = {str(r["id"]) for r in table.materialize(st, st.current_v(), "answer", limit=500)["rows"]}
+    # nothing hidden: no row ids or email ids in the file
+    assert not ({t for r in rows[1:] for _, t in r.values()} & ids - {str(i) for i in range(1, len(rows))})
 
 
-def test_needs_review_and_how_sheets(workbook):
+def test_needs_a_look_sheet_only_when_it_has_rows(workbook, done_ask):
     _, data = workbook
-    review = read_sheet(data, 3)
-    assert [t for _, t in review[0].values()] == askexport.REVIEW_HEADER
-    how = read_sheet(data, 4)
-    assert how[0]["A"][1] == "Item"
-    assert how[1]["A"][1] == "Status"
-    assert how[1]["B"][1].startswith("Complete: all ")
-    items = {r["A"][1]: r.get("B", ("", ""))[1] for r in how[1:]}
-    assert items["Question"] == synth.Q_JAVA_2024
-    for key in ("Searched", "Conversations", "Rows", "AI service", "AI requests used", "Versions", "Note"):
-        assert key in items, key
-    assert "Groq" in items["AI service"]
-    assert items["Made at"].endswith("-05:00")
+    with AskStore(done_ask) as st:
+        review = table.materialize(st, st.current_v(), "review", limit=500)["rows"]
+        outside = table.materialize(st, st.current_v(), "outside", limit=500)["rows"]
+    names = sheet_names(data)
+    assert ("Needs a look" in names) == bool(review)
+    assert ("Outside the dates" in names) == bool(outside)
+    if outside:
+        rows = table_rows(read_sheet(data, names.index("Outside the dates") + 1))
+        assert texts(rows[:1])[0] == "S.No" and texts(rows[:1])[-1] == "Why" and len(rows) == 1 + len(outside)
 
 
 def test_file_names(done_ask, indexed_small, new_ask):
@@ -171,7 +239,7 @@ def test_file_names(done_ask, indexed_small, new_ask):
         st.close()
 
 
-def test_partial_ask_status_row_and_name(indexed_small, ask_runner):
+def test_partial_ask_is_named_so_and_holds_the_rows_read_with_no_status_line(indexed_small, ask_runner):
     from fake_ai import fast_limits
     code, ask_dir = ask_runner(indexed_small, synth.Q_JAVA_2024, OracleProvider(indexed_small.truth),
                                limits=fast_limits(max_units=3))
@@ -179,10 +247,11 @@ def test_partial_ask_status_row_and_name(indexed_small, ask_runner):
     with AskStore(ask_dir) as st:
         assert askexport.file_name(st, "csv").endswith("-partial.csv")
         data = askexport.build_xlsx(st, st.current_v())
-    how = read_sheet(data, 4)
-    assert how[1]["A"][1] == "Status" and how[1]["B"][1].startswith("Partial: ")
-    review = read_sheet(data, 3)
-    assert any(r.get("A", ("", ""))[1] == "Not read yet" for r in review)
+        page = table.materialize(st, st.current_v(), "answer", limit=500)
+    words = " ".join(texts(read_sheet(data, 1)))
+    assert "Partial:" not in words and "Status" not in words and "How this was made" not in sheet_names(data)
+    if page["rows"]:
+        assert len(table_rows(read_sheet(data, 1))) == 1 + len(page["rows"])
 
 
 def test_csv_bom_crlf_and_formula_guard(done_ask, tmp_path):
@@ -195,11 +264,13 @@ def test_csv_bom_crlf_and_formula_guard(done_ask, tmp_path):
     assert "\r\n" in text and "\n" not in text.replace("\r\n", "")
     rows = list(csv.reader(io.StringIO(text)))
     assert len(rows) == 1 + n
-    assert rows[0][-2:] == ["Sources", "Row ID"]
+    assert rows[0][0] == "S.No" and "Sources" not in rows[0] and "Row ID" not in rows[0]
+    assert [r[0] for r in rows[1:]] == [str(i) for i in range(1, n + 1)]
     for tab in ("review", "outside", "unread"):
         with AskStore(done_ask) as st:
             out = askexport.build_csv(st, v, tab)
         assert out.startswith("﻿".encode()) and out.decode("utf-8").count("\r\n") >= 1
+        assert out.decode("utf-8")[1:].startswith("S.No,")
 
 
 @pytest.mark.parametrize("value", ["=HYPERLINK(\"http://x\")", "+1+1", "-2+3", "@SUM(A1)", "\tx", "\rx"])
@@ -232,20 +303,20 @@ def test_xlsx_sheet_names_are_safe_and_unique():
     assert all(len(n) <= 31 and not re.search(r"[\[\]:*?/\\]", n) for n in names)
 
 
-def test_directory_export(indexed_small, ask_runner):
+def test_directory_export_is_one_clean_sheet(indexed_small, ask_runner):
     code, ask_dir = ask_runner(indexed_small, synth.Q_DIRECTORY, None, kind="directory")
     with AskStore(ask_dir) as st:
         assert not askexport.is_partial(st)
         data = askexport.build_xlsx(st, st.current_v())
-    how = {r["A"][1]: r.get("B", ("", ""))[1] for r in read_sheet(data, 4)[1:]}
-    assert how["Status"].startswith("Complete") and how["Note"] == askexport.DIRECTORY_NOTE
-    assert "AI service" not in how
-    assert len(read_sheet(data, 1)) == 1 + len(indexed_small.truth["people"])
+    assert sheet_names(data) == ["Answer"]
+    rows = table_rows(read_sheet(data, 1))
+    assert len(rows) == 1 + len(indexed_small.truth["people"])
+    assert askexport.DIRECTORY_NOTE not in texts(read_sheet(data, 1))
 
 
-def test_flagged_cells_are_explained_in_a_notes_column(done_ask, tmp_path):
-    """A cell edited by the person (or taken from another email, or changed between emails) is marked on the
-    screen; the download says so in a Notes column before Sources."""
+def test_an_edited_cell_shows_the_edit_and_no_notes_column(done_ask, tmp_path):
+    """A cell the person edited is shown as edited, in the Excel and CSV files alike; the files carry no Notes
+    column (the chat shows none)."""
     import shutil
     ask_dir = tmp_path / done_ask.name
     shutil.copytree(done_ask, ask_dir)
@@ -256,46 +327,11 @@ def test_flagged_cells_are_explained_in_a_notes_column(done_ask, tmp_path):
         data = askexport.build_csv(st, v, "answer")
         book = askexport.build_xlsx(st, v, tz_offset_min=0)
     rows = list(csv.reader(io.StringIO(data.decode("utf-8")[1:])))
-    head = rows[0]
-    assert head.index("Notes") == head.index("Sources") - 1
-    mine = next(r for r in rows[1:] if r[head.index("Row ID")] == str(rid))
-    assert "Rate: edited by you" in mine[head.index("Notes")]
-    answer = read_sheet(book, 1)
-    col = header_index(answer, "Notes")
-    assert any("edited by you" in r.get(col, ("", ""))[1] for r in answer[1:])
+    assert "Notes" not in rows[0] and "$99/hr" in rows[1]
+    answer = table_rows(read_sheet(book, 1))
+    assert "Notes" not in texts(answer[:1])
+    assert answer[1][header_index(answer, "Rate")] == ("str", "$99/hr")
 
 
-@pytest.mark.parametrize("label,why", [
-    ("Read 0 of 1 matching conversation. Stopped by you.", "Stopped by you."),
-    ("Read 3 of 1,200 matching conversations. This mailbox session is ending.", "This mailbox session is ending."),
-    ("Stopped by you.", "Stopped by you."),
-])
-def test_partial_status_keeps_only_the_why(done_ask, tmp_path, label, why):
-    """The Excel status line takes the why from the partial label, whether it says "conversation" or
-    "conversations" (askjob and sessions build it plural-aware)."""
-    import json
-    import shutil
-    ask_dir = tmp_path / "ask"
-    shutil.copytree(done_ask, ask_dir)
-    st = AskStore.read_state(ask_dir)
-    (ask_dir / "state.json").write_text(json.dumps(dict(st, state="partial", label=label)))
-    with AskStore(ask_dir) as s:
-        status = askexport._status(s)
-    assert status.startswith("Partial: ") and status.endswith(f"({why})"), status
-
-
-def test_status_line_counts_one_conversation_in_the_singular(done_ask, tmp_path, monkeypatch):
-    """Extra round G #6: an ask that matched one conversation says so in the singular, like the ask label."""
-    import shutil
-    from pstviewer import askjob
-    ask_dir = tmp_path / "ask"
-    shutil.copytree(done_ask, ask_dir)
-    with AskStore(ask_dir) as s:
-        monkeypatch.setattr(askexport, "_progress",
-                            lambda store: {"total": 1, "read": 1, "failed": 0, "over_cap": 0, "unread": 0})
-        assert askexport._status(s) == "Complete: the 1 matching conversation read"
-        monkeypatch.setattr(askexport, "_progress",
-                            lambda store: {"total": 1, "read": 0, "failed": 0, "over_cap": 1, "unread": 1})
-        assert askexport._status(s) == ("Partial: 0 of 1 matching conversation read "
-                                        "(1 more matched conversation is beyond the limit)")
+def test_reading_all_counts_conversations():
     assert askjob.read_all(3) == "all 3 matching conversations"

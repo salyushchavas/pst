@@ -266,9 +266,11 @@ def test_json_keeps_two_columns_of_the_same_name(site):
                              "base_v": a.get("v") or 1})
     assert r.status_code == 200, r.text
     data = json.loads(s.c.get(f"/api/sessions/{s.sid}/asks/{aid}/download?format=json").content)
-    assert "File" in data["columns"] and "File (2)" in data["columns"]
-    row = data["rows"][0]
-    assert all(c in row for c in data["columns"]) and row["File (2)"] == "PDF"
+    (t,) = data["tables"]
+    # rows are lists in the columns' order, so two columns of one name are both kept, each with its own value
+    assert t["columns"].count("File") == 2 and all(len(r) == len(t["columns"]) for r in t["rows"])
+    second = len(t["columns"]) - 1 - t["columns"][::-1].index("File")
+    assert t["rows"][0][second] == "PDF"
 
 
 def test_every_format_downloads_with_every_column_hidden(site):

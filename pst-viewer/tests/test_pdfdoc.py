@@ -29,7 +29,7 @@ def test_special_characters_are_kept_or_replaced_never_break_the_file():
     r = _read(pdfdoc.build("Odd (title) \\", [], ["One", "Two", "Three", "Four"], rows))
     text = r.pages[0].extract_text()
     assert "a (b) c \\ d" in text
-    assert "déjà vu \"quoted\" - dash" in text
+    assert "déjà vu “quoted” – dash" in text                       # in Windows-1252: kept as written
     assert "??????" in text                                       # outside Windows-1252: shown as "?"
     assert "tab here newline" in text
 
@@ -52,7 +52,9 @@ def test_wrap_cuts_long_words_and_marks_cut_lines():
     assert len(short) == 2 and short[-1].endswith("...")
 
 
-def test_column_widths_fill_the_page_and_keep_headings_readable():
+def test_column_widths_fit_the_page_and_keep_headings_readable():
     widths = pdfdoc.column_widths(["Name", "Notes"], [["Ann", "n" * 400]], 700)
-    assert abs(sum(widths) - 700) < 0.01
+    assert sum(widths) <= 700 + 0.01                                 # a table no wider than its words need
     assert widths[0] >= pdfdoc.text_width("Name", "F2", pdfdoc.HEAD_SIZE)
+    filled = pdfdoc.column_widths(["Name", "Notes"], [["Ann", "n" * 400]], 700, fill=True)
+    assert abs(sum(filled) - 700) < 0.01

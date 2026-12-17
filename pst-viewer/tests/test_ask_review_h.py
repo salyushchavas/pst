@@ -426,7 +426,9 @@ def test_a_pile_of_one_reads_in_the_singular():
 
 # ---------------------------------------------------------------------------------------------------- exports
 
-def test_exports_explain_dates_taken_from_the_email_or_the_start(new_ask):
+def test_exports_keep_dates_taken_from_the_email_or_the_start(new_ask):
+    """A date the email does not state is the start date (or the date the email was sent): the files show it as the
+    chat does, with no Notes column (the cell's sources still say where it came from)."""
     store, b = new(new_ask, skills=[], events=["placed", "start", "offer_accepted", "submitted"],
                    event_filter_required=True, row_kind="event",
                    columns=[("event_date", "Event date"), ("event", "Event"), ("end_client", "End client")])
@@ -436,14 +438,16 @@ def test_exports_explain_dates_taken_from_the_email_or_the_start(new_ask):
     b.group(2, "Ana Lopez", event="submitted", end_client="Northwind Bank")
     table.rebuild(store)
     data = askexport.build_csv(store, store.current_v(), "answer").decode("utf-8-sig")
-    rows = {r["Event"]: r for r in csv.DictReader(io.StringIO(data))}
-    assert rows["Placed"]["Notes"] == "Event date: the start date (the email states no date for this event)"
-    assert rows["Submitted"]["Notes"] == "Event date: the date the email was sent (the email states no date)"
+    reader = csv.DictReader(io.StringIO(data))
+    rows = {r["Event"]: r for r in reader}
+    assert "Notes" not in reader.fieldnames and "Sources" not in reader.fieldnames
+    assert rows["Placed"]["Event date"] == "2024-03-11" and rows["Submitted"]["Event date"] == "2024-02-02"
     m = table.materialize(store, store.current_v(), "answer", limit=50)
-    checks = {(r[1], r[2]): r[4] for r in askexport._sources_sheet(store, m["rows"], m["columns"])[1:]}
-    assert checks[("Event date", "2024-02-02")] == \
-        "From the email header; the date the email was sent (the email states no date)"
-    assert checks[("Event", "Placed")] == "Verified"
+    by_event = {r["cells"]["event"]["v"]: r for r in m["rows"]}
+    sent = table.sources(store, by_event["Submitted"]["cells"]["event_date"]["src"], limit=None)
+    assert [x["check"] for x in sent] == [table.CHECK_LABELS["header"]]
+    placed = table.sources(store, by_event["Placed"]["cells"]["event"]["src"], limit=None)
+    assert placed and all(x["check"] == "Verified" for x in placed)
 
 
 def test_sources_name_the_event_as_the_row_does(new_ask):

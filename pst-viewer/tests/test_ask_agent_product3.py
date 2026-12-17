@@ -178,7 +178,8 @@ def _order(data: str, *parts: str) -> list[int]:
 @pytest.mark.agent
 @pytest.mark.ai_first
 def test_every_file_shows_the_grid_where_it_was_written(grouped):
-    """r3-product-2: in every file the table went after all the words, under no label."""
+    """r3-product-2: in every file the table went after all the words, under no label. Now every file holds the
+    words, the table and the words in the chat's order (the CSV the table's data only)."""
     above, under = "The newest java emails came in two groups", "All three are recent"
     with AskStore(grouped) as st:
         v = st.current_v()
@@ -190,26 +191,28 @@ def test_every_file_shows_the_grid_where_it_was_written(grouped):
         assert a < t < u
         txt = askexport.build_txt(st, v).decode("utf-8")
         assert txt.index(above) < txt.index("Group") < txt.index(under)
-        doc = askexport._writer_doc(askexport._document(st, v))
-        assert doc["paragraphs"][0].startswith(above) and doc["after"][0].startswith(under)
-        assert not any(p.startswith(under) for p in doc["paragraphs"])
+        doc = askexport.document(st, v)
+        kinds = [("table" if isinstance(b, askexport.Table) else "".join(t for t, _ in askexport._runs(b)))
+                 for b in doc.blocks]
+        k = kinds.index("table")
+        assert kinds[0].startswith(above) and kinds[k + 1].startswith(under)
+        assert not any(x.startswith(under) for x in kinds[:k])
         assert askexport.build_pdf(st, v).startswith(b"%PDF")
         with zipfile.ZipFile(io.BytesIO(askexport.build_docx(st, v))) as z:
             body = z.read("word/document.xml").decode("utf-8")
         a, t, u = _order(body, above, "<w:tbl>", under)
         assert a < t < u
         rows = _csv(askexport.build_csv(st, v))
-        assert rows[0][-3:] == ["Group", "Sources", "Row ID"] or "Group" in rows[0]
-        flat = [r[0] if r else "" for r in rows]
-        assert flat.index("The table is above.") < next(k for k, x in enumerate(flat) if x.startswith(under))
-        assert next(k for k, x in enumerate(flat) if x.startswith(above)) < flat.index("The table is above.")
+        assert rows[0][0] == "S.No" and "Group" in rows[0]           # the CSV holds the table's data only
+        assert not any(r and r[0].startswith((above, under)) for r in rows)
         data = askexport.build_xlsx(st, v)
-        assert sheet_names(data)[:2] == ["Answer", "Written answer"]
-        written = [r.get("A", ("", ""))[1] for r in read_sheet(data, 2)]
-        k = written.index("The table is in the Answer sheet.")
-        assert written[k - 1].startswith(above) and written[k + 1].startswith(under)
-        answer_sheet = read_sheet(data, 1)
-        assert "Group" in [x[1] for x in answer_sheet[0].values()]
+        assert sheet_names(data) == ["Answer", "Sources"]
+        first = [r.get("A", ("", ""))[1] for r in read_sheet(data, 1)]
+        a = next(i for i, x in enumerate(first) if x.startswith(above))
+        u = next(i for i, x in enumerate(first) if x.startswith(under))
+        assert a < first.index("S.No") < u                           # the words, the table, the words
+        head = read_sheet(data, 1)[first.index("S.No")]
+        assert "Group" in [x[1] for x in head.values()]
 
 
 @pytest.mark.agent
@@ -297,7 +300,8 @@ def test_files_keep_headings_nested_items_quotes_and_bold(rich):
         v = st.current_v()
         md = askexport.build_md(st, v).decode("utf-8")
         assert "\n## Newest java emails\n" in md
-        assert re.search(r"\n1\. \*\*[^\n]+\*\* wrote first \\\[1\\\]\n   - Subject: [^\n]+\n2\. ", md), md
+        # the cite as written ("[1]": the Markdown escapes only what would read as a link)
+        assert re.search(r"\n1\. \*\*[^\n]+\*\* wrote first \\?\[1\\?\]\n   - Subject: [^\n]+\n2\. ", md), md
         assert re.search(r"\n> [^\n]+\n", md)
         html = askexport.build_html(st, v).decode("utf-8")
         assert re.search(r"<h\d>Newest java emails</h\d>", html)
@@ -307,12 +311,17 @@ def test_files_keep_headings_nested_items_quotes_and_bold(rich):
         assert "Newest java emails\r\n------------------" in txt
         assert re.search(r"\r\n1\. [^\r]+ wrote first \[1\]\r\n   – Subject: ", txt), txt
         assert re.search(r"\r\n> [^\r]+\r\n", txt)
-        doc = askexport._writer_doc(askexport._document(st, v), lines=True)
-        kinds = [(getattr(p, "kind", "p"), getattr(p, "depth", 0)) for p in doc["paragraphs"]]
+        doc = askexport.document(st, v)
+        kinds = [(b.kind, b.depth) for b in doc.blocks if not isinstance(b, askexport.Table)]
         assert ("h", 0) in kinds and ("li", 0) in kinds and ("li", 1) in kinds and ("quote", 0) in kinds
         with zipfile.ZipFile(io.BytesIO(askexport.build_docx(st, v))) as z:
             body = z.read("word/document.xml").decode("utf-8")
-        assert 'w:ind w:left="720"' in body and 'w:ind w:left="567"' in body and "<w:keepNext/>" in body
+            styles = z.read("word/styles.xml").decode("utf-8")
+        # a heading in Word's heading style (kept with what follows), items hanging under their marker, nested
+        # items further in, a quote in the Quote style
+        assert '<w:pStyle w:val="Heading2"/>' in body and "<w:keepNext/>" in styles
+        assert 'w:ind w:left="360" w:hanging="300"' in body and 'w:ind w:left="720" w:hanging="300"' in body
+        assert '<w:pStyle w:val="Quote"/>' in body
         assert askexport.build_pdf(st, v).startswith(b"%PDF")
 
 

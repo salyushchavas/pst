@@ -118,8 +118,10 @@ def test_report_from_mail_to_download(site, monkeypatch, tmp_path):
     assert response.status_code == 200
     data = response.content
     (tmp_path / "Sample_projects.xlsx").write_bytes(data)
-    assert sheet_names(data) == ["Answer", "Sources", "Needs review", "How this was made"]
-    sheet = read_sheet(data, 1)
+    # the redesigned files: the Answer sheet reads like the chat (title, then the table), Sources after it; no
+    # empty "Needs review" sheet and no "How this was made"
+    assert sheet_names(data) == ["Answer", "Sources"]
+    sheet = _table_rows(read_sheet(data, 1))
     assert [v for _, v in sheet[0].values()][:11] == ["S.No", *COLUMNS]
     assert page["total"] == len(sheet) - 1 == len(PROJECTS), sheet
     by_vendor = {row["C"][1]: row for row in sheet[1:]}
@@ -128,13 +130,26 @@ def test_report_from_mail_to_download(site, monkeypatch, tmp_path):
         assert [row[k][1] for k in "DEFG"] == [name, tech, email, amount]
         assert serial_to_date(row["B"][1]) == date(2024, 5, i+1)
         assert serial_to_date(row["H"][1]).strftime("%m/%d/%Y") == start
-        assert row["I"][1] == (clock or "Not stated")
-        assert row["K"][1] == (close or "Not stated")
+        assert row.get("I", ("", ""))[1] == (clock or "")       # a blank stays blank, never "Not stated"
+        assert row.get("K", ("", ""))[1] == (close or "")
         if end:
             assert serial_to_date(row["J"][1]).strftime("%m/%d/%Y") == end
         else:
             assert "J" not in row
-    assert len(read_sheet(data, 2)) >= 20
+    sources = read_sheet(data, 2)          # one row per email the table came from, never one per cell
+    assert [v for _, v in sources[0].values()] == ["S.No", "Date", "From", "To", "Subject"]
+    assert len(sources) - 1 == len(PROJECTS)
+
+
+def _table_rows(sheet):
+    """The table on a document-style Answer sheet: its header row (S.No first) and the numbered rows under it."""
+    at = next(i for i, r in enumerate(sheet) if r.get("A", ("", ""))[1] == "S.No")
+    out = [sheet[at]]
+    for r in sheet[at + 1:]:
+        if r.get("A", ("", ""))[0] != "num":
+            break
+        out.append(r)
+    return out
 
 
 def headings_from_page(page):
@@ -201,9 +216,9 @@ def test_nonstaffing_lookup_to_xlsx(indexed_small, ask_runner):
     _, ask_dir = ask_runner(indexed_small, query, _Lookup(indexed_small.truth, agent=agent))
     with AskStore(ask_dir) as store:
         data = askexport.build_xlsx(store, store.current_v())
-        rows = read_sheet(data, 1)
+        rows = _table_rows(read_sheet(data, 1))
         assert [v for _, v in rows[0].values()][:4] == ["S.No", "Author", "Topic", "Rating"]
         assert len(rows) == 4
         for row in rows[1:]:
             assert "Sample project" in row["C"][1]
-            assert row["D"][1] == "Not stated"
+            assert row.get("D", ("", ""))[1] == ""          # a blank stays blank, never "Not stated"

@@ -277,16 +277,12 @@ def test_quota_cause(lim, source, cause):
     assert _job(lim).quota_cause(source) == cause
 
 
-def test_export_words_follow_the_state():
+def test_export_files_carry_no_pause_or_plan_words():
+    """The files hold the answer as the chat shows it: the pause and plan words of the old status line are gone
+    (the chat says why an answer paused)."""
     from pstviewer import askexport
-    assert askexport._paused_why({"why": "quota", "cause": "cap"}) == "paused: this site's daily limit on AI use is reached"
-    assert askexport._paused_why({"why": "quota", "cause": "service"}).startswith("paused: the AI service's daily")
-    assert "free" in askexport._paused_why({"why": "quota", "cause": "free"})
-    assert "free" in askexport._paused_why({"why": "quota"})             # an ask paused before this change
-    assert askexport._paused_why({"why": "busy"}) == "paused: the AI service is busy"
-    assert askexport._plan_words({"plan": "paid"}) == ", paid plan"
-    assert askexport._plan_words({"plan": "free"}) == ", free plan"
-    assert askexport._plan_words({}) == ""
+    assert not hasattr(askexport, "_paused_why") and not hasattr(askexport, "_plan_words")
+    assert not hasattr(askexport, "_status") and not hasattr(askexport, "_how_sheet")
 
 
 class _EtaStore:

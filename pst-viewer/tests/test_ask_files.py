@@ -187,7 +187,9 @@ def test_an_answer_downloads_in_every_format_with_every_row(site, fmt, ctype, ex
     body = r.content.decode("utf-8")
     if fmt == "json":
         data = json.loads(body)
-        assert data["row_count"] == n == len(data["rows"]) and "Subject" in data["rows"][0]
+        (t,) = data["tables"]
+        assert len(t["rows"]) == n and t["columns"][0] == "S.No" and "Subject" in t["columns"]
+        assert [r[0] for r in t["rows"]] == list(range(1, n + 1))
         assert data["question"] and data["answer"]
     elif fmt == "html":
         assert body.startswith("<!DOCTYPE html>") and "<script" not in body.lower()
@@ -195,7 +197,12 @@ def test_an_answer_downloads_in_every_format_with_every_row(site, fmt, ctype, ex
     elif fmt == "md":
         assert body.startswith("# ") and body.count("\n| ") == n + 1
     else:
-        assert f"{n} rows:" in body or f"{n:,} rows:" in body
+        import re
+        assert "\r\nS.No   " in body             # the table, its columns lined up, or (too wide for a 110-character
+        #                                          line) one "S.No   7" block per row; every row either way
+        nums = {int(x) for x in re.findall(r"\r\n(?:S\.No +)? *(\d+)(?:   \S|\r\n)", body)}
+        assert nums == set(range(1, n + 1)), nums
+        assert max(len(line) for line in body.split("\r\n")) <= 110
 
 
 def test_a_web_page_never_runs_what_an_email_says(site, monkeypatch):

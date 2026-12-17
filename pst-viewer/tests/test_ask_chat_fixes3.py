@@ -148,9 +148,8 @@ def test_a_list_made_without_the_ai_keeps_that_fact_after_an_unrelated_follow_up
     data = json.loads(req.user.split("<<<DATA", 1)[1].split("DATA>>>", 1)[0])
     assert len(data) == prompts.MAX_SAMPLE_ROWS < total
     with AskStore(manager.ask_dir(s.sid, aid)) as st:
-        how = dict(askexport._how_sheet(st, st.current_v(), table.counts(st, st.current_v()), tz_offset_min=0)[1:])
-        assert how["How"] == askexport.DIRECTORY_NOTE
-        assert f"{prompts.MAX_SAMPLE_ROWS} sample rows (never the whole list)" in how["Sent to the AI later"]
+        assert askexport._how_built(st, st.current_v()) == askexport.DIRECTORY_NOTE     # still made with no AI
+        assert askexport.ai_sends(st)[-1]["sent_rows"] == prompts.MAX_SAMPLE_ROWS
         assert st.get("ai_sent")[-1]["n"] == e["n"]
 
 
@@ -300,40 +299,40 @@ def test_make_it_a_pdf_offers_that_one_file_naming_its_answer(site):
 
 
 # ------------------------------------------------------------------------------- 6: PDF and Word are reports
-def test_word_and_pdf_files_are_reports_with_sources(site, monkeypatch):
+def test_word_and_pdf_files_are_reports_of_the_list(site, monkeypatch):
+    """A list of emails as a report: the question as its title, then the list as a table with its S.No. The rows
+    are the emails themselves, so there is no Sources list under it (and no "made at" line)."""
     s = site()
     aid = _list(s, f"list all emails we sent to {RHEA}")
     with AskStore(manager.ask_dir(s.sid, aid)) as st:
-        doc = askexport._document(st, st.current_v())
+        doc = askexport.document(st, st.current_v())
         subjects = [r["cells"]["subject"]["v"] for r in table.materialize(st, st.current_v(), "answer",
                                                                           limit=500)["rows"]]
-    assert doc["title"] == f"list all emails we sent to {RHEA}"
-    assert re.search(r"made \w{3} \d{1,2}, \d{4} at \d\d:\d\d", doc["meta"][0])
-    assert doc["columns"] and doc["rows"]
-    assert doc["appendix"] and all(" · " in x for x in doc["appendix"])
-    assert any(subjects[0] in x and "from " in x for x in doc["appendix"])
+    assert doc.title == f"list all emails we sent to {RHEA}"
+    assert doc.tables and doc.tables[0].columns[0] == askexport.SNO and len(doc.tables[0].rows) == len(subjects)
+    assert not doc.sources
     text = _docx_text(s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"}).content)
-    assert "Sources" in text and subjects[0] in text
-    i = text.index("Sources")
-    assert text.index(f"list all emails we sent to {RHEA}") < i            # title first, Sources at the end
+    assert subjects[0] in text and "made " not in text.split(subjects[0])[0]
+    assert text.index(f"list all emails we sent to {RHEA}") < text.index(subjects[0])     # title first
     pdf = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "pdf"})
     assert pdf.status_code == 200 and pdf.content[:5] == b"%PDF-"
-    # cut at MAX_DOC_ROWS: said
+    # cut at MAX_DOC_ROWS: said under the table
     monkeypatch.setattr(askexport, "MAX_DOC_ROWS", 3)
     with AskStore(manager.ask_dir(s.sid, aid)) as st:
-        doc = askexport._document(st, st.current_v())
-    assert len(doc["rows"]) == 3
-    assert any(m.startswith("The first 3 of ") and "Excel and CSV hold every row" in m for m in doc["meta"])
+        doc = askexport.document(st, st.current_v(), limit=askexport.MAX_DOC_ROWS)
+    assert len(doc.tables[0].rows) == 3
+    assert any(str(b).startswith("The first 3 of ") and "the Excel and CSV files have every row" in b
+               for b in doc.blocks if not isinstance(b, askexport.Table))
 
 
-def test_a_written_answer_s_file_lists_its_sources_and_what_it_read(site, monkeypatch):
+def test_a_written_answer_s_file_lists_its_sources(site, monkeypatch):
     s = site()
     aid, a = _answer(s, monkeypatch)
     with AskStore(manager.ask_dir(s.sid, aid)) as st:
-        doc = askexport._document(st, st.current_v())
-    assert doc["title"] == "what about the invoice?"
-    assert any(m.startswith("Read the 1 most relevant of ") for m in doc["meta"])
-    assert doc["appendix"]
+        doc = askexport.document(st, st.current_v())
+    assert doc.title == "what about the invoice?"
+    assert doc.sources and [x["n"] for x in doc.sources] == list(range(1, len(doc.sources) + 1))
+    assert not any(str(b).startswith("Read the ") for b in doc.blocks)          # no status line
 
 
 def test_the_pdf_draws_its_appendix():

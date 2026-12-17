@@ -23,7 +23,7 @@ import fake_ai  # noqa: E402
 from fake_ai import ScriptedProvider  # noqa: E402
 from pstviewer import app as web  # noqa: E402
 from pstviewer.aitypes import AuthFailed  # noqa: E402
-from pstviewer import askchat, askexport, askjob, askplan, refine, table  # noqa: E402
+from pstviewer import askchat, askexport, askjob, askplan, refine  # noqa: E402
 from pstviewer.askstore import AskStore  # noqa: E402
 from pstviewer.sessions import FINAL_STATES, manager  # noqa: E402
 from test_ask_api import H, site  # noqa: E402,F401  (site is a fixture)
@@ -92,9 +92,10 @@ def _docx_text(content: bytes) -> str:
 
 
 def _how(s, aid) -> dict:
+    """How the list shown was made (no AI, changed by the AI, sent to it and not changed) and each time it went to
+    the AI. (The files no longer carry a How sheet: this is what the chat's "Built from" is made from.)"""
     with AskStore(manager.ask_dir(s.sid, aid)) as st:
-        v = st.current_v()
-        return dict(askexport._how_sheet(st, v, table.counts(st, v), tz_offset_min=0)[1:])
+        return {"How": askexport._how_built(st, st.current_v()), "sent": askexport.ai_sends(st)}
 
 
 # --------------------------------------------- 12: a whole question for emails is asked as typed, never merged
@@ -363,10 +364,10 @@ def test_a_list_the_ai_was_sent_but_did_not_change_never_says_changed_by_the_ai(
     assert "changed by the AI" not in built and built.endswith(", no AI")
     assert a["chat"][-1]["ai_sent"]["sent_rows"] <= 5 and a["chat"][-1]["ai_sent"]["at"]
     how = _how(s, aid)
-    assert how["How"] == how["Note"] == askexport.DIRECTORY_NOTE
-    assert "the column names and 5 sample rows" in how["Sent to the AI later"]
+    assert how["How"] == askexport.DIRECTORY_NOTE
+    assert how["sent"][-1]["sent_rows"] <= 5 and how["sent"][-1]["n"] is not None     # a message typed after it
     doc = _docx_text(s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"}).content)
-    assert "changed by the AI" not in doc and "the column names and 5 sample rows" in doc
+    assert "changed by the AI" not in doc and "sample rows" not in doc       # the file is the list, no how-made
 
 
 def test_a_question_that_could_not_be_narrowed_does_not_say_changed_by_the_ai(site):
@@ -391,7 +392,7 @@ def test_a_list_the_ai_changed_says_so(site):
     # updated (fixes3, item 2): back to the list made without the AI, with the narrowing's send kept beside it
     how = _how(s, aid)
     assert a["ai_changed"] is False and how["How"] == askexport.DIRECTORY_NOTE
-    assert "to narrow it as the question asks" in how["Sent to the AI later"]
+    assert how["sent"] and how["sent"][0].get("n") is None                  # the narrowing's send, kept beside it
 
 
 def test_the_page_keeps_how_an_answer_was_made_out_of_the_chat():
@@ -679,7 +680,8 @@ def _said_with_words(s, aid, word: str) -> dict:
     assert word in w["text"] and w["text"] == a["empty_label"], w
     with AskStore(manager.ask_dir(s.sid, aid)) as st:
         assert st.said(a["label"]) == w["text"]
-        assert askexport._status(st) == f"Complete: {w['text']}"          # the file says it with its words too
+        # the file says it with its words too, in place of the empty table
+        assert w["text"] in [str(b) for b in askexport.document(st, st.current_v()).blocks]
     return a
 
 
