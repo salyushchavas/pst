@@ -20,6 +20,9 @@ import pytest
 import fake_ai
 from pstviewer import askagent, indexdb
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 TODAY = date(2024, 7, 1)
 OWNER = "Dana Whitfield <dana@acmetalent.test>"
 STATS = {"n_items": 216, "date_from": "2023-01-09", "date_to": "2024-06-30", "own_domains": ["acmetalent.test"],

@@ -28,6 +28,9 @@ from pstviewer.aitypes import (BadOutput, ChatRequest, OutputTruncated, QuotaExh
                                RequestTooLarge)
 from pstviewer.askstore import AskStore
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 Q = "what did the vendor say about the java role?"
 
 
@@ -342,17 +345,6 @@ def test_show_emails_through_the_groq_client(indexed_small, monkeypatch):
 
 
 # ---------------------------------------------------------------------------------------------- cut off, too large
-def test_a_cut_off_answer_is_asked_for_shorter_with_more_room_then_kept_in_part(indexed_small):
-    box = _box(indexed_small)
-    cut = OutputTruncated(partial="Java comes up in many emails.\n- First line\n- Second li")
-    prov = _scripted({"step": "search", "query": "java"}, OutputTruncated(), cut)
-    final, _ = _run(box, prov)
-    r1, r2 = prov.requests[1], prov.requests[2]
-    assert r1.user != r2.user and "cut off" in _tail(r2) and r2.max_output_tokens > r1.max_output_tokens
-    assert not final.failed and final.text.startswith("Java comes up in many emails.\n- First line")
-    assert "Second li" not in final.text and final.text.endswith("cut off here]")
-
-
 def test_cut_off_replies_have_their_own_count(indexed_small):
     """An empty reply, then one cut off, then the answer: not stopped at the second failure."""
     prov = _scripted({"step": "search", "query": "java"}, BadOutput("empty"), OutputTruncated(),

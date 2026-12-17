@@ -16,25 +16,19 @@ import re
 
 import pytest
 
-from pstviewer import app as web
-from pstviewer import askagent, askchat, askjob, table
+from pstviewer import askagent, askjob, table
 from pstviewer.askstore import AskStore
 from test_ask_agent_check2 import BLUEPEAK, STARTS, _box, _check, _run, _scripted
 from test_ask_agent_product import _Lookup
+
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
 
 KAVYA_EARLIER = ("Q: when did Kavya Raghunathan join Northwind and at what rate?\n"
                  "A: Kavya Raghunathan joined Northwind Bank on 06/03/2024 at **$66/hr C2C** [#24].")
 BOTH_EARLIER = ("Q: Who joined Northwind Bank in May and June 2024?\n"
                 "A: Kavya Raghunathan joined Northwind Bank on 2024-06-03 at $66/hr C2C through Quillon Partners "
                 "[#24]. Sanjay Brightwater joined on 2024-05-20 at $69/hr C2C through Larkspur Tech [#36].")
-
-
-def _follow_up(text: str, before: str) -> str:
-    """The question app._agent_follow_up asks for a message typed after an answer in words: as typed, or glued onto
-    the question before it."""
-    if web._own_question(text) or not (askchat.leans(text) or web._ON_THE_ANSWER.search(text)):
-        return text
-    return askchat.with_context(text, before)
 
 
 # ------------------------------------------------------------------------ r3-merge-5, r3-fixed-a-9, r3-fixed-b-6
@@ -74,16 +68,6 @@ def test_a_request_for_something_written_is_read_so(question, writes):
     assert c.writes is writes
     said = "We can offer Arjun Castellano $80/hr going forward."
     assert c.unsupported(said) == ([] if writes else ["$80"])
-
-
-@pytest.mark.parametrize("before, message, writes", GLUED, ids=[m for _, m, _ in GLUED])
-def test_a_follow_up_glued_onto_the_question_before_is_read_on_its_own(before, message, writes):
-    earlier = f"Q: {before}\nA: Rhea confirmed Arjun Castellano's start on 06/10/2024 at $68/hr C2C [#98]."
-    # as the chat asks it (glued when it leans on the answer: "to her", "it"), and glued in any case
-    for q in {_follow_up(message, before), askchat.with_context(message, before)}:
-        assert _check(q, BLUEPEAK).writes is writes
-        assert _check(q, BLUEPEAK, earlier=earlier).writes is writes
-    assert askchat.FOLLOW_UP in askchat.with_context(message, before)
 
 
 def test_a_glued_draft_before_is_no_evidence_of_what_the_emails_say():

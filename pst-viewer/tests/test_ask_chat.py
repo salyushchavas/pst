@@ -74,26 +74,6 @@ def test_a_list_of_sent_emails_needs_no_ai(indexed_small, ask_runner):
         assert answer["text"].startswith("17 emails we sent to")
 
 
-def test_a_mail_list_question_is_built_at_once_and_downloads_as_pdf_and_word(site):
-    s = site()
-    r = s.ask(f"how many mails we sent to {RHEA}, list them and make a pdf")
-    assert r.status_code == 201
-    aid = r.json()["id"]
-    a = s.wait(aid)
-    assert a["state"] == "done" and a["kind"] == "mails"
-    assert a["answer"]["text"].startswith("17 emails we sent to")
-    assert s.table(aid, tab="answer", offset=0, limit=50)["total"] == 17
-    assert not [r for r in s.provider.requests]                  # no AI at all
-    pdf = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "pdf"})
-    assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF-")
-    doc = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"})
-    assert doc.status_code == 200
-    with zipfile.ZipFile(io.BytesIO(doc.content)) as z:
-        body = z.read("word/document.xml").decode()
-    ElementTree.fromstring(body)
-    assert "17 emails we sent to" in body and RHEA in body
-
-
 # ---------------------------------------------------------------------------------------------- answers in words
 def test_a_question_that_is_not_a_table_is_answered_in_words(site):
     s = site()
@@ -116,44 +96,6 @@ def _mail_list(s) -> str:
 
 def _v(s, aid) -> int:
     return s.get(aid)["current_v"]
-
-
-def test_a_file_of_the_last_answer_is_kept_in_its_chat(site):
-    s = site()
-    aid = _mail_list(s)
-    r = s.post(aid, "/refine", {"text": "give me this in csv", "base_v": _v(s, aid), "open": True})
-    assert r.status_code == 200 and r.json()["kind"] == "file" and r.json()["fmt"] == "csv"
-    chat = s.get(aid)["chat"]
-    assert [(e["text"], e["state"], e["fmt"]) for e in chat] == [("give me this in csv", "file", "csv")]
-
-
-def test_a_change_the_program_understands_is_kept_with_its_reply(site):
-    s = site()
-    aid = _mail_list(s)
-    r = s.post(aid, "/refine", {"text": "hide subject", "base_v": _v(s, aid), "open": True})
-    assert r.status_code == 200 and r.json()["kind"] == "local", r.text
-    (e,) = s.get(aid)["chat"]
-    assert e["state"] == "done" and e["reply"].startswith("Done") and e["rows"] == 17
-
-
-def test_another_question_after_an_answer_is_asked_once(site):
-    s = site()
-    aid = _mail_list(s)
-    r = s.post(aid, "/refine", {"text": f"and to {SELMA}?", "base_v": _v(s, aid), "open": True})
-    assert r.status_code == 200 and r.json()["kind"] == "new", r.text
-    n, question = r.json()["n"], r.json()["question"]
-    assert question.casefold() == f"list all emails we sent to {SELMA}"      # the question before, about Selma
-    body = {"request": question, "shown": f"and to {SELMA}?", "from": {"ask": aid, "n": n}}
-    first = s.c.post(s.url("/asks"), json=body, headers=H)
-    assert first.status_code == 201
-    again = s.c.post(s.url("/asks"), json=body, headers=H)       # another tab, or a reload: the same question
-    assert again.status_code == 200 and again.json()["id"] == first.json()["id"]
-    new = s.wait(first.json()["id"])
-    assert new["shown"] == f"and to {SELMA}?"
-    (e,) = s.get(aid)["chat"]
-    assert e["state"] == "asked" and e["ask"] == first.json()["id"]
-    bad = s.c.post(s.url("/asks"), json={**body, "from": {"ask": aid, "n": n + 50}}, headers=H)
-    assert bad.status_code == 400
 
 
 def test_an_open_message_after_a_written_answer_becomes_a_new_question(site):
@@ -218,31 +160,6 @@ def _people(s) -> str:
     return aid
 
 
-def test_only_people_from_a_company_narrows_a_list_of_people(site):
-    s = site()
-    aid = _people(s)
-    total = s.table(aid, tab="answer", offset=0, limit=1)["total"]
-    r = s.post(aid, "/refine", {"text": "only people from bluepeak", "base_v": _v(s, aid), "open": True})
-    assert r.status_code == 200 and r.json()["kind"] == "local", r.text
-    page = s.table(aid, tab="answer", offset=0, limit=500)
-    assert 0 < page["total"] < total
-    for row in page["rows"]:
-        assert any("bluepeak" in str((c or {}).get("v") or "").casefold() for c in row["cells"].values())
-    (e,) = s.get(aid)["chat"]
-    assert e["state"] == "done" and e["rows"] == page["total"] and "bluepeak" in e["reply"]
-    assert s.get(aid)["found"] == total              # the first reply still says what was found
-    first = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "csv", "v": 1})
-    assert first.status_code == 200 and first.text.count("\n") >= total   # its files are the first list
-    r = s.post(aid, "/refine", {"text": "only people from qqzzyx", "base_v": _v(s, aid), "open": True})
-    assert r.status_code == 200 and r.json()["kind"] == "queued", r.text     # no row says it: the AI reads it
-    e = _settled(s, aid)
-    # the AI changed nothing: never a dead end ("I could not change the table that way"), it is asked as a new
-    # question (test_ask_chat_fixes3)
-    assert e["state"] == "new" and e["reply"] and e["note"] == web.ASKED_NEW
-    assert s.get(aid)["state"] == "done"                                    # the list is not rebuilt or failed
-    assert s.table(aid, tab="answer", offset=0, limit=1)["total"] == page["total"]
-
-
 def _settled(s, aid, timeout: float = 30) -> dict:
     """The last chat message, once the AI has answered it."""
     end = time.monotonic() + timeout
@@ -254,51 +171,13 @@ def _settled(s, aid, timeout: float = 30) -> dict:
         time.sleep(0.05)
 
 
-def test_a_word_is_matched_whole_not_inside_other_words(site):
-    s = site()
-    aid = _people(s)
-    r = s.post(aid, "/refine", {"text": "only ben", "base_v": _v(s, aid), "open": True})
-    assert r.json()["kind"] == "local", r.text
-    names = [row["cells"]["person"]["v"] for row in s.table(aid, tab="answer", offset=0, limit=50)["rows"]]
-    assert names and all("bench" not in n.casefold() and "benhamou" not in n.casefold() for n in names), names
-
-
-def test_leaving_out_a_company_needs_no_ai(site):
-    s = site()
-    aid = _people(s)
-    r = s.post(aid, "/refine", {"text": "leave out the acmetalent ones", "base_v": _v(s, aid), "open": True})
-    assert r.json()["kind"] == "local", r.text
-    rows = s.table(aid, tab="answer", offset=0, limit=500)["rows"]
-    assert rows and all("acmetalent" not in str(row["cells"]["company"].get("v") or "") for row in rows)
-
-
-def test_a_change_the_rules_cannot_make_to_a_list_goes_to_the_ai(site):
-    s = site()
-    aid = _people(s)
-    total = s.table(aid, tab="answer", offset=0, limit=1)["total"]
-    s.provider.refine_ops["the ones who are not colleagues"] = [
-        {"op": "filter_rows", "column": "company", "match": "not_contains", "value": "acmetalent"}]
-    r = s.post(aid, "/refine", {"text": "the ones who are not colleagues", "base_v": _v(s, aid), "open": True})
-    assert r.status_code == 200 and r.json()["kind"] == "queued", r.text
-    e = _settled(s, aid)
-    assert e["state"] == "done", e
-    left = s.table(aid, tab="answer", offset=0, limit=500)
-    assert 0 < left["total"] < total
-    assert all("acmetalent" not in str(row["cells"]["company"].get("v") or "") for row in left["rows"])
-    a = s.get(aid)
-    assert a["state"] == "done" and a["found"] == total
-    assert [q.purpose for q in s.provider.requests] == ["refine"]
-    sent = s.provider.requests[0].user
-    assert "fixed list" in sent and "Filters:" not in sent
-
-
 def test_a_question_for_everyone_but_some_is_narrowed_by_the_ai(site):
     s = site()
     everyone = _people(s)
     total = s.table(everyone, tab="answer", offset=0, limit=1)["total"]
     s.provider.refine_ops["everyone except acmetalent"] = [
         {"op": "filter_rows", "column": "company", "match": "not_contains", "value": "acmetalent"}]
-    r = s.c.post(s.url("/asks"), json={"request": "everyone except acmetalent"}, headers=H)
+    r = s.c.post(s.url("/asks"), json={"request": "everyone except acmetalent", "depth": "deep"}, headers=H)
     assert r.status_code == 201, r.text
     a = s.wait(r.json()["id"])
     assert a["state"] == "done" and a["route"] == "directory", a
@@ -311,32 +190,16 @@ def test_a_question_for_everyone_but_some_is_narrowed_by_the_ai(site):
 
 def test_a_question_for_everyone_the_ai_cannot_narrow_says_so(site):
     s = site()
-    r = s.c.post(s.url("/asks"), json={"request": "everyone except the grumpy ones"}, headers=H)
+    r = s.c.post(s.url("/asks"), json={"request": "everyone except the grumpy ones", "depth": "deep"}, headers=H)
     a = s.wait(r.json()["id"])
     assert a["state"] == "done" and "could not be narrowed" in (a.get("note") or ""), a
 
 
 def test_everyone_in_this_mailbox_needs_no_ai(site):
     s = site()
-    r = s.c.post(s.url("/asks"), json={"request": "Everyone in this mailbox"}, headers=H)
+    r = s.c.post(s.url("/asks"), json={"request": "Everyone in this mailbox", "depth": "deep"}, headers=H)
     assert r.json()["state"] == "done", r.text
     assert not s.provider.requests
-
-
-def test_a_list_message_the_ai_finds_to_be_another_question_is_asked(site):
-    s = site()
-    aid = _mail_list(s)
-    oracle = s.provider.chat
-
-    def chat(req):
-        if req.purpose == "refine":
-            return fake_ai.chat_result({"ops": [], "reply": "", "new_question": "List all emails from Ben"}, req)
-        return oracle(req)
-    s.provider.chat = chat
-    r = s.post(aid, "/refine", {"text": "the ones where somebody sounded upset", "base_v": _v(s, aid), "open": True})
-    assert r.json()["kind"] == "queued", r.text
-    e = _settled(s, aid)
-    assert e["state"] == "new" and e["reply"] == "List all emails from Ben"
 
 
 def test_a_change_left_working_when_the_work_ended_is_closed(site):
@@ -361,24 +224,6 @@ def test_a_change_just_typed_is_not_closed(site):
         a.add_chat("only the ones that matter", "", "working", task_id=task)
     (e,) = s.get(aid)["chat"]
     assert e["state"] == "working"
-
-
-def test_a_follow_up_on_a_mail_list_is_a_new_list_without_ai(site):
-    s = site()
-    aid = _mail_list(s)
-    r = s.post(aid, "/refine", {"text": "and the ones she sent us?", "base_v": _v(s, aid), "open": True})
-    assert r.status_code == 200 and r.json()["kind"] == "new", r.text
-    question = r.json()["question"]
-    assert question.startswith("List all emails we received from") and RHEA in question
-    body = {"request": r.json()["question"], "shown": "and the ones she sent us?", "from": {"ask": aid, "n": r.json()["n"]}}
-    new = s.c.post(s.url("/asks"), json=body, headers=H)
-    assert new.status_code == 201, new.text
-    a = s.wait(new.json()["id"])
-    assert a["state"] == "done" and a["kind"] == "mails"
-    with AskStore(manager.ask_dir(s.sid, new.json()["id"])) as st:
-        plan = st.plan()
-        assert plan.route == "mails" and plan.direction == "received" and RHEA in plan.person
-    assert not [q for q in s.provider.requests]
 
 
 @pytest.mark.parametrize("text,direction", [
@@ -547,45 +392,3 @@ def test_a_file_of_a_stopped_answer_is_named_partial(indexed_small, ask_runner):
         txt = askexport.build_txt(s, s.current_v()).decode("utf-8")
     assert "Stopped by you" not in txt and "Not finished" not in txt           # no status line in the file
 
-
-def test_a_file_of_a_changed_list_holds_the_changed_rows(site):
-    s = site()
-    aid = _people(s)
-    r = s.post(aid, "/refine", {"text": "only ben", "base_v": _v(s, aid), "open": True})
-    assert r.json()["kind"] == "local", r.text
-    doc = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"})
-    with zipfile.ZipFile(io.BytesIO(doc.content)) as z:
-        body = z.read("word/document.xml").decode()
-    # the file holds the list as the chat shows it now (the rows that mention ben), with no note about it
-    assert "Changed after it was found" not in body
-    data = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "json"}).json()
-    rows = s.c.get(s.url(f"/asks/{aid}/table"), params={"v": _v(s, aid), "tab": "answer", "limit": 500}).json()
-    assert len(data["tables"][0]["rows"]) == len(rows["rows"]) >= 1
-    assert all("ben" in " ".join(str(x) for x in r).lower() for r in data["tables"][0]["rows"])
-    pdf = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "pdf"})
-    assert pdf.status_code == 200 and pdf.content.startswith(b"%PDF-")
-
-
-def test_a_whole_question_after_a_list_of_emails_is_its_own_list(site):
-    s = site()
-    aid = _mail_list(s)
-    r = s.post(aid, "/refine", {"text": "emails we got last week of march 2024", "base_v": _v(s, aid), "open": True})
-    assert r.json()["kind"] == "new", r.text
-    body = {"request": r.json()["question"], "from": {"ask": aid, "n": r.json()["n"]}}
-    new = s.c.post(s.url("/asks"), json=body, headers=H)
-    with AskStore(manager.ask_dir(s.sid, new.json()["id"])) as st:
-        plan = st.plan()
-    assert plan.person is None and plan.direction == "received"
-    assert (plan.date_from, plan.date_to) == ("2024-03-25", "2024-03-31")
-
-
-def test_a_short_message_after_a_list_of_emails_changes_that_list(site):
-    s = site()
-    aid = _mail_list(s)
-    r = s.post(aid, "/refine", {"text": "and the last week of march 2024?", "base_v": _v(s, aid), "open": True})
-    assert r.json()["kind"] == "new", r.text
-    body = {"request": r.json()["question"], "from": {"ask": aid, "n": r.json()["n"]}}
-    new = s.c.post(s.url("/asks"), json=body, headers=H)
-    with AskStore(manager.ask_dir(s.sid, new.json()["id"])) as st:
-        plan = st.plan()
-    assert RHEA in (plan.person or "") and (plan.date_from, plan.date_to) == ("2024-03-25", "2024-03-31")

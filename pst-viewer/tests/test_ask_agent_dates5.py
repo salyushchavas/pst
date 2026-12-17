@@ -21,6 +21,9 @@ from pstviewer import askagent
 from test_ask_agent_values4 import (KAVYA, INTERVIEW, OWNER, STATS, TODAY, _act, _bad, _box, _check, _finish, _notes,
                                     _run, _scripted)
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 ONBOARD = ("#106 | 2024-01-09 10:00 | From: Rhea Castellan <rhea@bluepeak.test> | To: Dana Whitfield "
            "<dana@acmetalent.test> | Subject: Rafael Montbrun - onboarding\nHi Dana, Rafael Montbrun has joined Contoso "
            "Health on 01/08/2024 through Bluepeak Systems at $66/hr C2C.")

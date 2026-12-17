@@ -199,7 +199,7 @@ def _wait(s, aid, timeout: float = 30) -> dict:
 
 def _narrowed(s) -> tuple[str, dict]:
     s.provider.refine_ops[EXCEPT_ACME] = NO_ACME
-    r = s.c.post(s.url("/asks"), json={"request": EXCEPT_ACME}, headers=H)
+    r = s.c.post(s.url("/asks"), json={"request": EXCEPT_ACME, "depth": "deep"}, headers=H)
     assert r.status_code == 201, r.text
     a = _wait(s, r.json()["id"])
     assert a["state"] == "done" and a["route"] == "directory" and a["kind"] == "question", a
@@ -224,7 +224,7 @@ def test_everyone_except_is_not_shown_done_until_the_ai_has_narrowed_it(site):
         return oracle_chat(req)
 
     s.provider.chat = chat
-    aid = s.c.post(s.url("/asks"), json={"request": EXCEPT_ACME}, headers=H).json()["id"]
+    aid = s.c.post(s.url("/asks"), json={"request": EXCEPT_ACME, "depth": "deep"}, headers=H).json()["id"]
     try:
         assert asked.wait(20)
         a = s.get(aid)
@@ -240,83 +240,6 @@ def test_everyone_except_is_not_shown_done_until_the_ai_has_narrowed_it(site):
     assert a["state"] == "done" and a["label"] == NARROWED and a["progress"]["rows"] == 102, a
     assert not a["progress"]["narrowing"] and a["found"] is None and a["found_v"] == a["current_v"] == 2
     assert s.table(aid, tab="answer", offset=0, limit=1)["total"] == 102
-
-
-def test_the_first_reply_counts_and_downloads_what_the_question_found(site):
-    s = site()
-    aid, a = _narrowed(s)
-    assert a["found"] is None and a["found_v"] == 2
-    # a file of the answer, or a reply that changed nothing, leaves the first reply as it is
-    r = s.post(aid, "/refine", {"text": "as excel", "base_v": a["current_v"], "open": True})
-    assert r.json()["kind"] == "file", r.text
-    s.provider.refine_ops.pop(NOT_COLLEAGUES, None)
-    r = s.post(aid, "/refine", {"text": "the ones who were in the zephyrine talks", "base_v": a["current_v"],
-                                "open": True})
-    assert r.json()["kind"] == "queued", r.text
-    a = _wait(s, aid)
-    # the AI changed nothing: asked as a new question, never a dead end (test_ask_chat_fixes3)
-    assert [e["state"] for e in a["chat"]] == ["file", "new"], a["chat"]
-    assert a["found"] is None and a["current_v"] == 2
-    # a change typed after it: the first reply still says, and downloads, the 102 the question found
-    r = s.post(aid, "/refine", {"text": "leave out the bluepeak ones", "base_v": a["current_v"], "open": True})
-    assert r.json()["kind"] == "local", r.text
-    a = s.get(aid)
-    assert a["current_v"] == 3 and a["found"] == 102 and a["found_v"] == 2, a
-    first = _csv_rows(s, aid, a["found_v"])
-    assert len(first) == 102 and not [row for row in first if "acmetalent" in ",".join(row)]
-    assert len(_csv_rows(s, aid, a["current_v"])) == s.table(aid, tab="answer", offset=0, limit=1)["total"] < 102
-
-
-def test_a_list_asked_as_a_question_keeps_its_label_while_the_ai_changes_it(site):
-    s = site()
-    aid, a = _narrowed(s)
-    assert a["label"] == NARROWED
-    s.provider.refine_ops["the ones who are not vendors"] = NO_BLUEPEAK
-    oracle_chat, release, asked = s.provider.chat, threading.Event(), threading.Event()
-
-    def chat(req):
-        if req.purpose == "refine":
-            asked.set()
-            assert release.wait(20)
-        return oracle_chat(req)
-
-    s.provider.chat = chat
-    r = s.post(aid, "/refine", {"text": "the ones who are not vendors", "base_v": a["current_v"], "open": True})
-    assert r.json()["kind"] == "queued", r.text
-    try:
-        assert asked.wait(20)
-        a = s.get(aid)
-        assert a["state"] == "done" and a["label"] == NARROWED, a        # never "Starting…" or "Waiting"
-    finally:
-        release.set()
-    a = _wait(s, aid)
-    assert a["state"] == "done" and a["label"] == NARROWED and a["chat"][-1]["state"] == "done", a
-    assert a["progress"]["rows"] == s.table(aid, tab="answer", offset=0, limit=1)["total"] < 102
-    listed = {x["id"]: x for x in s.c.get(s.url("/ask/status")).json()["asks"]}
-    assert listed[aid]["label"] == NARROWED
-
-
-def test_could_not_be_narrowed_stays_with_the_question_and_its_files(site):
-    s = site()
-    r = s.c.post(s.url("/asks"), json={"request": "everyone except the grumpy ones"}, headers=H)
-    aid = r.json()["id"]
-    a = _wait(s, aid)
-    assert a["state"] == "done" and a["not_narrowed"] == askjob.NOTE_NOT_NARROWED, a
-    ask_dir = manager.ask_dir(s.sid, aid)
-    with AskStore(ask_dir) as st:
-        assert st.get("not_narrowed") == {"why": ""}          # kept in ask.db, not only in state.json
-    doc = _docx_text(s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"}).content)
-    assert askjob.FILE_NOT_NARROWED in doc
-    assert askjob.FILE_NOT_NARROWED in _file_words(ask_dir)
-    # a change the AI makes later keeps it (state.json's note is rewritten by every round)
-    s.provider.refine_ops[NOT_COLLEAGUES] = NO_ACME
-    r = s.post(aid, "/refine", {"text": NOT_COLLEAGUES, "base_v": a["current_v"], "open": True})
-    assert r.json()["kind"] == "queued", r.text
-    a = _wait(s, aid)
-    assert a["chat"][-1]["state"] == "done" and a["state"] == "done"
-    assert a["not_narrowed"] == askjob.NOTE_NOT_NARROWED and a["note"] == askjob.NOTE_NOT_NARROWED, a
-    doc = _docx_text(s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"}).content)
-    assert askjob.FILE_NOT_NARROWED in doc and "Changed after it was found" not in doc   # the list, no history
 
 
 def test_files_of_a_list_the_ai_narrowed_or_changed_do_not_say_no_ai(site):
@@ -335,38 +258,12 @@ def test_files_of_a_list_the_ai_narrowed_or_changed_do_not_say_no_ai(site):
     assert _how(manager.ask_dir(s.sid, everyone)) == askexport.DIRECTORY_NOTE
 
 
-def test_a_refused_key_during_a_change_switches_ask_off_but_keeps_the_list(site, monkeypatch):
-    s = site()
-    monkeypatch.setattr(manager, "ai_broken", None)           # put back after the test
-    aid = s.ask("Everyone in this mailbox", kind="directory").json()["id"]
-    a = _wait(s, aid)
-    oracle_chat = s.provider.chat
-
-    def chat(req):
-        if req.purpose == "refine":
-            raise fake_ai.make_error(AuthFailed)
-        return oracle_chat(req)
-
-    s.provider.chat = chat
-    r = s.post(aid, "/refine", {"text": NOT_COLLEAGUES, "base_v": a["current_v"], "open": True})
-    assert r.json()["kind"] == "queued", r.text
-    a = _wait(s, aid)
-    assert a["state"] == "done" and a["label"] == EVERYONE and a["partial"] is False, a
-    assert a["chat"][-1]["state"] == "error" and askjob.LABEL_AUTH in a["chat"][-1]["reply"]
-    end = time.monotonic() + 10
-    while manager.ai_broken is None and time.monotonic() < end:
-        time.sleep(0.05)
-    assert manager.ai_broken == "auth"
-    name = s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"}).headers["content-disposition"]
-    assert "-partial" not in name
-
-
 def test_stop_on_a_narrowing_waiting_for_the_allowance_keeps_everyone_and_says_so(site, monkeypatch):
     s = site()
     s.provider.refine_ops[EXCEPT_ACME] = NO_ACME
     provider = ScriptedProvider([fake_ai.quota(time.time() + 3600)], fallback=s.provider)
     monkeypatch.setattr(manager, "ask_launcher", fake_ai.thread_ask_launcher(provider))
-    aid = s.c.post(s.url("/asks"), json={"request": EXCEPT_ACME}, headers=H).json()["id"]
+    aid = s.c.post(s.url("/asks"), json={"request": EXCEPT_ACME, "depth": "deep"}, headers=H).json()["id"]
     end = time.monotonic() + 20
     while not (s.get(aid)["state"] == "paused" and manager.sessions[s.sid].ask_running != aid):
         assert time.monotonic() < end       # paused, and its child has ended (it waits in the queue)

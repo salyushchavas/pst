@@ -17,6 +17,9 @@ import pytest
 from pstviewer import askagent
 from test_ask_agent_check2 import BLUEPEAK, KAVYA, TODAY, _box, _check, _notes, _run, _scripted
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 NLU = askagent.NOT_LOOKED_UP
 LOOK = "You have not looked anything up"
 

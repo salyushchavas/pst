@@ -18,6 +18,9 @@ import pytest
 import fake_ai
 from pstviewer import askagent, indexdb
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 TODAY = date(2024, 7, 1)
 
 # The synthetic mailbox's own emails (tests/synth.py), as the tools print them

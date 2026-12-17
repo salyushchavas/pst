@@ -22,6 +22,9 @@ from pstviewer.aitypes import BadOutput, Refused
 from pstviewer.askstore import AskStore
 from test_ask_api import H, site  # noqa: F401  (site is a fixture)
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 
 def _box(session, paid=False, **kw):
     conn = indexdb.open_mail(session.dir)
@@ -537,7 +540,7 @@ def test_files_keep_the_answers_shape_and_numbered_sources(indexed_small, ask_ru
 # ---------------------------------------------------------------------------------------------- the chat
 @pytest.mark.agent
 @pytest.mark.ai_first
-def test_a_message_after_an_answer_in_words_is_a_file_or_the_next_question(site):
+def test_a_message_after_an_answer_in_words_is_the_next_question(site):
     from pstviewer.sessions import manager
     s = site(ASK_AGENT=True, ASK_AI_FIRST=True)
     aid = s.ask("what did the vendor say about the java role?").json()["id"]
@@ -556,9 +559,9 @@ def test_a_message_after_an_answer_in_words_is_a_file_or_the_next_question(site)
     assert b["state"] == "done" and re.fullmatch(r"\*\*[\d,]+\*\* emails match\.", b["answer"]["text"])
     with AskStore(manager.ask_dir(s.sid, r.json()["id"])) as st:
         assert st.get("earlier_ask") == aid
-    # "as a pdf" is a file of this answer
+    # "as a pdf" goes to the AI as typed, with this answer (every format downloads under it anyway)
     f = s.post(aid, "/refine", {"text": "as a pdf", "base_v": v, "open": True}).json()
-    assert f["kind"] == "file" and f["fmt"] == "pdf"
+    assert f["kind"] == "new" and f["question"] == "as a pdf"
 
 
 @pytest.mark.agent

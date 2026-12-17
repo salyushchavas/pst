@@ -24,6 +24,9 @@ from test_ask_agent_product import _ask_dir, _Lookup, _step, _steps
 from test_ask_agent_product4 import _NODE, _js_want, _no_plan, _weekly
 from test_ask_api import H, site  # noqa: F401  (site is a fixture)
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 
 # ---------------------------------------------------------------------------------------------- r5-fixed-a-8
 REWORKS5 = ["make a table of that", "can you make a table of that?", "same but as a table", "tabulate it",
@@ -89,21 +92,6 @@ OWN = ["ok so how much will it cost", "ok, and what about 2023", "not from Rhea"
        "leave out acmetalent", "thanks, and who sent the most?", "only the ones in 2024"]
 
 
-@pytest.mark.parametrize("text", NOT_START)
-def test_a_negation_or_a_thank_you_at_the_start_card_never_starts(text):
-    assert web._said_at_start(text) == "no"
-
-
-@pytest.mark.parametrize("text", START)
-def test_a_yes_at_the_start_card_still_starts(text):
-    assert web._said_at_start(text) == "yes"
-
-
-@pytest.mark.parametrize("text", OWN)
-def test_anything_else_at_the_start_card_is_still_its_own(text):
-    assert web._said_at_start(text) is None
-
-
 def _deep(s, q="what about the invoice?"):
     r = s.c.post(s.url("/asks"), json={"request": q, "kind": "question", "depth": "deep"}, headers=H)
     aid = r.json()["id"]
@@ -113,18 +101,17 @@ def _deep(s, q="what about the invoice?"):
 
 
 @pytest.mark.ai_first
-@pytest.mark.parametrize("text", ["ok not yet", "ok forget it", "thanks", "ok thanks", "ok got it", "ok leave it"])
-def test_a_negation_or_thanks_typed_at_a_waiting_card_reads_nothing_and_asks_nothing(site, text):
-    """r5-fixed-a-9: these became "what about the invoice? (follow-up: ok not yet)", a duplicate question with a
-    card of its own; "ok thanks" pressed Start and paid for the whole read."""
+@pytest.mark.parametrize("text", NOT_START[:4] + START[:4] + OWN[:4])
+def test_nothing_typed_at_a_waiting_start_card_is_read_by_a_rule(site, text):
+    """r5-fixed-a-9 read "ok thanks", "yes go ahead" … typed at a waiting Start card with lists of words. The owner
+    (2026-12-17): no list of phrases decides anything. Whatever is typed goes to the AI as typed; the card waits
+    for its own Start button."""
     s = site(ASK_AI_FIRST=True)
     aid, a = _deep(s)
-    n0 = len(s.provider.requests)
     j = s.post(aid, "/refine", {"text": text, "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "said" and j["reply"] == web.NOT_STARTED and not j.get("started")
+    assert j["kind"] == "new" and j["question"] == text and not j.get("started")
     b = s.get(aid)
-    assert b["confirm"] and b["stopped"] and len(s.provider.requests) == n0
-    assert [e["state"] for e in b["chat"]] == ["said"]
+    assert b["confirm"] and b["stopped"]
 
 
 # ---------------------------------------------------------------------------------------------- r5-product-3
@@ -133,23 +120,6 @@ def _answered(s, q="emails from Rhea Castellan"):
     a = s.wait(aid)
     assert a["state"] == "done" and not a.get("confirm"), a["state"]
     return aid, a
-
-
-@pytest.mark.ai_first
-@pytest.mark.parametrize("text", ["yes go ahead", "go ahead", "start reading", "yes please"])
-def test_yes_after_another_question_presses_the_waiting_card(site, text):
-    """r5-product-3: "yes go ahead" typed under a later answer became a new AI question "yes go ahead" with its own
-    card, while the first card kept waiting."""
-    s = site(ASK_AI_FIRST=True)
-    first, _ = _deep(s)
-    aid, a = _answered(s)
-    j = s.post(aid, "/refine", {"text": text, "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "said" and j.get("started") is True and j.get("ask") == first, j
-    assert "what about the invoice?" in j["reply"]
-    b = s.wait(first, states={"done", "failed"})
-    assert not b["confirm"] and not b["stopped"]
-    assert [e["state"] for e in s.get(aid)["chat"]] == ["said"]           # no new question
-    assert all(x["id"] in (first, aid) for x in s.c.get(s.url("/asks")).json().get("asks", []))
 
 
 @pytest.mark.ai_first
@@ -207,11 +177,12 @@ def test_a_request_that_opens_with_the_format_downloads_it(text, route, fmt):
 
 
 @pytest.mark.skipif(_NODE, reason="needs node")
-def test_the_page_reads_a_leading_format_as_the_server_does():
+def test_the_page_starts_no_file_for_a_leading_format():
+    """askchat.wants_for (the old check path) as before; the page reads no format from a question any more."""
     cases = [(t, r) for t, r, _ in LEADING]
     want = [askchat.wants_for(t, r) for t, r in cases]
     assert want == [f for _, _, f in LEADING]
-    assert _js_want(cases) == want
+    assert _js_want(cases) == [None] * len(cases)
 
 
 # ---------------------------------------------------------------------------------------------- r5-product-4

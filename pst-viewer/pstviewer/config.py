@@ -205,6 +205,10 @@ ASK_AI_FIRST = _int("PSTV_ASK_AI_FIRST", 1) != 0
 # A question answered in words: the AI searches, counts and reads the emails itself, step by step (askagent),
 # instead of one answer from the best-matching conversations. Off (0): the one-request answer.
 ASK_AGENT = _int("PSTV_ASK_AGENT", 1) != 0
+# The old answer check: an answer sent back once to the AI to repair values no email showed, then those values left
+# out ("Not stated", rows dropped) and notes added. Off (the default): the AI's answer is shown exactly as it wrote
+# it, whole; the check never changes or delays it (owner, 2026-12-17). On: the old path, kept for its tests.
+ASK_CHECK_REPAIR = _int("PSTV_ASK_CHECK_REPAIR", 0) != 0
 AI_QUEUE_MAX = _bounded(_int("PSTV_AI_QUEUE_MAX", 10), 1, 100)
 # On the office site, one browser, or one network address, may use at most this share of the day's AI allowance
 # (tokens and requests, over a rolling 24 hours), so one person cannot use it up for everyone. 1 = no limit.

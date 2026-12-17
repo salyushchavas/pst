@@ -98,6 +98,7 @@ def sample_extract(req):
 
 @pytest.mark.agent
 @pytest.mark.ai_first
+@pytest.mark.planned
 def test_report_from_mail_to_download(site, monkeypatch, tmp_path):
     s = site(GROQ_BASE_URL=UNROUTABLE)
 
@@ -208,9 +209,11 @@ def test_nonstaffing_lookup_to_xlsx(indexed_small, ask_runner):
     def agent(req):
         if not _steps(req):
             return _step("search", query="confirmed", order="newest")
+        # the AI writes the columns asked for, in order, a blank where the emails say nothing (SYSTEM); the app
+        # shows and files its table as written, never reordering or filling it
         rows = _shown(req)
-        body = "\n".join(f"| {subject} | {sender} [#{i}] |" for i, sender, subject in rows)
-        return {"content": f"| Topic | Author |\n|---|---|\n{body}"}
+        body = "\n".join(f"| {sender} | {subject} | [#{i}] |" for i, sender, subject in rows)
+        return {"content": f"| Author | Topic | Rating |\n|---|---|---|\n{body}"}
 
     query = "Make a reading log\nColumns: Author, Topic, Rating\nExport the answer as Excel."
     _, ask_dir = ask_runner(indexed_small, query, _Lookup(indexed_small.truth, agent=agent))

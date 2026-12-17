@@ -24,17 +24,44 @@ FAKE_KEY = "gsk_test_" + "0" * 40          # never a real key; GROQ_BASE_URL sta
 WAIT_S = 60
 
 
+class _Made:
+    """What POST /asks answers, for a question started on the manager (Site.depth "planned")."""
+
+    def __init__(self, status_code: int, body: dict):
+        self.status_code, self._body = status_code, body
+        self.text = json.dumps(body)
+
+    def json(self) -> dict:
+        return self._body
+
+
 class Site:
     """One running app with one synthetic mailbox registered for the first browser."""
 
-    def __init__(self, main: TestClient, sid: str, truth: dict, provider: OracleProvider):
+    def __init__(self, main: TestClient, sid: str, truth: dict, provider: OracleProvider, depth: str | None = None):
         self.c, self.sid, self.truth, self.provider = main, sid, truth, provider
+        # A question typed in the chat in Moderate goes to the lookup AI as typed. The list and table engines are
+        # reached as In depth reaches them: "deep" (tests marked in_depth) asks In depth and presses Start once;
+        # "planned" (tests marked planned) starts the question on the manager with no plan, so it is planned (PLAN,
+        # or the rules without the AI) and read as a Moderate read is (what the search found, no Start)
+        self.depth = depth
+        self._started: set[str] = set()
 
     def url(self, tail: str = "") -> str:
         return f"/api/sessions/{self.sid}{tail}"
 
     def ask(self, request: str, *, kind: str = "question", client: TestClient | None = None):
-        return (client or self.c).post(self.url("/asks"), json={"request": request, "kind": kind}, headers=H)
+        if self.depth == "planned" and client is None:
+            owner = manager.sessions[self.sid].owner
+            try:
+                aid, state = manager.start_ask(self.sid, owner, request, kind)
+                if kind in askstore.STATIC_KINDS and state == "searching":
+                    state = manager.build_static(self.sid, aid)
+            except sessions.SessionError as e:
+                return _Made(e.status, {"error": str(e), "code": e.code})
+            return _Made(201, {"id": aid, "state": state})
+        body = {"request": request, "kind": kind, **({"depth": self.depth} if self.depth == "deep" else {})}
+        return (client or self.c).post(self.url("/asks"), json=body, headers=H)
 
     def get(self, aid: str, client: TestClient | None = None) -> dict:
         r = (client or self.c).get(self.url(f"/asks/{aid}"))
@@ -45,6 +72,14 @@ class Site:
         end = time.monotonic() + timeout
         while True:
             a = self.get(aid)
+            if self.depth == "deep" and a["state"] == "partial" and a.get("confirm") and aid not in self._started:
+                # In depth shows what its read will cost and waits for Start: pressed once, as the user does
+                self._started.add(aid)
+                assert self.post(aid, "/continue").status_code == 200
+                while self.get(aid)["state"] == "partial":       # until the read has started
+                    assert time.monotonic() < end, "In depth did not start"
+                    time.sleep(0.02)
+                continue
             if a["state"] in states:
                 return a
             assert time.monotonic() < end, f"ask still {a['state']}: {a['label']}"
@@ -81,7 +116,7 @@ def _register(owner_raw: str, src) -> str:
 
 
 @pytest.fixture()
-def site(tmp_path, monkeypatch, indexed_small):
+def site(tmp_path, monkeypatch, indexed_small, request):
     """site(key=True, delay=0, **config) -> Site. The first call starts the app."""
     opened: list[TestClient] = []
     web._fails_by_ip.clear()
@@ -107,7 +142,8 @@ def site(tmp_path, monkeypatch, indexed_small):
         opened.append(main)
         main.get("/static/icon.svg")               # the browser gets its signed owner cookie
         sid = _register(main.cookies.get("pstv_owner"), indexed_small)
-        return Site(main, sid, indexed_small.truth, provider)
+        depth = "deep" if "in_depth" in request.keywords else "planned" if "planned" in request.keywords else None
+        return Site(main, sid, indexed_small.truth, provider, depth=depth)
 
     yield make
     for c in opened:
@@ -141,6 +177,7 @@ def test_config_shows_ask_without_the_key(site):
 
 
 # ---------------------------------------------------------------------------------------------- the life of an ask
+@pytest.mark.planned
 def test_create_poll_table_with_sources(site):
     s = site()
     st = s.c.get(s.url("/ask/status")).json()
@@ -168,6 +205,7 @@ def test_create_poll_table_with_sources(site):
     assert kinds and None not in kinds
 
 
+@pytest.mark.planned
 def test_ops_undo_and_stale_versions(site):
     s = site()
     aid = s.ask(synth.Q_JAVA_2024).json()["id"]
@@ -191,6 +229,7 @@ def test_ops_undo_and_stale_versions(site):
     assert s.post(aid, "/ops", {"ops": [{"op": "sort"}], "base_v": "1"}).status_code == 400
 
 
+@pytest.mark.planned
 def test_counts_shown_follow_the_table_after_a_change(site):
     """Deleting a row changes the Done line and the History count; Undo brings them back."""
     s = site()
@@ -210,6 +249,7 @@ def test_counts_shown_follow_the_table_after_a_change(site):
     assert a["progress"]["rows"] == rows and f"· {rows} rows ·" in a["label"]
 
 
+@pytest.mark.planned
 def test_refine_local_then_queued(site):
     s = site()
     aid = s.ask(synth.Q_JAVA_2024).json()["id"]
@@ -245,6 +285,7 @@ def _refine_tasks(s: Site, aid: str) -> list:
         return a.tasks(kinds=("refine",))
 
 
+@pytest.mark.planned
 def test_one_typed_change_for_the_ai_at_a_time(site):
     """A second change for the AI while the first is being worked on is refused and leaves no task behind;
     so is AI work on a finished question while the same browser has another question running."""
@@ -285,6 +326,7 @@ def test_one_typed_change_for_the_ai_at_a_time(site):
     s.wait(other)
 
 
+@pytest.mark.planned
 def test_stop_continue_download_and_delete(site):
     s = site(delay=0.15)
     aid = s.ask(synth.Q_JAVA_2024).json()["id"]
@@ -408,6 +450,7 @@ def test_chunked_body_over_64kb_is_refused(site):
 
 
 # ---------------------------------------------------------------------------------------------- directory and privacy
+@pytest.mark.in_depth
 def test_directory_returns_done_at_once(site):
     s = site()
     r = s.ask(synth.Q_DIRECTORY, kind="directory")

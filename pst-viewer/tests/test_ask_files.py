@@ -135,6 +135,7 @@ def _ask(s, text):
     return aid, a
 
 
+@pytest.mark.in_depth
 def test_asked_in_the_chat_it_is_built_at_once_without_the_ai(site):
     s = site()
     before = len(s.provider.requests)
@@ -151,6 +152,7 @@ def test_asked_in_the_chat_it_is_built_at_once_without_the_ai(site):
     assert r.status_code == 200 and r.content
 
 
+@pytest.mark.in_depth
 def test_every_file_listed_downloads_as_one_zip(site):
     s = site()
     aid, a = _ask(s, "all pdfs")
@@ -162,19 +164,13 @@ def test_every_file_listed_downloads_as_one_zip(site):
     assert all(z.read(n) for n in names)
 
 
-def test_how_many_counts_attachments(site):
-    s = site()
-    aid, a = _ask(s, "all pdfs")
-    r = s.post(aid, "/refine", {"text": "how many?", "base_v": a.get("v") or 1, "open": True}).json()
-    assert "attachment" in r["reply"], r
-
-
 # ---------------------------------------------------------------------------------------------- more formats
 import json  # noqa: E402
 
 
 @pytest.mark.parametrize("fmt, ctype, ext", [("json", "application/json", ".json"), ("txt", "text/plain", ".txt"),
                                              ("md", "text/markdown", ".md"), ("html", "text/html", ".html")])
+@pytest.mark.in_depth
 def test_an_answer_downloads_in_every_format_with_every_row(site, fmt, ctype, ext):
     s = site()
     aid, a = _ask(s, "emails we sent to rhea@bluepeak.test")
@@ -215,6 +211,7 @@ def test_a_web_page_never_runs_what_an_email_says(site, monkeypatch):
     assert "<script>alert" not in page and "&lt;script&gt;" in page
 
 
+@pytest.mark.in_depth
 def test_the_emails_behind_an_answer_download_as_one_zip(site):
     s = site()
     aid, a = _ask(s, "emails we sent to rhea@bluepeak.test")
@@ -237,27 +234,6 @@ def test_attachments_of_a_mail_list_download_too(site):
         assert "_index.csv" in names and len(names) > 1
     else:
         assert "no attachments" in r.json()["error"]
-
-
-@pytest.mark.parametrize("text, fmt", [("as json", "json"), ("make it a text file", "txt"), ("markdown please", "md"),
-                                       ("as a web page", "html"), ("zip of the emails", "emails"),
-                                       ("download the attachments", "attachments")])
-def test_a_format_typed_in_the_chat_is_just_that_file(site, text, fmt):
-    s = site()
-    aid, a = _ask(s, "emails we sent to rhea@bluepeak.test")
-    r = s.post(aid, "/refine", {"text": text, "base_v": a.get("v") or 1, "open": True}).json()
-    assert r["kind"] == "file" and r["fmt"] == fmt, r
-    assert f"format={fmt}" in r["download"]["url"]
-
-
-def test_a_zip_typed_after_a_list_of_files_is_those_files(site):
-    s = site()
-    aid, a = _ask(s, "all resumes")
-    r = s.post(aid, "/refine", {"text": "as a zip", "base_v": a.get("v") or 1, "open": True}).json()
-    assert r["fmt"] == "attachments", r
-    aid2, a2 = _ask(s, "emails we sent to rhea@bluepeak.test")
-    r = s.post(aid2, "/refine", {"text": "as a zip", "base_v": a2.get("v") or 1, "open": True}).json()
-    assert r["fmt"] == "emails", r
 
 
 def test_unknown_formats_are_refused(site):

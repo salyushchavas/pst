@@ -23,6 +23,9 @@ from pstviewer import askagent
 from test_ask_agent_values4 import (BLUEPEAK, BP_SENDERS, BY_DOMAIN, BY_MONTH, BY_SENDER, KAVYA, OWNER, RHEA_MONTHS,
                                     SANJAY, TODAY, _box, _check, _finish, _note, _notes, _run, _scripted)
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 
 def _bad(c, text):
     return askagent.review({"tool": "answer", "answer": text, "columns": None, "rows": None, "emails_query": None,

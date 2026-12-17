@@ -37,6 +37,9 @@ from test_ask_agent_product import APP_JS, _ask_dir, _Lookup, _shown, _state, _s
 from test_ask_api import H, site  # noqa: F401  (site is a fixture)
 from test_ask_export import read_sheet, sheet_names, table_rows, tables_of
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 COUNT_Q = "how many emails mention java?"
 
 
@@ -129,7 +132,7 @@ def test_an_answer_from_a_few_of_many_matching_emails_says_of_how_many(indexed_s
         assert total > 8 and ans["matched"] == total
         assert st.get("list_label") == f"Answered from 1 of the {total:,} emails that match."
         out = web._answer(st)
-        assert out["read_note"] == f"Answered from 1 of the {total:,} emails that match."
+        assert not out.get("read_note")          # the chat adds no sentence of its own under the AI's answer
 
 
 # ---------------------------------------------------------------------------------------------- r2-fixed-b-8
@@ -159,9 +162,9 @@ def _looking(counter: dict):
 
 @pytest.mark.agent
 @pytest.mark.ai_first
-def test_a_free_plan_follow_up_keeps_its_lookups(indexed_small, ask_runner, tmp_path):
-    """r2-fixed-b-8: on the free plan a follow-up's earlier answer (up to 1,900 characters) took the room of a
-    lookup: 2 lookups, against 3-4 for the same question asked alone. Its words are cut first now."""
+def test_a_free_plan_follow_up_is_given_the_earlier_answer_whole(indexed_small, ask_runner, tmp_path):
+    """r2-fixed-b-8 cut a follow-up's earlier answer on the free plan to keep room for a third lookup. The owner
+    (2026-12-17): the chat's earlier answers are given to the AI whole, never cut; it still looks things up."""
     long = " ".join(f"Vendor {k} [1] said the java role pays well and starts soon." for k in range(60))
     plain, follow = {}, {}
     q = "and which of them replied last?"
@@ -171,8 +174,10 @@ def test_a_free_plan_follow_up_keeps_its_lookups(indexed_small, ask_runner, tmp_
     ask_runner(indexed_small, q, prov, ask_dir=_earlier_pair(tmp_path, long, q))
     first = next(r for r in prov.requests if r.purpose == "agent")
     earlier = first.user.split("Earlier in this chat", 1)[1].split("\n\n", 1)[0]
-    assert plain["looks"] >= 3 and follow["looks"] >= 3
-    assert len(earlier) <= 950 and "…" in earlier
+    # the whole earlier answer (60 sentences) takes room the free plan's one request would give a third lookup:
+    # the owner's choice (whole, never cut); the follow-up still looks things up twice before it answers
+    assert plain["looks"] >= 3 and follow["looks"] >= 2
+    assert earlier.count("said the java role pays well") == 60 and "Vendor 59 " in earlier and "…" not in earlier
 
 
 # ---------------------------------------------------------------------------------------------- r2-product-1
@@ -312,7 +317,7 @@ function h(tag, props, ...kids) {
   const el = { tag, props: props || {}, kids: [], append(...k) { for (const x of k.flat(Infinity)) if (x !== null && x !== undefined && x !== false) this.kids.push(x); } };
   el.append(...kids); return el;
 }
-const plainDates = (s) => s, plural = (n, w) => `${n} ${w}s`;
+const plainDates = (s) => s, plural = (n, w) => `${n} ${w}s`, num = (n) => String(n);
 function askCite(x, n) { return x ? h("a", null, String(n)) : null; }
 const ASK_BULLET = /^(?:[-*•]|\d{1,2}[.)])\s+/;
 function render(n) {
@@ -355,9 +360,11 @@ def test_the_chat_shows_italics_code_rules_and_quotes():
 
 @pytest.mark.skipif(_NODE, reason="needs node")
 def test_a_table_in_the_text_keeps_every_cell_and_escaped_pipes():
-    """r2-fixed-a-8: a row wider than the header lost its last cells, and "a \\| b" was split into two cells."""
+    """r2-fixed-a-8: a row wider than the header lost its last cells, and "a \\| b" was split into two cells. Every
+    table gets one S.No column first (owner)."""
     (grid,) = _render_js(["| Name | Terms |\n|---|---|\n| Ravi | C2C \\| W2 | extra |"])
-    assert "<td>C2C | W2</td>" in grid and "<td>extra</td>" in grid and grid.count("<th>") == 3
+    assert "<td>C2C | W2</td>" in grid and "<td>extra</td>" in grid and grid.count("<th>") == 4
+    assert "<th>S.No</th><th>Name</th>" in grid and "<td>1</td><td>Ravi</td>" in grid
 
 
 def test_the_sticky_second_column_is_only_for_tables_with_a_row_number():
@@ -552,22 +559,6 @@ def test_the_new_question_is_looked_up_with_the_table_not_planned_alone(site):
     assert purposes == {"agent"}                    # looked up with the answer before: no PLAN, no table read
 
 
-@pytest.mark.ai_first
-def test_as_excel_after_a_table_downloads_with_no_ai(site):
-    """r2-product-8: "as excel" typed after a table or a list cost an AI call (REFINE read it first) and never
-    started the download, unlike after an answer in words."""
-    s = site(ASK_AI_FIRST=True)
-    aid = s.ask(synth.Q_JAVA_2024).json()["id"]
-    a = s.wait(aid)
-    assert a["state"] == "done" and a["route"] == "table"
-    n0 = len(s.provider.requests)
-    j = s.post(aid, "/refine", {"text": "as excel please", "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "file" and j["download"]["format"] == "xlsx" and j["download"]["v"] == a["current_v"]
-    assert len(s.provider.requests) == n0
-    r = s.c.get(j["download"]["url"])
-    assert r.status_code == 200 and r.content[:2] == b"PK"
-
-
 def _cites_nothing(req):
     if not _steps(req):
         return _step("search", query="zebra xylophone quartz")
@@ -587,8 +578,9 @@ def test_a_zip_of_an_answer_that_cites_no_email_is_never_offered(site, monkeypat
     assert a["answer"]["agent"] and not a["answer"]["sources"]
     assert a["zips"] == {"emails": 0, "attachments": 0}
     for text in ("as a zip", "zip of the attachments"):
+        # typed in the chat, it goes to the AI as typed (no app sentence in its place)
         j = s.post(aid, "/refine", {"text": text, "base_v": a["current_v"], "open": True}).json()
-        assert j["kind"] == "said" and j["reply"] == web.NO_EMAILS_TO_ZIP and "download" not in j
+        assert j["kind"] == "new" and j["question"] == text and "download" not in j
 
 
 @pytest.mark.agent
@@ -611,48 +603,6 @@ def test_the_page_hides_a_zip_that_holds_nothing():
     assert "askZipHolds(d, fmt)" in body
     assert "!askZipHolds(this.d, fmt)" in js                 # the answer's own page too
     assert 'if (err.final) return [h("p", { class: "chat-error" }, err.msg)];' in js   # no Try again on share_used
-
-
-@pytest.mark.agent
-@pytest.mark.ai_first
-def test_show_me_those_emails_lists_exactly_the_emails_cited(site):
-    """r2-fixed-b-7: "show me those emails" after an answer citing 2 emails was asked again, and the lookup could
-    only list everything a search matched (120 emails). Now the 2 it cites, listed with no AI."""
-    s = site(ASK_AGENT=True, ASK_AI_FIRST=True)
-    q = "what did the vendor say about the java role?"
-    aid = s.ask(q).json()["id"]
-    a = s.wait(aid)
-    cited = [x["item_id"] for x in a["answer"]["sources"]]
-    assert len(cited) == 2 and a["answer"]["table"] is False
-    n0 = len(s.provider.requests)
-    j = s.post(aid, "/refine", {"text": "show me those emails", "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "new" and j["question"].startswith(f"The 2 emails the answer to “{q}” cites")
-    r = s.c.post(s.url("/asks"), json={"request": j["question"], "shown": "show me those emails",
-                                       "from": {"ask": aid, "n": j["n"]}}, headers=H)
-    b = s.wait(r.json()["id"])
-    assert b["route"] == "mails" and b["state"] == "done"
-    assert b["answer"]["text"] == "2 emails: the ones the answer it was asked after cites."
-    rows = s.table(b["id"], tab="answer", limit=50)["rows"]
-    with AskStore(s_dir(s, b["id"])) as st:
-        assert sorted(askexport._row_item(r.info) for r in st.rows()) == sorted(cited)
-    assert len(rows) == 2 and len(s.provider.requests) == n0          # no AI
-
-
-@pytest.mark.agent
-@pytest.mark.ai_first
-def test_show_me_those_emails_after_a_count_lists_the_emails_counted(site):
-    s = site(ASK_AGENT=True, ASK_AI_FIRST=True)
-    _looked_up(s)
-    aid = s.ask(COUNT_Q).json()["id"]
-    a = s.wait(aid)
-    assert a["answer"]["table"] is False
-    j = s.post(aid, "/refine", {"text": "list them", "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "new" and " lists" in j["question"]
-    r = s.c.post(s.url("/asks"), json={"request": j["question"], "shown": "list them",
-                                       "from": {"ask": aid, "n": j["n"]}}, headers=H)
-    b = s.wait(r.json()["id"])
-    with AskStore(s_dir(s, aid)) as first, AskStore(s_dir(s, b["id"])) as second:
-        assert len(second.rows()) == first.get("answer")["listed"] > 2
 
 
 def s_dir(s, aid: str):
@@ -747,19 +697,6 @@ def test_a_company_named_with_bank_after_it_counts_with_its_name_alone(monkeypat
         "counted.")
 
 
-@pytest.mark.ai_first
-def test_how_many_by_client_after_a_table_is_counted_with_no_ai(site):
-    s = site(ASK_AI_FIRST=True)
-    aid = s.ask(synth.Q_JAVA_2024).json()["id"]
-    a = s.wait(aid)
-    n0 = len(s.provider.requests)
-    j = s.post(aid, "/refine", {"text": "how many by client?", "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "said" and " by Client: " in j["reply"] and len(s.provider.requests) == n0
-    with AskStore(s_dir(s, aid)) as st:
-        assert j["reply"] == table.count_by_text(st, st.current_v(), next(
-            c for c in table.columns(st, st.current_v()) if c["key"] == "end_client"), noun=("row", "rows"))
-
-
 # ---------------------------------------------------------------------------------------------- r2-fixed-b-11
 SAID = [("did Ravi send the SOW as a pdf?", None), ("was the resume attached in word?", None),
         ("did they send it in pdf format?", None), ("is the invoice attached as a pdf or excel", None),
@@ -776,20 +713,8 @@ def test_a_format_a_document_was_sent_in_is_not_the_answers_format(question, wan
     assert askchat.wants_for(question, "answer") == want
 
 
-@pytest.mark.skipif(_NODE, reason="needs node")
-def test_the_page_reads_a_format_a_document_was_sent_in_as_the_server_does():
-    js = APP_JS.read_text(encoding="utf-8")
-    start = js.index("  const ASK_AS_FORMAT = ")
-    end = js.index("  /** askWants of an answer's question", start)
-    stub = "const ASK_WANTS = []; function askWants() { return null; }\n"
-    questions = [q for q, _ in SAID]
-    script = stub + js[start:end] + f"\nconsole.log(JSON.stringify({json.dumps(questions)}.map((q) => askSaidFormat(q))));"
-    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=True).stdout
-    assert json.loads(out) == [askchat._said_as_answer(q) for q in questions]
-    assert json.loads(out) == [want is not None for _, want in SAID]
-
-
 @pytest.mark.ai_first
+@pytest.mark.planned
 def test_a_tables_zip_of_emails_holds_the_emails_its_rows_came_from(site):
     """r2-product-9: a table's cells name facts, not emails, so its "Emails (.zip)" held nothing and failed; it is
     offered, and holds the emails behind its rows."""
@@ -806,24 +731,9 @@ def test_a_tables_zip_of_emails_holds_the_emails_its_rows_came_from(site):
 
 @pytest.mark.agent
 @pytest.mark.ai_first
-def test_show_me_those_emails_after_a_table_the_ai_wrote_lists_its_rows_emails(site, monkeypatch):
-    from test_ask_agent_product import _table_answer
-    monkeypatch.setattr(fake_ai, "answer_agent", _table_answer)
-    s = site(ASK_AGENT=True, ASK_AI_FIRST=True)
-    _looked_up(s)
-    aid = s.ask("what are the two newest java emails?").json()["id"]
-    a = s.wait(aid)
-    assert a["answer"]["table"] is True
-    n0 = len(s.provider.requests)
-    j = s.post(aid, "/refine", {"text": "show me those emails", "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "new" and j["question"].startswith("The 2 emails the answer to") and len(s.provider.requests) == n0
-
-
-@pytest.mark.agent
-@pytest.mark.ai_first
-def test_show_me_those_emails_after_two_tables_lists_every_email_cited(site, monkeypatch):
+def test_the_emails_zip_after_two_tables_holds_every_email_cited(site, monkeypatch):
     """Its words cite two emails (one only in the table they hold); its table's rows came from two (one only
-    there): all three are listed, and zipped."""
+    there): all three are zipped."""
     monkeypatch.setattr(fake_ai, "answer_agent", _draft_and_two_tables)
     s = site(ASK_AGENT=True, ASK_AI_FIRST=True)
     _looked_up(s)
@@ -831,8 +741,6 @@ def test_show_me_those_emails_after_two_tables_lists_every_email_cited(site, mon
     a = s.wait(aid)
     cited = {x["item_id"] for x in a["answer"]["sources"]}
     assert len(cited) == 2 and a["zips"]["emails"] == 3
-    j = s.post(aid, "/refine", {"text": "show me those emails", "base_v": a["current_v"], "open": True}).json()
-    assert j["question"].startswith("The 3 emails the answer to")
 
 
 @pytest.mark.ai_first

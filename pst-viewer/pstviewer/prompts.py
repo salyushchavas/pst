@@ -431,6 +431,15 @@ def _plain(text: str, limit: int, *, one_line: bool = True) -> str:
     return text.strip()[:limit]
 
 
+def fenced_text(text: str, limit: int) -> str:
+    """What the user typed (or the chat before it), for inside a "<<<" … ">>>" block of a prompt: every character
+    as typed (a pasted ">>> print(1)", "a >>> b", "<<<"), except a line that is only a fence's own mark, which would
+    end the block early ("> > >" then); no control characters (tab and new line kept), at most `limit` characters."""
+    text = _CONTROL.sub(" ", str(text or "")).strip()
+    text = re.sub(r"(?m)^([ \t]*)(<<<|>>>)([ \t]*)$", lambda m: m.group(1) + " ".join(m.group(2)) + m.group(3), text)
+    return text[:limit]
+
+
 def _defang(value):
     """Mailbox text inside the DATA fence: the closing marker must never appear in it."""
     if isinstance(value, str):

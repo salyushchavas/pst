@@ -15,6 +15,9 @@ import pytest
 import fake_ai
 from pstviewer import askagent, indexdb, mails
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 TODAY = date(2024, 7, 1)
 
 
@@ -424,9 +427,9 @@ def test_a_rework_of_an_answer_made_from_nothing_keeps_saying_so(indexed_small):
 
 @pytest.mark.agent
 @pytest.mark.ai_first
-def test_the_earlier_answers_not_looked_up_note_survives_the_free_plans_cut(indexed_small, ask_runner, tmp_path):
-    """r3-fixed-b-3: the free plan cuts the earlier answer's words to fit; the note at its end was cut first, so a
-    long made-up answer read as a checked one."""
+def test_the_earlier_answers_not_looked_up_note_survives_on_the_free_plan(indexed_small, ask_runner, tmp_path):
+    """r3-fixed-b-3: the free plan cut the earlier answer's words to fit; the note at its end was cut first, so a
+    long made-up answer read as a checked one. The earlier answer is given whole now, note and all."""
     from test_ask_agent_product import _ask_dir, _Lookup
     long = " ".join(f"Vendor Desk {k:02d} asked about the java role and its rate." for k in range(40))
     first = _ask_dir(tmp_path, "what did the vendors ask?", answer={
@@ -437,5 +440,6 @@ def test_the_earlier_answers_not_looked_up_note_survives_the_free_plans_cut(inde
     ask_runner(indexed_small, q, prov, ask_dir=_ask_dir(tmp_path, q, earlier_ask=first.name))
     user = next(r for r in prov.requests if r.purpose == "agent").user
     earlier = user.split("Earlier in this chat", 1)[1].split("\n>>>", 1)[0]
-    assert "…" in earlier and "A: (Nothing was looked up in your emails" in earlier
+    assert "…" not in earlier and "A: (Nothing was looked up in your emails" in earlier
+    assert earlier.count("asked about the java role and its rate") == 40
 

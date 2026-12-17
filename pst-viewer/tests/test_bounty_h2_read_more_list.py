@@ -23,6 +23,7 @@ def test_read_more_after_a_list_never_claims_a_reading_that_does_not_happen(site
     assert "Reading" not in e["reply"] and e["state"] != "done", (j, e)
 
 
+@pytest.mark.planned
 def test_read_more_after_a_table_with_everything_read_never_claims_more_reading(site):
     import synth
     s = site()

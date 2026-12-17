@@ -12,6 +12,7 @@ from pstviewer import units  # noqa: E402
 from test_ask_api import site  # noqa: E402,F401
 
 
+@pytest.mark.planned
 def test_messages_left_out_of_a_conversation_are_not_told(site, monkeypatch):
     s = site()
     full = s.ask(synth.Q_JAVA_2024).json()["id"]

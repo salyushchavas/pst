@@ -65,25 +65,6 @@ def test_a_writer_the_rules_cannot_place_is_left_for_the_ai(text):
     assert _follow(text) is None
 
 
-def test_the_ones_ben_sent_are_listed_from_ben(site):
-    s = site()
-    aid = s.ask(f"list all emails we sent to {RHEA} in march 2024").json()["id"]
-    assert s.wait(aid)["state"] == "done"
-    r = s.post(aid, "/refine", {"text": "and the ones ben sent", "base_v": s.get(aid)["current_v"], "open": True})
-    assert r.status_code == 200 and r.json()["kind"] == "new", r.text
-    assert r.json()["question"].startswith("List all emails we received from ben")
-    body = {"request": r.json()["question"], "shown": "and the ones ben sent", "from": {"ask": aid, "n": r.json()["n"]}}
-    new = s.c.post(s.url("/asks"), json=body, headers=H)
-    assert new.status_code == 201, new.text
-    a = s.wait(new.json()["id"])
-    assert a["state"] == "done" and a["kind"] == "mails"
-    with AskStore(manager.ask_dir(s.sid, new.json()["id"])) as st:
-        plan = st.plan()
-    assert "ben@contosohealth.test" in plan.person and plan.direction == "received"
-    assert s.table(new.json()["id"], tab="answer", offset=0, limit=1)["total"] >= 1
-    assert not s.provider.requests
-
-
 # ------------------------------------------------------------------------------- whose emails ("ben's emails")
 @pytest.mark.parametrize("text,person", [
     ("and ben's emails", "ben"), ("ben’s emails", "ben"),
@@ -131,15 +112,6 @@ def test_last_year_in_a_mailbox_that_ended_before_today_is_the_year_before_its_l
     assert _follow("and last year", stats=stats) == (RHEA, "sent", "2023-01-01", "2023-12-31", [])
 
 
-def test_last_year_after_a_list_of_emails_lists_that_year(site):
-    s = site()
-    aid = s.ask(f"list all emails we sent to {RHEA} in march 2024").json()["id"]
-    assert s.wait(aid)["state"] == "done"
-    r = s.post(aid, "/refine", {"text": "and last year", "base_v": s.get(aid)["current_v"], "open": True})
-    assert r.json()["kind"] == "new", r.text
-    assert "from 2023-01-01 to 2023-12-31" in r.json()["question"]       # the mailbox ends in June 2024
-
-
 # ------------------------------------------------------------------------------- an order or a count of the list
 @pytest.mark.parametrize("text", [
     "the latest emails", "the most recent ones", "just the new ones", "the oldest emails", "only the latest ones",
@@ -157,15 +129,6 @@ def test_an_order_or_a_count_is_never_a_word_to_find(text):
 ])
 def test_first_and_last_in_a_week_of_a_month_are_dates(text, want):
     assert _follow(text) == (RHEA, "sent", *want, [])
-
-
-def test_the_latest_emails_are_not_searched_for_the_word_latest(site):
-    s = site()
-    aid = s.ask(f"list all emails we sent to {RHEA}").json()["id"]
-    assert s.wait(aid)["state"] == "done"
-    r = s.post(aid, "/refine", {"text": "the latest emails", "base_v": s.get(aid)["current_v"], "open": True})
-    assert r.status_code == 200, r.text
-    assert "latest" not in (r.json().get("question") or "") or r.json()["kind"] != "new"
 
 
 # ------------------------------------------------------------------------------- a question about someone

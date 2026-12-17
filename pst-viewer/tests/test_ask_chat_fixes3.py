@@ -44,6 +44,21 @@ def _type(s, aid, text) -> dict:
     return r.json()
 
 
+def _tab(s, aid, text) -> dict:
+    """A change typed in the answer's own table tab (the chat sends every message to the lookup AI as typed)."""
+    r = s.post(aid, "/refine", {"text": text, "base_v": _v(s, aid)})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _read_next(s, aid) -> dict:
+    """The chat's "Read the next ones" button under an answer read by conversations (a button: a message typed in
+    the chat goes to the lookup AI as typed)."""
+    r = s.post(aid, "/read-more", {"base_v": _v(s, aid), "in_chat": True})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
 def _settled(s, aid, timeout: float = 30) -> dict:
     end = time.monotonic() + timeout
     while True:
@@ -66,54 +81,6 @@ def _events_text(s, aid) -> str:
 
 
 # ------------------------------------------------------------------------------- 1: no dead end after a no-op
-@pytest.mark.parametrize("text", ["what is the weather tomorrow", "asdkjh qwe"])
-def test_a_message_the_ai_could_not_use_is_asked_as_a_new_question(site, text):
-    s = site()
-    aid = _list(s, "Everyone in this mailbox", "directory")
-    assert _type(s, aid, text)["kind"] == "queued"
-    a = _settled(s, aid)
-    e = a["chat"][-1]
-    assert e["state"] == "new" and e["reply"] == text and e["note"] == web.ASKED_NEW == "Asked as a new question."
-    assert "could not change the table" not in json.dumps(a["chat"])
-    assert [r.purpose for r in s.provider.requests].count("refine") == 1      # one AI call, no loop
-    assert a["current_v"] == 1
-    assert text not in _events_text(s, aid)                               # never in events or state
-
-
-def test_a_follow_up_after_a_file_that_changes_nothing_is_asked_with_its_question(site):
-    """"only 2024" after "make it a pdf" used to end at "I could not change the table that way"."""
-    s = site()
-    aid = _list(s, "Everyone in this mailbox", "directory")
-    assert _type(s, aid, "make it a pdf")["kind"] == "file"
-    assert _type(s, aid, "only 2024")["kind"] == "queued"
-    e = _settled(s, aid)["chat"][-1]
-    assert e["state"] == "new" and e["note"] == web.ASKED_NEW
-    assert "only 2024" in e["reply"] and "Everyone in this mailbox" in e["reply"]      # read with its question
-
-
-def test_a_clear_table_change_that_cannot_apply_says_why_and_what_can_change(site):
-    s = site()
-    aid = _list(s, "Everyone in this mailbox", "directory")
-    assert _type(s, aid, "sort the shoe size column")["kind"] == "queued"
-    e = _settled(s, aid)["chat"][-1]
-    assert e["state"] == "said" and "You can sort, filter, hide or rename" not in e["reply"]
-    assert "note" not in e
-
-
-def test_the_new_question_is_asked_once_from_the_chat(site):
-    s = site()
-    aid = _list(s, "Everyone in this mailbox", "directory")
-    _type(s, aid, "what is the weather tomorrow")
-    e = _settled(s, aid)["chat"][-1]
-    body = {"request": e["reply"], "shown": e["text"], "from": {"ask": aid, "n": e["n"]}}
-    r = s.c.post(s.url("/asks"), json=body, headers=H)
-    assert r.status_code == 201, r.text
-    new = s.wait(r.json()["id"])
-    assert new["state"] in FINAL_STATES
-    e = s.get(aid)["chat"][-1]
-    assert e["state"] == "asked" and e["note"] == web.ASKED_NEW
-
-
 def test_refine_no_op_unit_paths():
     cols = [{"key": "company", "label": "Company", "field": "company"}, {"key": "phone", "label": "Phone",
                                                                           "field": "phone"}]
@@ -126,33 +93,6 @@ def test_refine_no_op_unit_paths():
 
 
 # ------------------------------------------------------------- 2: provenance stays; sends are dated turn facts
-def test_a_list_made_without_the_ai_keeps_that_fact_after_an_unrelated_follow_up(site):
-    s = site()
-    aid = _list(s, f"list all emails we sent to {RHEA}")
-    before = s.get(aid)
-    built = [c["v"] for c in before["understood"] if c["k"] == "Built from"]
-    total = s.table(aid, tab="answer", offset=0, limit=1)["total"]
-    assert total > prompts.MAX_SAMPLE_ROWS
-    # a change to the list the AI does not make (a message that is no change sends no row: test_ask_perfect4.py)
-    _type(s, aid, "only the important ones")
-    a = _settled(s, aid)
-    assert [c["v"] for c in a["understood"] if c["k"] == "Built from"] == built
-    assert all("did not change" not in c["v"] for c in a["understood"])
-    assert a["ai_changed"] is False
-    e = a["chat"][-1]
-    assert set(e["ai_sent"]) == {"sent_rows", "columns", "at"}
-    assert e["ai_sent"]["sent_rows"] == prompts.MAX_SAMPLE_ROWS and re.fullmatch(r"\d{4}-\d\d-\d\dT.*Z",
-                                                                                 e["ai_sent"]["at"])
-    # what was actually sent: the instruction, the columns and at most MAX_SAMPLE_ROWS rows, never the whole list
-    (req,) = [r for r in s.provider.requests if r.purpose == "refine"]
-    data = json.loads(req.user.split("<<<DATA", 1)[1].split("DATA>>>", 1)[0])
-    assert len(data) == prompts.MAX_SAMPLE_ROWS < total
-    with AskStore(manager.ask_dir(s.sid, aid)) as st:
-        assert askexport._how_built(st, st.current_v()) == askexport.DIRECTORY_NOTE     # still made with no AI
-        assert askexport.ai_sends(st)[-1]["sent_rows"] == prompts.MAX_SAMPLE_ROWS
-        assert st.get("ai_sent")[-1]["n"] == e["n"]
-
-
 # ------------------------------------------------------------------------- 3: role words are not a word match
 @pytest.mark.parametrize("text", ["only vendors", "just the clients", "only candidates", "remove the recruiters",
                                   "keep only vendors", "only the vendors"])
@@ -172,15 +112,6 @@ def test_a_role_word_filters_a_role_column_when_the_table_has_one():
     assert refine.parse_role("remove the recruiters", cols)["match"] == "not_contains"
     assert refine.parse_role("only vendors", cols[:1]) is None          # no role column: the AI reads it
     assert refine.parse_role("only bluepeak", cols) is None
-
-
-def test_only_vendors_after_everyone_goes_to_the_ai_not_a_word_match(site):
-    s = site()
-    aid = _list(s, "Everyone in this mailbox", "directory")
-    j = _type(s, aid, "only vendors")
-    assert j["kind"] == "queued", j                     # never "local" (a filter on the word "vendor")
-    _settled(s, aid)
-    assert "refine" in [r.purpose for r in s.provider.requests]
 
 
 # ------------------------------------------------------------------- 4: a written answer reads more on request
@@ -209,7 +140,7 @@ def test_read_more_reads_the_next_conversations_and_merges_the_answer(site, monk
     aid, a = _answer(s, monkeypatch)
     first = a["answer"]
     rows_before = s.table(aid, tab="answer", offset=0, limit=500)["total"]
-    j = _type(s, aid, "read more")
+    j = _read_next(s, aid)
     assert j["kind"] == "queued" and j["read_more"] == first["read_more"], j
     a = _settled(s, aid)
     ans = a["answer"]
@@ -241,13 +172,13 @@ def test_read_more_with_no_answer_keeps_the_answer_and_tries_again(site, monkeyp
         return real(req)
 
     monkeypatch.setattr(s.provider, "chat", refuse_more)
-    assert _type(s, aid, "read more")["kind"] == "queued"
+    assert _read_next(s, aid)["kind"] == "queued"
     a = _settled(s, aid)
     assert a["chat"][-1]["state"] == "error" and "the answer is as before" in a["chat"][-1]["reply"]
     assert a["answer"]["text"] == first["text"] and a["answer"]["read_convs"] == 1 and not a["answer"]["failed"]
     assert a["answer"]["read_more"] == first["read_more"]
     monkeypatch.setattr(s.provider, "chat", real)
-    assert _type(s, aid, "read more")["kind"] == "queued"
+    assert _read_next(s, aid)["kind"] == "queued"
     a = _settled(s, aid)
     assert a["chat"][-1]["state"] == "done" and a["answer"]["read_convs"] >= 2      # the one not read, and more
 
@@ -260,7 +191,7 @@ def test_read_more_by_the_api_and_when_all_were_read(site, monkeypatch):
         assert r.status_code == 200 and r.json()["kind"] == "queued", r.text
         a = _settled(s, aid)
     assert a["answer"]["read_more"] == 0
-    j = _type(s, aid, "read the rest")
+    j = _read_next(s, aid)
     assert j["kind"] == "said" and j["reply"].startswith("All ") and j["read_more"] == 0
     assert s.get(aid)["chat"][-1]["state"] == "said"
     r = s.post(aid, "/read-more", {"base_v": _v(s, aid)})
@@ -282,23 +213,8 @@ def test_what_asks_to_read_more(text, yes):
 
 
 # ------------------------------------------------------------------------------- 5: "make it a pdf" offers it
-def test_make_it_a_pdf_offers_that_one_file_naming_its_answer(site):
-    s = site()
-    aid = _list(s, f"list all emails we sent to {RHEA}")
-    v = _v(s, aid)
-    j = _type(s, aid, "make it a pdf")
-    assert j["kind"] == "file" and j["fmt"] == "pdf"
-    d = j["download"]
-    assert d["format"] == "pdf" and d["ask"] == aid and d["v"] == v
-    assert d["of"] == f"list all emails we sent to {RHEA}" and d["of"] in j["reply"] and "PDF" in j["reply"]
-    r = s.c.get(d["url"])
-    assert r.status_code == 200 and r.headers["content-type"] == "application/pdf" and r.content[:5] == b"%PDF-"
-    e = s.get(aid)["chat"][-1]
-    assert e["state"] == "file" and e["download"]["url"] == d["url"]
-    assert d["of"] not in _events_text(s, aid)
-
-
 # ------------------------------------------------------------------------------- 6: PDF and Word are reports
+@pytest.mark.in_depth
 def test_word_and_pdf_files_are_reports_of_the_list(site, monkeypatch):
     """A list of emails as a report: the question as its title, then the list as a table with its S.No. The rows
     are the emails themselves, so there is no Sources list under it (and no "made at" line)."""

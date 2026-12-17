@@ -17,6 +17,9 @@ import pytest
 import fake_ai
 from pstviewer import askagent, indexdb
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 # ---------------------------------------------------------------------------------------------- what was shown
 READ = (
     "#12 | 2024-03-05 10:12 | From: Ravi Kumar <ravi.kumar@bluepeak.test> | To: Dana Lee <dana@acmetalent.test> | "
@@ -246,8 +249,10 @@ def _act(answer, **kw):
             **kw}
 
 
-def test_a_long_table_is_split_out_before_the_text_is_cut(indexed_small):
-    """integration-ui-5, checker-17: 300 rows (more than 8,000 characters) are all kept; no half row is left."""
+def test_a_long_table_is_split_out_before_the_text_is_cut(indexed_small, monkeypatch):
+    """integration-ui-5, checker-17: 300 rows (more than 8,000 characters) are all kept; no half row is left. (The
+    old check path's own cap: a reply is never cut any more, askagent.MAX_ANSWER_CHARS is far above any.)"""
+    monkeypatch.setattr(askagent, "MAX_ANSWER_CHARS", 8000)
     box = _box(indexed_small)
     box.ids.add(12)
     rows = [f"| Candidate {chr(65 + n % 26)}{chr(65 + n // 26)} Rao | $1,250/hr | 2024-03-11 [#12] |"
@@ -264,7 +269,9 @@ def test_a_long_table_is_split_out_before_the_text_is_cut(indexed_small):
     assert final.text == f"Here they are:\n\n{askagent.TABLE_MARK}\n\nThat is all [1]." and "|" not in final.text
 
 
-def test_a_long_text_is_cut_at_a_line_and_says_so(indexed_small):
+def test_a_long_text_is_cut_at_a_line_and_says_so(indexed_small, monkeypatch):
+    """The old check path's own cap (askagent.MAX_ANSWER_CHARS was 8,000; a reply is never cut any more)."""
+    monkeypatch.setattr(askagent, "MAX_ANSWER_CHARS", 8000)
     box = _box(indexed_small)
     c = askagent.Check()
     line = "Suresh Rao is a Java developer at Northwind Bank in the program office."

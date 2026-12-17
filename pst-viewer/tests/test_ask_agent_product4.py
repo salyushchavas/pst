@@ -30,6 +30,9 @@ from pstviewer.askstore import AskStore
 from test_ask_agent_product import APP_JS, _ask_dir, _Lookup
 from test_ask_api import H, site  # noqa: F401  (site is a fixture)
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 _NODE = shutil.which("node") is None
 
 
@@ -77,40 +80,6 @@ def _weekly(req):
 def _no_plan(prov, n0):
     purposes = [x.purpose for x in prov.requests[n0:]]
     return purposes and "plan" not in purposes and "extract" not in purposes and set(purposes) == {"agent"}
-
-
-@pytest.mark.agent
-@pytest.mark.ai_first
-def test_reshaping_a_table_answer_through_refine_is_looked_up_with_it(site):
-    """owner-4, the chat's REFINE path: a lookup answer with a table goes to REFINE, whose new question is asked
-    with the lookup flag; the question it asks is looked up (no PLAN, no extract)."""
-    s = site(ASK_AGENT=True, ASK_AI_FIRST=True)
-    s.provider._plan = lambda req: {**fake_ai.fallback_plan(fake_ai.between(req.user, "<<<", ">>>") or ""),
-                                    "route": "answer"}
-    q = "what did the vendor say about the java role? as a table"
-    aid = s.ask(q).json()["id"]
-    a = s.wait(aid)
-    assert a["answer"]["agent"] and a["answer"]["table"] is True
-    s.provider._refine = lambda req: {"ops": [], "reply": "",
-                                      "new_question": "What the vendor said about the java role, as bullet points"}
-    j = s.post(aid, "/refine", {"text": "as bullet points", "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "queued"
-    end = time.monotonic() + 30
-    while True:
-        chat = s.get(aid)["chat"]
-        last = chat[-1]
-        if last["state"] in ("new", "asked"):
-            break
-        assert time.monotonic() < end and last["state"] == "working", last
-        time.sleep(0.05)
-    with AskStore(_dir(s, aid)) as st:
-        assert refine.chat_notes(st)[str(last["n"])].get("lookup") is True
-    n0 = len(s.provider.requests)
-    r = s.c.post(s.url("/asks"), json={"request": last["reply"], "shown": "as bullet points",
-                                       "from": {"ask": aid, "n": last["n"]}}, headers=H)
-    b = s.wait(r.json()["id"])
-    assert b["state"] == "done" and b["route"] == "answer" and b["answer"]["agent"]
-    assert _no_plan(s.provider, n0)
 
 
 def _dir(s, aid):
@@ -185,50 +154,6 @@ def _deep(s, q="what about the invoice?"):
     return aid, a
 
 
-@pytest.mark.parametrize("text", ["yes go ahead", "start", "ok", "start reading", "yes please", "Go ahead!",
-                                  "ok, start", "sure", "yes, read them all", "proceed", "let's go", "okay go"])
-def test_a_typed_yes_at_the_start_card_is_read_as_yes(text):
-    assert web._said_at_start(text) == "yes"
-
-
-@pytest.mark.parametrize("text", ["no", "cancel", "not now", "don't start", "no thanks", "stop", "thanks"])
-def test_a_typed_no_at_the_start_card_is_read_as_no(text):
-    assert web._said_at_start(text) == "no"
-
-
-@pytest.mark.parametrize("text", ["ok, and what about 2023", "ok so who sent the most", "yes but only from Ravi",
-                                  "start with the invoices from Bluepeak", "who sent the invoice?",
-                                  "only the ones in 2024", "go with emails from Priya"])
-def test_anything_else_at_the_start_card_is_a_message_of_its_own(text):
-    assert web._said_at_start(text) is None
-
-
-@pytest.mark.ai_first
-@pytest.mark.parametrize("text", ["yes go ahead", "start", "ok"])
-def test_typing_yes_at_a_waiting_start_card_presses_start(site, text):
-    """r4-fixed-a-3: "yes go ahead" became a second question ("what about the invoice? (follow-up: yes go ahead)")
-    with its own Start card, while the first kept waiting: nothing was read, and Start on both paid twice."""
-    s = site(ASK_AI_FIRST=True)
-    aid, a = _deep(s)
-    j = s.post(aid, "/refine", {"text": text, "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "said" and j["reply"] == web.STARTED and j.get("started") is True
-    b = s.wait(aid, states={"done", "failed"})
-    assert not b["confirm"] and not b["stopped"]
-    assert [e["state"] for e in b["chat"]] == ["said"]           # no new question
-    assert [x for x in s.provider.requests if x.purpose in ("answer", "extract")]
-
-
-@pytest.mark.ai_first
-def test_typing_no_at_a_waiting_start_card_reads_nothing(site):
-    s = site(ASK_AI_FIRST=True)
-    aid, a = _deep(s)
-    n0 = len(s.provider.requests)
-    j = s.post(aid, "/refine", {"text": "not now", "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "said" and j["reply"] == web.NOT_STARTED
-    b = s.get(aid)
-    assert b["confirm"] and b["stopped"] and len(s.provider.requests) == n0
-
-
 @pytest.mark.ai_first
 def test_a_question_typed_at_the_start_card_is_still_its_own(site):
     s = site(ASK_AI_FIRST=True)
@@ -238,42 +163,6 @@ def test_a_question_typed_at_the_start_card_is_still_its_own(site):
 
 
 # ---------------------------------------------------------------------------------------------- r4-product-1
-@pytest.mark.ai_first
-@pytest.mark.parametrize("text,fmt", [("as pdf", "pdf"), ("as a zip", "emails"), ("as excel", "xlsx")])
-def test_a_file_asked_for_while_the_question_waits_for_start_comes_once_it_is_read(site, text, fmt):
-    """r4-product-1: "as pdf" at a waiting Start card downloaded a PDF saying "not finished"; "as a zip" said
-    "This answer cites no emails"; the final answer never downloaded. Now it is kept for the answer."""
-    s = site(ASK_AI_FIRST=True)
-    aid, a = _deep(s)
-    j = s.post(aid, "/refine", {"text": text, "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "said" and j.get("later") == fmt and "download" not in j
-    assert "Nothing has been read yet" in j["reply"] and "Start reading" in j["reply"]
-    assert "cites no emails" not in j["reply"]
-    entry = s.get(aid)["chat"][-1]
-    assert entry["later"] == fmt and entry["state"] == "said"
-
-
-@pytest.mark.ai_first
-def test_a_file_asked_for_while_the_table_is_read_comes_once_it_is_ready(site):
-    s = site(ASK_AI_FIRST=True, delay=0.3)
-    import synth
-    aid = s.ask(synth.Q_JAVA_2024).json()["id"]
-    end = time.monotonic() + 30
-    while True:
-        a = s.get(aid)
-        if a["state"] == "reading" and a["route"]:
-            break
-        assert time.monotonic() < end and a["state"] not in ("done", "failed", "partial"), a["state"]
-        time.sleep(0.02)
-    j = s.post(aid, "/refine", {"text": "as pdf", "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "said" and j.get("later") == "pdf" and "once it is ready" in j["reply"]
-    b = s.wait(aid)
-    assert b["state"] == "done" and b["chat"][-1]["later"] == "pdf"
-    # once it is done, "as pdf" is a file at once, as before
-    j = s.post(aid, "/refine", {"text": "as pdf", "base_v": b["current_v"], "open": True}).json()
-    assert j["kind"] == "file" and j["download"]["url"]
-
-
 # ---------------------------------------------------------------------------------------------- r4-product-3
 @pytest.mark.ai_first
 def test_a_new_column_that_reads_much_again_shows_its_cost_first(indexed_small, ask_runner, monkeypatch):
@@ -377,8 +266,9 @@ def test_a_mail_or_table_question_that_names_a_kind_of_file_downloads_nothing(te
 
 
 def _js_want(cases: list[tuple[str, str]]) -> list:
+    """The page's askWantFor of each question (an answer with no file of the AI's)."""
     js = APP_JS.read_text(encoding="utf-8")
-    start = js.index("  const ASK_KIND_AFTER = ")
+    start = js.index("  function askWantFor(info)")
     end = js.index("  /** A zip of an answer's emails or attachments is offered", start)
     stub = "function askZipHolds() { return true; }\n"
     infos = [{"a": {"request": t}, "d": {"route": r}} for t, r in cases]
@@ -388,11 +278,13 @@ def _js_want(cases: list[tuple[str, str]]) -> list:
 
 
 @pytest.mark.skipif(_NODE, reason="needs node")
-def test_the_page_reads_kinds_of_files_and_polite_requests_as_the_server_does():
+def test_the_page_starts_no_file_for_kinds_of_files_or_polite_requests():
+    """The server's format rule (askchat.wants_for) stays for the old check path; the page reads no format from a
+    question any more (owner, 2026-12-17: "everything should be ai"): only a file the AI asks for starts."""
     cases = [(t, r) for t, r, _ in KIND_OF_FILE] + [(t, "answer") for t, _ in POLITE]
     want = [askchat.wants_for(t, r) for t, r in cases]
     assert want == [f for _, _, f in KIND_OF_FILE] + [f for _, f in POLITE]
-    assert _js_want(cases) == want
+    assert _js_want(cases) == [None] * len(cases)
 
 
 # ---------------------------------------------------------------------------------------------- r4-product-7
@@ -483,9 +375,10 @@ def _count_answer(req):
 
 @pytest.mark.agent
 @pytest.mark.ai_first
-def test_those_emails_after_a_count_say_what_they_are(site):
+def test_those_emails_after_a_count_are_answered_by_the_ai_as_it_writes(site):
     """r4-product-10: "show me those emails" after a count answer was headed "52 emails. Only the emails shown in
-    the list it was asked about, with the changes made there, were counted." (written for a changed list)."""
+    the list it was asked about, with the changes made there, were counted." (written for a changed list). Now it
+    goes to the lookup AI as typed, with the count before, and the chat shows the AI's reply as it wrote it."""
     s = site(ASK_AGENT=True, ASK_AI_FIRST=True)
     orig = s.provider.chat
 
@@ -502,13 +395,12 @@ def test_those_emails_after_a_count_say_what_they_are(site):
     assert a["answer"]["agent"] and a["answer"]["count"]
     n = a["answer"]["count"]
     j = s.post(aid, "/refine", {"text": "show me those emails", "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "new"
+    assert j["kind"] == "new" and j["question"] == "show me those emails"
     r = s.c.post(s.url("/asks"), json={"request": j["question"], "shown": "show me those emails",
                                        "from": {"ask": aid, "n": j["n"]}}, headers=H)
     b = s.wait(r.json()["id"])
-    text = b["answer"]["text"]
-    assert text == f"{n:,} email{'s' if n != 1 else ''}: the ones the answer it was asked after counted."
-    assert "Only the emails shown" not in text
+    assert b["answer"]["agent"] and b["answer"]["text"] == f"We got **{n:,}** java emails."
+    assert "Only the emails shown" not in b["answer"]["text"] and "the ones the answer" not in b["answer"]["text"]
 
 
 def test_the_three_kinds_of_those_emails_have_their_own_words():

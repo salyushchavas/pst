@@ -112,6 +112,7 @@ def test_a_year_inside_quotes_is_words_never_a_date(conn):
     assert (plan.date_from, plan.date_to) == (None, None) and plan.name_terms == ["budget 2024"]
 
 
+@pytest.mark.in_depth
 def test_a_year_in_a_quoted_name_finds_the_file(site):
     s = site()
     with _db(s) as db:
@@ -159,6 +160,7 @@ def test_asking_the_viewer_for_files_is_still_a_list(text):
     assert plan is not None and plan.route == "files", text
 
 
+@pytest.mark.in_depth
 def test_letters_beyond_a_to_z_are_found_in_any_case(site):
     s = site()
     with _db(s) as db:
@@ -196,6 +198,7 @@ def test_nothing_anywhere_suggests_a_question():
 
 
 # ---------------------------------------------------------------------------------------------- downloads
+@pytest.mark.in_depth
 def test_an_attached_email_downloads_as_an_eml(site):
     s = site()
     with _db(s) as db:
@@ -210,6 +213,7 @@ def test_an_attached_email_downloads_as_an_eml(site):
     assert ".eml" in r.headers["content-disposition"]
 
 
+@pytest.mark.in_depth
 def test_a_file_named_like_the_zips_own_index_never_overwrites_it(site):
     s = site()
     aid, _a = _ask(s, "all pdfs")
@@ -223,6 +227,7 @@ def test_a_file_named_like_the_zips_own_index_never_overwrites_it(site):
     assert names.count("_index.csv") == 1 and "_index (2).csv" in names, names
 
 
+@pytest.mark.in_depth
 def test_a_listed_file_not_stored_is_named_in_left_out(site):
     s = site()
     with _db(s) as db:
@@ -236,6 +241,7 @@ def test_a_listed_file_not_stored_is_named_in_left_out(site):
     assert "not stored inside the mailbox" in z.read("_left-out.txt").decode()
 
 
+@pytest.mark.in_depth
 def test_the_emails_zip_keeps_to_its_size_limit(site, monkeypatch):
     s = site()
     aid, a = _ask(s, "emails we sent to rhea@bluepeak.test")
@@ -259,6 +265,7 @@ def test_a_full_disk_leaves_files_out_said_so(site, monkeypatch):
     assert r.status_code == 404 and "short of disk space" in r.json()["error"]
 
 
+@pytest.mark.in_depth
 def test_json_keeps_two_columns_of_the_same_name(site):
     s = site()
     aid, a = _ask(s, "all pdfs")
@@ -289,6 +296,7 @@ def test_markdown_never_carries_links_pictures_or_html():
     assert askexport._md_cell("a|b") == "a\\|b"
 
 
+@pytest.mark.in_depth
 def test_zip_typed_as_a_format_is_the_files_of_a_files_list(site):
     s = site()
     aid, _a = _ask(s, "all pdfs")
@@ -312,6 +320,7 @@ def test_a_format_said_as_a_format_still_downloads(text, fmt):
     assert askchat.wants_for(text, route) == fmt, text
 
 
-def test_the_page_reads_the_format_as_the_server_does():
+def test_the_page_reads_no_format_from_the_question():
+    """The page no longer copies the server's format rules: a file starts only when the AI asks for one."""
     js = JS.read_text(encoding="utf-8")
-    assert "ASK_AS_FORMAT" in js and "askWantFor" in js
+    assert "ASK_AS_FORMAT" not in js and "askWantFor" in js

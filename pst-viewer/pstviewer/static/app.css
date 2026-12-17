@@ -734,8 +734,23 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-answer strong { font-weight: 650; }
 /* the AI's own headings in an answer it looked up ("## Rates") */
 .chat-answer-h { max-width: 68ch; font-size: 15px; font-weight: 650; color: var(--text); text-wrap: balance; overflow-wrap: anywhere; }
-.msg-body > .chat-answer-h:not(:first-child) { margin-top: 18px; }
-.msg-body > .chat-answer-h + * { margin-top: 6px; }
+.chat-answer-h.chat-h1 { font-size: 19px; line-height: 1.3; letter-spacing: -0.01em; }
+.chat-answer-h.chat-h2 { font-size: 17px; line-height: 1.35; }
+.chat-answer-h.chat-h3 { font-size: 15.5px; }
+.chat-answer-h.chat-h4 { font-size: 14.5px; color: var(--text-2); }
+.msg-body > .chat-answer-h:not(:first-child) { margin-top: 22px; }
+.msg-body > .chat-answer-h + * { margin-top: 8px; }
+/* the AI's code blocks (a draft, a snippet): its lines exactly as written */
+.chat-pre {
+  max-width: 100%; margin: 0; padding: 12px 14px; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-l);
+  background: var(--surface-2); font: 13px/1.55 var(--mono); white-space: pre; tab-size: 4;
+}
+.chat-pre code { font: inherit; }
+.msg-body > .chat-pre, .msg-body > .chat-grid, .msg-body > .chat-quote { margin-top: 14px; }
+.msg-body > .chat-pre + *, .msg-body > .chat-grid + *, .msg-body > .chat-quote + * { margin-top: 14px; }
+/* a link the AI wrote */
+.chat-link-out { color: var(--accent-ink, var(--ask-ink)); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
+.chat-link-out:hover { text-decoration-thickness: 2px; }
 .chat-list strong { font-weight: 650; }
 /* a small "| a | b |" table the AI wrote in its answer: no tabs, no paging */
 .chat-grid-text .chat-table { max-width: 100%; }
@@ -794,12 +809,16 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-table { border-collapse: separate; border-spacing: 0; width: max-content; min-width: 100%; font-size: 13.5px; line-height: 1.4; }
 .chat-table th {
   position: sticky; top: 0; z-index: 2; text-align: left; font-weight: 650; color: var(--ask-ink); background: var(--ask-soft);
-  padding: 9px 14px; border-bottom: 1px solid var(--ask-line); white-space: nowrap;
+  padding: 9px 14px; border-bottom: 1px solid var(--ask-line); vertical-align: bottom; min-width: 6ch; max-width: 28ch;
 }
+/* every cell whole: long text wraps inside its cell, never cut with "…" */
 .chat-table td {
-  padding: 8px 14px; border-top: 1px solid var(--line); background: var(--surface);
-  max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 8px 14px; border-top: 1px solid var(--line); background: var(--surface); vertical-align: top;
+  min-width: 6ch; max-width: 40ch; white-space: normal; overflow-wrap: break-word;
 }
+/* a table the AI wrote in its reply: every row in the chat, no box of its own to scroll (only sideways, when wide) */
+.chat-table-wrap.chat-table-all { max-height: none; overflow-y: hidden; }
+.chat-table td .chat-cite { margin-left: 6px; }
 .chat-table tbody tr:first-child td { border-top: 0; }
 .chat-table tbody tr:nth-child(even) td { background: var(--surface-2); }
 .chat-table tbody tr:hover td { background: var(--hover); }
@@ -986,6 +1005,8 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
   .chat-dock-in { padding-left: 0; }
   .chat-depth-note { display: none; }
   .chat-table-wrap { max-height: 60vh; }
+  .chat-table-wrap.chat-table-all { max-height: none; }
+  .chat-table td { max-width: 28ch; }
   .msg { gap: 10px; }
   .msg .bubble { max-width: 88%; }
   .chat-back span { display: none; }

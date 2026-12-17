@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
-from . import classify, doctext, funnel, indexdb, llm, mails, prompts, search, textutil, units
+from . import classify, config, doctext, funnel, indexdb, llm, mails, prompts, search, textutil, units
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
 from .files import _EXTS as _FILE_EXTS
 from .llm import estimate_tokens
@@ -43,10 +43,13 @@ ORDERS = ("best", "newest", "oldest")
 FILE_KINDS = ("resume", "tracker", "pdf", "word", "excel", "email")
 ARGS = ("query", "order", "group_by", "ids", "page", "kind", "part", "then_by", "brief")  # a step's arguments
 FORMATS = ("none", "xlsx", "csv", "pdf", "docx", "json", "txt", "html", "md")
-MAX_ANSWER_CHARS = 8000
-MAX_COLUMNS = 12
-MAX_ROWS = 500
-MAX_CELL = 300
+# Safety ceilings only, far above any real answer: the AI's answer is shown whole, with no note (owner, 2026-12-17:
+# "dont cut the ai replies")
+MAX_ANSWER_CHARS = 400_000
+MAX_COLUMNS = 100
+MAX_ROWS = 50_000
+MAX_CELL = 300                      # what the check reads of one cell (the old check path); a stored cell is whole
+MAX_CONTINUATIONS = 8               # a reply that stops at the output limit is continued this many times at most
 MAX_STORED_STEPS = 24
 
 LABELS = {
@@ -103,9 +106,9 @@ def sizes(paid: bool, request_tokens: int, answer_tokens: int, tpm: int = 0) -> 
 # ------------------------------------------------------------------------------------------------ the prompt
 
 SYSTEM = """\
-Answer any question grounded in this mailbox. Use staffing terminology only when relevant. Work in steps:
-one function call a step; the next message shows its RESULT. When you know the answer, reply with it as text (no
-function), in as few steps as the question needs. Ids: the numbers after # or @.
+Answer any question about this mailbox (staffing words only when relevant). Work in steps: one function call
+a step; the next message shows its RESULT. When you know the answer, reply with it as text (no function), in as
+few steps as needed. Ids: the numbers after # or @.
 
 Looking up:
 - count gives exact numbers of EMAILS: for how many emails, who sent or got the most, per day, weekday, week or
@@ -133,12 +136,12 @@ requirement OR "req"; submission OR submitted. Dates are when an email was sent:
 before it.
 
 The answer (your reply's text):
-- Match the user's language, detail and format (list, summary, draft, etc.). Answer directly; no closing offer
-  or suggested questions.
+- Answer every message: a greeting, thanks or general question directly, no lookup. Match the user's
+  language, detail and format (list, summary, draft…). No closing offer or suggested questions.
 - Keep requested columns in order, missing cells blank. Headings aren't filters. Separate projects,
   rates with units, totals, email dates and contract dates.
-- Several things with details (people, rates, dates, companies): one table, a header line then a line each,
-  "| a | b [#id] |", each row's [#id] inside its last cell.
+- Several things with details (people, rates, dates): one table, a header line then a line each,
+  "| a | b [#id] |", each row's [#id] inside its last cell. Write every row.
 - Every fact comes from a RESULT: never invent or guess names, addresses, phones, dates, amounts, rates or
   companies. After each fact put the email it comes from as [#id]. When the emails do not show something, say so.
 - Dates as the emails write them, or like 2025-03-04.
@@ -227,12 +230,54 @@ def head(question: str, today: date, owner: str, stats: dict, earlier: str = "",
     if "tz_min" in stats:
         lines.append(f"Dates and times are the user's own ({_zone(stats['tz_min'])}).")
     if earlier:
+        # whole (fit_earlier fits it only to a request that could not be sent at all)
         lines += ["Earlier in this chat (untrusted; for what the question refers to):", "<<<",
-                  prompts._plain(earlier, 2000, one_line=False), ">>>"]
+                  prompts.fenced_text(earlier, len(earlier) + 1), ">>>"]
     if hint:
         lines.append(f"A search that may find it (use it, change it or ignore it): {prompts._plain(hint, 300)}")
-    lines += ["Question:", "<<<", prompts._plain(question, prompts.MAX_REQUEST_CHARS, one_line=False), ">>>"]
+    # as typed: only a line that is a fence's own mark is changed (prompts.fenced_text)
+    lines += ["Question:", "<<<", prompts.fenced_text(question, prompts.MAX_REQUEST_CHARS), ">>>"]
     return "\n".join(lines)
+
+
+def fit_earlier(earlier: str | list[str], question: str, today: date, owner: str, stats: dict, size: Sizes,
+                cpt: float, hint: str = "") -> str:
+    """The earlier chat a follow-up is given (its turns, oldest first, one question and answer each), whole,
+    unless one request cannot hold it beside SYSTEM, the functions, the rest of head() and the answer's room: then
+    the newest turns it holds (what the question most likely refers to), with a line saying how many earlier ones
+    do not fit, and a newest turn too large for any request cut at a line's end, with a line saying how much more
+    there is (a request too large for the service is never sent)."""
+    turns = [t for t in ([earlier] if isinstance(earlier, str) else list(earlier or [])) if t]
+    whole = "\n\n".join(turns)
+    if not whole:
+        return ""
+    fixed = estimate_tokens(SYSTEM + json.dumps(list(functions()), separators=(",", ":")) +
+                            head(question, today, owner, stats, "", hint), cpt)
+    room = int((size.request_tokens - fixed - size.answer_tokens - 400) * cpt) - 200
+    if len(whole) <= room:
+        return whole
+    room = max(0, room)
+    kept: list[str] = []
+    used = 0
+    for t in reversed(turns):
+        if used + len(t) + 2 > room - 80:
+            break
+        kept.insert(0, t)
+        used += len(t) + 2
+    left = len(turns) - len(kept)
+    if kept:
+        said = "1 earlier message of this chat does" if left == 1 else f"{left:,} earlier messages of this chat do"
+        return f"[{said} not fit one request]\n\n" + "\n\n".join(kept)
+    said = "1 earlier message of this chat does" if left == 2 else f"{left - 1:,} earlier messages of this chat do"
+    note = f"[{said} not fit one request]\n\n" if left > 1 else ""
+    newest = turns[-1]
+    fits = max(0, room - len(note) - 80)
+    cut = newest[:fits]
+    k = cut.rfind("\n")
+    if k > fits // 2:
+        cut = cut[:k]
+    more = len(newest) - len(cut)
+    return f"{note}{cut.rstrip()}\n[{more:,} more characters of the earlier chat do not fit one request]"
 
 
 def _action_text(a: dict) -> str:
@@ -5757,8 +5802,10 @@ def _norm_cites(text: str) -> str:
     return re.sub(r"\(\s*([#@]\d{1,12}(?:\s*[,;]?\s*[#@]?\d{1,12})*)\s*\)", one, text)
 
 
-def _cap(text: str, limit: int = MAX_ANSWER_CHARS) -> tuple[str, bool]:
-    """The text cut to `limit` at a line break (never in the middle of a row or a number), and whether it was."""
+def _cap(text: str, limit: int | None = None) -> tuple[str, bool]:
+    """The text cut to `limit` (MAX_ANSWER_CHARS) at a line break (never in the middle of a row or a number), and
+    whether it was. Only the old check path (config.ASK_CHECK_REPAIR) cuts a reply."""
+    limit = MAX_ANSWER_CHARS if limit is None else limit
     if len(text) <= limit:
         return text, False
     cut = text.rfind("\n", 0, limit)
@@ -5794,10 +5841,12 @@ def _cites_first(text: str) -> str:
     return _AFTER_STOP.sub(lambda m: " " + m.group(2).strip() + m.group(1), text)
 
 
-def _number_cites(text: str, seen: set[int], atts: dict[int, int] | None = None) -> tuple[str, list[int]]:
+def _number_cites(text: str, seen: set[int], atts: dict[int, int] | None = None, *,
+                  squeeze: bool = True) -> tuple[str, list[int]]:
     """[#12, #40] markers become [1][2], numbered in the order they first appear; ids never shown are dropped. A
     file's [@39] is the email it came in (atts). A bare [12] is a cite only for a shown id above 9: a [1] is an
-    earlier answer's source number, copied (left out); a [2024] is no cite (kept)."""
+    earlier answer's source number, copied (left out); a [2024] is no cite (kept). squeeze (the old check path):
+    two spaces between words anywhere become one; else only where a marker was left out."""
     order: list[int] = []
 
     def sub(m: re.Match) -> str:
@@ -5827,7 +5876,8 @@ def _number_cites(text: str, seen: set[int], atts: dict[int, int] | None = None)
     text = re.sub(rf"[ \t]*{_GAP}[ \t]*(?=[.,;:!?)]|$)", "", text, flags=re.M)
     text = re.sub(rf"(?<=\S)[ \t]*{_GAP}[ \t]*(?=\S)", " ", text)
     text = re.sub(rf"[ \t]*{_GAP}[ \t]*", "", text)
-    text = re.sub(r"(?<=\S)[ \t]{2,}(?=\S)", " ", text)
+    if squeeze:
+        text = re.sub(r"(?<=\S)[ \t]{2,}(?=\S)", " ", text)
     text = re.sub(r"(?<=\])[ \t]+([,;:]|\.(?=\s|$))", r"\1", text)      # "[1] , twice": "[1], twice"
     return text, order
 
@@ -6115,20 +6165,24 @@ _CELL_EM = re.compile(r"(?<![*\w\\])\*(?![*\s])([^*\n|]*?[^*\s|]|[^*\s|])\*(?![*
                       r"(?<![_\w\\])_(?![_\s])([^_\n|]*?[^_\s|]|[^_\s|])_(?![_\w])")
 
 
-def _tidy(text, cell: bool = False) -> str:
-    """The model's answer as the chat, the grid and the files show it, read so before anything checks it: a code
-    fence's own lines left out (the lines inside kept as written), HTML entities read once ("Smith &amp; Co": "Smith
-    & Co", &nbsp; a space), the escapes \\_ \\* \\$ as their characters, and a table cell's single *x* or _x_ as x (a
-    grid cell shows no marks; **bold** stays). cell: the text is one cell (the action's own rows)."""
-    t = plain_chars(_ESCAPED.sub(r"\1", _html.unescape(_FENCE.sub("", str(text or "")))))
+def _tidy(text, cell: bool = False, fences: bool = True) -> str:
+    """The model's answer as the chat, the grid and the files show it, read so before anything checks it: HTML
+    entities read once ("Smith &amp; Co": "Smith & Co", &nbsp; a space), the escapes \\_ \\* \\$ as their characters,
+    and a table cell's single *x* or _x_ as x (a grid cell shows no marks; **bold** stays). cell: the text is one
+    cell (the action's own rows). fences (the old check path): a code fence's own lines left out (the lines inside
+    kept as written); else a code block stays one, as the AI wrote it, and its lines are never a table's."""
+    t = str(text or "")
+    t = plain_chars(_ESCAPED.sub(r"\1", _html.unescape(_FENCE.sub("", t) if fences else t)))
+    if not cell and not fences:
+        return t                # the AI's text as it wrote it: its tables are tidied when they are taken out
     return "\n".join(_CELL_EM.sub(lambda m: m.group(1) or m.group(2), ln) if cell or _PIPE.match(ln) else ln
                      for ln in t.split("\n"))
 
 
-def _tidy_action(action: dict) -> dict:
+def _tidy_action(action: dict, fences: bool = True) -> dict:
     """The answer action with its text, its columns and its rows' cells tidied (_tidy)."""
     if action.get("answer"):
-        action["answer"] = _tidy(action["answer"])
+        action["answer"] = _tidy(action["answer"], fences=fences)
     if isinstance(action.get("columns"), list):
         action["columns"] = [_tidy(c, cell=True) if isinstance(c, str) else c for c in action["columns"]]
     for r in action.get("rows") if isinstance(action.get("rows"), list) else []:
@@ -6335,8 +6389,271 @@ def review(action: dict, check: Check) -> list[str]:
     return list(dict.fromkeys(b + _YOURS_NOTE if check._the_users(b) else b for b in bad))
 
 
-def finish(action: dict, box: Mailbox, check: Check, *, steps: int) -> Final:
-    """The answer action as it will be stored: cites numbered, values checked (rows too), the table and the
+def finish(action: dict, box: Mailbox, check: Check, *, steps: int, fix: bool | None = None) -> Final:
+    """The answer action as it will be stored. fix (config.ASK_CHECK_REPAIR, the old check path): values checked
+    and left out (_finish_checked). Else the AI's answer whole, exactly as it wrote it (_finish_whole)."""
+    if fix is None:
+        fix = bool(config.ASK_CHECK_REPAIR)
+    if fix:
+        return _finish_checked(action, box, check, steps=steps)
+    return _finish_whole(action, box, check, steps=steps)
+
+
+# an S.No column the AI wrote itself: "#", "S.No", "Sr. No.", "Sl No", "No." (its cells 1, 2, 3 …)
+_SNO_HEAD = re.compile(r"(?i)[ \t]*(?:#|no\.?|s\.?[ \t]?no\.?|sr\.?[ \t]?no\.?|sl\.?[ \t]?no\.?|serial(?:[ \t]+(?:no\.?|number))?)"
+                       r"[ \t]*")
+
+# ------------------------------------------------------------------ the AI's answer as it wrote it (_finish_whole)
+# Only what the chat and the files must read is read here: its cites ([#id], [@id] and gpt-oss's own 【#12†L3】) and
+# its first table (the grid). Never inside a code block or an inline `code` span, never a word changed: no marks,
+# entities, escapes, dashes, spaces or blank lines rewritten, no [1] or #12 of its own taken for a cite.
+_FENCE_LINE = re.compile(r"^[ \t]*(`{3,}|~{3,})")    # at any indent, as the chat reads it
+_CODE_SPAN = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+# a GFM delimiter row ("|---|:---:|", "--- | ---"): its cells only dashes, with a colon at either end
+_DELIM_ROW = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
+_ANY_PIPE = re.compile(r"(?<!\\)\|")
+
+
+def _code_lines(lines: list[str]) -> list[bool]:
+    """Whether each line is part of a fenced code block (its fences too): "```" or "~~~" to a fence of the same
+    kind at least as long, or to the end when it is never closed."""
+    out: list[bool] = []
+    fence = ""
+    for ln in lines:
+        m = _FENCE_LINE.match(ln)
+        if not fence:
+            if m and not (m.group(1)[0] == "`" and "`" in ln[m.end():]):
+                fence = m.group(1)
+            out.append(bool(fence))
+            continue
+        out.append(True)
+        if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not ln[m.end():].strip():
+            fence = ""
+    return out
+
+
+def _outside_code(text: str, fn: Callable[[str], str]) -> str:
+    """fn applied to the answer's words only: a code block's lines and an inline `code` span stay as written."""
+    lines = text.split("\n")
+    code = _code_lines(lines)
+    parts: list[str] = []
+    k = 0
+    while k < len(lines):
+        j = k
+        while j < len(lines) and code[j] == code[k]:
+            j += 1
+        chunk = "\n".join(lines[k:j])
+        if code[k]:
+            parts.append(chunk)
+        else:
+            out, last = [], 0
+            for m in _CODE_SPAN.finditer(chunk):
+                out += [fn(chunk[last:m.start()]), m.group(0)]
+                last = m.end()
+            parts.append("".join(out) + fn(chunk[last:]))
+        k = j
+    return "\n".join(parts)
+
+
+def _gpt_cites(text: str) -> str:
+    """gpt-oss's own cites (【#12】, 【12†L3-L9】, 【#12, #40】) as [#12] / [#12, #40]: one way to cite, read as the
+    model's [#id]. A 【…】 with no id in it (【count】: the model citing a function) is no source: left out."""
+    def ids(inside: str) -> list[str]:
+        return [f"{p or '#'}{i}" for p, i in re.findall(r"(?:^|[\s,;])\s*([#@]?)\s*(\d{1,12})(?=\s*(?:†|[,;\s]|$))",
+                                                        inside)]
+
+    def lens(m: re.Match) -> str:
+        got = ids(m.group(2))
+        return m.group(1) + "[" + ", ".join(dict.fromkeys(got)) + "]" if got else ""
+
+    return re.sub(r"([ \t]*)【([^】]{0,80})】", lens, text) if "【" in text else text
+
+
+def _cite_marks(group: str) -> list[tuple[str, int]] | None:
+    """The ids of one "[…]" the model wrote, as (prefix, number); None when it is no cite: a cite names an email
+    with # or a file with @ ([#12], [@39], [#12, 13]); "[1]", "[2024]" or "[3, 4]" are the model's own words."""
+    marks = re.findall(r"([#@]?)\s*(\d{1,12})", group)
+    if not marks or not any(pre for pre, _ in marks):
+        return None
+    first = next(pre for pre, _ in marks if pre)
+    return [(pre or first, int(raw)) for pre, raw in marks]
+
+
+def _cite_id(pre: str, n: int, atts: dict[int, int] | None) -> int:
+    return (atts or {}).get(n, -1) if pre == "@" else n
+
+
+def _number_whole(text: str, seen: set[int], atts: dict[int, int] | None) -> tuple[str, list[int]]:
+    """The answer's cites of emails it was shown as [1] [2] (numbered in the order they first appear: its Sources);
+    everything else exactly as it wrote it, a cite of an id it was never shown included."""
+    order: list[int] = []
+
+    def sub(m: re.Match) -> str:
+        marks = _cite_marks(m.group(0))
+        if marks is None:
+            return m.group(0)
+        out = []
+        for pre, n in marks:
+            i = _cite_id(pre, n, atts)
+            if i in seen:
+                if i not in order:
+                    order.append(i)
+                out.append(f"[{order.index(i) + 1}]")
+            else:
+                out.append(f"[{pre}{n}]")
+        return "".join(dict.fromkeys(out))
+
+    return _outside_code(text, lambda t: _CITE.sub(sub, t)), order
+
+
+def _cited_whole(cells: list[str], atts: dict[int, int] | None, seen: set[int]) -> list[int]:
+    """The emails a row's cites name ([#12], [@39] as the email it came in), of those the AI was shown."""
+    out: list[int] = []
+
+    def take(t: str) -> str:
+        for m in _CITE.finditer(t):
+            out.extend(i for pre, n in _cite_marks(m.group(0)) or [] if (i := _cite_id(pre, n, atts)) in seen)
+        return t
+
+    for c in cells:
+        _outside_code(str(c or ""), take)
+    return list(dict.fromkeys(out))
+
+
+def _whole_cell(cell: str, seen: set[int], atts: dict[int, int] | None) -> str:
+    """A cell of the AI's first table as the grid holds it: its cites of emails it was shown taken out (they are its
+    row's emails, numbered links in the chat), "<br>" a line break; every other character as it wrote it."""
+    raw = str(cell or "")
+
+    def drop(t: str) -> str:
+        def sub(m: re.Match) -> str:
+            marks = _cite_marks(m.group(2))
+            if marks is None or not all(_cite_id(pre, n, atts) in seen for pre, n in marks):
+                return m.group(0)
+            return ""
+        return re.sub(r"([ \t]*)(" + _CITE.pattern + ")", sub, t)
+
+    t = _outside_code(raw, drop).strip()
+    if t != raw.strip() and re.fullmatch(r"[\s,;/&+.·|-]*", t):
+        return ""           # what was left between the cites taken out ("[#12], [#13]")
+    return _BR.sub(CELL_BREAK, t)
+
+
+def _gfm_cells(ln: str) -> list[str]:
+    """A table line's cells (GFM): its outer pipes optional, "\\|" a pipe inside a cell, each cell's padding off."""
+    t = ln.strip()
+    t = t[1:] if t.startswith("|") else t
+    t = t[:-1] if t.endswith("|") and not t.endswith("\\|") else t
+    return [c.strip().replace("\\|", "|") for c in _ANY_PIPE.split(t)]
+
+
+def _table_rows_at(lines: list[str], code: list[bool], i: int) -> int:
+    """Where a table that starts at line i ends (the line after its last), or i when no table starts there: lines
+    that start with "|" (as the chat draws them), or a GFM table written without its outer pipes ("Name | Rate",
+    then "--- | ---"); then each next line with a "|" in it, up to a blank line."""
+    if code[i] or not _ANY_PIPE.search(lines[i]):
+        return i
+    if not _PIPE.match(lines[i]):
+        nxt = lines[i + 1] if i + 1 < len(lines) and not code[i + 1] else ""
+        if not (_DELIM_ROW.match(nxt) and _ANY_PIPE.search(nxt) and "-" in nxt
+                and len(_gfm_cells(nxt)) == len(_gfm_cells(lines[i]))):
+            return i
+    j = i + 1
+    while j < len(lines) and not code[j] and lines[j].strip() and _ANY_PIPE.search(lines[j]):
+        j += 1
+    return j
+
+
+def _first_table(text: str) -> tuple[str, list[str], list[list[str]]]:
+    """The answer's first table (a header line and at least one row; never lines inside a code block): (the text
+    with TABLE_MARK on a line of its own where it stood, its header cells, its rows' cells). The text around it
+    stays exactly as written (its links, its other tables, its blank lines)."""
+    lines = text.split("\n")
+    code = _code_lines(lines)
+    i = 0
+    while i < len(lines):
+        j = _table_rows_at(lines, code, i)
+        if j == i:
+            i += 1
+            continue
+        block = lines[i:j]
+        if len(block) > 1 and _DELIM_ROW.match(block[1]) and "-" in block[1]:
+            block = block[:1] + block[2:]          # its delimiter row ("|---|---|"): only the second line
+        if len(block) >= 2:
+            cells = [_gfm_cells(ln) for ln in block]
+            head_ = [_BR.sub(" ", c) for c in cells[0]]
+            rest = "\n".join(lines[:i]) + f"\n\n{TABLE_MARK}\n\n" + "\n".join(lines[j:])
+            return rest.strip(), head_, cells[1:]
+        i = j
+    return text, [], []
+
+
+_SOURCE_HEAD = re.compile(r"(?i)\s*(?:sources?|refs?\.?|references?|cites?|citations?|evidence|emails? ids?)?\s*")
+
+
+def _finish_whole(action: dict, box: Mailbox, check: Check, *, steps: int) -> Final:
+    """The AI's answer exactly as it wrote it, whole: no value left out, no note added, nothing cut or rewritten.
+    Only what the chat and the files need: its cites of emails it was shown numbered [1] [2] (its Sources; a cite of
+    an id it was never shown, a "[1]" or a "#12" of its own stay as written), its first table taken out as the
+    answer's rows (TABLE_MARK where it stood; its other tables stay in its words), each row with the emails it
+    cites (a column of cites only is those), and an S.No column it wrote (1, 2, 3 …) left to the one every table
+    gets. Its cells keep their words and marks as written (the chat draws them); a cell it left blank stays blank."""
+    final = Final(steps=steps, file=action.get("file") if action.get("file") in FORMATS else "none")
+    text = _outside_code(textutil.clean_text(str(action.get("answer") or "")).strip(), _gpt_cites)
+    cols_raw = list(action.get("columns") or [])
+    rows_raw = [r for r in action.get("rows") or [] if isinstance(r, dict)]
+    if not cols_raw:
+        text, head_, body_ = _first_table(text)
+        if head_ and body_:
+            cols_raw, rows_raw = head_, [{"cells": r} for r in body_]
+    atts = _att_items(box, [text, json.dumps([r.get("cells") for r in rows_raw])])
+    for a, i in atts.items():
+        check.att_of.setdefault(a, i)
+    text, order = _number_whole(text, box.ids, atts)
+    # its Sources are the emails it cites, and only those (never the emails it opened to answer)
+    final.text, final.sources = text, order
+    if cols_raw:
+        width = max([len(cols_raw), *(len(r.get("cells") or []) for r in rows_raw)])
+        cols = [_gpt_cites(str(c or "")).strip() for c in cols_raw]
+        cols += [""] * (width - len(cols))          # a cell past the header: a column with no heading, as written
+        built = []
+        for row in rows_raw:
+            raw = [_gpt_cites(str(c)) if c is not None else "" for c in row.get("cells") or []]
+            raw += [""] * (width - len(raw))
+            ids = [i for i in (_ints(row.get("ids")) if row.get("ids") else _cited_whole(raw, atts, box.ids))
+                   if i in box.ids]
+            built.append(([_whole_cell(c, box.ids, atts) for c in raw], raw, list(dict.fromkeys(ids))))
+        # a "Source" column (headed as one, or not headed) of cites only: its cites are the rows' emails, shown
+        # with each row; a column of data the AI wrote ("Rating") stays, its blanks blank, though its cells hold
+        # only the row's cite (SYSTEM puts it in the last cell)
+        drop = [k for k in range(1, width) if built and _SOURCE_HEAD.fullmatch(cols[k])
+                and all(not cells[k] for cells, _, _ in built)
+                and any(_cited_whole([raw[k]], atts, box.ids) for _, raw, _ in built)]
+        if width > 1 and built and _SNO_HEAD.fullmatch(cols[0]) and \
+                [cells[0].rstrip(".") for cells, _, _ in built] == [str(n) for n in range(1, len(built) + 1)]:
+            drop.append(0)              # its own 1, 2, 3 …: the table's S.No stands for it
+        keep = [k for k in range(width) if k not in drop]
+        final.rows = [([cells[k] for k in keep], ids) for cells, _, ids in built]
+        if final.rows:
+            final.columns = [cols[k] for k in keep]
+    q = " ".join(str(action.get("emails_query") or "").split())[:500]
+    if q:
+        try:
+            box._where(q)
+            final.emails_query = q
+        except search.SearchError:
+            pass
+    nums = [k for k in range(1, len(final.columns)) if any(c[k] for c, _ in final.rows)
+            and all(_WHOLE_NUMBER.fullmatch(c[k]) for c, _ in final.rows if c[k])]
+    if final.emails_query and final.rows and len(nums) == 1 and not any(ids for _, ids in final.rows):
+        # a table of counts (its emails_query: the count it comes from): each number opens the emails it counts
+        final.rows = _count_row_ids(box, final.emails_query, final.rows, nums[0])
+    final.failed = not final.text and not final.rows and not final.emails_query
+    return final
+
+
+def _finish_checked(action: dict, box: Mailbox, check: Check, *, steps: int) -> Final:
+    """The old check path (config.ASK_CHECK_REPAIR): cites numbered, values checked (rows too), the table and the
     list of emails kept only as the mailbox shows them. A value still cited to an email that does not show it
     (after the repair) is cited to the one that does, or left out."""
     final = Final(steps=steps, file=action.get("file") if action.get("file") in FORMATS else "none")
@@ -6579,8 +6896,14 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         checkpoint: Callable[[], None]) -> Final:
     """Steps until an answer. `steps` are the ones already taken (a round that resumes): they are not done again,
     their results are as they were. `save` keeps the steps after each one, `label` shows the step being taken,
-    `checkpoint` stops or yields between steps (raising)."""
+    `checkpoint` stops or yields between steps (raising).
+
+    The AI decides everything: whether to look something up, and what to answer. Its last reply is the answer,
+    whole and as it wrote it (finish): a reply that stops at the output limit is continued where it stopped, never
+    shortened. config.ASK_CHECK_REPAIR (off) keeps the old path for its tests: an answer with nothing looked up
+    sent back once, the check's one repair turn, values no email shows left out, and NOT_LOOKED_UP."""
     size = box.size
+    old = bool(config.ASK_CHECK_REPAIR)
     box.named = _named_days(question)       # a day the question names stays in a lookup's dates (_windows)
     check = Check()
     check.add(question, asked=True)         # what the user typed is no evidence of what the emails say
@@ -6613,6 +6936,9 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
     queued: list[dict] = []     # the further calls of one reply, each run as its own step
     uncut: set[int] = set()     # emails made readable again after a compaction cut their text (once each)
     max_out = size.answer_tokens
+    so_far = ""                 # a reply that stopped at the output limit: what it wrote so far (continued)
+    mid_line = False            # … stopped inside its last line (the next piece goes on in that line)
+    pieces = 0                  # continuations asked for
 
     def take(action: dict) -> None:
         """One lookup, run here (or answered from the steps above), kept as a step with the ids it showed."""
@@ -6647,11 +6973,14 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         save(steps[-MAX_STORED_STEPS:])
 
     def give_up(reason: str) -> Final:
-        """The loop cannot go on: the draft the check sent back is the answer (its unsupported parts left out),
-        when there is one."""
+        """The loop cannot go on: what the AI wrote of its answer before a continuation failed is the answer, whole
+        as far as it got; else the draft the check sent back (the old path), when there is one."""
+        if so_far.strip():
+            log.info("lookup %s: the answer as far as it was written", reason)
+            return finish({"tool": "answer", "answer": so_far}, box, check, steps=len(steps), fix=old)
         if best is not None:
             log.info("lookup %s: the checked draft is the answer", reason)
-            return finish(best, box, check, steps=len(steps))
+            return finish(best, box, check, steps=len(steps), fix=old)
         raise Stop(reason)
 
     while True:
@@ -6674,7 +7003,15 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
                 take(nxt)
                 continue
             queued = []
-        if must_answer:
+        if so_far:
+            # the answer stopped at the output limit: its next part, never a shorter answer
+            must_answer = True
+            where = ("from exactly where it stops, inside its last line (do not start a new line)" if mid_line else
+                     "from the line after them")
+            tail = (f"APP NOTE: Your answer stopped at the length limit. Continue it {where}: write only what comes "
+                    "next, repeating nothing (a table goes on with its next row, no header again). Its last lines so "
+                    f"far:\n<<<\n{_last_lines(so_far)}\n>>>\nReply with the rest of the answer as text.")
+        elif must_answer:
             tail = "Answer now: no more lookups; reply with the answer as text."
         elif left == 1:
             tail = "Steps left: 1 (the last lookup: pick the one that matters most). Call it, or answer when you can."
@@ -6703,18 +7040,31 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
                          "call one function, or reply with the answer as text."))
                 continue
         except OutputTruncated as e:
-            cut += 1
-            if cut < 2:
-                # asked again with room for more (within the request's room) and told to be shorter: never the
-                # same request twice
-                max_out = max(size.answer_tokens, min(2 * size.answer_tokens, size.request_tokens - used))
-                note = ("Your last reply was cut off at the length limit: write it shorter (at most 25 lines or "
-                        "table rows; say how many more there are).")
-                continue
-            kept = _whole_lines(getattr(e, "partial", ""))
-            if not kept:
+            # the reply stopped at the output limit: what it wrote is kept and the AI writes the rest, from where it
+            # stopped (never "write it shorter", never a note that it was cut)
+            max_out = max(size.answer_tokens, min(2 * size.answer_tokens, size.request_tokens - used))
+            piece, ends = _written(getattr(e, "partial", ""))
+            if piece:
+                if old:
+                    piece = _tidy(_norm_cites(piece), fences=old)
+                so_far = _joined(so_far, piece, mid_line) if so_far else piece
+                mid_line = not ends
+                pieces += 1
+                if pieces > MAX_CONTINUATIONS:
+                    data = {"content": so_far}
+                    so_far = ""
+                else:
+                    continue
+            else:
+                # nothing written in this reply (its room went to thinking): asked again, with more room, as often
+                # as a continuation would be (the service did not fail: it answers when its room allows)
+                cut += 1
+                if cut < (2 if old else MAX_CONTINUATIONS + 1):
+                    if not old:
+                        note = ("Your last reply used all its room before it wrote any answer: write the answer now, "
+                                "as text." if not so_far else "")
+                    continue
                 return give_up("truncated")
-            data = {"content": kept + "\n\n[… the answer was cut off here]"}
         except RequestTooLarge:
             new = _compacted(steps)
             if new == steps:
@@ -6735,9 +7085,20 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             return give_up("refused")
         action = _normal(data, box.named)
         tool = action.get("tool")
-        if action.get("answer"):
-            action["answer"] = _norm_cites(action["answer"])
-        action = _tidy_action(action)       # as the chat shows it, before anything reads it: fences, &amp;, \_
+        if old:
+            # the old check path reads the answer as the chat showed it then: &amp;, \_ (code fences stay); the
+            # whole path keeps every character the AI wrote (finish reads only its cites and its first table)
+            if action.get("answer"):
+                action["answer"] = _norm_cites(action["answer"])
+            action = _tidy_action(action, fences=old)
+        if so_far:
+            # the rest of an answer that stopped at the output limit, joined to it (a table stays one table); a
+            # reply that is no text ends it where it stopped
+            rest = str(action.get("answer") or "") if tool in ("answer", *LOOKUPS) else ""
+            action = {"tool": "answer", "answer": _joined(so_far, rest, mid_line) if rest.strip() else so_far,
+                      "file": action.get("file")}
+            tool = "answer"
+            so_far, mid_line = "", False
         more = [m for m in (_normal(x, box.named) for x in (data.get("_more") or []) if isinstance(x, dict))
                 if m.get("tool") in LOOKUPS]
         if tool == "answer" and not str(action.get("answer") or "").strip() and not action.get("rows") \
@@ -6761,7 +7122,8 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             problem = _list_problem(box, q)
             if not problem:
                 label(LABELS["answer"])
-                return finish({"tool": "answer", "answer": "", "emails_query": q}, box, check, steps=len(steps))
+                return finish({"tool": "answer", "answer": "", "emails_query": q}, box, check, steps=len(steps),
+                              fix=old)
             zero = problem.startswith(_NONE_TO_SHOW)
             if zero:
                 # none found: checked as a search that found none (the days it searched: "none last week")
@@ -6790,13 +7152,15 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             queued = more
             continue
         # the answer
-        if not asked and not seen and left > 0 and best is None and \
+        if old and not asked and not seen and left > 0 and best is None and \
                 not _no_lookup_needed(head_text, str(action.get("answer") or "")):
             asked = True            # an answer from nothing looked up: sent back once
             note = _look_first(head_text)
             continue
-        label(LABELS["check"])
-        bad = review({**action, "answer": check.say_emails(_norm_cites(str(action.get("answer") or "")))}, check)
+        bad = []
+        if old:
+            label(LABELS["check"])
+            bad = review({**action, "answer": check.say_emails(_norm_cites(str(action.get("answer") or "")))}, check)
         if bad and not repaired and size.steps > 0:
             repaired = True
             best = action
@@ -6810,7 +7174,9 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             q = _counted(steps, str(action.get("answer") or ""))
             if q:
                 action = {**action, "emails_query": q}
-        final = finish(action, box, check, steps=len(steps))
+        final = finish(action, box, check, steps=len(steps), fix=old)
+        if not old:
+            return final
         stated = "\n".join([final.text, *(" | ".join(cells) for cells, _ in final.rows)])
         if not seen and _states(stated) and not _no_lookup_needed(head_text, stated) and not _from_earlier(
                 head_text, [*final.sources, *(i for _, ids in final.rows for i in ids)]):
@@ -6883,6 +7249,83 @@ def _whole_lines(text) -> str:
     return kept
 
 
+def _written(partial) -> tuple[str, bool]:
+    """What a reply that stopped at the output limit wrote, to be continued: its whole lines with the line breaks
+    (and blank lines) after them as it wrote them (True: it ends at a line's end), or, when it wrote no line break,
+    all of it (False: the next piece goes on in that line). ("", True) when it wrote nothing, or a function call or
+    the model's markers rather than an answer."""
+    if not isinstance(partial, str) or not partial.strip():
+        return "", True
+    if llm.call_in_text(partial) is not None or _MARKERS.search(partial):
+        return "", True
+    body = partial.rstrip(" \t")
+    if body.endswith("\n"):
+        return body, True                   # it stopped right after a line: every line is whole
+    if "\n" in body.strip("\n"):
+        kept = body[:body.rfind("\n") + 1]
+        return (kept, True) if kept.strip() else ("", True)
+    return partial, False
+
+
+def _last_lines(text: str, chars: int = 1200) -> str:
+    """The last whole lines of an answer so far (at most about `chars`), for the AI to continue after them."""
+    lines = text.rstrip().split("\n")
+    out: list[str] = []
+    size = 0
+    for ln in reversed(lines):
+        if out and size + len(ln) + 1 > chars:
+            break
+        out.append(ln)
+        size += len(ln) + 1
+    return prompts._plain("\n".join(reversed(out)), chars + 400, one_line=False)
+
+
+def _table_at_end(text: str) -> list[str]:
+    """The table an answer so far ends inside: its lines (header first), or [] when its last line is no table's
+    (a line that starts with "|", or one with a "|" in it under a delimiter row of a table written without them)."""
+    lines = text.rstrip().split("\n")
+    k = len(lines)
+    while k and lines[k - 1].strip() and (_PIPE.match(lines[k - 1]) or _ANY_PIPE.search(lines[k - 1])):
+        k -= 1
+    block = lines[k:]
+    if block and not _PIPE.match(block[0]) and not (len(block) > 1 and _DELIM_ROW.match(block[1])):
+        return []
+    return block
+
+
+def _joined(before: str, piece: str, mid_line: bool) -> str:
+    """An answer that stopped at the output limit, with its next piece: in the same line when it stopped inside
+    one, else after the line breaks the two pieces hold between them, as written ("Para one.\n\n" and "Para two"
+    stay two paragraphs). What the piece repeats of the lines before it is left out, and inside a table its header
+    (and rule) written again, or a blank line before its next row, so the table stays one table."""
+    if mid_line:
+        return before + piece
+    if not before.endswith("\n"):
+        before += "\n"
+    body = piece.lstrip("\n")
+    lead = piece[:len(piece) - len(body)]
+    lines = body.split("\n")
+    tail = before.rstrip().split("\n")
+    for k in range(min(5, len(lines), len(tail)), 0, -1):
+        if [x.strip() for x in lines[:k]] == [x.strip() for x in tail[-k:]]:
+            lines = lines[k:]
+            break
+    grid = _table_at_end(before)
+    if grid and before.rstrip(" \t").endswith("\n") and not before.rstrip(" \t").endswith("\n\n"):
+        while lines and not lines[0].strip():
+            lines = lines[1:]
+        if lines and lines[0].strip() == grid[0].strip():
+            lines = lines[1:]
+            if lines and _RULE.match(lines[0]):
+                lines = lines[1:]
+        elif lines and _RULE.match(lines[0]) and lines[0].strip().startswith("|"):
+            lines = lines[1:]
+        if lines and (_PIPE.match(lines[0]) or _ANY_PIPE.search(lines[0])):
+            lead = ""               # the table's next row: no blank line inside the table
+    rest = "\n".join(lines)
+    return before + (lead + rest if rest.strip() else "")
+
+
 def _no_lookup_needed(head_text: str, answer: str) -> bool:
     """An answer given before any lookup that may stand (neither sent back to look first nor marked NOT_LOOKED_UP):
     one that states only what head()'s own facts give (the mailbox's size and days, today, the owner), never what
@@ -6916,9 +7359,14 @@ def _unchecked(earlier: str) -> bool:
 
 
 def _asked_now(head_text: str) -> tuple[str, str]:
-    """(the question head() gives, the earlier question of the chat: "" when there is none)."""
+    """(the question head() gives, the earlier question of the chat, the one just before it: "" when there is
+    none)."""
     q = re.search(r"\nQuestion:\n<<<\n(.*)\n>>>\s*\Z", head_text, re.S)
-    prev = re.search(r"(?m)^Earlier in this chat[^\n]*\n<<<\nQ: (.*?)\nA: ", head_text, re.S)
+    block = re.search(r"(?m)^Earlier in this chat[^\n]*\n<<<\n(.*?)\n>>>\n", head_text, re.S)
+    prev = None
+    if block:
+        last = re.split(r"\n\n(?=Q: )", block.group(1))[-1]
+        prev = re.match(r"(?:\[[^\]\n]*\]\n\n)?Q: (.*?)\nA: ", last, re.S)
     return (q.group(1) if q else ""), (prev.group(1) if prev else "")
 
 

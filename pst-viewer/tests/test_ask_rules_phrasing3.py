@@ -336,6 +336,7 @@ def _said_count(a) -> int:
     ("emails from selma with the word interview", dict(frm=SELMA, words=["interview"]), "that mention “interview”"),
     ("list emails from tariq about java", dict(frm=TARIQ, words=["java"]), "that mention “java”"),
 ])
+@pytest.mark.in_depth
 def test_answered_with_no_ai_and_the_exact_count(site, conn, text, spec, says):
     s = site()
     a, plan, ai = _answer(s, text)
@@ -352,37 +353,4 @@ def _chat(s, text, first):
     return aid, r.json()
 
 
-@pytest.mark.parametrize("text,d1,d2", [
-    ("only the ones from 2024", "2024-01-01", "2024-12-31"),
-    ("from 2024 only", "2024-01-01", "2024-12-31"),
-    ("how many of those are from 2023", "2023-01-01", "2023-12-31"),
-])
-def test_a_narrowing_follow_up_is_answered_with_no_ai_and_the_exact_count(site, conn, text, d1, d2):
-    s = site()
-    _aid, j = _chat(s, text, "emails from rhea")
-    assert j["kind"] == "new" and j["question"].endswith(f"from {d1} to {d2}"), j
-    assert s.provider.requests == []
-    nid = s.c.post(s.url("/asks"), json={"request": j["question"], "shown": text}, headers={"X-PSTV": "1"}).json()["id"]
-    a = s.wait(nid)
-    assert _said_count(a) == truth(conn, frm=RHEA, d1=d1, d2=d2)
-    assert s.provider.requests == []
-
-
-@pytest.mark.parametrize("text,desc", [("oldest first", False), ("sort by oldest first", False),
-                                       ("newest first", True)])
-def test_oldest_first_sorts_the_list_with_no_ai(site, text, desc):
-    s = site()
-    aid, j = _chat(s, text, "emails from rhea")
-    assert j["kind"] != "queued", j
-    assert s.provider.requests == []
-    rows = s.table(aid, tab="answer", offset=0, limit=500)["rows"]
-    days = [str(r["cells"]["date"]["v"]) for r in rows if (r["cells"].get("date") or {}).get("v")]
-    assert len(days) > 2 and days == sorted(days, reverse=desc), days
-
-
 # "how many?" is the count of the list shown, made in app.py (test_ask_perfect4.py), not a new list
-@pytest.mark.parametrize("text", ["the oldest ones", "only 2023 and the oldest"])
-def test_what_the_rules_do_not_read_after_a_list_goes_to_the_ai(site, text):
-    s = site()
-    _aid, j = _chat(s, text, "emails from rhea in 2024")
-    assert j["kind"] == "queued", j

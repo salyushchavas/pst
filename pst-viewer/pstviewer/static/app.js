@@ -2454,6 +2454,7 @@
   const ASK_PAGE = 100;
   const ASK_PREVIEW = 100;           // rows of an answer shown at first in the chat; more load as the reader scrolls
   const ASK_GRID_STEP = 200;         // rows loaded at a time (the server gives at most 200)
+  const ASK_GRID_RETRIES = 3;        // rows of the AI's own table that did not load: asked for again this often by themselves
   /** What the chat redraws on: an answer's rows changed (worked out once a load, not on every redraw). */
   const askRowsSig = (p) => (p ? JSON.stringify([p.v, p.total, p.counts, p.columns, p.rows.length, p.rows.slice(0, ASK_GRID_STEP)]) : "");
   // Date columns hold a sortable ISO date ("norm"); they are shown like every other date in the viewer.
@@ -2769,99 +2770,17 @@
   // One box. A message after an answer goes to that answer first: the server makes it a change to the table, a
   // file of it ("in PDF"), or a question of its own, and keeps it, so the chat looks the same after a reload.
 
-  // The file a question asks for ("… as an Excel sheet", "make a pdf", "as json", "download the attachments"): its
-  // answer offers that file first. The same words as the server's askchat.wants; "zip" alone is the files of a
-  // list of attachments, else the emails behind the answer (askWantFor).
-  const ASK_KIND_AFTER = String.raw`(?!\s+(?:files|attachments?|documents|docs)\b)`;
-  const ASK_WANTS = [
-    ["emails", new RegExp(String.raw`\b(?:\.?eml|outlook\s+(?:email\s+)?files?)\b|\b(?:zip|archive)\s+(?:file\s+)?(?:of|with)\s+(?:all\s+)?(?:the\s+|those\s+|these\s+)?(?:original\s+|source\s+)?e-?mails\b|\b(?:the\s+)?(?:original|source|actual)\s+e-?mails\b|\be-?mails\s+as\s+(?:a\s+)?(?:zip|files)\b`, "i")],
-    ["attachments", new RegExp(String.raw`\b(?:zip|archive)\s+(?:file\s+)?(?:of|with)\s+(?:all\s+)?(?:the\s+|those\s+|these\s+)?(?:attachments?|files|documents|resumes|cvs)\b|\b(?:attachments|files|documents|resumes|cvs)\s+(?:as|in)\s+(?:a\s+|one\s+)?zip\b|\b(?:download|save|get|send|give)\s+(?:me\s+|us\s+)?(?:all\s+)?(?:of\s+)?(?:the\s+|those\s+|these\s+|its\s+|their\s+)?(?:actual\s+)?attachments\b(?!\s+(?:list|as|in|column))`, "i")],
-    ["json", /\bjson\b/i],
-    ["md", /\bmarkdown\b|\bmd\s+file\b|\.md\b/i],
-    ["html", /\bhtml?\b|\bweb\s*page\b/i],
-    ["txt", /\btxt\b|\bplain[\s-]+text\b|\btext\s+file\b|\bnotepad\b|\b(?:as|in|into)\s+(?:plain\s+)?text\b/i],
-    ["csv", new RegExp(String.raw`\bcsv\b` + ASK_KIND_AFTER, "i")],
-    ["pdf", new RegExp(String.raw`\bpdf\b` + ASK_KIND_AFTER, "i")],
-    ["docx", new RegExp(String.raw`\b(?:docx?|word\s+(?:doc(?:ument)?|file|format)|ms\s*word)\b` + ASK_KIND_AFTER + String.raw`|\b(?:as|in|into|to)\s+(?:a\s+|an\s+)?word\b` + ASK_KIND_AFTER + String.raw`|\bword\s*$`, "i")],
-    ["xlsx", new RegExp(String.raw`\b(?:excel|xlsx|xls|spreadsheet|work\s?book|sheet)\b` + ASK_KIND_AFTER, "i")],
-    ["zip", /\bzip(?:ped)?\b/i],
-  ];
-  function askWants(text) {
-    const t = String(text || "");
-    if (/\bexport (?:the |this )?answer as excel[. ]*$/i.test(t)) return "xlsx";
-    for (const [fmt, rx] of ASK_WANTS) if (rx.test(t)) return fmt;
-    return null;
-  }
-  // In a question for attachments, "excel files we sent to ben" names a kind of file, never the answer's format:
-  // there a format is one said as a format ("as excel", "in a zip"), or a zip of the emails or files (askchat.wants_for)
-  const ASK_AS_FORMAT = /\b(?:as|in|into|to)\s+(?:an?\s+|one\s+)?(?:pdf|excel|csv|word|docx?|xlsx?|spreadsheet|sheet|json|txt|plain\s+text|text|html?|web\s*page|markdown|md|zip)\b|\bzipped\b/i;
-  // In a question answered in words, "the pdf resume", "the excel timesheet" or "the SOW pdf" is a document asked
-  // about, never the answer's format: there a format is one said as such ("as a pdf", "pdf please", "a pdf of …",
-  // "give me an excel", "excel format"), as the server's askchat.wants_for reads it
-  const ASK_FMT = String.raw`(?:pdf|excel|csv|word|docx?|xlsx?|spreadsheet|sheet|json|txt|text|html?|web\s*page|markdown|md)`;
-  const ASK_FMT_THING = String.raw`(?:\s+(?:file|sheet|document|doc|copy|version|report))?`;
-  // a request that opens with the format ("excel of all placements in 2024", "pdf of emails from Rhea in May"), unless
-  // a document a person sends comes right after it ("pdf of the offer letter"), as the server's _LEAD_FORMAT reads it
-  const ASK_LEAD_FORMAT = String.raw`^\s*(?:(?:i\s+)?need\s+(?:an?\s+)?|an?\s+)?(?:pdf|excel|csv|docx?|xlsx?|spreadsheet|json|txt|html?|markdown|word\s+(?:doc|document|file))(?:\s+(?:file|sheet|list|report|export|version|copy|document|doc))?(?:\s+(?:of|with|for|listing)\b|\s*:)(?!(?:\s+(?:the|this|that|her|his|their|its|my|our|your|[\w.-]+['\u2019]s|signed|latest|last|final|new|original|updated|scanned))*\s+(?:offer|letter|r[e\u00e9]sum[e\u00e9]|cv|sow|contract|agreement|i-?9|w-?2|w-?9|paystub|payslip|passport|licen[cs]e|i-?797|ead|transcript|certificate|attachment|nda|msa|invoice|timesheet|jd|job\s+description|rtr|document|doc|file)(?![\w\u00c0-\u024f]))`;
-  const ASK_SAID_FORMAT = new RegExp(ASK_AS_FORMAT.source + "|" + ASK_LEAD_FORMAT + String.raw`|\b` + ASK_FMT + String.raw`\s+(?:please|pls|plz)\b|\b(?:a|an)\s+` +
-    ASK_FMT + ASK_FMT_THING + String.raw`\s+(?:of|with|for|listing)\b|\bi (?:need|want) (?:an? )?(?:excel|xlsx?|csv) (?:sheet|report|export)(?: like (?:this|that))?[.!? ]*$|\b(?:give|send|make|create|export|download|generate|prepare|email)\s+(?:me\s+|us\s+)?(?:an?\s+)?` +
-    ASK_FMT + ASK_FMT_THING + String.raw`(?:\s*[.?!]*\s*$|\s+(?:of|with|for)\b)|\b` + ASK_FMT + String.raw`\s+(?:format|version|copy|export)\b`, "i");
-  // A format right after a sending verb ("was the resume attached in word?") or, in a question, right after a
-  // document ("did Ravi send the SOW as a pdf?") is how that document was sent, not the answer's format, unless the
-  // clause asks for something ("summarize the offer letter as a pdf") or the format stands alone ("…? as a pdf"),
-  // as the server's askchat._said_as_answer reads it
-  const ASK_DOC_NOUN = /^(?:sows?|resumes?|r[eé]sum[eé]s?|cvs?|offers?|letters?|timesheets?|invoices?|contracts?|agreements?|documents?|docs?|files?|attachments?|forms?|statements?|reports?|proposals?|quotes?|pos?|msas?|ndas?|w-?2s?|w-?9s?|i-?9s?|paystubs?|payslips?|it|them|one|copy|version|sheets?|trackers?|matrix|matrices|packets?|packages?|notices?|descriptions?|jds?|confirmations?|approvals?|rtrs?|receipts?|checklists?|rosters?|slips?|certificates?|transcripts?|paperwork|i-?797s?|eads?|passports?|licen[cs]es?)$/i;
-  const ASK_SENT_VERB = /^(?:sent|send|sends|sending|attached|attach|attaches|attaching|signed|sign|signs|signing|uploaded|upload|uploads|uploading|forwarded|forward|forwards|forwarding|shared|share|shares|sharing|saved|scanned|scan|scans|submitted|submit|submits|submitting|emailed|email|emailing|mailed|mail|mailing|received|came|come|arrived)$/i;
-  const ASK_ASKS_FOR = /^\s*(?:please\s+|pls\s+|can\s+you\s+|could\s+you\s+|i\s+(?:want|need)\s+|i'?d\s+like\s+)?(?:give|make|export|download|put|create|generate|prepare|write|summari[sz]e|list|show|compile|draft|get|build|produce|turn|convert|save|send\s+(?:me|us)|email\s+(?:me|us))\b/i;
-  const ASK_ASKS_IF = /^\s*(?:did|does|do|is|was|were|has|have|had|can|could|will|would|should|are|am|which|what|who|whom|whose|when|where|why|how)\b/i;
-  // "could you share the tracker as an excel sheet?", "can I get the details as a pdf?": the answer, unless a
-  // document a person sends comes right before the format ("can I get Rhea's resume as a pdf?"), as the server reads it
-  const ASK_ASKS_POLITE = /^\s*(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:share|send|email|forward|mail)|(?:can|could|may)\s+(?:i|we)\s+(?:please\s+)?(?:get|have|see))\b/i;
-  const ASK_SENT_DOC = /^(?:resumes?|r[eé]sum[eé]s?|cvs?|sows?|letters?|contracts?|agreements?|i-?9s?|w-?2s?|w-?9s?|paystubs?|payslips?|passports?|licen[cs]es?|i-?797s?|eads?|transcripts?|certificates?|attachments?|ndas?|msas?|invoices?)$/i;
-  // "placements in 2024 excel": a format that ends the question, not after "with", "a", "any" or a document
-  const ASK_LAST_FORMAT = /(?<![\w-])(?:pdf|excel|csv|word|docx?|xlsx?|spreadsheet|json|txt|html?|markdown)(?:\s+(?:file|format|version|copy))?\s*[.?!]*\s*$/i;
-  const ASK_KIND_BEFORE = new Set("with a an any or and nor has have had having attached containing contains including the that their his her its our my your some no".split(" "));
-  function askSaidFormat(text) {
-    const t = String(text || ""), re = new RegExp(ASK_SAID_FORMAT.source, "gi");
-    const found = [];
-    for (let m = re.exec(t); m; m = re.exec(t)) {
-      if (!m[0]) { re.lastIndex++; continue; }
-      found.push(m);
-    }
-    const last = ASK_LAST_FORMAT.exec(t);
-    if (last) {
-      const prior = t.slice(0, last.index).match(/[\w'-]+/g) || [];
-      const w = prior.length ? prior[prior.length - 1] : "";
-      if (w && !ASK_KIND_BEFORE.has(w.toLowerCase()) && !ASK_DOC_NOUN.test(w)) found.push(last);
-    }
-    for (const m of found) {
-      const before = t.slice(0, m.index);
-      const clause = before.split(/[,;:?!.\n]/).pop();
-      const every = clause.match(/[\w'-]+/g) || [];
-      const words = every.slice(-3);
-      if (!words.length || ASK_ASKS_FOR.test(clause)) return true;
-      if (ASK_ASKS_POLITE.test(clause) && !ASK_SENT_DOC.test(words[words.length - 1])) return true;
-      const sentence = before.split(/[?!.\n]/).pop();
-      const asksIf = ASK_ASKS_IF.test(sentence) || /^[^.!\n]*\?/.test(t.slice(m.index + m[0].length));
-      // a sending verb with a document after it, however far: "did Selma send the rate sheet as an excel?"
-      const sentDoc = every.some((w, k) => ASK_SENT_VERB.test(w) && every.slice(k + 1).some((x) => ASK_DOC_NOUN.test(x)));
-      if (words.some((w) => ASK_SENT_VERB.test(w)) || (asksIf && (words.some((w) => ASK_DOC_NOUN.test(w)) || sentDoc))) continue;
-      return true;
-    }
-    return false;
-  }
-  /** askWants of an answer's question, "zip" read for that answer. */
+  const ASK_MENU_EXCEL = "Export the answer as Excel.";
+
+  /** The file an answer starts by itself: only the one the AI that wrote it asked for (answer.file). No rule reads
+   *  the question for a format (owner, 2026-12-17: "everything should be ai"): every format is a button under
+   *  every reply. "zip": the files of a list of attachments, else the emails behind the answer. */
   function askWantFor(info) {
-    const text = info.a.shown || info.a.request;
     const d = info.d || {};
     const files = d.route === "files" || d.kind === "files";
-    let w = askWants(text);
-    if (files && w && w !== "emails" && w !== "attachments" && !ASK_AS_FORMAT.test(String(text || ""))) w = null;
-    // a list of emails or a table too: "emails Marcus sent with a spreadsheet attached" downloads nothing by itself
-    if (!files && w && w !== "emails" && w !== "attachments" && w !== "zip" && !askSaidFormat(text)) w = null;
-    // "send it as exel": the AI that looked the answer up read the format the words rules missed (and the server
-    // keeps a format typed while it was looked up)
-    w = w || (d.answer && d.answer.agent && d.answer.file) || null;
+    let w = (d.answer && d.answer.agent && d.answer.file && d.answer.file !== "none") ? d.answer.file : null;
+    // the answer-format menu's own "Excel" choice (its exact line, added by the menu, never read from the words)
+    if (!w && d.answer && String(d.request || "").endsWith("\n" + ASK_MENU_EXCEL)) w = "xlsx";
     if (w === "zip") w = files ? "attachments" : "emails";
     // a zip that would hold nothing is never started (the chat says why when it is asked for there)
     return w && !askZipHolds(d, w) ? null : w;
@@ -2901,7 +2820,7 @@
   const ASK_KEEP_SEEN = "pstv-chat-keep-seen";
 
   /** A written answer as text nodes: paragraphs, lists ("- x" lines), and each point with numbered links to the
-   *  emails it came from (each opens in a new tab). Never HTML. */
+   *  emails it came from (each opens in a new tab). Never HTML. The AI's words as it wrote them: no date rewritten. */
   function askAnswerNodes(ans, base) {
     if (ans.agent) return askAgentNodes(ans, base);
     const out = [];
@@ -2910,12 +2829,12 @@
       if (!lines.length) continue;
       if (lines.length > 1 && lines.every((l) => ASK_BULLET.test(l))) {
         out.push(h(/^\d/.test(lines[0]) ? "ol" : "ul", { class: "chat-list" },
-          lines.map((l) => h("li", null, plainDates(l.replace(ASK_BULLET, ""))))));
-      } else out.push(h("p", { class: "chat-answer" }, plainDates(lines.join("\n"))));
+          lines.map((l) => h("li", null, l.replace(ASK_BULLET, "")))));
+      } else out.push(h("p", { class: "chat-answer" }, lines.join("\n")));
     }
     const parts = ans.parts || [];
     if (parts.length) {
-      out.push(h("ul", { class: "chat-list chat-points" }, parts.map((pt) => h("li", null, plainDates(pt.text),
+      out.push(h("ul", { class: "chat-list chat-points" }, parts.map((pt) => h("li", null, pt.text,
         (pt.src || []).filter((x) => x && x.item_id).map((x, j) => h("a", { class: "chat-cite", target: "_blank", rel: "noopener",
           href: `${base}/items/${encodeURIComponent(x.item_id)}/print`,
           title: [fmtDate(x.date) || x.date, x.sender, x.subject].filter(Boolean).join(" · "),
@@ -2935,7 +2854,7 @@
 
   // **bold**, `code`, *italic* and _italic_ as the AI writes them (a star or underscore inside a word, "5 * 3" or
   // snake_case, is left as written)
-  const ASK_MARKS = /(\*\*([^*\n]+?)\*\*)|(`([^`\n]+)`)|(^|[^\w*])\*(?=\S)([^*\n]*?\S|\S)\*(?![\w*])|(^|[^\w])_(?=\S)([^_\n]*?\S|\S)_(?!\w)/g;
+  const ASK_MARKS = /(\*\*(?=\S)([^*\n]*?\S)\*\*)|(`([^`\n]+)`)|(^|[^\w*])\*(?=\S)([^*\n]*?\S|\S)\*(?![\w*])|(^|[^\w])_(?=\S)([^_\n]*?\S|\S)_(?!\w)/g;
   /** A line as [kind, text] pieces: "b" bold, "i" italic, "code", "" plain. */
   function askMarks(text) {
     const t = String(text), out = [];
@@ -2960,15 +2879,6 @@
   const ASK_OVER_SHARE = "That is more than your share has left today: the reading would stop part-way.";
   // under a typed "add their visa status" whose reading waits for Start (r4-product-3)
   const ASK_COLUMN_WAITS = "Filling this column is a big read. Nothing is read for it until you press Start reading on the card above.";
-  // "[the email](https://…)" as its words (and the address, when it is not them), "\$70" as "$70": never the
-  // markdown as text. A cite ("[1]") is never a link: a link has "(" and an address right after its "]".
-  const ASK_MD_LINK = /\[([^\]\n]{1,200})\]\(\s*((?:https?:\/\/|mailto:)[^\s()<>]{1,500})\s*\)/gi;
-  function askPlainLinks(text) {
-    return String(text).replace(ASK_MD_LINK, (_, words, target) => {
-      const address = /^mailto:/i.test(target) ? target.slice(7) : target;
-      return words.toLowerCase().includes(address.toLowerCase()) ? words : `${words} (${address})`;
-    }).replace(/\\\$/g, "$");
-  }
   /** The words above the grid and the words under it, when the AI's table stood inside its words (table_at, a
    *  number of characters); null: the grid goes after all of them. */
   function askTableSplit(ans) {
@@ -2977,23 +2887,64 @@
     return [text.slice(0, at), text.slice(at)];
   }
 
-  /** A line of an answer the AI looked up: **bold** as bold, *italic* as italic, `code` as code, [2] as a link to
-   *  its second source, dates as days, "<br>" as a line break. Text nodes only, never HTML. */
+  // a link the AI wrote: "[words](https://…)", or an address on its own ("https://…", "mailto:…")
+  const ASK_LINK = /\[([^\]\n]{1,200})\]\(\s*((?:https?:\/\/|mailto:)[^\s()<>]{1,500})\s*\)|((?:https?:\/\/|mailto:)[^\s<>()\[\]"']{2,500}[^\s<>()\[\]"'.,;:!?])/gi;
+  function askLink(words, href) {
+    return h("a", { class: "chat-link-out", href, target: "_blank", rel: "noopener noreferrer" }, words);
+  }
+
+  // a markdown escape ("\$", "\*", "\_", "\[", "\#" …: any ASCII punctuation but the backtick): read as its
+  // character, never as a mark; inside `code` it stays as written. Held as a private character while the line is read.
+  const ASK_ESC = /\\([!-\/:-@\[\\\]^_{-~])/g;
+  const ASK_HELD = /[\uF021-\uF07E]/g;
+  const askHold = (t) => String(t).replace(ASK_ESC, (_, c) => String.fromCharCode(0xF000 + c.charCodeAt(0)));
+  const askLetGo = (t) => String(t).replace(ASK_HELD, (c) => String.fromCharCode(c.charCodeAt(0) - 0xF000));
+  const askLetGoCode = (t) => String(t).replace(ASK_HELD, (c) => "\\" + String.fromCharCode(c.charCodeAt(0) - 0xF000));
+  // an HTML entity in the AI's words ("AT&amp;T", "&nbsp;", "&#8211;"): its character, as markdown shows it (never
+  // inside `code`, where "&lt;b&gt;" is what it wrote)
+  const ASK_ENTITY = /&(?:(amp|lt|gt|quot|apos|nbsp)|#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6}));/g;
+  const ASK_NAMED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0" };
+  const askEntities = (t) => String(t).replace(ASK_ENTITY, (m, name, dec, hex) => {
+    if (name) return ASK_NAMED[name];
+    const n = dec ? Number(dec) : parseInt(hex, 16);
+    return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m;
+  });
+  // inline HTML the AI writes in its words or a cell: <b>x</b> as **x**, <i>x</i> as *x*, a <span …> or <u> left
+  // out, as markdown shows them (never as tags in the text, never as HTML; never inside `code`)
+  const ASK_TAGS = /<\s*(b|strong|i|em)\s*>([^<>\n]*?\S)\s*<\s*\/\s*\1\s*>|<\s*\/?\s*(?:u|span|font|small|sup|sub)(?:\s[^<>\n]{0,80})?\s*\/?\s*>/gi;
+  const askTags = (t) => String(t).split(/(`[^`\n]+`)/).map((part, i) => (i % 2 ? part : part.replace(ASK_TAGS,
+    (m, tag, inner) => (tag ? (/^(?:b|strong)$/i.test(tag) ? `**${inner.trim()}**` : `*${inner.trim()}*`) : "")))).join("");
+
+  /** A line of an answer the AI looked up, as markdown shows it: **bold** as bold, *italic* as italic, `code` as
+   *  code, [2] as a link to its second source, a markdown link (or an address) as a link, "<br>" as a line break,
+   *  "\$" as "$", "&amp;" as "&", "<b>x</b>" as bold. Every other character as the AI wrote it (its dates, its
+   *  "2 ** 3"). Text nodes and links only, never HTML. */
   function askInline(text, ans, base) {
     const src = ans.sources || [];
     // "<br>" (the AI joins two values in a cell with it): a line break, never the tag as text
-    const breaks = (t) => String(t).split(ASK_BR).flatMap((x, i) => (i ? [h("br"), plainDates(x)] : [plainDates(x)]));
+    const breaks = (t) => String(t).split(ASK_BR).flatMap((x, i) => (i ? [h("br"), askLetGo(askEntities(x))] : [askLetGo(askEntities(x))]));
     // a cite never shown as nothing: [n] with no email to open stays as written
-    const cites = (t) => String(t).split(/(\[\d{1,4}\])/).filter((s) => s !== "").flatMap((s) => {
+    const citesOnly = (t) => String(t).split(/(\[\d{1,4}\])/).filter((s) => s !== "").flatMap((s) => {
       const m = /^\[(\d{1,4})\]$/.exec(s);
-      if (!m) return breaks(s.replace(/\*\*/g, ""));
+      if (!m) return breaks(s);
       return askCite(src[Number(m[1]) - 1], Number(m[1]), base) || s;
     });
-    return askMarks(askPlainLinks(text)).flatMap(([kind, s]) => {
+    const cites = (t) => {
+      const out = [], str = String(t), re = new RegExp(ASK_LINK.source, "gi");
+      let last = 0, m;
+      while ((m = re.exec(str))) {
+        if (m.index > last) out.push(...citesOnly(str.slice(last, m.index)));
+        out.push(m[1] ? askLink(askLetGo(m[1]), askLetGo(m[2])) : askLink(askLetGo(m[3]).replace(/^mailto:/i, ""), askLetGo(m[3])));
+        last = re.lastIndex;
+      }
+      if (last < str.length) out.push(...citesOnly(str.slice(last)));
+      return out;
+    };
+    return askMarks(askTags(askHold(text))).flatMap(([kind, s]) => {
       // "**Rhea Kapoor [1]**": bold, with its [1] still a link
       if (kind === "b") return [h("strong", null, cites(s))];
       if (kind === "i") return [h("em", null, cites(s))];
-      if (kind === "code") return [h("code", { class: "chat-mono" }, s)];
+      if (kind === "code") return [h("code", { class: "chat-mono" }, askLetGoCode(s))];
       return cites(s);
     });
   }
@@ -3012,21 +2963,35 @@
     return out;
   }
 
-  /** "| a | b |" lines the AI wrote as a table: a small table (the header row first, "|---|" lines skipped), as
-   *  wide as its widest row (a cell past the header is never dropped). */
+  // an S.No column the AI wrote itself ("#", "S.No", "Sr. No", "No."): its 1, 2, 3 … are the table's own S.No
+  const ASK_SNO_HEAD = /^\s*(?:#|no\.?|s\.?\s?no\.?|sr\.?\s?no\.?|sl\.?\s?no\.?|serial(?:\s+(?:no\.?|number))?)\s*$/i;
+  /** Whether column 0 of these rows is an S.No the AI wrote: its header says so and its cells are 1, 2, 3 … */
+  function askOwnSno(head, body) {
+    return head.length > 1 && ASK_SNO_HEAD.test(String(head[0] || "").replace(/\*\*/g, "")) && body.length > 0 &&
+      body.every((r, i) => String(r[0] || "").replace(/\*\*/g, "").trim().replace(/\.$/, "") === String(i + 1));
+  }
+
+  /** "| a | b |" lines the AI wrote as a table: a real table, every row of it (the header row first, "|---|" lines
+   *  skipped), as wide as its widest row (a cell past the header is never dropped), with one S.No column first. */
   function askPipeTable(lines, ans, base) {
-    const rows = lines.filter((l) => !/^\|?[\s:|-]+\|?$/.test(l)).map(askPipeCells);
+    // its delimiter row ("|---|---|") is its second line only: a row of "-" cells further down is a row as written
+    let rows = lines.filter((l, i) => !(i === 1 && ASK_DELIM.test(l) && l.includes("-"))).map(askPipeCells);
     if (rows.length < 2) return null;
+    if (askOwnSno(rows[0], rows.slice(1))) rows = rows.map((r) => r.slice(1));
     const [head, ...body] = rows;
     const width = Math.max(...rows.map((r) => r.length));
     const at = (r, i) => r[i] || "";
-    return h("div", { class: "chat-grid chat-grid-text" }, h("div", { class: "chat-table-wrap", tabindex: "0", role: "region", "aria-label": "Table in the answer" }, h("table", { class: "chat-table" },
-      h("thead", null, h("tr", null, Array.from({ length: width }, (_, i) => h("th", { scope: "col" }, askInline(at(head, i), ans, base))))),
-      h("tbody", null, body.map((r) => h("tr", null, Array.from({ length: width }, (_, i) => h("td", null, askInline(at(r, i), ans, base)))))))));
+    return h("div", { class: "chat-grid chat-grid-text" }, h("div", { class: "chat-table-wrap chat-table-all", tabindex: "0", role: "region", "aria-label": "Table in the answer" }, h("table", { class: "chat-table" },
+      h("thead", null, h("tr", null, h("th", { scope: "col", class: "chat-sno" }, "S.No"), Array.from({ length: width }, (_, i) => h("th", { scope: "col" }, askInline(at(head, i), ans, base))))),
+      h("tbody", null, body.map((r, k) => h("tr", null, h("td", { class: "chat-sno" }, num(k + 1)), Array.from({ length: width }, (_, i) => h("td", null, askInline(at(r, i), ans, base)))))))));
   }
 
   // "1. ", "2) ", "- ", "* ", "• " and the indent before it
   const ASK_ITEM = /^(\s*)(?:([-*•])|(\d{1,3})[.)])\s+(.*)$/;
+  // a table's delimiter row (GFM): cells of "-" only, a ":" at either end, its outer "|" optional
+  const ASK_DELIM = /^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?$/;
+  // a "|" that is a cell's edge (never an escaped "\|")
+  const askHasPipe = (l) => /(^|[^\\])\|/.test(l);
   const ASK_RULE = /^\s*([-*_])(?:\s*\1){2,}\s*$/;
 
   /** The answer the AI looked up itself, in the shape it wrote it: paragraphs, "## " headings, "- " and "1. "
@@ -3035,7 +3000,7 @@
    *  came from. A dim line says how many details were left out because no email showed them. */
   function askAgentNodes(ans, base) {
     const out = [];
-    let para = [], pipe = [], quote = [], lists = [];
+    let para = [], pipe = [], quote = [], lists = [], code = null;
     const flushPara = () => { if (para.length) out.push(h("p", { class: "chat-answer" }, askInline(para.join("\n"), ans, base))); para = []; };
     const flushList = () => { if (lists.length) out.push(lists[0].node); lists = []; };
     const flushPipe = () => { if (pipe.length) out.push(askPipeTable(pipe, ans, base) || h("p", { class: "chat-answer" }, pipe.join("\n"))); pipe = []; };
@@ -3045,6 +3010,18 @@
     const lines = String(ans.text || "").split("\n");
     for (let k = 0; k < lines.length; k++) {
       const raw = lines[k], l = raw.trim();
+      // a code block ("```" … "```", "~~~" … "~~~"): its lines exactly as written, in a box of their own, to a fence
+      // of the same kind at least as long (as the server reads it: askagent._code_lines)
+      if (code) {
+        const close = /^(`{3,}|~{3,})\s*$/.exec(l);
+        if (close && close[1][0] === code.fence[0] && close[1].length >= code.fence.length) {
+          out.push(h("pre", { class: "chat-pre", tabindex: "0" }, h("code", null, code.lines.join("\n"))));
+          code = null;
+        } else code.lines.push(raw);
+        continue;
+      }
+      const fence = /^(`{3,}|~{3,})/.exec(l);
+      if (fence && !(fence[1][0] === "`" && l.slice(fence[1].length).includes("`"))) { flush(); code = { fence: fence[1], lines: [] }; continue; }
       if (!l) {
         // a blank line between two items (or an item and its indented next line) keeps one list going
         const next = lines.slice(k + 1).find((x) => x.trim());
@@ -3052,14 +3029,25 @@
         flush();
         continue;
       }
-      if (/^\|.*\|$/.test(l)) { flushPara(); flushList(); flushQuote(); pipe.push(l); continue; }
+      // a table: lines that start with "|", or a table written without its outer pipes ("Name | Rate" over
+      // "--- | ---"); then each next line with a "|" in it, up to a blank line (as the server reads it)
+      if (pipe.length && askHasPipe(l)) { pipe.push(l); continue; }
+      const below = k + 1 < lines.length ? lines[k + 1].trim() : "";
+      if (/^\|(?:[^|]*\|)+[^|]*$/.test(l) || (askHasPipe(l) && askHasPipe(below) && below.includes("-") && ASK_DELIM.test(below) &&
+          askPipeCells(below).length === askPipeCells(l).length)) { flushPara(); flushList(); flushQuote(); pipe.push(l); continue; }
       flushPipe();
       if (ASK_RULE.test(l)) { flush(); out.push(h("hr", { class: "chat-rule" })); continue; }
       const q = /^>\s?(.*)$/.exec(l);
       if (q) { flushPara(); flushList(); quote.push(q[1]); continue; }
       flushQuote();
-      const head = /^#{1,4}\s+(.*)$/.exec(l);
-      if (head) { flush(); out.push(h("p", { class: "chat-answer-h" }, askInline(head[1], ans, base))); continue; }
+      // "## Title" (a closing "##" after a space is no part of it; "C#" or "F#" at its end is)
+      const head = /^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/.exec(l);
+      if (head) {
+        flush();
+        out.push(h("p", { class: `chat-answer-h chat-h${Math.min(head[1].length, 4)}`, role: "heading", "aria-level": String(Math.min(head[1].length + 1, 6)) },
+          askInline(head[2], ans, base)));
+        continue;
+      }
       const item = ASK_ITEM.exec(raw.replace(/\t/g, "    "));
       if (item) {
         flushPara();
@@ -3095,10 +3083,8 @@
       para.push(l);
     }
     flush();
-    const left = Number(ans.dropped || 0);
-    if (left > 0) {
-      out.push(h("p", { class: "chat-stats" }, `${plural(left, "detail")} ${left === 1 ? "was" : "were"} left out: no email showed ${left === 1 ? "it" : "them"}.`));
-    }
+    // a code block the answer left open: its lines all the same
+    if (code) out.push(h("pre", { class: "chat-pre", tabindex: "0" }, h("code", null, code.lines.join("\n"))));
     return out;
   }
 
@@ -3469,6 +3455,17 @@
       const old = info.preview, have = old && old.rows ? old.rows.length : 0;
       const r = await api(`${this.askUrl(info.aid)}/table?tab=answer&offset=0&limit=${Math.min(ASK_GRID_STEP, Math.max(ASK_PREVIEW, have))}`);
       if (gen !== this.gen) return;
+      if (r && d.answer && d.answer.agent && d.answer.table) {
+        // the table the AI wrote: every row, shown in the chat (loaded 200 at a time). A part that does not load
+        // leaves the rows loaded so far shown: the grid asks for the rest again (previewNodes, moreRows)
+        while (r.rows && r.rows.length < (r.total || 0)) {
+          let more;
+          try { more = await api(`${this.askUrl(info.aid)}/table?tab=answer&v=${r.v}&offset=${r.rows.length}&limit=${ASK_GRID_STEP}`); } catch (e) { break; }
+          if (gen !== this.gen) return;
+          if (!more.rows || !more.rows.length) break;
+          r.rows = r.rows.concat(more.rows);
+        }
+      }
       if (r && old && r.v === old.v && r.total === old.total && have > (r.rows || []).length) r.rows = r.rows.concat(old.rows.slice(r.rows.length));
       if (!old || !r || r.v !== old.v) info.tabRows = {};
       info.preview = r;
@@ -3544,21 +3541,6 @@
         el.columns.hidden = true;
       }
       const target = this.forceNew ? null : this.target();
-      // Pure presentation requests reuse the current grid, even if the user types them.
-      // Anything that changes which rows or fields are shown still follows the normal path.
-      const grid = target && target.node && target.node.querySelector(".chat-switch");
-      if (grid && !choice) {
-        const view = text.match(/^(?:please )?(?:(?:show|put|give|make|display|format) (?:me )?(?:(?:it|this|that|the (?:list|answer)) )?)?(?:(?:in|as) )?(?:a |one )?(?:single )?(numbered list|list|table)(?: with (?:s\.?no\.?|serial numbers?|row numbers?))?[.!? ]*$/i);
-        if (view) {
-          if (!!target.asList !== /list/i.test(view[1])) grid.click();
-          el.input.value = "";
-          el.error.textContent = "";
-          this.onInput();
-          grid.closest(".chat-grid").scrollIntoView({ block: "nearest" });
-          el.live.textContent = target.asList ? "Showing a numbered list." : "Showing a table.";
-          return;
-        }
-      }
       const early = target || this.forceNew ? null : this.understanding();
       this.forceNew = false;
       el.input.value = "";
@@ -3620,6 +3602,15 @@
         this.sending = false;
         this.onInput();
       }
+    },
+
+    /** "Read the next ones" under an answer read by conversations (In depth): the next ones, read into it. A button
+     *  of the answer, never a message typed to the AI. */
+    async readMore(info) {
+      const r = await api(`${this.askUrl(info.aid)}/read-more`, { method: "POST", body: { base_v: this.baseV(info), in_chat: true } });
+      if (r && (r.kind === "queued" || r.queued)) info.pending = 5;
+      await this.reload(info);
+      this.schedule(0);
     },
 
     /** "Try again" under a change that failed: the same message once more, to the same answer. */
@@ -3874,12 +3865,12 @@
       // what the chosen depth does, in words (a title tooltip is never seen on a phone)
       el.depthNote = h("span", { class: "chat-depth-note", "aria-live": "polite" }, ASK_DEPTH_NOTE[this.depth()]);
       const views = [["", "Auto"], ["Answer briefly.", "Brief"], ["Explain in detail.", "Detailed"],
-        ["Use a numbered list.", "Numbered list"], ["Use a table.", "Table"], ["Export the answer as Excel.", "Excel"]];
+        ["Use a numbered list.", "Numbered list"], ["Use a table.", "Table"], [ASK_MENU_EXCEL, "Excel"]];
       el.columns = h("input", { class: "chat-columns", hidden: true, type: "text", maxlength: "500",
         "aria-label": "Column headings in order, separated by commas", placeholder: "Optional columns, e.g. Date, Vendor, Person, Email, Rate" });
       el.format = h("select", { class: "chat-format", "aria-label": "Answer format", title: "Answer format for this message",
         onchange: () => {
-          el.columns.hidden = !["Use a table.", "Export the answer as Excel."].includes(el.format.value);
+          el.columns.hidden = !["Use a table.", ASK_MENU_EXCEL].includes(el.format.value);
           (el.columns.hidden ? el.input : el.columns).focus();
         } }, views.map(([value, label]) => h("option", { value }, label)));
       el.newQuestion = h("button", { class: "chat-link chat-new", type: "button", hidden: true,
@@ -4074,6 +4065,8 @@
     readAsNode(info) {
       const d = info.d || {};
       if (!d.route || d.route === "unsupported" || ASK_STATIC.has(d.route) || ASK_STATIC.has(d.kind)) return null;
+      // a question the AI looks up itself: its reply alone, no line of the app's above it
+      if (d.agent || (d.answer && d.answer.agent) || d.route === "answer") return null;
       const skip = new Set(["Built from", "Answered from", "Set aside", "Also found", "Also searched"]);
       const parts = (d.understood || []).filter((c) => c && c.k && typeof c.v === "string" && c.v.trim() && !skip.has(c.k) && !/means$/i.test(c.k))
         .slice(0, 3).map((c) => (/(?:for|about|is)$/i.test(c.k) ? `${c.k.toLowerCase()} ${c.v}` : `${c.k.toLowerCase()}: ${c.v}`));
@@ -4085,9 +4078,12 @@
     /** The emails an answer used (its points' sources, or those of the rows shown), collapsed; each opens. */
     sourcesNode(info) {
       const d = info.d || {}, p = info.preview, seen = new Map();
-      const numbered = d.answer && d.answer.agent ? (d.answer.sources || []).filter((x) => x && x.item_id) : null;
-      // a table the AI wrote: the emails its rows came from, after the ones its text numbers
-      if (numbered && numbered.length) return this.numberedSources(info, d.answer.sources || [], d.answer.table ? this.rowSources(info) : []);
+      if (d.answer && d.answer.agent) {
+        // the emails its words cite ([1] [2]), then those its table's rows cite, numbered on as the rows show them
+        const rows = d.answer.table ? this.rowSources(info) : [];
+        if (!(d.answer.sources || []).some((x) => x && x.item_id) && !rows.length) return null;
+        return this.numberedSources(info, d.answer.sources || [], rows);
+      }
       const add = (x) => { if (x && x.item_id !== null && x.item_id !== undefined && !seen.has(x.item_id)) seen.set(x.item_id, x); };
       for (const pt of (d.answer && d.answer.parts) || []) (pt.src || []).forEach(add);
       for (const line of d.summary || []) (line.src || []).forEach(add);
@@ -4106,7 +4102,7 @@
         ontoggle: () => { info.srcOpen = det.open; if (det.open && fromRows && !full) this.loadSources(info); } },
       h("summary", null, `Sources (${plural(full ? full.total : list.length, "email")}${fromRows && !full ? " in the first rows" : ""})`),
       fromRows && !full ? h("p", { class: "small muted" }, "Loading…") : null,
-      h("ul", { class: "chat-src-list" }, list.slice(0, 60).map((x) => h("li", null,
+      h("ul", { class: "chat-src-list" }, list.map((x) => h("li", null,
         h("a", { href: `${this.base()}/items/${encodeURIComponent(x.item_id)}/print`, target: "_blank", rel: "noopener",
           title: "Open this email in a new tab" },
         h("span", { class: "chat-src-date" }, fmtDate(x.date) || ""),
@@ -4143,9 +4139,9 @@
         ontoggle: () => { info.srcOpen = det.open; } },
       h("summary", null, `Sources (${plural(n, "email")})`),
       h("ol", { class: "chat-src-list chat-src-numbered" }, list.map((x, i) => h("li", { value: String(i + 1) },
-        x && x.item_id ? link(x, i + 1) : h("span", { class: "muted" }, "An email no longer here")))),
-      more.length ? h("p", { class: "small muted" }, "The rows' emails:") : null,
-      more.length ? h("ul", { class: "chat-src-list" }, more.map((x) => h("li", null, link(x, 0)))) : null);
+        x && x.item_id ? link(x, i + 1) : h("span", { class: "muted" }, "An email no longer here"))),
+      // the emails its table's rows cite, numbered on (each row shows its own numbers)
+      more.map((x, k) => h("li", { value: String(list.length + k + 1) }, link(x, list.length + k + 1)))));
       det.open = !!info.srcOpen;
       return det;
     },
@@ -4225,6 +4221,7 @@
       if (waits && !info.d.confirm.widen) return this.confirmNodes(info);
       const st = info.st || {}, d = info.d || {}, p = info.preview;
       const c = (p && p.counts) || {};
+      if (d.answer && d.answer.agent) return this.replyNodes(info, state);
       const ans = d.answer && d.answer.text ? d.answer : null;
       const out = [];
       if (!ans && state === "failed" && !(st.rows || st.review || st.outside || st.unread || c.answer || c.review || c.outside)) {
@@ -4257,7 +4254,7 @@
         const more = Number(ans.read_more || d.read_more || 0);
         if (more > 0 && state === "done") {
           out.push(h("div", { class: "chat-actions" }, h("button", { class: "btn small", type: "button", dataset: { key: `readmore-${info.aid}` },
-            onclick: () => { if (!this.sending) this.sendWith("read more", () => this.follow(info, "read more")); } }, `Read the next ones (${plural(more, "more conversation")})`)));
+            onclick: () => { if (!this.sending) this.sendWith("", () => this.readMore(info)); } }, `Read the next ones (${plural(more, "more conversation")})`)));
         }
       } else {
         const noun = head.noun;
@@ -4286,8 +4283,7 @@
         if (why) out.push(h("p", { class: "chat-stats" }, plainDates(why)));
       }
       if (sum.length && !ans) {
-        out.push(h("ul", { class: "chat-list" }, sum.slice(0, 6).map((line) => h("li", null, plainDates(line.text)))));
-        if (sum.length > 6) out.push(h("p", { class: "small muted" }, `${plural(sum.length - 6, "more line")} in the table.`));
+        out.push(h("ul", { class: "chat-list" }, sum.map((line) => h("li", null, plainDates(line.text)))));
       }
       if (grid && !split) {
         // an answer in words keeps its emails for the files and Sources, never shown as a table it is not
@@ -4299,6 +4295,38 @@
       if (waits) out.push(this.confirmNodes(info)[1]);
       else out.push(this.actions(info, true));
       return out;
+    },
+
+    /** The reply of the AI that looked the question up itself, exactly as it wrote it and whole: its words (markdown
+     *  shown as such), its first table where it stood as a grid with every row, its other tables in its words,
+     *  then the emails it cites, the files of it and how much of the allowance it used. No line of the app's. */
+    replyNodes(info, state) {
+      const st = info.st || {}, d = info.d || {}, p = info.preview, ans = d.answer;
+      const out = [];
+      const changed = this.followList(info).some((f) => f.state === "done");      // an older chat's typed change
+      const grid = ans.table && p && p.rows && p.rows.length && !changed;
+      const split = askTableSplit(ans);
+      out.push(...askAnswerNodes(split ? Object.assign({}, ans, { text: split[0] }) : ans, this.base()));
+      if (grid) out.push(...this.previewNodes(info));
+      if (split) out.push(...askAnswerNodes(Object.assign({}, ans, { text: split[1] }), this.base()));
+      if (state === "partial") {
+        const why = askFillTime(st.label || "", st);
+        if (why) out.push(h("p", { class: "chat-stats" }, plainDates(why)));
+      }
+      out.push(...this.factNodes(info, ans));
+      out.push(this.sourcesNode(info));
+      out.push(this.actions(info, true));
+      return out;
+    },
+
+    /** Each email an answer the AI looked up cites, numbered as the chat shows it: the ones its words number
+     *  ([1] [2]), then those its table's rows cite, in row order. */
+    citeNumbers(info) {
+      const d = info.d || {}, nums = new Map();
+      ((d.answer && d.answer.sources) || []).forEach((x, i) => { if (x && x.item_id != null && !nums.has(x.item_id)) nums.set(x.item_id, i + 1); });
+      let n = ((d.answer && d.answer.sources) || []).length;
+      for (const x of this.rowSources(info)) if (!nums.has(x.item_id)) nums.set(x.item_id, ++n);
+      return nums;
     },
 
     /** One quiet line under an answer: how much of today's AI allowance it used, or that the AI gave no
@@ -4333,10 +4361,23 @@
       }
       const cols = (p.columns || []).filter((c) => !c.hidden);
       const rows = p.rows, total = Math.max(p.total || 0, rows.length);
+      // the table the AI wrote in its reply: every row in the chat (no paging, no box to scroll), each row with
+      // numbered links to the emails it cites
+      const d = info.d || {};
+      const whole = !title && tab === "answer" && !!(d.answer && d.answer.agent);
+      const nums = whole ? this.citeNumbers(info) : null;
+      // a cell of the AI's table, read as its words are (askInline): no [n] in a cell is a cite (its row's are)
+      const md = (x) => askInline(x, { sources: [] }, this.base());
+      const rowCites = (r) => {
+        if (!nums) return [];
+        const first = Object.values(r.cells || {}).find((c) => c && (c.src || []).length);
+        return ((first && first.src) || []).filter((x) => x && nums.has(x.item_id))
+          .map((x) => askCite(x, nums.get(x.item_id), this.base()));
+      };
       const table = h("table", { class: "chat-table", "aria-rowcount": String(total + 1) },
         h("caption", { class: "sr-only" }, `${title || "The answer"}: ${plural(total, "row")}, ${plural(cols.length, "column")}`),
-        h("thead", null, h("tr", null, h("th", { scope: "col", class: "chat-sno" }, "S.No"), cols.map((c) => h("th", { scope: "col" }, c.label)))),
-        h("tbody", null, rows.map((r, i) => h("tr", null, h("td", { class: "chat-sno" }, num(i + 1)), cols.map((c) => {
+        h("thead", null, h("tr", null, h("th", { scope: "col", class: "chat-sno" }, "S.No"), cols.map((c) => h("th", { scope: "col" }, whole ? md(c.label) : c.label)))),
+        h("tbody", null, rows.map((r, i) => h("tr", null, h("td", { class: "chat-sno" }, num(i + 1)), cols.map((c, k) => {
           const cell = (r.cells || {})[c.key];
           const full = askCellText(cell, c), t = askNameOnly(full);
           const dim = !cell || cell.flag === "missing" || cell.flag === "pending";
@@ -4346,13 +4387,16 @@
             ? h("a", { class: "chat-file-link", href: askAttHref(this.sid, cell.att), download: "", title: `Download ${full}` }, icon("download"), t)
             : ppl ? [h("span", { class: "chat-who" }, ppl.map((x) => x[0] || x[1]).join(", ")),
               h("span", { class: "chat-addr" }, ppl.map((x) => x[1]).join(", "))]
+            // the AI's own table: its cell as markdown shows it (its **bold**, `code` and links), every character kept
+            : whole ? full.split("\n").flatMap((x, j) => (j ? [h("br"), ...md(x)] : md(x)))
             // two values the AI wrote in one cell ("Lucas Ferrante<br>Noor Valencia"): one under the other
-            : t.includes("\n") ? t.split("\n").flatMap((x, k) => (k ? [h("br"), x] : [x]))
+            : t.includes("\n") ? t.split("\n").flatMap((x, j) => (j ? [h("br"), x] : [x]))
             : t;
+          if (whole) return h("td", { class: dim ? "dim" : null }, body, k === cols.length - 1 ? rowCites(r) : null);
           return h("td", { class: dim ? "dim" : null, title: full.length > 40 || full !== t ? full : null }, body);
         })))));
       const more = Math.max(0, total - rows.length);
-      const wrap = h("div", { class: "chat-table-wrap", tabindex: "0", role: "region", "aria-label": `${title || "The answer"}, ${plural(total, "row")}`,
+      const wrap = h("div", { class: whole ? "chat-table-wrap chat-table-all" : "chat-table-wrap", tabindex: "0", role: "region", "aria-label": `${title || "The answer"}, ${plural(total, "row")}`,
         onscroll: () => {
           g.top = wrap.scrollTop; g.left = wrap.scrollLeft;
           if (more && !info.gridErr && wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 240) this.moreRows(info, tab);
@@ -4381,6 +4425,21 @@
         side.hidden = list || wrap.scrollWidth <= wrap.clientWidth + 4;
       };
       const question = info.a && (info.a.shown || info.a.request);
+      if (whole) {
+        // the reply's own table: the rows load in full (loadPreview); only "scroll sideways" when it is wider
+        // than the chat, never a count or "Show more" of the app's. Rows that did not load are asked for again by
+        // themselves (a few times, a little later each time), then with "Try again" (there is no Show more here)
+        if (more && !info.gridBusy && !info.gridErr) setTimeout(() => this.moreRows(info, tab), 0);
+        const tries = info.gridTries || 0;
+        if (more && !info.gridBusy && info.gridErr && tries < ASK_GRID_RETRIES && !info.gridRetry) {
+          info.gridRetry = setTimeout(() => { info.gridRetry = null; info.gridTries = tries + 1; info.gridErr = null; this.moreRows(info, tab); }, 1500 * (tries + 1));
+        }
+        const again = more && info.gridErr && tries >= ASK_GRID_RETRIES
+          ? h("button", { class: "chat-link", type: "button", dataset: { key: `rows-again-${info.aid}-${tab}` },
+            onclick: () => { info.gridErr = null; info.gridTries = 0; this.moreRows(info, tab); } }, "Try again") : null;
+        return [h("div", { class: "chat-grid" }, bar, wrap, h("div", { class: "chat-grid-foot" }, side,
+          info.gridErr ? h("span", { class: "chat-error", role: "alert" }, more ? `${num(rows.length)} of ${num(total)} rows loaded: the rest did not load${again ? "." : ", trying again…"}` : info.gridErr) : null, again))];
+      }
       showRows(info.asList ?? /\b(?:as a|use a|give me a) numbered list[.!? ]*$/i.test(question || ""));
       const foot = h("div", { class: "chat-grid-foot" },
         switchView,
@@ -4416,6 +4475,7 @@
           p.rows = p.rows.concat(r.rows || []);
           p.total = r.total;
           info.previewSig = askRowsSig(p);
+          info.gridTries = 0;
         } else {
           const t = info.tabRows || (info.tabRows = {});
           t[tab] = p && p.rows ? Object.assign(p, { rows: p.rows.concat(r.rows || []), total: r.total }) : r;

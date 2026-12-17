@@ -17,8 +17,6 @@ import csv
 import io
 import json
 import re
-import shutil
-import subprocess
 import time
 from datetime import date
 from pathlib import Path
@@ -32,6 +30,9 @@ from pstviewer import askchat, askexport, askjob, askplan, prompts
 from pstviewer.askstore import AskStore
 from test_ask_api import H, site  # noqa: F401  (site is a fixture)
 from test_ask_export import read_sheet, sheet_names, table_rows
+
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
 
 APP_JS = Path(askjob.__file__).with_name("static") / "app.js"
 STATS = {"date_from": "2023-01-02", "date_to": "2024-06-30"}
@@ -271,19 +272,18 @@ def test_a_follow_up_gets_the_earlier_answer_with_its_ids_and_rows(indexed_small
 # ---------------------------------------------------------------------------------------------- follow-ups in the chat
 @pytest.mark.agent
 @pytest.mark.ai_first
-# "show me those emails" lists exactly the emails the answer cites, with no AI (test_ask_agent_product2)
 @pytest.mark.parametrize("message", ["put it in a table", "and their dates?"])
 def test_a_follow_up_that_leans_on_an_answer_in_words_is_looked_up_with_it(site, message):
     """integration-ui-2: "put it in a table" was planned alone as a table (1 plan + 30 extract calls over 82
-    conversations); "show me those emails" listed every email. Now it is the question before with the message,
-    looked up again with the answer given to it: no PLAN of its own, nothing read for a table."""
+    conversations); "show me those emails" listed every email. Now the message goes to the lookup AI as typed,
+    with the answer before given to it: no PLAN of its own, nothing read for a table."""
     s = site(ASK_AGENT=True, ASK_AI_FIRST=True)
     q = "what did the vendor say about the java role?"
     aid = s.ask(q).json()["id"]
     a = s.wait(aid)
     assert a["answer"]["agent"] and a["answer"]["table"] is False
     j = s.post(aid, "/refine", {"text": message, "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "new" and j["question"] == f"{q} (follow-up: {message})"
+    assert j["kind"] == "new" and j["question"] == message
     n0 = len(s.provider.requests)
     r = s.c.post(s.url("/asks"), json={"request": j["question"], "shown": message,
                                        "from": {"ask": aid, "n": j["n"]}}, headers=H)
@@ -298,20 +298,20 @@ def test_a_follow_up_that_leans_on_an_answer_in_words_is_looked_up_with_it(site,
 
 @pytest.mark.agent
 @pytest.mark.ai_first
-def test_undo_after_an_answer_in_words_is_said_not_asked(site):
+def test_undo_typed_after_an_answer_in_words_goes_to_the_ai_as_typed(site):
     s = site(ASK_AGENT=True, ASK_AI_FIRST=True)
     aid = s.ask("what did the vendor say about the java role?").json()["id"]
     a = s.wait(aid)
     j = s.post(aid, "/refine", {"text": "undo", "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "said" and j["reply"] == web.NOTHING_TO_UNDO
+    assert j["kind"] == "new" and j["question"] == "undo"
 
 
 @pytest.mark.agent
 @pytest.mark.ai_first
 def test_a_message_typed_while_the_lookup_runs_is_never_a_change_to_its_hidden_emails(site):
     """integration-ui-9: "remove row 2" typed while the answer was looked up was queued as a change to the hidden
-    list of cited emails ("Done: Deleted 1 row." while the answer still cited it). Now it is the next question;
-    "as a pdf" is the answer's file, downloaded once it is ready."""
+    list of cited emails ("Done: Deleted 1 row." while the answer still cited it). Now it is the next question, and
+    so is "as a pdf": both go to the lookup AI as typed."""
     s = site(delay=0.5, ASK_AGENT=True, ASK_AI_FIRST=True)
     aid = s.ask("what did the vendor say about the java role?").json()["id"]
     end = time.monotonic() + 30
@@ -324,10 +324,9 @@ def test_a_message_typed_while_the_lookup_runs_is_never_a_change_to_its_hidden_e
     j = s.post(aid, "/refine", {"text": "remove row 2", "base_v": a["current_v"], "open": True}).json()
     assert j["kind"] == "new"
     f = s.post(aid, "/refine", {"text": "as a pdf", "base_v": a["current_v"], "open": True}).json()
-    assert f["kind"] == "said" and "PDF" in f["reply"]
+    assert f["kind"] == "new" and f["question"] == "as a pdf"
     a = s.wait(aid)
-    assert a["state"] == "done" and a["answer"]["file"] == "pdf"
-    assert len(a["answer"]["sources"]) == 2
+    assert a["state"] == "done" and len(a["answer"]["sources"]) == 2
     assert not [x for x in s.provider.requests if x.purpose == "refine"]
 
 
@@ -471,22 +470,6 @@ def test_no_file_is_kept_for_a_question_about_a_pdf(indexed_small, ask_runner):
                             _Lookup(indexed_small.truth))
     with AskStore(ask_dir) as st:
         assert st.get("answer")["file"] == "none" and st.get("want_format") is None
-
-
-@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
-def test_the_page_reads_a_said_format_as_the_server_does():
-    """The page's ASK_SAID_FORMAT (askWantFor) and askchat._SAID_FORMAT agree."""
-    js = APP_JS.read_text(encoding="utf-8")
-    start = js.index("  const ASK_AS_FORMAT = ")
-    end = js.index("  /** askWants of an answer's question", start)
-    questions = ["what does the pdf resume Rhea sent say about her visa?", "did Northwind sign the SOW pdf?",
-                 "what did the vendor say? pdf please", "give me a pdf of what Bluepeak said",
-                 "what hours are on the excel timesheet Selma sent?", "make an excel of the rates",
-                 "what did ravi say, pdf format", "as a table in excel", "send me the excel timesheet Selma sent"]
-    script = js[start:end] + f"\nconsole.log(JSON.stringify({json.dumps(questions)}" \
-                             ".map((q) => ASK_SAID_FORMAT.test(q))));"
-    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=True).stdout
-    assert json.loads(out) == [bool(askchat._SAID_FORMAT.search(q)) for q in questions]
 
 
 def test_the_page_shows_cites_in_bold_and_every_source():

@@ -61,6 +61,9 @@ def _no_real_groq(request, monkeypatch):
     # Questions answered in words: most tests check the reading by conversations (answer_step, as In depth still
     # does); tests marked agent check the AI looking things up itself (askagent), as the site does by default
     monkeypatch.setattr(config, "ASK_AGENT", "agent" in request.keywords, raising=False)
+    # The chat shows the lookup AI's reply as written (config.ASK_CHECK_REPAIR off, as on the site); tests marked
+    # check_repair check the old path, where Check sent a reply back, dropped what it could not find and noted it
+    monkeypatch.setattr(config, "ASK_CHECK_REPAIR", "check_repair" in request.keywords, raising=False)
     yield
 
 

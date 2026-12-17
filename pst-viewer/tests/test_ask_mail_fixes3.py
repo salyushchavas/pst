@@ -64,26 +64,6 @@ def test_the_other_address_of_the_same_person_is_its_own_too(conn):
     assert info["count"] == 19 and RHEA2 not in said, said
 
 
-def test_an_address_typed_is_kept_for_the_changes_after_it(site):
-    s = site()
-    a, plan, ai = _answer(s, f"emails from {RHEA2}")
-    assert a["state"] == "done" and a["answer"]["count"] == 2 and ai == [], a["answer"]
-    assert plan.person == f"Rhea Castellan <{RHEA2}>"                # read back as that address only
-    # a follow-up naming the address
-    aid = s.ask("emails from rhea").json()["id"]
-    assert s.wait(aid)["state"] == "done"
-    r = s.post(aid, "/refine", {"text": f"only the ones from {RHEA2}", "base_v": s.get(aid)["current_v"],
-                                "open": True})
-    assert r.status_code == 200, r.text
-    j = r.json()
-    assert j["kind"] == "new", j
-    body = {"request": j["question"], "shown": f"only the ones from {RHEA2}", "from": {"ask": aid, "n": j["n"]}}
-    new = s.c.post(s.url("/asks"), json=body, headers=H)
-    b = s.wait(new.json()["id"])
-    assert b["state"] == "done" and b["answer"]["count"] == 2, b["answer"]
-    assert RHEA2 in b["answer"]["text"] and f"{RHEA}," not in b["answer"]["text"]
-
-
 # ---------------------------------------------------------------------------------------------- 2: two Owens
 def test_two_people_with_the_same_name_are_both_listed_and_said_so(conn):
     info, _plan, said = _list(conn, "emails from owen")
@@ -103,6 +83,7 @@ def test_two_people_with_the_same_name_emails_to_them(conn):
     assert f"2 to {OWEN2}" in said and "To column" in said, said
 
 
+@pytest.mark.in_depth
 def test_two_people_with_the_same_name_stay_listed_after_a_change(site, conn):
     s = site()
     a, plan, ai = _answer(s, "emails from owen")
@@ -113,6 +94,7 @@ def test_two_people_with_the_same_name_stay_listed_after_a_change(site, conn):
 
 
 # ---------------------------------------------------------------------------------------------- 3: nobody found
+@pytest.mark.in_depth
 def test_nobody_found_is_never_shown_as_someone(site):
     s = site()
     a, plan, ai = _answer(s, "any emails from priya sharma")
@@ -142,20 +124,6 @@ def test_one_person_with_two_addresses_names_both(conn):
     assert said.startswith(f"21 emails we received from Rhea Castellan ({RHEA}, {RHEA2})"), said
 
 
-def test_one_person_with_two_addresses_stays_whole_after_a_change(site, conn):
-    s = site()
-    a, plan, ai = _answer(s, "emails from rhea")
-    assert a["answer"]["count"] == 21 and ai == [] and plan.person == "Rhea Castellan", plan.person
-    aid = a["id"]
-    j = s.post(aid, "/refine", {"text": "same but for 2024", "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "new" and j["question"].startswith("List all emails we received from Rhea Castellan "), j
-    body = {"request": j["question"], "shown": "same but for 2024", "from": {"ask": aid, "n": j["n"]}}
-    b = s.wait(s.c.post(s.url("/asks"), json=body, headers=H).json()["id"])
-    both, _p, _s = _list(conn, "emails from rhea in 2024")
-    assert b["answer"]["count"] == both["count"], (b["answer"], both["count"])
-    assert ai == [] and s.provider.requests == []
-
-
 def test_a_name_with_its_address_is_that_address_only(conn):
     plan = askplan.mails_plan(f"Rhea Castellan <{RHEA2}>", direction="received")
     assert mails.mail_rows(conn, plan)["count"] == 2
@@ -180,6 +148,7 @@ def test_a_start_the_question_asked_is_kept():
     assert mails._when(plan, "2023-01-09") == " until 2023-03-31"
 
 
+@pytest.mark.in_depth
 def test_the_dates_chip_has_no_start_the_question_did_not_ask(site):
     s = site()
     a, _plan, _ai = _answer(s, "emails from ben in 2022")
@@ -197,40 +166,6 @@ def _settled(s, aid, timeout: float = 30) -> dict:
             return a
         assert time.monotonic() < end, a
         time.sleep(0.05)
-
-
-def test_the_status_line_follows_the_table_after_a_change(site):
-    """"only the ones with attachments" (made with no AI): the label counts the rows shown now."""
-    s = site()
-    aid = s.ask(f"list all emails we sent to {RHEA}").json()["id"]
-    a = s.wait(aid)
-    n = a["answer"]["count"]
-    assert a["label"] == f"Listed {n} emails.", a["label"]
-    r = s.post(aid, "/refine", {"text": "only the ones with attachments", "base_v": a["current_v"], "open": True})
-    assert r.status_code == 200 and r.json()["kind"] == "local", r.text
-    a = _settled(s, aid)
-    left = s.table(aid, tab="answer", offset=0, limit=1)["total"]
-    assert 0 < left < n and a["label"] == f"Showing {left} of the {n} emails listed.", a["label"]
-    # undo: the whole list again, with its own label
-    r = s.post(aid, "/refine", {"text": "undo", "base_v": a["current_v"], "open": True})
-    assert r.status_code == 200 and r.json()["kind"] == "undo", r.text
-    a = _settled(s, aid)
-    assert a["label"] == f"Listed {n} emails.", a["label"]
-
-
-def test_the_status_line_after_a_change_the_ai_made_that_leaves_nothing(site):
-    s = site()
-    aid = s.ask(f"list all emails we sent to {RHEA}").json()["id"]
-    a = s.wait(aid)
-    n = a["answer"]["count"]
-    text = "the ones that look urgent"
-    s.provider.refine_ops[text] = [{"op": "filter_rows", "column": "subject", "match": "contains",
-                                    "value": "zz-no-such-subject"}]
-    r = s.post(aid, "/refine", {"text": text, "base_v": a["current_v"], "open": True})
-    assert r.status_code == 200 and r.json()["kind"] == "queued", r.text
-    a = _settled(s, aid)
-    assert s.table(aid, tab="answer", offset=0, limit=1)["total"] == 0, a
-    assert a["label"] == f"None of the {n} emails listed are left.", a["label"]
 
 
 # ---------------------------------------------------------------------------------------------- 8: a typo

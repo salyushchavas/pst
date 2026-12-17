@@ -34,7 +34,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from . import (__version__, askagent, askchat, askexport, askjob, askplan, askstore, config, emlbuild, export, files,
-               indexdb, mails, picker, ratelimit, refine, search, store, table, textutil, triage, workfolder)
+               indexdb, picker, ratelimit, refine, search, store, table, textutil, triage, workfolder)
 from .sessions import (ASK_GONE, BROKEN_LABELS, FINAL_STATES, NOT_PST, Session, SessionError, index_failed_label,
                        index_label, index_stage_words, manager)
 from .worker import read_json
@@ -1582,11 +1582,9 @@ def _answer(st: askstore.AskStore) -> dict | None:
                    file=raw.get("file") if raw.get("file") in askagent.FORMATS[1:] else None)
         if askjob.split_at_table(raw):
             out["table_at"] = raw["table_at"]       # its grid goes where it was written (askjob.table_place)
-        matched = int(raw.get("matched") or 0)
-        used = len({*(r.get("item_id") for r in refs), *(i for i in raw.get("items") or [] if isinstance(i, int))})
-        if matched > used > 0 and not raw.get("listed"):
-            # a summary of a few of the emails that match is never read as one of all of them
-            out["read_note"] = f"Answered from {used:,} of the {matched:,} emails that match."
+        # the AI's reply alone: no line of the app's under it ("Answered from 4 of the 28 emails that match.")
+        out["left_out"] = None
+        return out
     if st.get("answer_total") is not None:
         # "Read the 9 most relevant of 143 matching conversations." and how many are left (read_more)
         more = _answer_more(st)
@@ -1772,17 +1770,23 @@ async def create_ask(request: Request, sid: str):
         emails, the ones the list it was typed after showed."""
         k = kind
         if given is not None and given.route in askstore.STATIC_KINDS:
-            k = given.route
-        elif k == "question" and not (config.ASK_AI_FIRST and config.ask_enabled()):
-            # without the AI the rules read the question: a list they can build needs no AI
+            k = given.route             # a list a message was read as before (an older chat)
+        elif k == "question" and depth == "deep" and not (config.ASK_AI_FIRST and config.ask_enabled()):
+            # In depth without the AI reading first: a list the rules can build needs no AI (as before)
             plan = askplan.quick_route(text)
             if plan is not None and plan.route in askstore.STATIC_KINDS and \
                     not (plan.route == "directory" and askplan.directory_narrows(text)):
-                k = plan.route           # needs no AI: built at once instead of waiting for the AI service
+                k = plan.route
         manager.want_index(sid)
-        # a message that leans on an answer the AI looked up is looked up again with it (route "answer"), with
-        # no PLAN of its own: kept before the ask is queued, so its child never plans it alone
+        # Every message typed in the chat goes to the lookup AI (askagent), which decides everything itself:
+        # whether to look anything up, and what to answer. Its plan (route "answer") is kept before the ask is
+        # queued, so no rule and no PLAN call reads the message first (owner, 2026-12-17: "everything should be
+        # ai"). In depth, which the user chose, reads every conversation: it is planned as before.
         looked_up = given if given is not None and given.route == "answer" else None
+        if k == "question" and depth != "deep":
+            looked_up = looked_up or askplan.answer_plan(text)
+        elif depth == "deep":
+            looked_up = None
         aid, state = manager.start_ask(sid, s.owner, text, k, tz_min=tz, shown=shown, depth=depth,
                                        earlier=from_aid if from_n is not None else None, plan=looked_up)
         if given is not None and k in askstore.STATIC_KINDS:
@@ -1805,12 +1809,6 @@ async def create_ask(request: Request, sid: str):
                 if entry["state"] == "asked" and entry.get("ask"):
                     return entry["ask"], manager.ask_state(sid, entry["ask"]).get("state") or "queued", False
                 given = entry.get("plan")
-                if given is None and ((refine.chat_notes(a).get(str(from_n)) or {}).get("lookup") or
-                                      _reworks_lookup(a, str(entry.get("text") or ""))):
-                    # "add their visa status" on a table the AI wrote: new information, looked up again with that
-                    # answer (route "answer"), never planned alone into a table of its own
-                    given = askplan.answer_plan(text)
-                    given.extra_terms = askchat.search_terms(text, given.extra_terms)
             aid, state = start(given, entry.get("within"))   # takes the new ask's lock, not the other
             with _ask_lock(from_aid), _ask_store(sid, from_aid) as a:
                 a.chat_asked(from_n, aid)
@@ -1941,8 +1939,8 @@ def ask_table(request: Request, sid: str, aid: str, v: int = 0, tab: str = "answ
                 "filters": _jsonable(page.get("filters")), "counts": table.counts(a, v), "note": page.get("note")}
 
 
-ASK_SOURCES_ROWS = 5_000      # rows read for the Sources list of an answer
-ASK_SOURCES_MAX = 300         # source emails listed (the Excel file's Sources sheet has every one)
+ASK_SOURCES_ROWS = 50_000     # rows read for the Sources list of an answer (every row of any real answer)
+ASK_SOURCES_MAX = 50_000      # source emails listed: every one
 
 
 @app.get("/api/sessions/{sid}/asks/{aid}/sources")
@@ -1995,35 +1993,26 @@ async def ask_ops(request: Request, sid: str, aid: str):
     return await run_in_threadpool(work)
 
 
-# "how many?", "how many are there", "count them", "what's the total": the rows shown, counted with no AI
-# "with s.no", "serial numbers please", "as a single table", "in a list", "number them": the answer shown again,
-# whole and numbered (every table starts with S.No), never a change for the AI to guess at
-_AS_LIST = re.compile(
-    r"(?i)\b(?:s\.?\s?no\.?|sr\.?\s?no\.?|sl\.?\s?no\.?|serial(?:\s+(?:no|nos|number|numbers))?|"
-    r"numbered|number\s+(?:them|the\s+rows|each|it)|row\s+numbers?|"
-    r"(?:in|as)\s+(?:a\s+|one\s+)?(?:single\s+|simple\s+|proper\s+|plain\s+|clean\s+)?(?:list|table)|"
-    r"(?:single|one)\s+table|list\s+form|table\s+form|represent)\b")
-
-
-_ROW_NOUNS = {"mails": ("email", "emails"), "directory": ("person", "people"), "files": ("attachment", "attachments")}
-
-_HOW_MANY = re.compile(
-    r"(?i)\s*(?:(?:and\s+|so\s+)?how\s+many(?:\s+(?:are\s+there|is\s+that|are\s+they|of\s+them|of\s+those|"
-    r"in\s+total|total|rows|emails|people|is\s+it|now))?|count(?:\s+them|\s+those|\s+the\s+rows)?|"
-    r"what(?:'|\u2019)?s\s+the\s+(?:total|count)|total)\s*[?.!]*\s*")
-
-
 @app.post("/api/sessions/{sid}/asks/{aid}/refine")
 async def ask_refine(request: Request, sid: str, aid: str):
     s = _ask_session(request, sid)
     body = await _json(request)
     text = body.get("text")
-    # open: a chat message that may also be a file of this answer or another question (the program decides)
+    # open: a message typed in the chat. Whatever it says (a greeting, a question, "remove the last row", "as excel",
+    # an argument), it goes to the lookup AI as it is, with this answer given to it: kept here as the next question,
+    # which the page asks (create_ask, "from"). The program never reads it to decide where it goes or what to say
+    # (owner, 2026-12-17: "everything should be ai"). Not open: a change typed in an answer's own table tab.
     open_ = body.get("open") is True
     longest = 1000 if open_ else 500
     if not isinstance(text, str) or not text.strip() or len(text) > longest:
         return _err(f"Please type a change of at most {longest} characters.", 400)
     text = text.strip()
+    if open_:
+        def chat() -> dict:
+            with _ask_lock(aid), _ask_store(sid, aid) as a:
+                return _new_question(a, text, text, plan=askplan.answer_plan(text))
+
+        return await run_in_threadpool(chat)
     base_v = _int_arg(body, "base_v")
 
     def rows_now(a, v) -> int | None:
@@ -2045,211 +2034,19 @@ async def ask_refine(request: Request, sid: str, aid: str):
                 if narrowing:
                     raise SessionError(NARROWING, 409, "narrowing")
 
-            if open_ and _start_card(a):
-                said = _said_at_start(text)
-                if said == "yes":
-                    # "yes go ahead", "start", "ok" typed at the Start card: Start reading, as its button does (the
-                    # card above says what the read sends and costs). Never a second question with its own card.
-                    try:
-                        manager.continue_ask(sid, aid)
-                        reply = STARTED
-                    except SessionError as e:
-                        reply = f"Nothing was read yet: {e}"
-                    n = a.add_chat(text, reply, "said")
-                    return {"kind": "said", "reply": reply, "n": n, "started": reply == STARTED}
-                if said == "no":
-                    n = a.add_chat(text, NOT_STARTED, "said")
-                    return {"kind": "said", "reply": NOT_STARTED, "n": n}
-            if open_ and not _start_card(a) and _says_start(text):
-                # "yes go ahead" typed after another question was answered, while an earlier one still waits for
-                # Start: that card's Start (r5-product-3), never a new question "yes go ahead" with a card of its
-                # own. With no card waiting it is a reply to this answer, as before.
-                waiting = _newest_waiting(sid, aid)
-                if waiting is not None:
-                    bid, asked = waiting
-                    try:
-                        manager.continue_ask(sid, bid)
-                        reply = f"Started reading “{asked}”. Its answer shows under that question above once it is read."
-                    except SessionError as e:
-                        reply = f"Nothing was read yet: {e}"
-                    n = a.add_chat(text, reply, "said")
-                    started = reply.startswith("Started")
-                    return {"kind": "said", "reply": reply, "n": n, "started": started, "ask": bid}
-            running = open_ and _agent_running(a, plan)
-            if open_ and (_agent_words(a, plan) or running):
-                # an answer in words the AI looked up (or is still looking up): a message after it is a file of it
-                # ("as a pdf") or the next question, looked up the same way with this answer given to it
-                # (start_ask's earlier), asked once this one is answered. Never a change to the emails it cites,
-                # which are not shown as a table ("how many?" is not "2 rows", "remove row 2" no hidden email).
-                fmt = askchat.file_only(text)
-                if fmt:
-                    fmt = "emails" if fmt == "zip" else fmt
-                    if running:
-                        # its file is made once there is an answer: it downloads then, as one the question asked for
-                        name = DOWNLOAD_NAMES.get(fmt, "a file")
-                        if fmt in askagent.FORMATS[1:]:
-                            a.put("want_format", fmt)
-                            reply = f"The answer is still being looked up. It downloads as {name} once it is ready."
-                        else:
-                            reply = f"The answer is still being looked up. Once it is ready, {name} is under it."
-                        n = a.add_chat(text, reply, "said")
-                        return {"kind": "said", "reply": reply, "n": n}
-                    empty = _nothing_to_zip(s, a, fmt, cur)
-                    if empty:
-                        n = a.add_chat(text, empty, "said")
-                        return {"kind": "said", "reply": empty, "n": n}
-                    n = a.add_chat(text, "", "file", fmt=fmt)
-                    refine.note_chat(a, n, v=cur)
-                    offer = _download_offer(sid, aid, a, fmt, cur)
-                    return {"kind": "file", "fmt": fmt, "n": n, "download": offer, "reply": offer["reply"]}
-                return _agent_follow_up(a, text)
-            # the AI reads every message about this answer (config.ASK_AI_FIRST): what to change, show, count,
-            # give as a file, or ask anew; the rules below read it only when the AI is off
-            ai_first = open_ and config.ASK_AI_FIRST and config.ask_enabled() and not narrowing
-            # "as excel", "pdf please": a file of this answer, read exactly with no AI (the AI read it too when it
-            # read every message first: an AI call, rows sent to it, and no download at once)
-            fmt = askchat.file_only(text) if open_ else None
-            if fmt == "zip":
-                # "as a zip": the files of a list of attachments, else the emails behind the answer
-                fmt = "attachments" if plan.route == "files" else "emails"
-            if fmt:
-                not_while_narrowing()
-                later = "start" if _waits_for_start(a) else \
-                    "reading" if manager.ask_state(sid, aid).get("state") not in FINAL_STATES else None
-                if later:
-                    # "as excel" while the question waits for Start or is still being read: its file once it is
-                    # read (the page downloads it then), never one of the 0 or 6 conversations read so far, nor
-                    # "this answer cites no emails" before anything was read (r4-product-1)
-                    name = DOWNLOAD_NAMES.get(fmt, "a file")
-                    reply = (f"Nothing has been read yet. It downloads as {name} once it is read: press Start "
-                             "reading on the card above." if later == "start" else
-                             f"The answer is still being worked out. It downloads as {name} once it is ready.")
-                    n = a.add_chat(text, reply, "said")
-                    refine.note_chat(a, n, later=fmt)
-                    return {"kind": "said", "reply": reply, "n": n, "later": fmt}
-                empty = _nothing_to_zip(s, a, fmt, cur)
-                if empty:
-                    n = a.add_chat(text, empty, "said")
-                    return {"kind": "said", "reply": empty, "n": n}
-                n = a.add_chat(text, "", "file", fmt=fmt)
-                refine.note_chat(a, n, v=cur)
-                offer = _download_offer(sid, aid, a, fmt, cur)
-                return {"kind": "file", "fmt": fmt, "n": n, "download": offer, "reply": offer["reply"]}
-            if open_ and not narrowing and plan.route == "answer" and _THOSE_EMAILS.fullmatch(text) and \
-                    (a.get("answer") or {}).get("agent"):
-                # "show me those emails" under a table the AI wrote: the emails its rows and words cite, no AI
-                return _those_emails(a, text)
-            by = refine.parse_count_by(text, _columns(a, cur)) if open_ and not narrowing else None
-            if by is not None:
-                # "how many placements by client", "count them by vendor": the rows shown now, counted by that
-                # column here, exactly, with no AI
-                reply = table.count_by_text(a, cur or a.current_v(), by["col"], noun=_ROW_NOUNS.get(plan.route),
-                                            period=by["period"])
-                n = a.add_chat(text, reply, "said")
-                return {"kind": "said", "reply": reply, "n": n}
-            if open_ and not ai_first:
-                if plan.route == "answer" and askjob.wants_more(text):
-                    # "read more", "read the rest": the next most relevant conversations, merged into this answer
-                    return _read_more(sid, aid, a, text=text)
-                if plan.route != "answer" and _HOW_MANY.fullmatch(text):
-                    # "how many?", "how many are there?": the rows shown now, counted here with no AI
-                    v = cur or a.current_v()
-                    n_rows = rows_now(a, v)
-                    if n_rows is not None:
-                        noun = {"mails": ("email", "emails"), "directory": ("person", "people"),
-                                "files": ("attachment", "attachments")}.get(
-                            plan.route, ("row", "rows"))
-                        reply = (f"{n_rows:,} {noun[0] if n_rows == 1 else noun[1]} in this list now"
-                                 + (", so far: the question is still being answered." if narrowing else "."))
-                        n = a.add_chat(text, reply, "said")
-                        return {"kind": "said", "reply": reply, "n": n}
             static = askstore.is_static(a, plan)
             # "include offers" adds to the filters of the version shown, not to the plan's first ones
             filters = table.effective_filters(a, cur) if not static else None
             companies = table.company_names(a) if not static else None
-            ops = None if ai_first else \
-                refine.parse_local(text, _columns(a, cur), plan, filters=filters, companies=companies)
-            if ops is None and open_ and not ai_first and plan.route != "answer" and _AS_LIST.search(text) \
-                    and not narrowing:
-                hidden = [str(c.get("label") or "").split("(")[0].strip().casefold()
-                          for c in _columns(a, cur) if c.get("hidden")]
-                if not any(h and re.search(r"\b" + re.escape(h) + r"s?\b", text.casefold()) for h in hidden):
-                    v = cur or a.current_v()
-                    n_rows = rows_now(a, v) or 0
-                    noun = {"mails": ("email", "emails"), "directory": ("person", "people"),
-                            "files": ("attachment", "attachments")}.get(plan.route, ("row", "rows"))
-                    reply = (f"Here {'is the' if n_rows == 1 else 'are all'} {n_rows:,} "
-                             f"{noun[0] if n_rows == 1 else noun[1]}, numbered.")
-                    n = a.add_chat(text, reply, "done")
-                    return {"kind": "said", "reply": reply, "n": n}
+            ops = refine.parse_local(text, _columns(a, cur), plan, filters=filters, companies=companies)
             if ops and all(o.get("op") == "read_more" for o in ops):
                 # "read more" with nothing left to read: said so, never "Done: Reading 50 more conversations."
                 nothing = _nothing_more(a, plan, static)
                 if nothing:
                     n = a.add_chat(text, nothing, "said")
                     return {"kind": "said", "reply": nothing, "n": n}
-            # "and in 2023?", "emails from her", "what about selma?": it leans on this answer
-            leans = bool(_LEANS.match(text) or _BACK_REFERENCE.search(text))
-            # "emails from anyone but rhea", "emails sent to me or selma": a whole question for emails that leans
-            # on nothing above. Asked as typed (PLAN reads what the rules do not), never merged into this list.
-            alone = ops is None and open_ and not ai_first and not leans and askplan._mail_reading(text) is not None
-            # "for selma@larkspurtech.test", "with selma@larkspurtech.test please": this list for (or with)
-            # someone else. Read alone it is her timeline (every date, every email): never taken for that.
-            cued = ops is None and open_ and not ai_first and _cued_address(text)
-            # after a table or a list of people too: this answer for (or with) someone else, read with it
-            to_ai = cued and plan.route != "mails"
-            if ops is None and open_ and not ai_first and plan.route == "mails" and not alone and \
-                    not _stands_alone(text) and \
-                    (leans or cued or not _own_question(text)):
-                # "and in 2023?", "what about Selma?", "and the ones she sent us?": this list, changed. Never "the
-                # other ones" or "emails with other people" (read as emails that mention "other"): the AI below
-                merged = None if askchat.NOT_IN_IT.search(text) else \
-                    _mail_follow_up(s, text, plan, a.get("mailbox_dates") or {})
-                shown = _mails_shown(a, cur) if merged is not None else None
-                if merged is not None and shown is not None:
-                    # the list shown was changed ("only those with attachments", "remove the ones from x@y"):
-                    # "how many of those are from 2024" counts the emails shown, never the list the question
-                    # alone makes; another list ("and in 2023?") is for the AI, with the list
-                    merged = merged if shown != "cut" and askplan.follow_up_narrows(text) else None
-                if merged is not None:
-                    return _new_question(a, text, askplan.mails_question(merged), plan=merged,
-                                         within=shown if isinstance(shown, list) else None)
-                # "and the ones she replied to?", "for selma@larkspurtech.test": more than the rules read, about
-                # this list: the AI reads it with the list (and says when it is another question), never asked alone
-                to_ai = leans or cued
-            if ops is None and open_ and static and not ai_first:
-                # "only vendors": what someone is, never a word to look for in the rows. A role column filters it;
-                # with none, the AI reads it below (parse_mention never takes a role word)
-                role = refine.parse_role(text, _columns(a, cur))
-                if role:
-                    ops = [role]
-            if ops is None and open_ and static and not ai_first:
-                # "only people from bluepeak", "remove ben": the rows of this list that mention it (as a whole
-                # word); when no row does, the AI reads the message below
-                want = refine.parse_mention(text)
-                if want and table.mentions(a, cur, want["value"]):
-                    ops = [{"op": "filter_rows", "column": table.ANY_COLUMN, **want}]
-            if ops is None and open_ and not ai_first and not to_ai and \
-                    (alone or _own_question(text) or _who_is(s, text)):
-                # a question of its own ("everyone", "and emails to selma?", "who is selma?"): asked as typed,
-                # never glued to this one, whose words would then decide the new answer
-                return _new_question(a, text, text)
-            if ops is None and open_ and _waits_for_start(a):
-                # the question waits for Start before its first read (its cost is shown, nothing was read): a
-                # message now is a question of its own, asked at once with its own estimate ("only the ones in
-                # 2024" with this question, "who sent the most emails?" as typed); this one keeps waiting. Never
-                # a change queued behind a read that has not started: it was never made ("Working on it…" for good)
-                own = _own_question(text) or askchat.asks_alone(text)
-                return _new_question(a, text, text if own else
-                                     askchat.with_context(text, str(a.get("request") or "")))
             if ops is None:          # not a change the program understands by itself: one AI request
-                # a list of people or emails: the AI changes it, or says which new question the message is
-                ai_list = open_ and (plan.route in askstore.STATIC_KINDS or ai_first)
-                if _no_ai(a, plan) and not ai_list:
-                    if open_:
-                        # "how many emails was that?" after a written answer: written out with the question
-                        # before it, which only the AI reads (askchat.glued)
-                        return _new_question(a, text, askchat.with_context(text, a.get("request") or ""))
+                if _no_ai(a, plan):
                     raise SessionError(NOT_UNDERSTOOD, 400, "not_understood")
                 not_while_narrowing()
                 _ai_ready()
@@ -2288,147 +2085,6 @@ async def ask_refine(request: Request, sid: str, aid: str):
     return await run_in_threadpool(work)
 
 
-# a message that starts by leaning on the answer above it ("and from ben", "now selma", "only march")
-_LEANS = re.compile(r"(?i)\s*(?:and|also|plus|but|or|now|then|only|just|same|instead|what\s+about|how\s+about)\b")
-# "how many did she send", "how many emails was that?" (not "emails that mention the invoice": askchat)
-_BACK_REFERENCE = askchat.BACK_REFERENCE
-# "who is selma?", "and who's Ben Achterberg", "tell me about bluepeak": a question about someone, not a change
-_WHO_IS = re.compile(r"(?is)^\s*(?:(?:and|but|also|so|ok(?:ay)?|now|then)\b[\s,]*)?(?:who\s+(?:is|are|was|were)|"
-                     r"who'?s|tell\s+me\s+(?:more\s+)?about|what\s+do\s+(?:we|you|i)\s+know\s+about)\s+(?P<who>\S.*)$")
-# "who is the client?", "who was the latest?", "who are the top 5?": not someone named, but one of the answer
-# above (or of its rows), which the AI reads with it
-_NOT_SOMEONE = re.compile(r"(?i)^(?:the|a|an|this|that|these|those|our|my|your|their|his|her|its|any|some|each|every|"
-                          r"all|one|ones|other|others|another|top|latest|last|first|most|least|newest|oldest|"
-                          r"earliest|recent|next|previous|main|best|biggest|same)\b|^\d")
-
-
-# "for x@y", "with x@y please": an address after a word that sets whom a list of emails is for
-_CUES = frozenset("for with to from by".split())
-_POLITE = frozenset("please pls kindly thanks thank you".split())
-
-
-def _cued_address(text: str) -> bool:
-    """Only an address after for, with, to, from or by (and a "please"): "for selma@larkspurtech.test", "please
-    with selma@larkspurtech.test". Not "about x@y", "info for x@y" or "who is x@y" (about the person)."""
-    addresses = askplan.emails_in(text)
-    if len(addresses) != 1:
-        return False
-    words = [w.lower() for w in re.findall(r"[A-Za-z]+", re.sub(re.escape(addresses[0]), " ", text, flags=re.I))]
-    words = [w for w in words if w not in _POLITE]
-    return len(words) == 1 and words[0] in _CUES
-
-
-def _waits_for_start(a: askstore.AskStore) -> bool:
-    """A question waiting for Start before it has read anything (askjob.wait_for_start: a big read, or In depth),
-    not one whose typed change found more to read (widen: its answer is there, and changes go to it)."""
-    est = a.get("estimate")
-    return bool(a.get("stopped")) and not a.get("confirmed") and isinstance(est, dict) and not est.get("widen")
-
-
-STARTED = "Started reading. The answer shows under your question above once it is read."
-NOT_STARTED = "Nothing was read, and nothing is sent until you press Start reading on the card above."
-# What may be typed at a Start card to say yes (or no): these words only, and one of them says it. "ok, and what
-# about 2023" or "ok so who sent the most" holds other words: a question of its own (r4-fixed-a-3).
-_YES = frozenset("yes yeah yep yup ya ok okay k sure go start proceed continue read confirm confirmed approve "
-                 "approved alright do".split())
-# "ok" and "alright" say yes alone ("ok", "ok, start"), but beside thanks only take note ("ok thanks", "ok cool")
-_WEAK_YES = frozenset("ok okay k alright".split())
-_NO = frozenset("no nope nah cancel stop dont wait later not never forget leave skip hold nevermind".split())
-# a thank-you or "got it" alone: never Start (it is paid for), never a question of its own (r5-fixed-a-9)
-_ACK = frozenset("thanks thank thx ty cool got see great nice noted understood gotcha".split())
-_AROUND_YES = frozenset("please pls plz ahead it reading now thanks thank you lets let us that the them all emails "
-                        "conversations on just then fine good sounds right sir go do not never mind and this i ill "
-                        "will yet be maybe actually sorry for at the moment today need thats too many much expensive "
-                        "costly big long".split())
-# "yes thats too many", "too expensive", "ok let it be": not to start
-_NO_PHRASE = re.compile(r"\btoo\s+(?:many|much|expensive|costly|big|long)\b|\blet\s+it\s+be\b")
-
-
-def _said_at_start(text: str) -> str | None:
-    """ "yes": a message that only says to start ("yes go ahead", "start", "ok", "yes please", "start reading");
-    "no": one that only says not to ("no", "cancel", "not now", "ok forget it", "not yet"), or only takes note
-    ("thanks", "ok thanks", "ok got it": the card's own line answers it, nothing starts and no question is asked);
-    None: anything else (a question of its own)."""
-    said = re.sub(r"\bno\s+(?:problem|worries)\b|\bwhy\s+not\b", lambda m: " go " if "why" in m.group(0) else " noted ",
-                  text.lower().replace("'", "").replace("\u2019", ""))
-    words = re.findall(r"[a-z]+|\d+", said)
-    if not words or len(words) > 8 or any(w not in _YES and w not in _NO and w not in _AROUND_YES and w not in _ACK
-                                          for w in words):
-        return None
-    if any(w in _NO for w in words) or _NO_PHRASE.search(" ".join(words)):
-        return "no"
-    if any(w in _YES and w not in _WEAK_YES for w in words):
-        return "yes"
-    if any(w in _ACK for w in words):
-        return "no"
-    return "yes" if any(w in _YES for w in words) else None
-
-
-# a yes that says to start, not only "ok", "sure" or "ok I read it" (after another answer those are a reply to it)
-_START_WORD = re.compile(r"(?i)\b(?:yes|yeah|yep|yup|go|start|proceed|continue|confirm|confirmed|approve|approved)\b")
-
-
-def _says_start(text: str) -> bool:
-    """ "yes go ahead", "start reading", "proceed": a message that only says to start a read."""
-    return _said_at_start(text) == "yes" and bool(_START_WORD.search(text))
-
-
-def _newest_waiting(sid: str, aid: str) -> tuple[str, str] | None:
-    """(id, question) of the newest other question of this file whose read waits for Start (its card shown), or
-    None. Read only: no other ask's lock is taken (its Start, sessions.continue_ask, needs none)."""
-    try:
-        listed = manager.list_asks(sid)
-    except SessionError:
-        return None
-    for item in listed:                         # the newest first
-        bid = item.get("id")
-        if not isinstance(bid, str) or bid == aid or item.get("state") != "partial":
-            continue
-        try:
-            with _ask_store(sid, bid) as b:
-                if _start_card(b):
-                    asked = " ".join(str(item.get("shown") or item.get("request") or "").split())
-                    return bid, (asked[:120].rsplit(" ", 1)[0] + "…" if len(asked) > 120 else asked)
-        except (SessionError, OSError, sqlite3.Error):
-            continue
-    return None
-
-
-def _start_card(a: askstore.AskStore) -> bool:
-    """A Start card is shown: a read waits for Start (before the first read, or one a typed change added)."""
-    return bool(a.get("stopped")) and not a.get("confirmed") and isinstance(a.get("estimate"), dict)
-
-
-def _own_question(text: str) -> bool:
-    """A chat message that is a question of its own ("everyone in this mailbox", "emails to x@y"), not one
-    that leans on the answer above it ("how many did she send", "emails from ben about it": she and it are of
-    that answer, even when someone is named)."""
-    if _BACK_REFERENCE.search(text):
-        return False
-    return askplan.quick_route(text) is not None
-
-
-def _who_is(s: Session, text: str) -> bool:
-    """A question about someone named in it: "who is selma?", "tell me about rhea@bluepeak.test". Not "who is
-    she?" or "who is the client?" (of the answer above), nor a name no one in this mailbox has: those go to the
-    AI with the answer they lean on."""
-    m = _WHO_IS.match(text)
-    if not m or _BACK_REFERENCE.search(text):
-        return False
-    who = m.group("who").strip(" \t?.!,;:\"'“”‘’")
-    if not who or _NOT_SOMEONE.match(who):
-        return False
-    addresses = askplan.emails_in(who)
-    if addresses:
-        return len(addresses) == 1 and who.lower() == addresses[0]
-    try:
-        with _db(s) as conn:
-            # "who is bench?": only a word of longer names (is_known gives None), which the AI tells apart
-            return indexdb.has_index(conn) and mails.is_known(conn, who) is True
-    except (SessionError, sqlite3.Error, OSError):
-        return False            # cannot tell: the AI reads it with the answer above
-
-
 def _typed_undo(a: askstore.AskStore, cur: int) -> tuple[int, str]:
     """A typed "undo": back one change, never below the answer as the question found it (its own narrowing,
     "everyone except acmetalent", is part of that answer). Returns (version shown now, the reply)."""
@@ -2439,141 +2095,6 @@ def _typed_undo(a: askstore.AskStore, cur: int) -> tuple[int, str]:
     if found_v in chain or len(chain) > 1:
         return table.undo(a), "Undone."
     return cur, BEFORE_NARROWED          # the whole list (the table's own Undo went back past the narrowing)
-
-
-def _stands_alone(text: str) -> bool:
-    """A message that is never a change to a list of emails: a question for everyone ("now everyone in this
-    mailbox") or about someone ("who is selma?"; "who is she?" goes to the AI)."""
-    if _WHO_IS.match(text):
-        return True
-    plan = askplan.quick_route(text)
-    return plan is not None and plan.route == "directory"
-
-
-def _mail_follow_up(s: Session, text: str, plan, stats: dict):
-    """mails_follow_up, with the mailbox's people to tell a name ("and ben?") from a word ("with invoice")."""
-    try:
-        with _db(s) as conn:
-            if indexdb.has_index(conn):
-                return askplan.mails_follow_up(text, plan, stats=stats, known=lambda n: mails.is_known(conn, n))
-    except (SessionError, sqlite3.Error, OSError):
-        pass
-    return askplan.mails_follow_up(text, plan, stats=stats)
-
-
-def _mails_shown(a: askstore.AskStore, v: int) -> list[int] | str | None:
-    """The emails (ids) a list of emails shows in version v when they are not all the emails its question
-    gave (a row filtered out or deleted, or a list itself made of the emails shown in another); None when they
-    are, "cut" when the list holds only the newest of more emails than it keeps (the rest are not known here)."""
-    try:
-        rows = a.rows()
-        keys = {r.row_id: r.row_key for r in rows}
-        shown = []
-        for row in table._composed(a, v)["answer"]:
-            key = keys.get(row.get("id")) or ""
-            if not key.startswith("mail:"):
-                return None
-            shown.append(int(key[5:]))
-    except (ValueError, TypeError, KeyError, sqlite3.Error):
-        return None
-    within = a.get("within_items")
-    if within is None and len(set(shown)) == len(rows):
-        return None
-    count = int((a.get("answer") or {}).get("count") or 0)
-    return "cut" if count > len(rows) else sorted(set(shown))
-
-
-def _agent_words(a: askstore.AskStore, plan) -> bool:
-    """An answer in words the AI looked up itself (askagent), with no table of its own shown."""
-    ans = a.get("answer")
-    return plan is not None and plan.route == "answer" and isinstance(ans, dict) and bool(ans.get("agent")) and \
-        not ans.get("table")
-
-
-def _reworks_lookup(a: askstore.AskStore, text: str) -> bool:
-    """ "put that in a table", "shorter", "as bullet points" typed after an answer the AI looked up: that answer in
-    another shape, looked up again with it (route "answer", no PLAN call), never planned into a table of its own
-    over every matching conversation (owner-4)."""
-    ans = a.get("answer")
-    return isinstance(ans, dict) and bool(ans.get("agent")) and askchat.reworks(text)
-
-
-def _agent_running(a: askstore.AskStore, plan) -> bool:
-    """A question the AI is still looking up itself (askagent): no answer yet. What it will cite is not known, and
-    the emails kept with it are never a table to change."""
-    if plan is None or plan.route != "answer" or a.get("answer") is not None:
-        return False
-    agent = a.get("agent")
-    if agent is not None:           # decided when it first answered (askjob.uses_agent)
-        return bool(agent)
-    return bool(config.ASK_AGENT) and a.get("depth") != "deep" and a.get("searched") is None
-
-
-# "undo" after an answer in words: it has no change to undo (as refine.parse_local reads the word)
-_UNDO = re.compile(r"(?i)\s*(?:undo(?:\s+(?:that|it|the\s+last\s+change|last\s+change))?|go\s+back)\s*[.!]*\s*")
-# What only the answer above gives a meaning to, besides leaning words (askchat.leans): "the second one", "as a
-# table", "read more", "shorter", "remove …"
-_ON_THE_ANSWER = re.compile(
-    r"(?i)\b(?:first|second|third|fourth|fifth|last|\d{1,2}(?:st|nd|rd|th))\s+(?:one|row|item|email|line|point|"
-    r"person|name|entry)s?\b|\b(?:as|in|into)\s+(?:a\s+|one\s+)?(?:table|list|bullets?|chart|graph|summary)\b|"
-    r"\bread\s+(?:more|the\s+rest)\b|\bmore\s+details?\b|\b(?:shorter|longer|simpler|briefly)\b|"
-    r"^\s*(?:please\s+)?(?:remove|delete|drop|hide|sort|rename|add\s+(?:a\s+)?(?:column|row))\b")
-
-
-def _agent_follow_up(a: askstore.AskStore, text: str) -> dict:
-    """A message after an answer in words the AI looked up: the next question, looked up the same way with this
-    answer given to it (askjob.earlier). One that leans on it ("put it in a table", "show me those emails", "and
-    their rates?", "remove the second one") is that question again with the message, looked up again (route
-    "answer"), never planned alone: alone, "put it in a table" read every conversation into a table of its own
-    and "show me those emails" listed every email. One of its own ("emails from Ravi in 2024") is asked as typed."""
-    if _UNDO.fullmatch(text):
-        n = a.add_chat(text, NOTHING_TO_UNDO, "said")
-        return {"kind": "said", "reply": NOTHING_TO_UNDO, "n": n}
-    if _THOSE_EMAILS.fullmatch(text):
-        return _those_emails(a, text)
-    if _own_question(text) or not (askchat.leans(text) or _ON_THE_ANSWER.search(text)):
-        return _new_question(a, text, text)
-    question = askchat.with_context(text, str(a.get("request") or ""))
-    plan = askplan.answer_plan(question)
-    plan.extra_terms = askchat.search_terms(question, plan.extra_terms)
-    return _new_question(a, text, question, plan=plan)
-
-
-# "show me those emails", "list them", "open the sources": the emails the answer above cites
-_THOSE_EMAILS = re.compile(
-    r"(?i)\s*(?:(?:ok(?:ay)?|so|and|now)[\s,]+)?(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?"
-    r"(?:show|list|open|give|display|pull\s+up|bring\s+up|let\s+me\s+see)(?:\s+(?:me|us))?\s+"
-    r"(?:(?:all\s+)?(?:of\s+)?(?:those|these|the|its|your|that|them)(?:\s+(?:cited|quoted|source|sources|same))?"
-    r"(?:\s+(?:e-?mails?|messages?|sources?|ones))?|them)(?:\s+(?:please|pls|again))?\s*[.!?]*\s*")
-NO_EMAILS_CITED = "This answer cites no emails, so there are none to show."
-
-
-def _those_emails(a: askstore.AskStore, text: str) -> dict:
-    """ "show me those emails" after an answer in words: a list of exactly the emails it cites (or the ones it
-    lists or counts), built from this answer's own rows with no AI; never every email a search matches."""
-    answer = a.get("answer") if isinstance(a.get("answer"), dict) else {}
-    try:
-        rows = table.materialize(a, a.current_v(), "answer", limit=MAX_DOWNLOAD_ROWS)["rows"]
-    except Exception:
-        rows = []
-    ids = _answer_items(a, rows)
-    if not ids:
-        n = a.add_chat(text, NO_EMAILS_CITED, "said")
-        return {"kind": "said", "reply": NO_EMAILS_CITED, "n": n}
-    request = " ".join(str(a.get("shown") or a.get("request") or "").split())
-    if len(request) > 300:
-        request = request[:300].rsplit(" ", 1)[0] + "…"
-    listed = bool(answer.get("listed"))
-    question = f"The {len(ids):,} email{'' if len(ids) == 1 else 's'} the answer to “{request}” " \
-               f"{'lists' if listed else 'cites'}"
-    # its own headline, never the note of a list changed in the chat ("Only the emails shown … were counted"):
-    # the emails an answer in words counted ("52 emails: the ones the answer it was asked after counted.")
-    count = answer.get("count")
-    counted = listed and bool(answer.get("own_text")) and isinstance(count, int) and count == len(ids) and \
-        re.search(rf"(?<![\d,.]){count:,}(?![\d,])|(?<![\d,.]){count}(?![\d,])", str(answer.get("text") or ""))
-    plan = askplan.mails_plan(None, source=askjob.COUNTED_SOURCE if counted else
-                              askjob.LISTED_SOURCE if listed else askjob.CITED_SOURCE)
-    return _new_question(a, text, question, plan=plan, within=sorted(ids))
 
 
 def _new_question(a: askstore.AskStore, text: str, question: str, plan=None, within: list[int] | None = None) -> dict:
@@ -2636,9 +2157,12 @@ def _answer_more(a: askstore.AskStore) -> dict:
     return {"total": total, "read": read, "read_more": max(0, total - read) if total else 0}
 
 
+READ_NEXT = "Read the next ones"          # the chat's button under an answer read by conversations (In depth)
+
+
 def _read_more(sid: str, aid: str, a: askstore.AskStore, *, text: str | None) -> dict:
-    """The next most relevant conversations of a written answer, merged into it by the ask's child. text: the
-    chat message that asked for it (None from the API). The caller holds the ask's lock."""
+    """The next most relevant conversations of a written answer, merged into it by the ask's child. text: what the
+    chat keeps for it (the "Read the next ones" button; None from the API). The caller holds the ask's lock."""
     more = _answer_more(a)
     if not more["read_more"]:
         reply = ALL_READ.format(n=more["total"] or more["read"])
@@ -2685,9 +2209,12 @@ def _chat_view(a: askstore.AskStore, chat: list[dict], sid: str, aid: str) -> li
 
 @app.post("/api/sessions/{sid}/asks/{aid}/read-more")
 async def ask_read_more(request: Request, sid: str, aid: str):
-    """A written answer: read the next most relevant conversations and merge them into it."""
+    """A written answer: read the next most relevant conversations and merge them into it. in_chat: the chat's
+    "Read the next ones" button (a button, never a message to the AI): kept in the chat with its reply."""
     _ask_session(request, sid)
-    base_v = _int_arg(await _json(request), "base_v")
+    body = await _json(request)
+    base_v = _int_arg(body, "base_v")
+    text = READ_NEXT if body.get("in_chat") is True else None
 
     def work() -> dict:
         with _ask_lock(aid), _ask_store(sid, aid) as a:
@@ -2695,7 +2222,7 @@ async def ask_read_more(request: Request, sid: str, aid: str):
             plan = _plan_of(a)
             if plan is None or plan.route != "answer" or a.get("answer") is None:
                 raise SessionError("Only a finished answer in words can read more conversations.", 400, "bad_request")
-            return _read_more(sid, aid, a, text=None)
+            return _read_more(sid, aid, a, text=text)
 
     return await run_in_threadpool(work)
 
@@ -2764,8 +2291,6 @@ def _answer_items(a: askstore.AskStore, rows: list[dict], v: int | None = None) 
 
 _ZIP_COUNTS: dict[tuple, dict] = {}
 _ZIP_COUNTS_LOCK = threading.Lock()
-NO_EMAILS_TO_ZIP = "This answer cites no emails, so there is nothing to zip."
-NO_FILES_TO_ZIP = "The emails behind this answer have no attachments, so there is nothing to zip."
 
 
 def _zip_counts(s: Session, a: askstore.AskStore, v: int) -> dict:
@@ -2807,20 +2332,6 @@ def _zips_offered(s: Session, a: askstore.AskStore, v: int) -> dict | None:
         return None
 
 
-def _nothing_to_zip(s: Session | None, a: askstore.AskStore, fmt: str, v: int) -> str | None:
-    """Why a zip asked for in the chat ("as a zip") would hold nothing, said at once instead of a file that fails
-    to download; None when it holds something (or cannot be counted here: the download says so then)."""
-    if fmt not in ZIPS or s is None:
-        return None
-    try:
-        counts = _zip_counts(s, a, v or a.current_v())
-    except Exception:
-        return None
-    if fmt == "emails" and not counts["emails"]:
-        return NO_EMAILS_TO_ZIP
-    if fmt == "attachments" and not counts["attachments"]:
-        return NO_EMAILS_TO_ZIP if not counts["emails"] else NO_FILES_TO_ZIP
-    return None
 
 
 def _zip_name(used: set[str], name: str) -> str:

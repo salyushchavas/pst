@@ -22,6 +22,9 @@ from pstviewer.askstore import AskStore
 from test_ask_agent_check2 import BLUEPEAK, KAVYA, SANJAY, TODAY, _box, _check, _notes, _run, _scripted
 from test_ask_agent_product import _ask_dir, _Lookup, _step, _steps
 
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
+
 CUT = askagent.CUT_SHORT
 H = "\u2011"                # gpt-oss's non-breaking hyphen
 WEEKS_Q = "How many emails did we get each week in April 2024?"
@@ -74,9 +77,10 @@ def test_only_a_sentence_the_app_cut_is_left_out(earlier, kept, cut):
 
 
 def test_a_line_the_head_cut_at_its_limit_is_left_out():
-    """head() keeps the first 2,000 characters of the earlier chat (a paid follow-up's question and answer can be
-    longer), so its last line may end in half a value ("$69/hr" as "$6"): that line is cut as the app's own mark
-    cuts, never read as whole. A row cut there goes; the sentences and rows before it stay."""
+    """head() kept the first 2,000 characters of the earlier chat, so its last line could end in half a value
+    ("$69/hr" as "$6"). The earlier chat is given whole now (owner, 2026-12-17: never cut). A line cut anyway (an
+    earlier chat no request can hold is cut at a line end, askagent.fit_earlier) is left out of the evidence: a row
+    cut there goes; the sentences and rows before it stay."""
     q = "Who joined our clients in 2024, on what date and at what rate? List each one with the client. " * 5
     one = "Kavya Raghunathan joined Northwind Bank on 06/03/2024 at $66/hr C2C [#24]. "
     tail = "Sanjay Brightwater joined Contoso on 05/20/2024 at $69/hr C2C [#36]."
@@ -84,9 +88,9 @@ def test_a_line_the_head_cut_at_its_limit_is_left_out():
     upto = tail.index("$69") + 2                                       # the limit falls right after "$6"
     q = q[:2000 - len("Q: \nA: ") - len(body) - upto]
     head = askagent.head("put that in a table", TODAY, "dana@acmetalent.test", {}, f"Q: {q}\nA: {body}{tail}")
-    assert f"at $6{chr(10)}>>>" in head                                  # head() cut it there
+    assert f"{tail}\n>>>" in head                                       # whole, never cut at a limit
     evidence = "\n".join(askagent._head_parts(head)[2])
-    assert "$66/hr" in evidence and "05/20/2024" not in evidence and "$6\n" not in evidence + "\n"
+    assert "$66/hr" in evidence and "05/20/2024" in evidence and "$69/hr" in evidence
     # a table cut in its last row: "| Larkspur Tech | 18 |" as "| Larkspur Tech | 1"
     rows = "\n".join(f"| {v} | {n} |" for v, n in [("Bluepeak", 22), ("Quillon Partners", 20)] * 40)
     lead = f"Q: which vendors sent us the most emails in 2024?\nA: By vendor:\n| Vendor | Emails |\n"

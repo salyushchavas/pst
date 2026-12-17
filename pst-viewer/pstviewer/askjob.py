@@ -743,7 +743,9 @@ class _Job:
         if seen:
             box.ids |= {r[0] for r in self.conn.execute(
                 "SELECT id FROM items WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(seen),))}
-        head = askagent.head(request, self.today, owner, box.stats(), earlier, hint)
+        stats = box.stats()
+        earlier = askagent.fit_earlier(earlier, request, self.today, owner, stats, size, box.cpt, hint)
+        head = askagent.head(request, self.today, owner, stats, earlier, hint)
         stored = self.store.get("agent_steps")
         steps = list(stored) if isinstance(stored, list) else []
 
@@ -783,58 +785,66 @@ class _Job:
         except (OSError, sqlite3.Error):
             return False
 
-    def earlier(self) -> tuple[str, list[int]]:
-        """The question and answer this one was typed after (a follow-up asked as a new question), for what it
-        refers to ("and their rates?"), and the emails that answer cites. Read from that ask's own store; empty
-        when there is none."""
+    def earlier(self) -> tuple[list[str], list[int]]:
+        """The chat this question was typed in, before it: each earlier question with its answer, oldest first (a
+        follow-up is asked as a new question after the one before it, which was asked after the one before that:
+        the whole chain, so a table two messages back is still there after a "thanks"), for what it refers to
+        ("and their rates?", "remove the last row"), and the emails those answers cite. Read from each ask's own
+        store; empty when there is none."""
+        turns: list[str] = []
+        ids: list[int] = []
+        visited: set[str] = set()
         aid = self.store.get("earlier_ask")
-        if not isinstance(aid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", aid):
-            return "", []
-        path = self.dir.parent / aid
-        if not (path / "ask.db").exists():
-            return "", []
-        try:
-            with AskStore(path) as other:
-                q = str(other.get("request", "") or "")
-                # its table's rows go where its grid stood: under the label the AI wrote above it ("**Larkspur
-                # Tech**"), before the words under it, never after all of them as if theirs
-                text, rows, ids = earlier_answer(_TableMarked(other))
-        except (OSError, sqlite3.Error, table.OpError):
-            return "", []
-        if not q:
-            return "", []
+        while isinstance(aid, str) and re.fullmatch(r"[A-Za-z0-9_-]{6,40}", aid) and aid not in visited \
+                and len(visited) < EARLIER_TURNS:
+            visited.add(aid)
+            path = self.dir.parent / aid
+            if not (path / "ask.db").exists():
+                break
+            try:
+                with AskStore(path) as other:
+                    q = str(other.get("request", "") or "")
+                    # its table's rows go where its grid stood: under the label the AI wrote above it ("**Larkspur
+                    # Tech**"), before the words under it, never after all of them as if theirs
+                    text, rows, cited = earlier_answer(_TableMarked(other))
+                    before = other.get("earlier_ask")
+            except (OSError, sqlite3.Error, table.OpError):
+                break
+            if q:
+                turns.append(self._earlier_turn(q, text, rows))
+                ids += cited
+            aid = before
+        turns.reverse()
+        return turns, list(dict.fromkeys(ids))
+
+    def _earlier_turn(self, q: str, text: str, rows: list[str]) -> str:
+        """One earlier question and its answer, whole: the question, the answer's words and every row of its table
+        (owner, 2026-12-17: the earlier answers are given whole, never cut); only a request that could not be sent
+        at all is fitted (askagent.fit_earlier)."""
         if askagent.NOT_LOOKED_UP in text:     # said first, so an answer cut to fit still says it (askagent)
             text = f"{askagent.NOT_LOOKED_UP} {text.replace(askagent.NOT_LOOKED_UP, '').strip()}"
         # masked as everything Ask sends: a listed email's subject or sender comes straight from the mailbox
         mask = lambda t: self.masker.mask(textutil.clean_text(t))      # noqa: E731
-        if self._paid():
-            total, q_max, a_max = EARLIER_CHARS, 400, EARLIER_CHARS // 2 if rows else EARLIER_CHARS
-        else:
-            # the free plan's one request is shared by every lookup step: its words are cut first, whole rows kept
-            total, q_max, a_max = EARLIER_FREE_CHARS, 160, EARLIER_FREE_ROWS_WORDS if rows else EARLIER_FREE_WORDS
         above, _, under = text.partition(askagent.TABLE_MARK)
         if not rows:
             above, under = "\n\n".join(x for x in (above.strip(), under.strip()) if x), ""
-        above = _cut_words(above.strip(), a_max)
-        under = _cut_words(under.strip(), a_max - len(above)) if under.strip() and a_max - len(above) >= 40 else ""
-        out = [f"Q: {mask(_cut_words(q, q_max))}", f"A: {mask(above)}"]
-        room = total - sum(len(x) + 1 for x in out) - (len(mask(under)) + 1 if under else 0)
-        for line in map(mask, rows):         # whole rows only: a row cut short reads as a row with no values
-            if len(line) + 1 > room:
-                break
-            out.append(line)
-            room -= len(line) + 1
-        if under:
-            out.append(mask(under))
-        return "\n".join(out), ids
+        out = [f"Q: {mask(q)}", f"A: {mask(above.strip())}", *map(mask, rows)]
+        if under.strip():
+            out.append(mask(under.strip()))
+        return "\n".join(out)
 
     def store_agent_answer(self, final: askagent.Final) -> None:
         """The answer, its numbered sources, and its table: the AI's own rows, the exact emails it asked to list,
-        or (a sentence answer) the emails it cites, kept for downloads and Sources but not shown as a table."""
+        or (a sentence answer) the emails it cites, kept for downloads and Sources but not shown as a table. The
+        text is the AI's own, whole (askagent.finish): no line of the app's is put in or added to it. Only an AI
+        that gave no answer at all is said so (NO_ANSWER), in one line."""
         tz = textutil.tz_minutes(self.store.get("tz_min"))
         # where the AI's table stood in its words (askagent.TABLE_MARK): its grid is shown there, under the label
         # it wrote above it and before the words it wrote after it
-        own_text, table_at = table_place(_cites_out_of_bold(final.text).strip(), bool(final.columns))
+        old = bool(config.ASK_CHECK_REPAIR)         # the old check path (its tests): its notes and lines too
+        # the AI's words as it wrote them (the old path moved a cite out of **bold**; the chat draws it inside)
+        own_text, table_at = table_place((_cites_out_of_bold(final.text) if old else final.text).strip(),
+                                         bool(final.columns))
         if not own_text and not final.rows and not final.emails_query:
             final.failed = True         # only the place of a table whose every row was left out
         # the AI did answer, and the check left every value of it out (none was in an email it was shown): never
@@ -845,6 +855,7 @@ class _Job:
         # it looked things up and ended with calls, no answer (a call where only an answer could be taken, replies
         # it could not read): never "the AI service gave no answer", which reads as a service that did nothing
         looked = final.failed and int(final.steps or 0) > 0
+        # a failure is said in one line; NOT_CONFIRMED only on the old path (nothing is left out otherwise)
         text = own_text or (NOT_CONFIRMED if unconfirmed else NO_ANSWER_LOOKED if looked else
                             NO_ANSWER if final.failed else "")
         sources = list(final.sources) if own_text or not final.failed else []
@@ -871,8 +882,9 @@ class _Job:
         row_items = [i for _, ids in final.rows for i in ids] if final.columns else []
         metas = people.item_metas(self.conn, list(dict.fromkeys([*sources, *row_items, *listed])))
         if final.columns:
+            # its columns as it wrote them, in its order (the old path matched them to the columns asked for)
             question = self.store.get("shown") or self.store.get("request") or ""
-            cols, rows = _agent_table(final, askplan.requested_columns(question))
+            cols, rows = _agent_table(final, askplan.requested_columns(question) if old else None, blank_missing=old)
             self.store.put("agent_table", True)
         else:
             ids = listed or sources
@@ -886,22 +898,23 @@ class _Job:
         self.plan.columns = cols
         self.store.save_plan(self.plan)
         self.store.put("columns", cols)
-        if not final.file or final.file == "none":
-            # the format the question asks for, said as a format ("… in excel", "as a pdf"), as the chat reads it:
-            # never a kind of document it asks about ("what does the pdf resume say", "the excel timesheet")
-            # or one typed in the chat while the answer was looked up ("as a pdf", kept by app.ask_refine)
+        if old and (not final.file or final.file == "none"):
+            # the old path: the format the question asks for, said as a format ("… in excel", "as a pdf"). Else
+            # no rule reads the message for a format: a file is started only when the AI itself asks for one, and
+            # every format is a button under every reply (owner, 2026-12-17: "everything should be ai")
             said = askchat.wants_for(str(self.store.get("request", "") or ""), "answer") or self.store.get(
                 "want_format")
             final.file = said if said in askagent.FORMATS else "none"
         if final.file != "none":
             self.store.put("want_format", final.file)
-        if not text and listed:
+        if old and not text and listed:
             # the list alone (show_emails, no words): what it is, said from its query (r5-product-4)
             text = list_headline(count or len(listed), final.emails_query, cut=(count or 0) > len(listed))
-        if not text and final.columns:
+        if old and not text and final.columns:
             # an answer that is only a table: a line to lead it, so the chat shows it as this answer (with what
             # was left out) and never as "I found 3 emails"
             text = f"{_count(len(final.rows), 'row')}."
+        # else the list or the table alone is the answer, with no line of the app's above it
         answer = {"text": text, "parts": [], "sources": [{"item_id": i} for i in sources],
                   "convs": 0, "emails": len(sources), "quoted": len(sources), "failed": final.failed,
                   "items": sources, "agent": True, "table": shown_table, "dropped": final.dropped,
@@ -2526,6 +2539,7 @@ def _matched_of(steps, used: set[int]) -> int:
     return min(totals) if totals else 0
 
 
+EARLIER_TURNS = 200           # the earlier questions of one chat a follow-up is given, at most (fit_earlier fits them)
 EARLIER_CHARS = 1900          # the earlier question and answer a follow-up is given (askagent.head keeps 2,000)
 EARLIER_ROWS = 60
 # On the free plan the earlier answer takes less of the one request every lookup step shares (6,500 tokens): its
@@ -2569,17 +2583,18 @@ def earlier_answer(store: AskStore) -> tuple[str, list[str], list[int]]:
 
     def cite(m: re.Match) -> str:
         n = int(m.group(1))
-        return f"[#{items[n - 1]}]" if 0 < n <= len(items) else ""
+        # a number no source has ("[2024]", a "[3]" of the AI's own words): as written, never left out
+        return f"[#{items[n - 1]}]" if 0 < n <= len(items) else m.group(0)
 
     def own(cell: dict) -> list[int]:
         return [s["item_id"] for s in cell.get("src") or []
                 if isinstance(s, dict) and isinstance(s.get("item_id"), int)]
 
-    text = re.sub(r"\[(\d{1,4})\]", cite, text)
+    text = askagent._outside_code(text, lambda t: re.sub(r"\[(\d{1,4})\]", cite, t))     # never inside `code`
     lines: list[str] = []
     ids = list(items)
     if answer.get("table"):
-        page = table.materialize(store, store.current_v(), "answer", limit=EARLIER_ROWS)
+        page = table.materialize(store, store.current_v(), "answer", limit=askagent.MAX_ROWS)
         cols = [c for c in page["columns"] if not c.get("hidden")]
         if cols and page["rows"]:
             lines.append("| " + " | ".join(str(c.get("label") or "") for c in cols) + " |")
@@ -2591,7 +2606,7 @@ def earlier_answer(store: AskStore) -> tuple[str, list[str], list[int]]:
             row_ids = list(dict.fromkeys(i for c in cells for i in own(c)))[:3]
             values = []
             for c in cells:
-                v = " ".join(str(c.get("v") if c.get("v") is not None else "").replace("|", "/").split())[:120]
+                v = " ".join(str(c.get("v") if c.get("v") is not None else "").replace("|", "/").split())
                 if v and (c.get("flag") == "edited" or any(isinstance(s, dict) and s.get("edited")
                                                            for s in c.get("src") or [])):
                     v += " " + askagent.EDITED          # the user's value, never what the row's emails say
@@ -2669,10 +2684,13 @@ def list_headline(n: int, query: str, *, cut: bool = False) -> str:
         return bare
 
 
-def _agent_table(final: askagent.Final, requested: list[str] | None = None) -> tuple[list[dict], list[Row]]:
+def _agent_table(final: askagent.Final, requested: list[str] | None = None, *,
+                 blank_missing: bool = True) -> tuple[list[dict], list[Row]]:
     """The AI's own table as a stored list: one column per label (keys c1, c2 …), each cell with the emails its
     row came from. A date or a number is kept sortable (norm); a column of dates or amounts says so (kind: a sort
-    is then by date or by amount, "oldest first")."""
+    is then by date or by amount, "oldest first"). A cell the AI left blank is a blank value ("" as it wrote it:
+    every file shows it blank, as the chat does); blank_missing (the old check path): flagged "missing" (a value
+    the check left out, which the files say is "Not stated")."""
     # Only remap unambiguous matches. Never guess that two different labels mean the same
     # thing, or lose a verified column when the model used different terminology.
     if requested and len(requested) <= askagent.MAX_COLUMNS:
@@ -2683,8 +2701,8 @@ def _agent_table(final: askagent.Final, requested: list[str] | None = None) -> t
                             for k in wanted], ids) for cells, ids in final.rows]
             final.columns = requested
     final.rows = [([_cell_value(c) for c in cells], ids) for cells, ids in final.rows]
-    cols = [{"key": f"c{i + 1}", "label": label, "field": f"c{i + 1}", "hidden": False}
-            for i, label in enumerate(final.columns)]
+    cols = [{"key": f"c{i + 1}", "label": label, "field": f"c{i + 1}", "hidden": False,
+             **({} if blank_missing else {"as_written": True})} for i, label in enumerate(final.columns)]
     for i, col in enumerate(cols):
         kind = table.column_kind([cells[i] for cells, _ in final.rows if i < len(cells)])
         if kind:
@@ -2696,8 +2714,10 @@ def _agent_table(final: askagent.Final, requested: list[str] | None = None) -> t
         for col, v in zip(cols, cells):
             if v:
                 info["cells"][col["key"]] = {"v": v, "norm": _sortable(v), "src": src, "also": [], "flag": "ok"}
-            else:
+            elif blank_missing:
                 info["cells"][col["key"]] = {"v": "", "norm": None, "src": [], "also": [], "flag": "missing"}
+            else:
+                info["cells"][col["key"]] = {"v": "", "norm": None, "src": [], "also": [], "flag": "ok"}
         key = "agent:" + hashlib.sha1(f"{n}|{'|'.join(cells)}".encode("utf-8")).hexdigest()[:16]
         rows.append(Row(row_id=0, row_key=key, anchored=True, info=info))
     return cols, rows

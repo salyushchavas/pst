@@ -8,7 +8,7 @@ pytest.importorskip("httpx")
 import fake_ai  # noqa: E402
 from pstviewer.sessions import manager  # noqa: E402
 from test_ask_api import site  # noqa: E402,F401
-from test_ask_chat_fixes3 import _answer, _settled, _type, _v  # noqa: E402
+from test_ask_chat_fixes3 import _answer, _read_next, _settled, _v  # noqa: E402
 
 
 def test_stop_then_continue_during_read_more(site, monkeypatch):
@@ -26,13 +26,13 @@ def test_stop_then_continue_during_read_more(site, monkeypatch):
         return real(req)
 
     monkeypatch.setattr(s.provider, "chat", stop_during_more)
-    assert _type(s, aid, "read more")["kind"] == "queued"
+    assert _read_next(s, aid)["kind"] == "queued"
     a = _settled(s, aid)
     e = a["chat"][-1]
     assert e["state"] == "error" and "not made" in e["reply"], e
     n = e["n"]
     # typing it again is refused although the chat says it was not made
-    r = s.post(aid, "/refine", {"text": "read more", "base_v": _v(s, aid), "open": True})
+    r = s.post(aid, "/read-more", {"base_v": _v(s, aid), "in_chat": True})
     refused = r.status_code == 409
     assert not refused, r.json()
     # typed again, it runs as its own message, which owns the change it makes
@@ -64,7 +64,7 @@ def test_continue_after_stop_does_not_read_more_behind_a_not_made_message(site, 
         return real(req)
 
     monkeypatch.setattr(s.provider, "chat", stop_during_more)
-    assert _type(s, aid, "read more")["kind"] == "queued"
+    assert _read_next(s, aid)["kind"] == "queued"
     a = _settled(s, aid)
     n = a["chat"][-1]["n"]
     assert s.post(aid, "/continue").status_code == 200

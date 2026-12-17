@@ -481,6 +481,7 @@ def _answer(s, text) -> tuple[dict, object, list[str]]:
 
 
 @pytest.mark.parametrize("text", [f"first email from {RHEA}", f"emails from {RHEA} not about invoices"])
+@pytest.mark.planned
 def test_an_email_question_with_an_address_goes_to_plan_not_the_timeline(site, text):
     s = site()
     a, plan, ai = _answer(s, text)
@@ -492,41 +493,12 @@ def test_an_email_question_with_an_address_goes_to_plan_not_the_timeline(site, t
     (f"emails from {RHEA} about the invoice yesterday", "I found no emails we received from Rhea Castellan"),
     ("all emails to/from rhea", "38 emails with Rhea Castellan"),
 ])
+@pytest.mark.in_depth
 def test_read_with_no_ai(site, text, start):
     s = site()
     a, plan, ai = _answer(s, text)
     assert a["state"] == "done" and a["answer"]["text"].startswith(start), a["answer"]
     assert ai == []
-
-
-@pytest.mark.parametrize("text", ["the bench ones", "only unread ones", "and in april and may"])
-def test_a_follow_up_the_rules_do_not_read_goes_to_the_ai(site, text):
-    s = site()
-    aid = s.ask(f"list all emails we sent to {RHEA} in march 2024").json()["id"]
-    assert s.wait(aid)["state"] == "done"
-    r = s.post(aid, "/refine", {"text": text, "base_v": s.get(aid)["current_v"], "open": True})
-    assert r.status_code == 200, r.text
-    assert r.json()["kind"] == "queued", r.json()            # the AI changes the list, or says what it asks
-
-
-def test_a_whole_email_question_after_a_list_is_asked_as_typed_and_plan_reads_it(site):
-    """"emails to selma@... from 2023" leans on nothing above: it is its own question, asked as typed, and PLAN
-    reads it (never Selma's timeline, never merged into this list)."""
-    s = site()
-    text = f"emails to {SELMA} from 2023"
-    aid = s.ask(f"list all emails we sent to {RHEA} in march 2024").json()["id"]
-    assert s.wait(aid)["state"] == "done"
-    r = s.post(aid, "/refine", {"text": text, "base_v": s.get(aid)["current_v"], "open": True})
-    assert r.status_code == 200, r.text
-    j = r.json()
-    assert j["kind"] == "new" and j["question"] == text, j
-    body = {"request": j["question"], "shown": j["question"], "from": {"ask": aid, "n": j["n"]}}
-    nid = s.c.post(s.url("/asks"), json=body, headers=H).json()["id"]
-    a = s.wait(nid)
-    with AskStore(manager.ask_dir(s.sid, nid)) as st:
-        plan = st.plan()
-    assert a["state"] == "done" and plan.source != "quick" and plan.route != "person", (a["state"], plan.route)
-    assert "plan" in [q.purpose for q in s.provider.requests]
 
 
 # ---------------------------------------------------------------------------------------------- third round, end to end
@@ -541,6 +513,7 @@ def _chat(s, text, first=f"list all emails we sent to {RHEA} in march 2024") -> 
 @pytest.mark.parametrize("text", ["emails we sent earlier", "emails we sent via outlook",
                                   "did ben send the invoice on time", "how many emails were sent",
                                   "emails received by rhea", "did she ever email us", f"the ones {SELMA} sent"])
+@pytest.mark.planned
 def test_what_the_rules_decline_goes_to_plan(site, text):
     s = site()
     a, plan, ai = _answer(s, text)
@@ -561,37 +534,12 @@ def test_what_the_rules_decline_goes_to_plan(site, text):
     (f"list all emails we sent to {RHEA}", "17 emails we sent to Rhea Castellan"),
     ("how many have we sent rhea", "17 emails we sent to Rhea Castellan"),
 ])
+@pytest.mark.in_depth
 def test_read_exactly_with_no_ai(site, text, start):
     s = site()
     a, plan, ai = _answer(s, text)
     assert a["state"] == "done" and a["answer"]["text"].startswith(start), a["answer"]
     assert ai == []
-
-
-@pytest.mark.parametrize("text,question", [
-    (f"the ones {SELMA} sent", f"List all emails we received from {SELMA} from 2024-03-01 to 2024-03-31"),
-    (f"what {SELMA} sent", f"List all emails we received from {SELMA} from 2024-03-01 to 2024-03-31"),
-    (f"the ones from {SELMA}", f"List all emails we received from {SELMA} from 2024-03-01 to 2024-03-31"),
-    ("same but from ben", "List all emails we received from ben from 2024-03-01 to 2024-03-31"),
-    ("same but for 2023", f"List all emails we sent to Rhea Castellan <{RHEA}> from 2023-01-01 to 2023-12-31"),
-])
-def test_a_follow_up_read_exactly_is_this_list_changed_with_no_ai(site, text, question):
-    s = site()
-    j = _chat(s, text)
-    assert j["kind"] == "new" and j["question"] == question, j
-    assert s.provider.requests == []
-
-
-@pytest.mark.parametrize("text,first", [
-    (f"the latest from {SELMA}", None), (f"first one from {SELMA}", None), (f"did {SELMA} reply", None),
-    (f"the ones cc {SELMA}", None), ("only the ones with pdfs", "how many emails from Rhea in 2024"),
-    ("only her colleagues", "how many emails from Rhea in 2024"),
-    ("only the big ones", "how many emails from Rhea in 2024"),
-])
-def test_a_follow_up_the_rules_do_not_read_is_changed_by_the_ai_never_the_timeline(site, text, first):
-    s = site()
-    j = _chat(s, text, *([first] if first else []))
-    assert j["kind"] == "queued", j                     # the AI changes the list, or says what it asks
 
 
 # ============================================================================================== fourth round: shrink
@@ -749,6 +697,7 @@ def test_words_around_what_was_sent_that_the_rules_do_not_read_are_for_plan(text
 # ---------------------------------------------------------------------------------------------- end to end
 @pytest.mark.parametrize("text", ["did dana ever email rhea", "did rhea ever email selma",
                                   f"did {RHEA} ever email selma", "did dana ever send rhea anything"])
+@pytest.mark.planned
 def test_did_someone_email_someone_else_goes_to_plan(site, text):
     s = site()
     a, plan, ai = _answer(s, text)
@@ -759,6 +708,7 @@ def test_did_someone_email_someone_else_goes_to_plan(site, text):
 
 @pytest.mark.parametrize("text", ["did we email marcus", "did we ever email marcus", "did we mail marcus",
                                   "have we emailed marcus", "how many times have we emailed marcus"])
+@pytest.mark.in_depth
 def test_we_emailed_marcus_is_read_with_no_ai(site, text):
     s = site()
     a, plan, ai = _answer(s, text)
@@ -767,6 +717,7 @@ def test_we_emailed_marcus_is_read_with_no_ai(site, text):
 
 
 @pytest.mark.parametrize("text", ["did dana ever send the invoice", "did dana send the invoice", "emails from dana"])
+@pytest.mark.in_depth
 def test_the_owners_emails_are_the_ones_we_sent(site, text):
     """Dana owns the mailbox: never "none received from Dana", but the emails we sent, said plainly."""
     s = site()
@@ -777,6 +728,7 @@ def test_the_owners_emails_are_the_ones_we_sent(site, text):
     assert plan.direction == "sent" and not plan.person, (plan.direction, plan.person)
 
 
+@pytest.mark.in_depth
 def test_emails_to_the_owner_say_plainly_what_was_counted(site):
     s = site()
     a, plan, ai = _answer(s, "emails to dana")
@@ -784,6 +736,7 @@ def test_emails_to_the_owner_say_plainly_what_was_counted(site):
     assert ai == [] and "owns this mailbox" in said and "the ones we received" in said, said
 
 
+@pytest.mark.in_depth
 def test_the_owners_emails_are_all_we_sent(site):
     s = site()
     a, _plan, _ai = _answer(s, "emails from dana")
@@ -791,34 +744,9 @@ def test_the_owners_emails_are_all_we_sent(site):
     assert a["answer"]["count"] == b["answer"]["count"] > 0, (a["answer"], b["answer"])
 
 
-def test_the_owners_emails_after_a_list_are_the_ones_we_sent(site):
-    """"and from dana" after a list: the list changed with no AI, and still never "none received from Dana"."""
-    s = site()
-    aid = s.ask(f"list all emails we sent to {RHEA} in march 2024").json()["id"]
-    assert s.wait(aid)["state"] == "done"
-    j = s.post(aid, "/refine", {"text": "and from dana", "base_v": s.get(aid)["current_v"], "open": True}).json()
-    assert j["kind"] == "new", j
-    body = {"request": j["question"], "shown": "and from dana", "from": {"ask": aid, "n": j["n"]}}
-    nid = s.c.post(s.url("/asks"), json=body, headers=H).json()["id"]
-    a = s.wait(nid)
-    said = a["answer"]["text"]
-    assert "received from Dana" not in said and "we sent" in said and "owns this mailbox" in said, said
-    assert s.provider.requests == []
-
-
-@pytest.mark.parametrize("text,first", [
-    ("same but for selma", "emails from rhea in 2024"), ("same but for ben", "how many emails from Rhea in 2024"),
-    ("and for ben", "how many emails from Rhea in 2024"), ("what about the others", None),
-    ("what about the rest", "emails from rhea in 2024"), ("what about the rest in 2023", None),
-])
-def test_for_someone_or_the_others_after_a_list_goes_to_the_ai(site, text, first):
-    s = site()
-    j = _chat(s, text, *([first] if first else []))
-    assert j["kind"] == "queued", j                     # the AI changes the list, or says what it asks
-
-
 @pytest.mark.parametrize("text", ["emails from rhea about the statement of work", "emails sent between me and selma",
                                   "did selma send the proof of insurance"])
+@pytest.mark.in_depth
 def test_read_again_with_no_ai(site, text):
     s = site()
     a, plan, ai = _answer(s, text)
@@ -1014,6 +942,7 @@ def test_a_whole_name_in_lower_case_after_we_emailed_is_read_when_someone_here_h
     ("did we email kelly", "No one called kelly sent or got an email in this mailbox."),
     ("did we email rhea castellan", "17 emails we sent to Rhea Castellan"),
 ])
+@pytest.mark.in_depth
 def test_read_with_the_mailboxs_people_and_no_ai(site, text, start):
     s = site()
     a, plan, ai = _answer(s, text)
@@ -1024,6 +953,7 @@ def test_read_with_the_mailboxs_people_and_no_ai(site, text, start):
 @pytest.mark.parametrize("text", ["did we send rhea invoices", "did we send selma updates",
                                   "have we sent selma timesheets", "did we send ben contract", "did ben send selma",
                                   "did we send bench"])
+@pytest.mark.planned
 def test_someone_and_a_word_after_send_goes_to_plan(site, text):
     s = site()
     a, plan, ai = _answer(s, text)
@@ -1032,6 +962,7 @@ def test_someone_and_a_word_after_send_goes_to_plan(site, text):
     assert not said.startswith("No one called"), said
 
 
+@pytest.mark.in_depth
 def test_a_bare_word_after_send_typed_after_a_list_is_asked_as_typed(site):
     s = site()
     j = _chat(s, "did we send invoice", "emails from rhea in 2024")
@@ -1043,6 +974,7 @@ def test_a_bare_word_after_send_typed_after_a_list_is_asked_as_typed(site):
 
 
 @pytest.mark.parametrize("text", ["about the mail server", "only about the write-up", "mentioning the email signature"])
+@pytest.mark.in_depth
 def test_mail_inside_the_words_to_find_after_a_list_needs_no_ai(site, text):
     s = site()
     j = _chat(s, text, "emails from rhea in 2024")
@@ -1053,6 +985,7 @@ def test_mail_inside_the_words_to_find_after_a_list_needs_no_ai(site, text):
 # ---------------------------------------------------------------------------------------------- a plural word to find
 @pytest.mark.parametrize("plural,singular", [("did ben send invoices", "did ben send the invoice"),
                                              ("did we send invoices", "did we send the invoice")])
+@pytest.mark.in_depth
 def test_a_plural_word_to_find_also_finds_its_singular(site, plural, singular):
     # "invoices"* alone missed every email that says "invoice", so a list of emails answered a confident "no"
     s = site()
@@ -1065,6 +998,7 @@ def test_a_plural_word_to_find_also_finds_its_singular(site, plural, singular):
     assert n(many) >= n(one) > 0, (one["answer"]["text"], many["answer"]["text"])
 
 
+@pytest.mark.in_depth
 def test_a_name_no_one_in_the_mailbox_has_lists_the_emails_that_mention_it(site):
     # "did we send felix": Felix is a candidate named in emails, not someone who sent or got one; the answer
     # never says "no one called felix" and stops: it lists the emails that mention the name, and says so

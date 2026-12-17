@@ -19,7 +19,6 @@ import io
 import json
 import re
 import shutil
-import subprocess
 import zipfile
 from datetime import date
 from types import SimpleNamespace
@@ -34,6 +33,9 @@ from test_ask_agent_product import APP_JS, _ask_dir, _Lookup, _shown, _state, _s
 from test_ask_agent_product2 import _chat_entry, _csv, _render_js, _visa
 from test_ask_api import H, site  # noqa: F401  (site is a fixture)
 from test_ask_export import read_sheet, sheet_names
+
+# the old check path: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR)
+pytestmark = pytest.mark.check_repair
 
 MARK = "\ue001"           # askagent.TABLE_MARK (spelled out: the tests fail before it exists, never error)
 _NODE = shutil.which("node") is None
@@ -254,14 +256,15 @@ def test_a_br_in_a_cell_is_a_line_break_never_the_tag():
 
 
 @pytest.mark.skipif(_NODE, reason="needs node")
-def test_the_chat_shows_a_br_as_a_line_break_and_links_as_words():
-    """r3-product-5, r3-product-8 in the chat (an answer stored before, or a table in the text)."""
+def test_the_chat_shows_a_br_as_a_line_break_and_links_as_links():
+    """r3-product-5, r3-product-8 in the chat (an answer stored before, or a table in the text). A link the AI wrote
+    is shown as a link (the reply as written, rendered)."""
     out = _render_js(["| Vendor | Names |\n|---|---|\n| Larkspur Tech | Lucas Ferrante<br>Noor Valencia |",
                       "See the [vendor email](https://example.test/x) for details. Mail "
                       "[selma@quillon.test](mailto:selma@quillon.test). Note \\$70 is C2C."])
     assert "Lucas Ferrante<br></br>Noor Valencia" in out[0] and "&lt;br" not in out[0] and "<br>N" not in out[0]
-    assert "See the vendor email (https://example.test/x) for details." in out[1]
-    assert "Mail selma@quillon.test." in out[1] and "Note $70 is C2C." in out[1] and "](" not in out[1]
+    assert "See the <a>vendor email</a> for details." in out[1]
+    assert "Mail <a>selma@quillon.test</a>." in out[1] and "Note $70 is C2C." in out[1] and "](" not in out[1]
 
 
 # ---------------------------------------------------------------------------------------------- r3-product-8
@@ -344,7 +347,7 @@ def test_the_start_card_says_what_the_read_needs_of_the_share_left():
 @pytest.mark.ai_first
 def test_a_message_typed_while_a_question_waits_for_start_is_asked_at_once(site):
     """r3-product-1: the message was queued behind a read that had not started, never made, and showed "Working
-    on it…" for good. It is a new question now (with this one when it leans on it); this one keeps waiting."""
+    on it…" for good. It is a new question now, as typed (the AI is given this one); this one keeps waiting."""
     s = site(ASK_AI_FIRST=True)
     q = "what about the invoice?"
     r = s.c.post(s.url("/asks"), json={"request": q, "kind": "question", "depth": "deep"}, headers=H)
@@ -352,7 +355,7 @@ def test_a_message_typed_while_a_question_waits_for_start_is_asked_at_once(site)
     a = s.wait(aid)
     assert a["state"] == "partial" and a["stopped"] and a["confirm"], a
     j = s.post(aid, "/refine", {"text": "only the ones in 2024", "base_v": a["current_v"], "open": True}).json()
-    assert j["kind"] == "new" and j["question"] == askchat.with_context("only the ones in 2024", q)
+    assert j["kind"] == "new" and j["question"] == "only the ones in 2024"
     e = _chat_entry(s, aid, "only the ones in 2024", timeout=2)
     assert e["state"] == "new"
     j = s.post(aid, "/refine", {"text": "who sent the most emails?", "base_v": a["current_v"], "open": True}).json()
@@ -539,15 +542,3 @@ def test_asking_how_a_document_was_sent_downloads_nothing():
     matrix, notice and description were not read as documents: each question downloaded the answer."""
     assert [askchat.wants_for(q, "answer") for q in SENT_AS] == [None] * len(SENT_AS)
     assert [askchat.wants_for(q, "answer") for q in WANTED] == ["xlsx", "pdf", "pdf", "pdf", "pdf", "pdf"]
-
-
-@pytest.mark.skipif(_NODE, reason="needs node")
-def test_the_page_reads_how_a_document_was_sent_as_the_server_does():
-    js = APP_JS.read_text(encoding="utf-8")
-    start = js.index("  const ASK_AS_FORMAT = ")
-    end = js.index("  /** askWants of an answer's question", start)
-    qs = SENT_AS + WANTED
-    out = subprocess.run(["node", "-e", js[start:end] + f"\nconsole.log(JSON.stringify({json.dumps(qs)}"
-                          ".map((q) => askSaidFormat(q))));"], capture_output=True, text=True, timeout=30,
-                         check=True).stdout
-    assert json.loads(out) == [askchat._said_as_answer(q) for q in qs] == [False] * len(SENT_AS) + [True] * 6

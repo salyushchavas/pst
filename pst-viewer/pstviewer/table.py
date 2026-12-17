@@ -922,8 +922,9 @@ def _base_columns(store, plan: Plan | None) -> list[dict]:
         fld = c.get("field") or c.get("key")
         if not fld:
             continue
-        out.append({"key": c.get("key") or fld, "label": c.get("label") or field_label(fld), "field": fld,
-                    "hidden": bool(c.get("hidden"))})
+        # a column of the AI's own table keeps its heading as written, a blank one too (never "C2")
+        label = str(c.get("label") or "") if c.get("as_written") else c.get("label") or field_label(fld)
+        out.append({"key": c.get("key") or fld, "label": label, "field": fld, "hidden": bool(c.get("hidden"))})
         if c.get("kind") in ("date", "number"):
             out[-1]["kind"] = c["kind"]          # a column of the AI's table: its dates or amounts sort as such
     return out
@@ -1470,8 +1471,8 @@ def _default_sort(rows: list[dict], cx: _Ctx, cols: list[dict]) -> None:
 
 def _sort_value(field: str, cell: dict):
     norm = cell.get("norm")
-    if cell.get("flag") in ("missing", "pending"):
-        return None
+    if cell.get("flag") in ("missing", "pending") or (norm is None and not str(cell.get("v") or "").strip()):
+        return None             # no value (a cell the AI left blank too): sorted after every value
     if field in DATE_FIELDS:
         return _iso(str(norm or "")) or None
     if isinstance(norm, (int, float)):

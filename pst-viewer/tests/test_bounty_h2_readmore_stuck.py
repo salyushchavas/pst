@@ -12,7 +12,7 @@ from pstviewer import askjob  # noqa: E402
 from pstviewer.askstore import AskStore  # noqa: E402
 from pstviewer.sessions import manager  # noqa: E402
 from test_ask_api import site  # noqa: E402,F401
-from test_ask_chat_fixes3 import _answer, _settled, _type, _v  # noqa: E402
+from test_ask_chat_fixes3 import _answer, _read_next, _settled, _v  # noqa: E402
 
 
 def test_read_more_after_the_allowance_ran_out_is_not_refused_for_ever(site, monkeypatch):
@@ -27,7 +27,7 @@ def test_read_more_after_the_allowance_ran_out_is_not_refused_for_ever(site, mon
         return real(req)
 
     monkeypatch.setattr(s.provider, "chat", quota_on_more)
-    assert _type(s, aid, "read more")["kind"] == "queued"
+    assert _read_next(s, aid)["kind"] == "queued"
     a = _settled(s, aid)
     e = a["chat"][-1]
     assert e["state"] == "error" and e["reply"].startswith("That change was not made."), e
@@ -35,5 +35,5 @@ def test_read_more_after_the_allowance_ran_out_is_not_refused_for_ever(site, mon
         left = [t.status for t in st.tasks(kinds=("read_more",))]
     # the allowance is back (another day): the person types "read more" again
     monkeypatch.setattr(s.provider, "chat", real)
-    r = s.post(aid, "/refine", {"text": "read more", "base_v": _v(s, aid), "open": True})
+    r = s.post(aid, "/read-more", {"base_v": _v(s, aid), "in_chat": True})
     assert r.status_code == 200, (left, r.status_code, r.json())

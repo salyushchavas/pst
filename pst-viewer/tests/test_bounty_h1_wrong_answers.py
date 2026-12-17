@@ -162,6 +162,7 @@ def _answer(s, text):
     ("emails mentioning ben", 11),                               # said: "47 emails that mention “ben”."
     ("emails from rhea now", 21),                                # said: "No one called rhea now ... 0 emails"
 ])
+@pytest.mark.in_depth
 def test_end_to_end_the_answer_shown_is_wrong_with_no_ai(site, text, truth):
     s = site()
     a, plan, ai = _answer(s, text)
@@ -169,6 +170,7 @@ def test_end_to_end_the_answer_shown_is_wrong_with_no_ai(site, text, truth):
     assert a["answer"]["count"] == truth, a["answer"]["text"]
 
 
+@pytest.mark.in_depth
 def test_end_to_end_past_six_months_searches_for_past_and_six(site):
     s = site()
     a, plan, ai = _answer(s, "how many emails did selma send in the past six months")
@@ -190,18 +192,3 @@ def _follow_new(s, aid, text, j):
     body = {"request": j["question"], "shown": text, "from": {"ask": aid, "n": j["n"]}}
     return s.wait(s.c.post(s.url("/asks"), json=body, headers=H).json()["id"])
 
-
-@pytest.mark.parametrize("narrow,truth", [
-    ("only those with attachments", 0),                              # no email of Rhea's has an attachment
-    ("remove the ones from r.castellan@bluepeak.test", 16),          # rhea@ only, 2024: 16
-])
-def test_how_many_of_those_counts_the_list_shown(site, conn, narrow, truth):
-    s = site()
-    aid = s.ask("emails from rhea").json()["id"]
-    assert s.wait(aid)["answer"]["count"] == 21
-    assert _chat(s, aid, narrow)["kind"] == "local"
-    j = _chat(s, aid, "how many of those are from 2024?")
-    b = _follow_new(s, aid, "how many of those are from 2024?", j)
-    # said: "18 emails we received from Rhea Castellan (rhea@bluepeak.test, r.castellan@bluepeak.test) in 2024."
-    # for "those" = the list on screen ("0 emails in this list now." one message earlier for the first case)
-    assert b["answer"]["count"] == truth, b["answer"]["text"]

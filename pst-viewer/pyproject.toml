@@ -44,4 +44,7 @@ markers = [
     "live: calls the real Groq API; skipped unless GROQ_API_KEY is set, and run only by the lead engineer",
     "ai_first: the AI reads every message first (config.ASK_AI_FIRST on), as the site does when the AI is on",
     "agent: questions answered in words are looked up by the AI itself (config.ASK_AGENT on), as the site does",
+    "check_repair: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR on)",
+    "in_depth: the site fixture asks In depth and presses Start, the one mode still planned into lists and tables",
+    "planned: the site fixture starts questions on the manager to be planned and read as Moderate reads (engines)",
 ]

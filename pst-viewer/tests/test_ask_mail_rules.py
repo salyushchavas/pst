@@ -269,6 +269,7 @@ def _answer(s, text) -> tuple[dict, list[str]]:
     ("list emails we sent rhea in march 2024", "2 emails we sent to"),
     ("list emails from rhea from dec 2023 to feb 2024", "9 emails we received from"),
 ])
+@pytest.mark.in_depth
 def test_a_list_of_emails_without_ai_is_the_one_asked(site, text, start):
     s = site()
     got, ai = _answer(s, text)
@@ -278,6 +279,7 @@ def test_a_list_of_emails_without_ai_is_the_one_asked(site, text, start):
 
 @pytest.mark.parametrize("text", ["list all emails except from ben", "list emails with attachments",
                                   "who did we email most?", "list emails to ben and selma"])
+@pytest.mark.planned
 def test_a_question_the_rules_do_not_understand_goes_to_plan(site, text):
     s = site()
     got, ai = _answer(s, text)
