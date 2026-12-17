@@ -392,6 +392,10 @@ _DAY_FIELDS = ("after", "since", "newer", "before", "older", "until", "on", "dat
                "newer_than", "older_than")
 _NOT_FILTERS = ("week", "larger", "smaller", "size", "around", "list", "deliveredto", "rfc822msgid")
 _KNOWN = {*search.FIELD_COLUMNS, "has", "is", "type", "kind", "skill", "in", "folder", "category", "tag", "topic"}
+# words with a colon that are no filter (a URL's scheme, a subject's RE:/FW:): searched as written
+_PLAIN_PREFIXES = frozenset({"http", "https", "mailto", "ftp", "www", "re", "fw", "fwd", "aw", "sv", "tr", "wg"})
+_FILTERS_SAID = ("from:, to:, cc:, bcc:, subject:, body:, file:, has:attachment, is:sent, is:received, "
+                 "is:unanswered, in:<folder>, domain:, type:, after:, before:, on:, year:, month:, newer_than:")
 _IS = ("sent", "received", "reply", "forward", "unanswered", "awaiting", "unread", "read", "flagged", "important",
        "encrypted")
 # a reply and a forward, by its subject's prefix as mail programs write them (English, German, Nordic, Spanish …):
@@ -742,6 +746,11 @@ class Mailbox:
                                      f"{', '.join(search.TYPE_GROUPS)} (resumes: has:resume)")
         if fld in _NOT_FILTERS or (fld not in _KNOWN and (_span(value) or _ago(value, self.today))):
             raise search.SearchError(f"{fld}: is not a filter here; for dates write {_DATES}")
+        if fld not in _KNOWN and fld not in _PLAIN_PREFIXES and value and not value.startswith("/"):
+            # a filter the search box does not know would be searched as a word every email must hold: a silent 0
+            # the answer would give as "no emails". Told back with the filters there are
+            raise search.SearchError(f"{fld}: is not a filter here; the filters are {_FILTERS_SAID}; for the order "
+                                     "of results use the order argument (newest, oldest)")
         return None
 
     def _folder_named(self, value: str) -> None:
@@ -1964,6 +1973,11 @@ def _week_span(monday: str, first: date | None, end: date | None) -> str:
     if end is not None and end - timedelta(days=1) < hi:
         hi = end - timedelta(days=1)
     return lo.isoformat() if lo >= hi else f"{lo.isoformat()} to {hi.isoformat()}"
+
+
+# an order written as a filter: order:newest, sort:date, sortby:oldest, order_by:"latest" (any case)
+_ORDER_TERM = re.compile(r'(?i)(?:^|(?<=\s))-?(?:order|sort|sortby|sort_by|orderby|order_by):"?(newest|latest|recent|'
+                         r'date|desc|descending|oldest|earliest|first|asc|ascending|best|relevance|relevant)"?(?=\s|$)')
 
 
 def _order(value) -> str:
@@ -7138,6 +7152,14 @@ def _normal(data, named: frozenset = frozenset()) -> dict:
     if _step_of(a) is None and isinstance(a.get("content"), str):
         a = _text_reply(a["content"])
     out = {k: a.get(k) for k in _SCHEMA_KEYS if k not in ("step", "tool")}
+    for k in ("query", "emails_query"):
+        # "order:newest" / "sort:date" written inside the query (a habit of the model): the order argument, never a
+        # word every email must hold (that found nothing, said as "no emails from …")
+        said = _ORDER_TERM.search(str(out.get(k) or ""))
+        if said:
+            out[k] = " ".join(_ORDER_TERM.sub(" ", str(out[k])).split())
+            if k == "query" and not out.get("order"):
+                out["order"] = _order(said.group(1))
     for k in ("query", "emails_query"):
         if out.get(k) is not None:
             out[k] = _plain_query(out[k], named)       # as the model means it, so a repeat is seen as one (_same)
