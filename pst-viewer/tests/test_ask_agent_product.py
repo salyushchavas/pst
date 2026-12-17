@@ -39,6 +39,15 @@ STATS = {"date_from": "2023-01-02", "date_to": "2024-06-30"}
 _EMAIL = re.compile(r"^#(\d+) \| (\S+)[^\n|]*\| From: ([^|\n]*?) \|.*?Subject: ([^|\n]*?)(?: \||$)", re.M)
 
 
+def _row_item(row: dict) -> int | None:
+    """The email a stored row comes from (its first cell's first source)."""
+    for cell in (row.get("cells") or {}).values():
+        for x in (cell or {}).get("src") or [] if isinstance(cell, dict) else []:
+            if isinstance(x, dict) and isinstance(x.get("item_id"), int):
+                return x["item_id"]
+    return None
+
+
 def _state(ask_dir) -> dict:
     return json.loads((ask_dir / "state.json").read_text())
 
@@ -348,7 +357,7 @@ def test_excel_and_csv_of_an_answer_in_words_hold_the_answer(indexed_small, ask_
         assert "Sources" not in lines                       # the Sources have a sheet of their own
         cited = table_rows(read_sheet(data, 2))
         assert [r["A"][1] for r in cited] == ["S.No", "1", "2"]
-        subjects = {askexport._row_item(r.info): r.info["cells"]["subject"]["v"] for r in st.rows()}
+        subjects = {_row_item(r.info): r.info["cells"]["subject"]["v"] for r in st.rows()}
         col = next(k for k, (_, t) in cited[0].items() if t == "Subject")
         assert [r[col][1] for r in cited[1:]] == [subjects[i] for i in ans["items"]]
         rows = list(csv.reader(io.StringIO(askexport.build_csv(st, v).decode("utf-8-sig"))))

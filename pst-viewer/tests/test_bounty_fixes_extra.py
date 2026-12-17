@@ -1,5 +1,6 @@
 """Bounty fixes, extra checks: a written answer whose words no email holds never calls the newest conversations
-"matching" nor shows their emails as the answer's; what the conversations read left out is told in files too;
+"matching" nor shows their emails as the answer's; what the conversations read left out is told in the chat
+(the files hold the answer only, no status line);
 the left-out note is counts only, in plain words."""
 import json
 import sqlite3
@@ -35,8 +36,10 @@ def test_files_that_could_not_be_read_are_told_in_the_downloads(site):
     a = s.wait(aid)
     assert a["left_out"] and "could not be read" in a["left_out"]
     assert a["answer"]["left_out"] == a["left_out"]
+    # the files hold what the answer is, never the app's status line (review E2E-7: "no status lines, the file
+    # = the chat"); the chat's line under the answer says it
     docx = _docx_text(s.c.get(s.url(f"/asks/{aid}/download"), params={"format": "docx"}).content)
-    assert "could not be read" in docx
+    assert "could not be read" not in docx
 
 
 def test_the_left_out_note_is_counts_in_plain_words():

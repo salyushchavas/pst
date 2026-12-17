@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from html import escape
 
-from . import askjob, docxdoc, pdfdoc, table, textutil, xlsx
+from . import askagent, askjob, config, docxdoc, pdfdoc, table, textutil, xlsx
 from .askstore import STATIC_KINDS, AskStore, is_static
 from .export import csv_cell
 from .pdfdoc import Grid, Para
@@ -119,13 +119,6 @@ def _agent(store: AskStore) -> bool:
     return isinstance(a, dict) and bool(a.get("agent"))
 
 
-def _agent_words(store: AskStore) -> bool:
-    """An answer in words the AI looked up itself, with no table of its own: its rows are only the emails it
-    cites, kept for Sources and the zip of its emails."""
-    a = store.get("answer")
-    return isinstance(a, dict) and bool(a.get("agent")) and not a.get("table")
-
-
 _MADE_UP_TEXT = re.compile(r"[\d,]+ (?:rows?|emails?)\.")
 
 
@@ -141,78 +134,182 @@ def _own_words(store: AskStore) -> bool:
     return bool(text) and not _MADE_UP_TEXT.fullmatch(text)
 
 
-def _row_item(row: dict) -> int | None:
-    for cell in (row.get("cells") or {}).values():
-        for s in (cell or {}).get("src") or [] if isinstance(cell, dict) else []:
-            if isinstance(s, dict) and isinstance(s.get("item_id"), int):
-                return s["item_id"]
-    return None
-
-
 _MD_RULE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")          # "---", "***", "___": a line across, not words
-_PIPE_ROW = re.compile(r"^\s*\|.*\|\s*$")
-_PIPE_RULE = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
+# a table's delimiter row (GFM): cells of "-" only, a ":" at either end, its outer "|" optional (app.js ASK_DELIM)
+_DELIM = re.compile(r"^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?$")
+_HAS_PIPE = re.compile(r"(^|[^\\])\|")                         # a "|" that is a cell's edge (never "\|")
+_PIPE_START = re.compile(r"^\|(?:[^|]*\|)+[^|]*$")              # a line that starts a table: "| a | b", "| a | b |"
+_FENCE = re.compile(r"^(`{3,}|~{3,})")                          # a code block's fence ("```", "~~~")
+_FENCE_CLOSE = re.compile(r"^(`{3,}|~{3,})\s*$")
 
-
-def _plain_marks(line: str) -> str:
-    """**bold**, *italic*, _italic_ and `code` as their words (a star or underscore inside a word stays)."""
-    return _soft_marks(line).replace("**", "")
-
-
-def _soft_marks(line: str) -> str:
-    """*italic*, _italic_ and `code` as their words; **bold** kept (Markdown and the web page show it bold)."""
-    line = re.sub(r"(^|[^\w*])\*(?=[^\s*])([^*\n]*?[^\s*]|[^\s*])\*(?![\w*])", r"\1\2", line)
-    line = re.sub(r"(^|[^\w])_(?=\S)([^_\n]*?\S|\S)_(?!\w)", r"\1\2", line)
-    return re.sub(r"`([^`\n]+)`", r"\1", line)
-
-
+# --- the AI's markdown inside a line, read as the chat reads it (app.js askInline): **bold**, *italic*, `code`,
+# [words](https://…) and bare addresses as links, "<br>" as a line break, "\$" as "$", "&amp;" as "&", "<b>x</b>" as
+# bold. Every other character as the AI wrote it (its dates too); a cite "[2]" stays "[2]".
+_ESC = re.compile(r"\\([!-/:-@\[\\\]^_{-~])")                    # a markdown escape (never of the backtick)
+_HELD = re.compile("[\uf021-\uf07e]")
+_ENTITY = re.compile(r"&(?:(amp|lt|gt|quot|apos|nbsp)|#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6}));")
+_NAMED = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'", "nbsp": "\u00a0"}
+_TAGS = re.compile(r"<\s*(b|strong|i|em)\s*>([^<>\n]*?\S)\s*<\s*/\s*\1\s*>"
+                   r"|<\s*/?\s*(?:u|span|font|small|sup|sub)(?:\s[^<>\n]{0,80})?\s*/?\s*>", re.I)
+_MARKS = re.compile(r"(\*\*(?=\S)([^*\n]*?\S)\*\*)|(`([^`\n]+)`)|(^|[^\w*])\*(?=\S)([^*\n]*?\S|\S)\*(?![\w*])"
+                    r"|(^|[^\w])_(?=\S)([^_\n]*?\S|\S)_(?!\w)", re.A)
+_LINK = re.compile(r"\[([^\]\n]{1,200})\]\(\s*((?:https?://|mailto:)[^\s()<>]{1,500})\s*\)"
+                   r"|((?:https?://|mailto:)[^\s<>()\[\]\"']{2,500}[^\s<>()\[\]\"'.,;:!?])", re.I)
 # "<br>" (gpt-oss joins two values with it, in a cell or a line): a line break, never the tag as text
 _BR = re.compile(r"(?i)<\s*br\s*/?\s*>")
-# a markdown link: its words, and the address when it is not them ("[the email](https://…)"); never a cite ("[1]")
-_MD_LINK = re.compile(r"\[([^\]\n]{1,200})\]\(\s*((?:https?://|mailto:)[^\s()<>]{1,500})\s*\)", re.I)
 
 
-def _plain_links(text: str) -> str:
-    """An answer's markdown links as their words (and address), "\\$70" as "$70" (askagent reads new answers so
-    before they are checked; an answer stored before still has them)."""
-    def link(m: re.Match) -> str:
-        words, target = m.group(1).strip(), m.group(2)
-        address = target[7:] if target.lower().startswith("mailto:") else target
-        return words if address.casefold() in words.casefold() else f"{words} ({address})"
-    return _MD_LINK.sub(link, str(text or "")).replace("\\$", "$")
+def _held(t: str) -> str:
+    return _ESC.sub(lambda m: chr(0xF000 + ord(m.group(1))), t)
+
+
+def _let_go(t: str) -> str:
+    return _HELD.sub(lambda m: chr(ord(m.group(0)) - 0xF000), t)
+
+
+def _let_go_code(t: str) -> str:
+    return _HELD.sub(lambda m: "\\" + chr(ord(m.group(0)) - 0xF000), t)
+
+
+def _entities(t: str) -> str:
+    def one(m: re.Match) -> str:
+        if m.group(1):
+            return _NAMED[m.group(1)]
+        n = int(m.group(2)) if m.group(2) else int(m.group(3), 16)
+        return chr(n) if 0 < n <= 0x10FFFF and not 0xD800 <= n <= 0xDFFF else m.group(0)
+    return _ENTITY.sub(one, t)
+
+
+def _tags(t: str) -> str:
+    def one(m: re.Match) -> str:
+        tag, inner = m.group(1), m.group(2)
+        if not tag:
+            return ""
+        return f"**{inner.strip()}**" if tag.lower() in ("b", "strong") else f"*{inner.strip()}*"
+    parts = re.split(r"(`[^`\n]+`)", t)
+    return "".join(x if k % 2 else _TAGS.sub(one, x) for k, x in enumerate(parts))
+
+
+def _marks(t: str) -> list[tuple[str, str]]:
+    """A line as (kind, text) pieces: "b" bold, "i" italic, "code", "" plain (app.js askMarks)."""
+    out, last = [], 0
+    for m in _MARKS.finditer(t):
+        at = m.start()
+        if m.group(1):
+            kind, inner = "b", m.group(2)
+        elif m.group(3):
+            kind, inner = "code", m.group(4)
+        elif m.group(6) is not None:
+            kind, inner, at = "i", m.group(6), at + len(m.group(5))
+        else:
+            kind, inner, at = "i", m.group(8), at + len(m.group(7))
+        if at > last:
+            out.append(("", t[last:at]))
+        out.append((kind, inner))
+        last = m.end()
+    if last < len(t):
+        out.append(("", t[last:]))
+    return out
+
+
+def inline(md: str) -> list[tuple[str, str, str]]:
+    """The AI's markdown words as the chat shows them: (text, kind, link) pieces, kind "" (plain), "b", "i",
+    "code" or "br" (a line break); link: the address of a link ("" for none)."""
+    out: list[tuple[str, str, str]] = []
+
+    def words(t: str, kind: str) -> None:
+        for k, piece in enumerate(_BR.split(t)):
+            if k:
+                out.append(("\n", "br", ""))
+            if piece:
+                out.append((_let_go(_entities(piece)), kind, ""))
+
+    for line_no, line in enumerate(str(md or "").split("\n")):
+        if line_no:
+            out.append(("\n", "br", ""))
+        for kind, t in _marks(_tags(_held(line))):
+            if kind == "code":
+                out.append((_let_go_code(t), "code", ""))
+                continue
+            last = 0
+            for m in _LINK.finditer(t):
+                if m.start() > last:
+                    words(t[last:m.start()], kind)
+                if m.group(1):
+                    out.append((_let_go(m.group(1)), kind, _let_go(m.group(2))))
+                else:
+                    target = _let_go(m.group(3))
+                    out.append((re.sub(r"(?i)^mailto:", "", target), kind, target))
+                last = m.end()
+            if last < len(t):
+                words(t[last:], kind)
+    return out
+
+
+def _link_words(text: str, href: str) -> str:
+    """A link in a file with no links: its words, and its address when the words do not hold it."""
+    address = href[7:] if href.lower().startswith("mailto:") else href
+    return text if address.casefold() in text.casefold() else f"{text} ({address})"
+
+
+def plain_words(md: str) -> str:
+    """The AI's markdown words as plain text: its marks read (no "**", "\\$" or "&amp;" left), a link as its words
+    (and its address), "<br>" as a line break."""
+    return "".join(_link_words(t, h) if h else t for t, _, h in inline(md))
+
+
+def bold_runs(md: str) -> list[tuple[str, bool]]:
+    """The AI's markdown words as (text, bold) pieces, for the files that set words in bold (Excel, PDF, Word)."""
+    out: list[tuple[str, bool]] = []
+    for t, kind, h in inline(md):
+        t = _link_words(t, h) if h else t
+        if out and out[-1][1] == (kind == "b"):
+            out[-1] = (out[-1][0] + t, out[-1][1])
+        else:
+            out.append((t, kind == "b"))
+    return [r for r in out if r[0]]
+
+
+class Rich(str):
+    """Words the AI wrote in markdown (a cell or a heading of its table): str() its plain words (plain_words), md as
+    it wrote them, for the files that draw markdown (Markdown, the web page)."""
+    md = ""
+
+    def __new__(cls, md: str):
+        r = super().__new__(cls, plain_words(md))
+        r.md = str(md)
+        return r
 
 
 def _pipe_cells(line: str) -> list[str]:
-    """"| a | b |" as its cells; "\\|" is a "|" inside a cell, "<br>" a line break in it."""
+    """"| a | b |" as its cells, as the chat reads them (app.js askPipeCells): "\\|" is a "|" inside a cell; a cell's
+    words as written (its marks and "<br>" are read when it is shown)."""
     t = line.strip()
     t = t[1:] if t.startswith("|") else t
     out, cur, closed, i = [], "", False, 0
-
-    def cell(x: str) -> str:
-        return "\n".join(p.strip() for p in _BR.split(_plain_marks(x.strip())) if p.strip())
-
     while i < len(t):
         c = t[i]
         if c == "\\" and t[i + 1:i + 2] == "|":
             cur, closed, i = cur + "|", False, i + 2
             continue
         if c == "|":
-            out.append(cell(cur))
+            out.append(cur.strip())
             cur, closed = "", True
         else:
             cur += c
             closed = closed and not c.strip()
         i += 1
     if not closed or cur.strip():
-        out.append(cell(cur))
+        out.append(cur.strip())
     return out
 
 
 class Block(str):
-    """A paragraph of an answer as a file shows it: its words (marks dropped; a list item with its "• ", "– " or
+    """A paragraph of an answer as a file shows it: its words (marks read; a list item with its "• ", "– " or
     "1. "), and what it is, as the chat shows it: kind "p" (a paragraph), "h" (a heading, its level), "li" (a list
-    item: its depth under other items, its marker "-" or "3.", body its words after the marker) or "quote"; md:
-    its words with their **bold** kept (Markdown and the web page show it)."""
+    item: its depth under other items, its marker "-" or "3.", body its words after the marker), "quote", "code"
+    (a code block: its lines exactly as written) or "note"; md: its words as the AI wrote them (markdown), for the
+    files that show its bold, italics, code and links."""
     kind = "p"
     level = 0
     depth = 0
@@ -228,56 +325,80 @@ class Block(str):
         b.md = b.body if md is None else md
         return b
 
-    def again(self, change) -> "Block":
-        """The same block with change() made to its words (days written out, a line of it)."""
-        return Block(change(str(self)), self.kind, level=self.level, depth=self.depth, marker=self.marker,
-                     body=change(self.body), md=change(self.md))
+
+def _words_block(md: str, kind: str = "p", **kw) -> Block:
+    """A block of the AI's own words: shown as plain_words reads them, kept as written for the markdown files."""
+    return Block(plain_words(md), kind, md=md, **kw)
+
+
+def _md_plain(text: str) -> str:
+    """Words the app wrote (never markdown) as markdown that reads as exactly them."""
+    return re.sub(r"([\\*_\[\]<&])", r"\\\1", str(text or ""))
 
 
 def agent_blocks(text: str) -> list:
-    """An answer the AI looked up, as the blocks of a file: a paragraph (its lines joined by "\n", so a drafted
-    email keeps its shape), a heading's words, a list item ("• x", "1. x", one nested under it "– x"), a quote, or a
-    table the text holds (a list of rows, its header first, every row as wide as the widest). Each is a Block: what
-    it is (heading, item and how deep, quote) is kept for files that show it. **bold**, *italic* and `code` marks,
-    "> " before a quote and "---" lines are dropped from its words; the [1] [2] that point to Sources stay."""
+    """An answer the AI wrote, as the blocks of a file, read as the chat reads it (app.js askAgentNodes): a
+    paragraph (its lines joined by "\n", so a drafted email keeps its shape), a heading, a list item ("• x", "1. x",
+    one nested under it "– x"), a quote, a code block (its lines exactly as written: nothing in it is read as a
+    heading, a list or a table), or a table (a list of rows, its header first, every row as wide as the widest:
+    lines that start with "|", with or without a "|" at their end, or a table written without its outer pipes over
+    a "--- | ---" row; then each next line with a "|" in it). "---" lines are rules, not words; the [1] [2] that
+    point to Sources stay."""
     out: list = []
     para: list[str] = []
     quoted = False
     pipe: list[str] = []
     item_open = False
     depths: list[int] = []          # the indents of the list items open, outermost first
+    code: tuple[str, list[str], str] | None = None     # its fence, its lines, its language ("python")
 
     def flush_para() -> None:
         if para:
-            words = "\n".join(para)
-            out.append(Block(_plain_marks(words), "quote" if quoted else "p", md=_soft_marks(words)))
+            out.append(_words_block("\n".join(para), "quote" if quoted else "p"))
             para.clear()
 
     def flush_pipe() -> None:
-        rows = [_pipe_cells(ln) for ln in pipe if not _PIPE_RULE.match(ln)]
-        pipe.clear()
+        # its delimiter row ("|---|---|") is its second line only: a row of "-" cells further down is a row
+        lines = [ln for k, ln in enumerate(pipe) if not (k == 1 and _DELIM.match(ln) and "-" in ln)]
+        rows = [_pipe_cells(ln) for ln in lines]
         if len(rows) >= 2:
             width = max(len(r) for r in rows)
             out.append([r + [""] * (width - len(r)) for r in rows])
-        elif rows:
-            out.append(Block(" | ".join(c for c in rows[0] if c)))
+        elif pipe:
+            out.append(Block("\n".join(pipe)))      # as the chat shows it: the lines as written
+        pipe.clear()
 
-    lines: list[str] = []
-    for raw in _plain_links(text).split("\n"):
-        raw = raw.replace("\t", "    ")
-        if _PIPE_ROW.match(raw.strip()):
-            lines.append(raw)           # a "<br>" in a cell is a line break in that cell (_pipe_cells)
-        else:                           # in a line: the words after it on a line of their own, under it
-            lines += _BR.sub("\n" + " " * (len(raw) - len(raw.lstrip()) + 2), raw).split("\n")
-    for raw in lines:
+    raw_lines = str(text or "").split("\n")
+    for k, raw0 in enumerate(raw_lines):
+        raw = raw0.replace("\t", "    ")
         line = raw.strip()
+        if code is not None:
+            # a code block: its lines exactly as written, to a fence of the same kind at least as long
+            close = _FENCE_CLOSE.match(line)
+            if close and close.group(1)[0] == code[0][0] and len(close.group(1)) >= len(code[0]):
+                out.append(Block("\n".join(code[1]), "code", marker=code[2]))
+                code = None
+            else:
+                code[1].append(raw0)
+            continue
+        fence = _FENCE.match(line)
+        if fence and not (fence.group(1)[0] == "`" and "`" in line[len(fence.group(1)):]):
+            flush_para()
+            flush_pipe()
+            code, item_open = (fence.group(1), [], line[len(fence.group(1)):].strip()), False
+            continue
         indent = len(raw) - len(raw.lstrip())
         if not line:
             flush_para()
             flush_pipe()
             item_open = False
             continue
-        if _PIPE_ROW.match(line):
+        if pipe and _HAS_PIPE.search(line):
+            pipe.append(line)
+            continue
+        below = raw_lines[k + 1].strip() if k + 1 < len(raw_lines) else ""
+        if _PIPE_START.match(line) or (_HAS_PIPE.search(line) and _HAS_PIPE.search(below) and "-" in below
+                                       and _DELIM.match(below) and len(_pipe_cells(below)) == len(_pipe_cells(line))):
             flush_para()
             pipe.append(line)
             item_open = False
@@ -295,14 +416,13 @@ def agent_blocks(text: str) -> list:
         if bool(quote) != quoted:
             flush_para()            # a quote is a paragraph of its own
             quoted = bool(quote)
-        head = re.match(r"^(#{1,6})\s+(.*)$", line)
+        head = re.match(r"^(#{1,6})\s+(.*?)(?:\s+#+)?\s*$", line)
         item = re.match(r"^([-*•])\s+(.*)$", line)
         numbered = re.match(r"^(\d{1,3}[.)])\s+(.*)$", line)
         if head or ((item or numbered) and not quote):
             flush_para()
             if head:
-                out.append(Block(_plain_marks(head.group(2)), "h", level=len(head.group(1)),
-                                 md=_soft_marks(head.group(2))))
+                out.append(_words_block(head.group(2), "h", level=len(head.group(1))))
                 depths = []
             else:
                 while depths and indent < depths[-1] - 1:
@@ -312,16 +432,16 @@ def agent_blocks(text: str) -> list:
                 depth = len(depths) - 1
                 words = (item or numbered).group(2)
                 marker = "-" if item else numbered.group(1).replace(")", ".")
-                shown = (("– " if depth else "• ") + _plain_marks(words) if item else
-                         ("    " * min(depth, 1)) + numbered.group(1) + " " + _plain_marks(words))
-                out.append(Block(shown, "li", depth=depth, marker=marker, body=_plain_marks(words),
-                                 md=_soft_marks(words)))
+                plain = plain_words(words)
+                shown = (("– " if depth else "• ") + plain if item else
+                         ("    " * min(depth, 1)) + numbered.group(1) + " " + plain)
+                out.append(Block(shown, "li", depth=depth, marker=marker, body=plain, md=words))
             item_open = not head
             continue
         if item_open and indent >= 2 and not para and out and isinstance(out[-1], Block):
             last = out[-1]          # an item's next line, indented under it
-            out[-1] = Block(last + "\n" + _plain_marks(line), "li", depth=last.depth, marker=last.marker,
-                            body=last.body + "\n" + _plain_marks(line), md=last.md + "\n" + _soft_marks(line))
+            out[-1] = Block(last + "\n" + plain_words(line), "li", depth=last.depth, marker=last.marker,
+                            body=last.body + "\n" + plain_words(line), md=last.md + "\n" + line)
             continue
         item_open = False
         if not indent:
@@ -329,14 +449,9 @@ def agent_blocks(text: str) -> list:
         para.append(line)
     flush_para()
     flush_pipe()
+    if code is not None:            # a code block the answer left open: its lines all the same
+        out.append(Block("\n".join(code[1]), "code", marker=code[2]))
     return out
-
-
-def _table_lines(rows: list[list[str]]) -> list[str]:
-    """A table in the text as lines for a file that holds one table only: one per row, each value with its
-    column ("Name: Ravi Kumar · Start: Mar 3, 2026"); two values in a cell joined by "; "."""
-    head, body = rows[0], rows[1:]
-    return [" · ".join(f"{h}: {_one_line(c)}" if h else _one_line(c) for h, c in zip(head, r) if c) for r in body]
 
 
 def _one_line(value) -> str:
@@ -353,6 +468,8 @@ def _text_line(b) -> str:
         return "\n".join([pad + first.lstrip(), *(pad + "  " + x for x in rest)])
     if getattr(b, "kind", "") == "quote":
         return "\n".join("> " + x for x in str(b).split("\n"))
+    if getattr(b, "kind", "") == "code":
+        return "\n".join(("    " + x).rstrip() for x in str(b).split("\n"))
     return str(b)
 
 
@@ -509,28 +626,21 @@ class Doc:
         return big if len(tables[0].rows) <= 2 and len(big.rows) > len(tables[0].rows) else tables[0]
 
 
-# --- a column the AI numbered its rows with ("#", "No.", "S.No", "Sr. No", "Sl. No", "Serial", "Sr")
-_SERIAL_HEADS = {"#", "no", "nos", "no#", "sno", "s#", "srno", "slno", "sr", "sl", "serial", "serialno",
-                 "serialnumber", "sn"}
-
+# --- a column the AI numbered its rows with: one rule for the server, the chat and the files (askagent.own_sno)
 
 def _serial_column(head: str, cells: list[str]) -> bool:
-    """Is this first column the AI's own row numbers (the files number every table with S.No)? Its cells are 1, 2,
-    3 … in row order ("1." and "1)" too), or blank where the check left a number out; "Rank" only when it is exactly
-    1 to N."""
-    h = re.sub(r"[\s._:\-()]+", "", str(head or "").casefold())
+    """Is this first column the AI's own row numbers (the files number every table with S.No)? Its heading says so
+    and its cells are 1, 2, 3 … n (askagent.own_sno). The old check path (config.ASK_CHECK_REPAIR) also left a
+    number out of a row: blank there."""
+    if askagent.own_sno(head, cells):
+        return True
+    if not (config.ASK_CHECK_REPAIR and askagent.sno_head(head)):
+        return False
     vals = [re.sub(r"[.)]+$", "", str(c or "").strip()) for c in cells]
-    if not vals:
-        return False
-    exact = all(v == str(n) for n, v in enumerate(vals, 1))
-    if h == "rank":
-        return exact
-    if h not in _SERIAL_HEADS:
-        return False
-    if all(not v or v == str(n) for n, v in enumerate(vals, 1)):
+    if vals and all(not v or v == str(n) for n, v in enumerate(vals, 1)):
         return True
     # numbers the check left out of most rows (the emails' own numbers the AI put there): not the answer's words
-    return all(not v or v.isdigit() for v in vals) and 2 * sum(1 for v in vals if not v) >= len(vals)
+    return bool(vals) and all(not v or v.isdigit() for v in vals) and 2 * sum(1 for v in vals if not v) >= len(vals)
 
 
 # --- dates and numbers kept as such
@@ -579,14 +689,15 @@ MOSTLY = 0.8        # a column is of dates (or numbers) when at least this share
 _NOTED_NUMBER = re.compile(r"(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*\([^()]*\)")
 
 
-def _kind(values: list) -> str:
+def _kind(values: list, dates: bool = True) -> str:
     """What most of a column's filled cells are: "date", "number" or "text". A count with a word about it ("0
     (mentioned in 2 emails)") counts as a number, so a column of counts stays one however many of them carry a note;
-    each such cell keeps its words (typed)."""
+    each such cell keeps its words (typed). dates=False: a column the AI wrote, whose days stay as it wrote them
+    ("05/13/2024" never "May 13, 2024" or a date serial)."""
     vals = [v for v in values if v and not isinstance(v, Muted)]
     if not vals:
         return "text"
-    if sum(1 for v in vals if as_date(v)) >= MOSTLY * len(vals):
+    if dates and sum(1 for v in vals if as_date(v)) >= MOSTLY * len(vals):
         return "date"
     plain = sum(1 for v in vals if as_number(v) is not None)
     noted = sum(1 for v in vals if _NOTED_NUMBER.fullmatch(str(v).strip()))
@@ -623,17 +734,19 @@ def typed(value, kind: str):
 
 
 def _make_table(columns: list, rows: list[list], *, kinds: list[str] | None = None, title: str = "",
-                main: bool = False, total: int | None = None, own: bool = True) -> Table:
-    """A table with S.No first. own: the AI wrote it, so a first column of its own row numbers is left out."""
+                main: bool = False, total: int | None = None, own: bool = True, dates: bool = True) -> Table:
+    """A table with S.No first. own: the AI wrote it, so a first column of its own row numbers is left out.
+    dates=False: its days stay text, as written."""
     width = max([len(columns)] + [len(r) for r in rows])
-    columns = [str(c if c is not None else "") for c in columns] + [""] * (width - len(columns))
+    columns = [c if isinstance(c, str) else str(c if c is not None else "") for c in columns]
+    columns += [""] * (width - len(columns))
     rows = [list(r) + [""] * (width - len(r)) for r in rows]
     if own and width > 1 and _serial_column(columns[0], [r[0] for r in rows]):
         columns, rows = columns[1:], [r[1:] for r in rows]
         kinds = kinds[1:] if kinds else None
     # a column blank in every row (the check left out every value of it) stays, blank, as the chat shows it
     if not kinds:
-        kinds = [_kind([r[i] for r in rows]) for i in range(len(columns))]
+        kinds = [_kind([r[i] for r in rows], dates) for i in range(len(columns))]
     return Table([SNO] + columns, [[str(n)] + r for n, r in enumerate(rows, 1)], ["sno"] + list(kinds), title, main,
                  len(rows) if total is None else total)
 
@@ -642,9 +755,10 @@ def _make_table(columns: list, rows: list[list], *, kinds: list[str] | None = No
 _UNREAD = (table.READING, table.WAITING, table.NOT_READ_YET)
 
 
-def _cell_text(col: dict, cell: dict | None) -> str:
-    """A cell as the chat shows it: blank where no email showed the value, a day written out, grey words for a
-    value not read yet."""
+def _cell_text(col: dict, cell: dict | None, written: bool = False) -> str:
+    """A cell as the chat shows it: blank where no email showed the value, a date column's day written out, grey
+    words for a value not read yet. Every other value as written (its days too). written: a cell of the table the
+    AI wrote, which the chat draws as markdown (Rich: its marks read, never "**" in a file)."""
     if not cell:
         return ""
     v = cell.get("v")
@@ -655,16 +769,17 @@ def _cell_text(col: dict, cell: dict | None) -> str:
         iso = table._iso(str(cell.get("norm") or ""))
         if iso:
             return _day_text(date.fromisoformat(iso))
-    return _days_in(text)
+    return Rich(text) if written and text else text
 
 
 def _grid_table(columns: list[dict], rows: list[dict], *, own: bool, main: bool = False, total: int | None = None,
-                title: str = "", reason: bool = False) -> Table:
+                title: str = "", reason: bool = False, written: bool = False) -> Table:
+    """written: the table the AI wrote (its cells and headings drawn as markdown, its days as written)."""
     vis = _visible(columns)
-    cells = [[_cell_text(c, r["cells"].get(c["key"])) for c in vis] for r in rows]
-    kinds = ["date" if c.get("field") in table.DATE_FIELDS else _kind([row[i] for row in cells])
+    cells = [[_cell_text(c, r["cells"].get(c["key"]), written) for c in vis] for r in rows]
+    kinds = ["date" if c.get("field") in table.DATE_FIELDS else _kind([row[i] for row in cells], dates=False)
              for i, c in enumerate(vis)]
-    labels = [c["label"] for c in vis]
+    labels = [Rich(c["label"]) if written and c["label"] else c["label"] for c in vis]
     if reason:
         labels.append("Why")
         kinds.append("text")
@@ -680,13 +795,14 @@ def _why(reason) -> str:
 
 
 def _words(text: str) -> list:
-    """An answer's words as blocks, each table in them a Table with its S.No."""
+    """An answer's words as blocks, as the chat shows them (its days as written), each table in them a Table with
+    its S.No (an S.No the AI wrote itself left to it, askagent.own_sno), its cells drawn as markdown."""
     out: list = []
     for b in agent_blocks(text):
         if isinstance(b, list):
-            out.append(_make_table(b[0], [[_days_in(c) for c in r] for r in b[1:]]))
+            out.append(_make_table([Rich(c) for c in b[0]], [[Rich(c) for c in r] for r in b[1:]], dates=False))
         else:
-            out.append(b.again(_days_in))
+            out.append(b)
     return out
 
 
@@ -791,21 +907,51 @@ def _extra(store: AskStore, v: int) -> list[Table]:
     return out
 
 
+def _points(answer: dict) -> list[dict]:
+    """An In depth answer's points, each once: a point a later round wrote again (the same words) is the first
+    one, with the emails of both."""
+    out: list[dict] = []
+    seen: dict[str, dict] = {}
+    for part in answer.get("parts") or []:
+        if not isinstance(part, dict) or not str(part.get("text") or "").strip():
+            continue
+        key = " ".join(str(part["text"]).split()).casefold()
+        src = [x for x in part.get("src") or [] if isinstance(x, dict)]
+        if key in seen:
+            have = {x.get("item_id") for x in seen[key]["src"]}
+            seen[key]["src"] += [x for x in src if x.get("item_id") not in have]
+            continue
+        seen[key] = {"text": str(part["text"]).strip(), "src": list(src)}
+        out.append(seen[key])
+    return out
+
+
 def document(store: AskStore, v: int, *, limit: int | None = None) -> Doc:
-    """What every file of version v holds, in the chat's order. limit: the most rows of the answer's own table
-    (a PDF or Word file); a line under it says how many more the other files hold."""
+    """What every file of version v holds, in the chat's order and only that. limit: the most rows of the
+    answer's own table (a PDF or Word file); a line under it says how many more the other files hold."""
     title = str(store.get("shown") or store.get("request") or "Answer").strip() or "Answer"
     answer = _answer(store)
     page = table.materialize(store, v, "answer", limit=ALL if limit is None else limit)
     agent = bool(answer.get("agent"))
+    text = str(answer.get("text") or "")
+    plan = store.plan()
+    # an answer in words (the AI's own, or In depth's): its emails are its Sources and the zip's, never a table under
+    # it that the chat does not show (app.js finalNodes: "prose"); a count in its words attaches no rows to it
+    prose = bool(text) and not answer.get("table") and (agent or (plan is not None and plan.route == "answer"))
+    # the table the AI wrote: its cells and headings as the chat draws them, its columns as stored (the server left
+    # its own S.No column to the one every table gets; the old check path left that to the files)
+    written = agent and bool(store.get("agent_table")) and bool(answer.get("table")) and not answer.get("listed")
     main = None
-    if (not agent or answer.get("table") or answer.get("listed")) and _visible(page["columns"]) and page["rows"]:
-        main = _grid_table(page["columns"], page["rows"], own=agent, main=True,
-                           total=int(page.get("total") or len(page["rows"])))
-    sources, number = _sources(store, answer, page["rows"], _rows_cite(store, answer))
+    if (bool(answer.get("table")) if agent else not prose) and _visible(page["columns"]) and page["rows"]:
+        main = _grid_table(page["columns"], page["rows"], own=agent and bool(config.ASK_CHECK_REPAIR), main=True,
+                           total=int(page.get("total") or len(page["rows"])), written=written)
+    points = [] if agent else _points(answer)
+    # the emails its points cite are its Sources (as the chat lists them); the rows' emails only when they are shown
+    # as a table, or the answer has no points to cite
+    with_rows = _rows_cite(store, answer) and (main is not None or not any(p["src"] for p in points))
+    sources, number = _sources(store, {**answer, "parts": points}, page["rows"], with_rows)
     blocks: list = []
     placed = False
-    text = str(answer.get("text") or "")
     if text and agent:
         if _own_words(store):          # never the "12 rows." line the program leads a table alone with
             split = askjob.split_at_table(answer) if main is not None else None
@@ -816,39 +962,32 @@ def document(store: AskStore, v: int, *, limit: int | None = None) -> Doc:
                 blocks = _words(text)
     elif text:
         blocks = _words(text)
-        for part in answer.get("parts") or []:
-            if not isinstance(part, dict) or not part.get("text"):
-                continue
-            ids = [s.get("item_id") for s in table.sources(store, part.get("src") or [], limit=None)]
+        for part in points:
+            ids = [s.get("item_id") for s in table.sources(store, part["src"], limit=None)]
             cites = "".join(f" [{number[i]}]" for i in dict.fromkeys(ids) if i in number)
-            words = _days_in(str(part["text"])) + cites
-            blocks.append(Block("• " + words, "li", marker="-", body=words, md=words))
+            words = part["text"] + cites
+            plain = plain_words(words)
+            blocks.append(Block("• " + plain, "li", marker="-", body=plain, md=words))
     else:
-        plan = store.plan()
         if plan is not None and plan.route == "person":
             for x in store.get("summary") or []:
                 if isinstance(x, dict) and x.get("text"):
-                    words = _days_in(str(x["text"]))
-                    blocks.append(Block("• " + words, "li", marker="-", body=words, md=words))
+                    words = _days_in(str(x["text"]))        # the chat shows these days written out (plainDates)
+                    blocks.append(Block("• " + words, "li", marker="-", body=words, md=_md_plain(words)))
     gap = not_narrowed(store, file=True)
     if gap:
-        blocks.append(Block(_days_in(gap)))
+        blocks.append(Block(_days_in(gap), md=_md_plain(_days_in(gap))))
     if main is not None and not placed:
         blocks.append(main)
     if main is not None and main.total > len(main.rows):
         at = blocks.index(main) + 1
         blocks.insert(at, Block(f"The first {len(main.rows):,} of {main.total:,} rows are shown here; the Excel and "
                                 "CSV files have every row.", "note"))
-    if text:
-        # what the conversations read left out (emails of long ones, files that could not be read): the chat says
-        # it in grey under the answer, and so does the file
-        gone = str(answer.get("left_out") or "") or left_out_note(store)
-        if gone:
-            blocks.append(Block(_days_in(gone), "note"))
+    # no status line: what the reading left out is said in the chat, in grey; a file holds the answer only
     if not blocks:
         empty = ("The answer was not finished when this file was made. Download it again once it is."
                  if is_partial(store) else str(store.get("empty_label") or "Nothing in the emails matched."))
-        blocks.append(Block(_days_in(empty)))
+        blocks.append(Block(_days_in(empty), md=_md_plain(_days_in(empty))))
     _name_tables(blocks)
     return Doc(title, blocks, sources, _extra(store, v))
 
@@ -859,14 +998,14 @@ def _sources_table(sources: list[dict]) -> Table:
     return Table(list(SOURCE_COLUMNS), rows, ["sno", "date", "text", "text", "text"], "Sources", False, len(rows))
 
 
-_BOLD = re.compile(r"\*\*([^*\n]+?)\*\*")
-
-
 def _runs(b) -> list[tuple[str, bool]]:
-    """A block's words as (text, bold) pieces: its **bold** as written."""
-    md = (getattr(b, "md", "") or str(b)) if getattr(b, "kind", "p") != "h" else str(b)
-    parts = _BOLD.split(md)
-    return [(p.replace("**", "") if k % 2 == 0 else p, k % 2 == 1) for k, p in enumerate(parts) if p]
+    """A block's words as (text, bold) pieces, as the chat shows them: its **bold** bold, its other marks read
+    (bold_runs); a code block's lines as written."""
+    kind = getattr(b, "kind", "p")
+    if kind in ("code", "note"):
+        return [(str(b), False)]
+    md = getattr(b, "md", None)
+    return bold_runs(md if md is not None else str(b)) or [(str(b), False)]
 
 
 def _shown(value) -> str:
@@ -1091,10 +1230,69 @@ def _md_line(text: str) -> str:
     return text[:m.end(1)] + "\\" + text[m.end(1):]
 
 
+def _md_text(text: str, *, cell: bool = False) -> str:
+    """Plain words of the AI's (no marks of their own any more) as Markdown text: escaped as _md_escape does, and
+    every star and backtick too, so none joins a mark the file writes around them."""
+    t = _md_escape(text, cell=cell)
+    if text.count("*") < 2:
+        t = t.replace("*", "\\*")
+    if text.count("`") < 2:
+        t = t.replace("`", "\\`")
+    return re.sub(r"(?<![\w\\])_|_(?!\w)", r"\\_", t)
+
+
+def _md_code_span(text: str) -> str:
+    """`code` with as many backticks around it as it needs."""
+    n = max((len(m) for m in re.findall(r"`+", text)), default=0) + 1
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return "`" * n + pad + text + pad + "`" * n
+
+
+def _md_inline(md: str, *, cell: bool = False) -> str:
+    """The AI's markdown words, as the chat shows them, written back as clean Markdown: its bold, italics, code and
+    links kept (a link as [words](address)), anything else escaped where a Markdown program would read it as
+    something else (_md_text); a line break as "<br>" in a cell, else a hard break."""
+    out: list[str] = []
+    group: list[str] = []
+    mark = ""
+
+    def close() -> None:
+        nonlocal group, mark
+        if group:
+            body = "".join(group)
+            out.append(f"{mark}{body}{mark}" if mark and body.strip() else body)
+        group, mark = [], ""
+
+    for t, kind, href in inline(md):
+        if kind == "br":
+            close()
+            out.append("<br>" if cell else "  \n")
+            continue
+        if kind == "code":
+            close()
+            out.append(_md_code_span(t.replace("|", "\\|") if cell else t))
+            continue
+        body = _md_text(t, cell=cell)
+        if href:
+            body = f"[{body}]({href})"
+        want = "**" if kind == "b" else "*" if kind == "i" else ""
+        if want != mark:
+            close()
+            mark = want
+        group.append(body)
+    close()
+    return "".join(out)
+
+
 def _md_cell(value, *, escape_md: bool = True) -> str:
     """A table cell (or a title) as one line of Markdown: never a link, a picture or HTML in the program that opens
     it ("<img onerror=...>", "[x](javascript:...)" stay text); a "|" in it never ends the cell. A value not read
-    yet in italics, as the chat shows it in grey."""
+    yet in italics, as the chat shows it in grey. A cell the AI wrote (Rich) as the chat draws it: its bold, links
+    and code kept (as written for a file read by programs, escape_md=False)."""
+    if isinstance(value, Rich):
+        if not escape_md:
+            return re.sub(r"\s*\n\s*", "<br>", value.md).replace("|", "\\|").strip()
+        return _md_inline(value.md, cell=True).strip()
     text = re.sub(r"\s+", " ", str(value)).strip()
     if not escape_md:
         out = text.replace("|", "\\|")
@@ -1107,6 +1305,8 @@ def _md_table(t: Table, *, escape_md: bool = True) -> list[str]:
     rule = {"sno": ":---:", "number": "---:"}
 
     def cell(x) -> str:
+        if isinstance(x, Rich):
+            return _md_cell(x, escape_md=escape_md) or " "
         line = _one_line(x)
         return _md_cell(Muted(line) if isinstance(x, Muted) else line, escape_md=escape_md) or " "
     return (["| " + " | ".join(_md_cell(c, escape_md=escape_md) for c in t.columns) + " |",
@@ -1115,14 +1315,12 @@ def _md_table(t: Table, *, escape_md: bool = True) -> list[str]:
 
 
 def _md_words(text: str, *, escape_md: bool = True) -> str:
-    """Words of the answer as Markdown, its **bold** kept bold; escaped only where needed (_md_escape)."""
-    out = []
-    for k, part in enumerate(re.split(r"\*\*([^*\n]+?)\*\*", str(text))):
-        esc = re.sub(r"[ \t]+", " ", part)
-        esc = _md_escape(esc) if escape_md else esc
-        out.append(f"**{esc.strip()}**" if k % 2 and esc.strip() else esc)
-    words = "".join(out).strip()
-    return _md_line(words) if escape_md else words
+    """A line of the answer's words (markdown, as the AI wrote them) as Markdown, as the chat shows it: its bold,
+    italics, code and links kept, anything else escaped only where needed (_md_inline). escape_md=False: as
+    written."""
+    if not escape_md:
+        return str(text).strip()
+    return _md_line(_md_inline(str(text).strip()))
 
 
 _ORDERED = re.compile(r"\d+[.)]")
@@ -1155,8 +1353,14 @@ def _md_blocks(blocks: list, *, escape_md: bool = True) -> list[str]:
             out += _md_table(b, escape_md=e) + [""]
             continue
         kind = b.kind
+        if kind == "code":
+            # a code block: its lines exactly as written, in a fence longer than any it holds
+            n = max([3] + [len(m) + 1 for m in re.findall(r"(?m)^\s*(`{3,})", str(b))])
+            lang = re.sub(r"[`\s]+", " ", str(getattr(b, "marker", "") or "")).strip()   # "```python" as written
+            out += ["`" * n + lang, *str(b).split("\n"), "`" * n, ""]
+            continue
         if kind == "h":
-            out += ["#" * min(4, max(2, b.level)) + " " + words(str(b)), ""]
+            out += ["#" * min(4, max(2, b.level)) + " " + words(b.md), ""]
         elif kind == "li":
             pad = "   " * b.depth
             first, *rest = b.md.split("\n")
@@ -1169,7 +1373,7 @@ def _md_blocks(blocks: list, *, escape_md: bool = True) -> list[str]:
         elif kind == "note":
             out += [f"*{_md_cell(str(b), escape_md=e)}*", ""]
         else:
-            out += ["  \n".join(words(x) for x in (b.md or str(b)).split("\n")), ""]
+            out += ["  \n".join(words(x) for x in b.md.split("\n")), ""]
     return out
 
 
@@ -1362,7 +1566,11 @@ _HTML_CSS = ("body{font:15px/1.55 -apple-system,'Segoe UI',Roboto,Helvetica,Aria
              "th{background:#e7edf4;font-weight:600}td{max-width:28em;overflow-wrap:break-word}"
              "tbody tr:nth-child(even) td{background:#f7f9fb}"
              "th.c,td.c{text-align:center;white-space:nowrap}th.n,td.n{text-align:right;white-space:nowrap}"
-             "td.s{white-space:nowrap}td.m{color:#6b7582;font-style:italic}"
+             "td.s{white-space:nowrap}td.m{color:#6b7582;font-style:italic}a{color:#1a5fb4}"
+             "code{font:0.92em Consolas,Menlo,'Courier New',monospace;background:#f1f3f5;padding:0 3px;border-radius:3px}"
+             "pre{max-width:900px;margin:0 0 14px;padding:10px 14px;background:#f4f6f8;border:1px solid #d5dbe1;"
+             "border-radius:4px;overflow-x:auto;font:13px/1.45 Consolas,Menlo,'Courier New',monospace}"
+             "pre code{background:none;padding:0;font:inherit}"
              # printed: every column on the paper, the header again on each page, no row cut in two
              "@page{margin:0.6in}"
              "@media print{body{padding:0;font-size:12px}main,h1,p,h2,h3,h4,ul,ol,blockquote{max-width:none}"
@@ -1375,26 +1583,39 @@ _HTML_WIDE = "@page{size:letter landscape}"   # added when a table has more colu
 
 def _td(text: str, kind: str = "text", muted: bool = False) -> str:
     """A table cell: S.No centred, a number to the right, a short value ("(908) 555-0157", "Jun 17, 2024") never
-    broken over lines, a value not read yet in grey; two values in one cell on two lines."""
+    broken over lines, a value not read yet in grey; two values in one cell on two lines. A cell the AI wrote
+    (Rich) as the chat draws it: bold, italics, code and links."""
     cls = " ".join(c for c in ("c" if kind == "sno" else "n" if kind == "number" else
                                "s" if len(text) <= pdfdoc.SHORT_CELL else "", "m" if muted else "") if c)
-    body = "<br>".join(escape(x) for x in str(text).split("\n"))
+    body = _html_words(text.md) if isinstance(text, Rich) else "<br>".join(escape(x) for x in str(text).split("\n"))
     return f'<td class="{cls}">{body}</td>' if cls else f"<td>{body}</td>"
 
 
 def _html_table(t: Table) -> list[str]:
-    head = "".join(f'<th class="{"c" if k == "sno" else "n" if k == "number" else ""}">{escape(c)}</th>'
+    head = "".join(f'<th class="{"c" if k == "sno" else "n" if k == "number" else ""}">'
+                   f'{_html_words(c.md) if isinstance(c, Rich) else escape(c)}</th>'
                    .replace(' class=""', "") for c, k in zip(t.columns, t.kinds, strict=False))
-    rows = ["<tr>" + "".join(_td(_shown(x), k, isinstance(x, Muted)) for x, k in zip(r, t.kinds, strict=False))
-            + "</tr>" for r in t.rows]
+    rows = ["<tr>" + "".join(_td(x if isinstance(x, Rich) else _shown(x), k, isinstance(x, Muted))
+                             for x, k in zip(r, t.kinds, strict=False)) + "</tr>" for r in t.rows]
     return [f'<div class="wrap"><table><thead><tr>{head}</tr></thead><tbody>', *rows, "</tbody></table></div>"]
 
 
-def _html_words(text: str) -> str:
-    """Words of the answer for the web page: escaped, **bold** as bold, a line break as <br>."""
-    parts = re.split(r"\*\*([^*\n]+?)\*\*", str(text))
-    return "".join(f"<strong>{escape(x)}</strong>" if k % 2 else escape(x) for k, x in enumerate(parts)) \
-        .replace("\n", "<br>")
+def _html_words(md: str) -> str:
+    """Words of the answer (markdown, as the AI wrote them) for the web page, as the chat shows them: bold,
+    italics, code, links that open (only web and mail addresses), a line break as <br>; everything else escaped."""
+    out = []
+    for t, kind, href in inline(md):
+        if kind == "br":
+            out.append("<br>")
+            continue
+        if kind == "code":
+            out.append(f"<code>{escape(t)}</code>")
+            continue
+        body = escape(t)
+        if href:
+            body = f'<a href="{escape(href, {chr(34): "&quot;"})}" rel="noopener noreferrer">{body}</a>'
+        out.append(f"<strong>{body}</strong>" if kind == "b" else f"<em>{body}</em>" if kind == "i" else body)
+    return "".join(out)
 
 
 def _html_blocks(blocks: list) -> list[str]:
@@ -1415,7 +1636,9 @@ def _html_blocks(blocks: list) -> list[str]:
             out.extend(_html_table(b))
         elif kind == "h":
             n = min(4, max(2, b.level))
-            out.append(f"<h{n}>{escape(str(b))}</h{n}>")
+            out.append(f"<h{n}>{_html_words(b.md)}</h{n}>")
+        elif kind == "code":
+            out.append(f"<pre><code>{escape(str(b))}</code></pre>")
         elif kind == "li":
             tag = "ul" if b.marker == "-" else "ol"
             close(b.depth + 1)
@@ -1430,11 +1653,11 @@ def _html_blocks(blocks: list) -> list[str]:
                 open_.append((tag, b.depth))
             out.append(f"<li>{_html_words(b.md)}")
         elif kind == "quote":
-            out.append(f"<blockquote><p>{_html_words(b.md or str(b))}</p></blockquote>")
+            out.append(f"<blockquote><p>{_html_words(b.md)}</p></blockquote>")
         elif kind == "note":
             out.append(f'<p class="note">{escape(str(b))}</p>')
         else:
-            out.append(f"<p>{_html_words(b.md or str(b))}</p>")
+            out.append(f"<p>{_html_words(b.md)}</p>")
     close(0)
     return out
 

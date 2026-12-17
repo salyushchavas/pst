@@ -288,7 +288,8 @@ def test_the_page_uses_what_the_question_found_and_keeps_the_not_narrowed_line()
     # "could not be narrowed" comes from the question (kept after later changes), not from state.json's note
     assert "if (d.not_narrowed) out.push(" in js
     # while narrowing, neither everyone's rows nor its files are shown as the answer
-    assert "!st.narrowing) out.push(...this.previewNodes(info, \"Found so far\"))" in js
+    # (an answer in words read so far shows its words, never this list: E2E-12)
+    assert "!st.narrowing && d.route !== \"answer\") out.push(...this.previewNodes(info, \"Found so far\"))" in js
     assert "(final || !st.narrowing)" in js
     # no Stop for a list on the table page either
     assert "el.stop.hidden = final || ASK_STATIC.has(d.kind) || ASK_STATIC.has(d.route);" in js

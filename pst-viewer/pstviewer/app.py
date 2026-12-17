@@ -1565,10 +1565,18 @@ def _answer(st: askstore.AskStore) -> dict | None:
         return None
     src = _Sources(st)
     parts = []
-    for p in raw.get("parts") or []:
-        if isinstance(p, dict) and p.get("text"):
-            refs = p.get("src") if isinstance(p.get("src"), list) else []
-            parts.append({"text": str(p["text"]), "src": src.many(refs[:5]), "src_total": len(refs)})
+    # an In depth answer's points, each once (askexport._points), each cite numbered as its Sources and every file
+    # number that email: in the order the points first cite them
+    number: dict[int, int] = {}
+    points = [] if raw.get("agent") else askexport._points(raw)
+    for p in points:
+        for r in p["src"]:
+            if isinstance(r.get("item_id"), int):
+                number.setdefault(r["item_id"], len(number) + 1)
+    for p in points:
+        refs = p["src"]
+        shown = [{**x, "n": number.get(x.get("item_id"))} for x in src.many(refs[:5])]
+        parts.append({"text": p["text"], "src": shown, "src_total": len(refs)})
     out = {"text": str(raw["text"]), "parts": parts, "convs": int(raw.get("convs") or 0),
            "emails": int(raw.get("emails") or 0), "count": raw.get("count"), "failed": bool(raw.get("failed"))}
     if raw.get("agent"):
@@ -1585,6 +1593,9 @@ def _answer(st: askstore.AskStore) -> dict | None:
         # the AI's reply alone: no line of the app's under it ("Answered from 4 of the 28 emails that match.")
         out["left_out"] = None
         return out
+    if number:
+        # the emails its points cite, numbered as their badges and the files' Sources are
+        out["cited"] = [src.one({"item_id": i}) or {"item_id": i} for i in list(number)[:askagent.MAX_ROWS]]
     if st.get("answer_total") is not None:
         # "Read the 9 most relevant of 143 matching conversations." and how many are left (read_more)
         more = _answer_more(st)
@@ -1866,6 +1877,8 @@ def get_ask(request: Request, sid: str, aid: str):
             "timeline": a.get("timeline"),
             # a written answer: how many conversations matched, were read, and are left to read ("read more")
             "read_more": _answer_more(a)["read_more"] if plan is not None and plan.route == "answer" else 0,
+            # In depth: the conversations read of every one that matched (the chat's "Read 133 of 1,070 so far")
+            "deep_read": _deep_read(a, plan),
             "also_found": a.get("also_found"),
             "partial": st.get("state") != "done", "stopped": bool(a.get("stopped")),
             # looked up by the AI itself (askagent): a Stop before its answer is continued, not "read" on
@@ -2008,9 +2021,14 @@ async def ask_refine(request: Request, sid: str, aid: str):
         return _err(f"Please type a change of at most {longest} characters.", 400)
     text = text.strip()
     if open_:
+        # shown: the words the person typed, when the page added the answer-format menu's lines to them (they go
+        # to the AI; the chat and the files' titles show what was typed)
+        shown = body.get("shown") if isinstance(body.get("shown"), str) else ""
+        shown = shown.strip()[:longest] if shown.strip() and shown.strip() != text else text
+
         def chat() -> dict:
             with _ask_lock(aid), _ask_store(sid, aid) as a:
-                return _new_question(a, text, text, plan=askplan.answer_plan(text))
+                return _new_question(a, shown, text, plan=askplan.answer_plan(text))
 
         return await run_in_threadpool(chat)
     base_v = _int_arg(body, "base_v")
@@ -2147,6 +2165,18 @@ def _download_offer(sid: str, aid: str, a: askstore.AskStore, fmt: str, v: int) 
     else:
         offer["reply"] = f"Here is the answer to “{question[:120]}” as {name}."
     return offer
+
+
+def _deep_read(a: askstore.AskStore, plan) -> dict | None:
+    """An In depth answer's reading, counted over every matching conversation: {"read", "total"} (None for any
+    other ask, or before its search)."""
+    if plan is None or plan.route != "answer" or a.get("depth") != "deep":
+        return None
+    try:
+        info = askjob.answer_reading(a)
+    except Exception:           # a count only: the chat says what the state says
+        return None
+    return {"read": info["read"], "total": info["total"]} if info["total"] else None
 
 
 def _answer_more(a: askstore.AskStore) -> dict:

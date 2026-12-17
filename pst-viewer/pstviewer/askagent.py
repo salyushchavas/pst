@@ -242,21 +242,30 @@ def head(question: str, today: date, owner: str, stats: dict, earlier: str = "",
 
 def fit_earlier(earlier: str | list[str], question: str, today: date, owner: str, stats: dict, size: Sizes,
                 cpt: float, hint: str = "") -> str:
-    """The earlier chat a follow-up is given (its turns, oldest first, one question and answer each), whole,
-    unless one request cannot hold it beside SYSTEM, the functions, the rest of head() and the answer's room: then
-    the newest turns it holds (what the question most likely refers to), with a line saying how many earlier ones
-    do not fit, and a newest turn too large for any request cut at a line's end, with a line saying how much more
-    there is (a request too large for the service is never sent)."""
+    """The earlier chat a follow-up is given (its turns, oldest first, one question and answer each): whole when one
+    request still holds it beside SYSTEM, the functions, the rest of head(), the answer's room and the result of at
+    least one lookup, so a follow-up can always look something up ("and 2022?", "how many did Contoso send?"). When
+    it does not, the oldest turns are left out first (the newest are what the question most likely refers to), with
+    a line saying how many do not fit; a newest turn too large alone is cut at a line's end, with a line saying how
+    much more there is."""
     turns = [t for t in ([earlier] if isinstance(earlier, str) else list(earlier or [])) if t]
     whole = "\n\n".join(turns)
     if not whole:
         return ""
     fixed = estimate_tokens(SYSTEM + json.dumps(list(functions()), separators=(",", ":")) +
                             head(question, today, owner, stats, "", hint), cpt)
-    room = int((size.request_tokens - fixed - size.answer_tokens - 400) * cpt) - 200
+    lookup = size.result_tokens if size.steps > 0 else 0
+    room = int((size.request_tokens - fixed - size.answer_tokens - 400 - lookup) * cpt) - 200
     if len(whole) <= room:
         return whole
-    room = max(0, room)
+    return fit_turns(turns, max(0, room))
+
+
+def fit_turns(turns: list[str], room: int) -> str:
+    """The newest of these chat turns (oldest first) that fit `room` characters, whole, with a line saying how many
+    earlier ones do not fit; else the newest cut at a line's end, with a line saying how much more there is (a
+    request too large for the service is never sent)."""
+    turns = [t for t in turns if t]
     kept: list[str] = []
     used = 0
     for t in reversed(turns):
@@ -266,8 +275,12 @@ def fit_earlier(earlier: str | list[str], question: str, today: date, owner: str
         used += len(t) + 2
     left = len(turns) - len(kept)
     if kept:
+        if not left:
+            return "\n\n".join(kept)
         said = "1 earlier message of this chat does" if left == 1 else f"{left:,} earlier messages of this chat do"
         return f"[{said} not fit one request]\n\n" + "\n\n".join(kept)
+    if not turns:
+        return ""
     said = "1 earlier message of this chat does" if left == 2 else f"{left - 1:,} earlier messages of this chat do"
     note = f"[{said} not fit one request]\n\n" if left > 1 else ""
     newest = turns[-1]
@@ -6399,9 +6412,29 @@ def finish(action: dict, box: Mailbox, check: Check, *, steps: int, fix: bool | 
     return _finish_whole(action, box, check, steps=steps)
 
 
-# an S.No column the AI wrote itself: "#", "S.No", "Sr. No.", "Sl No", "No." (its cells 1, 2, 3 …)
-_SNO_HEAD = re.compile(r"(?i)[ \t]*(?:#|no\.?|s\.?[ \t]?no\.?|sr\.?[ \t]?no\.?|sl\.?[ \t]?no\.?|serial(?:[ \t]+(?:no\.?|number))?)"
-                       r"[ \t]*")
+# The heading of a column the AI numbered its rows with, its ** and punctuation aside: "#", "No.", "S.No", "S/N",
+# "S.N.", "Sr. No", "Sr", "Sl No", "Sl", "Serial", "Serial #", "Number", "Row", "Row #", "#.", "Rank" … One rule for
+# the server, the chat (app.js askSnoHead) and the files (askexport): its cells must also be exactly 1, 2, 3 … n.
+SNO_WORDS = frozenset({"no", "nos", "num", "number", "sno", "snum", "sn", "srno", "sr", "slno", "sl", "serial",
+                       "serialno", "serialnum", "serialnumber", "row", "rowno", "rownum", "rownumber", "rank"})
+_SNO_HASH = frozenset({"", "s", "sr", "sl", "row", "serial", "no"})     # with a "#": "#", "S#", "Row #", "No#"
+
+
+def sno_head(head) -> bool:
+    """Is this the heading of an S.No column the AI wrote itself (its words, not its 1, 2, 3)?"""
+    t = str(head or "").replace("*", "").strip()
+    if not t:
+        return False
+    key = re.sub(r"[\W_]+", "", t.casefold())
+    return key in SNO_WORDS or ("#" in t and key in _SNO_HASH)
+
+
+def own_sno(head, cells: list) -> bool:
+    """Is the first column of a table the AI wrote its own row numbers, which the one S.No every table gets stands
+    for: its heading says so (sno_head) and its cells are exactly 1, 2, 3 … n ("1.", "1)" and "**1**" too)."""
+    vals = [re.sub(r"[.)]$", "", str(c or "").replace("*", "").strip()) for c in cells]
+    return bool(vals) and sno_head(head) and vals == [str(n) for n in range(1, len(vals) + 1)]
+
 
 # ------------------------------------------------------------------ the AI's answer as it wrote it (_finish_whole)
 # Only what the chat and the files must read is read here: its cites ([#id], [@id] and gpt-oss's own 【#12†L3】) and
@@ -6629,8 +6662,7 @@ def _finish_whole(action: dict, box: Mailbox, check: Check, *, steps: int) -> Fi
         drop = [k for k in range(1, width) if built and _SOURCE_HEAD.fullmatch(cols[k])
                 and all(not cells[k] for cells, _, _ in built)
                 and any(_cited_whole([raw[k]], atts, box.ids) for _, raw, _ in built)]
-        if width > 1 and built and _SNO_HEAD.fullmatch(cols[0]) and \
-                [cells[0].rstrip(".") for cells, _, _ in built] == [str(n) for n in range(1, len(built) + 1)]:
+        if width > 1 and built and own_sno(cols[0], [cells[0] for cells, _, _ in built]):
             drop.append(0)              # its own 1, 2, 3 …: the table's S.No stands for it
         keep = [k for k in range(width) if k not in drop]
         final.rows = [([cells[k] for k in keep], ids) for cells, _, ids in built]
@@ -6935,7 +6967,8 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
     note = ""               # an APP NOTE for the next request only: in its tail, never stored (the cache holds)
     queued: list[dict] = []     # the further calls of one reply, each run as its own step
     uncut: set[int] = set()     # emails made readable again after a compaction cut their text (once each)
-    max_out = size.answer_tokens
+    grow = False                # a reply stopped at the output limit: the next one gets more room (if it fits)
+    room_cuts = 0               # a continuation refused as too large: asked again with less room for its answer
     so_far = ""                 # a reply that stopped at the output limit: what it wrote so far (continued)
     mid_line = False            # … stopped inside its last line (the next piece goes on in that line)
     pieces = 0                  # continuations asked for
@@ -7020,10 +7053,18 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         if note:
             tail, note = f"APP NOTE: {note}\n{tail}", ""
         user = f"{head_text}\n{body}\n{tail}" if body else f"{head_text}\n{tail}"
+        est = estimate_tokens(sys_text + user + json.dumps(list(fns)), 3.2)
+        # the room for its answer: more after a reply stopped at the output limit, sized from the same count of
+        # the request the limiter makes (3.2 characters a token, never the learned rate, which counts it smaller),
+        # so a continuation is never refused as larger than the minute allows
+        max_out = size.answer_tokens
+        if grow:
+            max_out = max(size.answer_tokens, min(2 * size.answer_tokens, size.request_tokens - est))
+        if room_cuts:
+            max_out = max(256, size.answer_tokens >> (room_cuts - 1))
         req = ChatRequest(purpose="agent", system=sys_text, user=user, schema_name="agent", schema=sch,
                           max_output_tokens=max_out, effort="low", tools=fns,
-                          tool_choice="none" if must_answer else "auto",
-                          est_input_tokens=estimate_tokens(sys_text + user + json.dumps(list(fns)), 3.2))
+                          tool_choice="none" if must_answer else "auto", est_input_tokens=est)
         label(LABELS["answer"] if must_answer else LABELS["think"])
         try:
             data = call(req).data
@@ -7042,7 +7083,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         except OutputTruncated as e:
             # the reply stopped at the output limit: what it wrote is kept and the AI writes the rest, from where it
             # stopped (never "write it shorter", never a note that it was cut)
-            max_out = max(size.answer_tokens, min(2 * size.answer_tokens, size.request_tokens - used))
+            grow = True
             piece, ends = _written(getattr(e, "partial", ""))
             if piece:
                 if old:
@@ -7066,6 +7107,11 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
                     continue
                 return give_up("truncated")
         except RequestTooLarge:
+            if so_far and room_cuts < 2:
+                # the rest of an answer that stopped at the output limit, refused as too large: asked for again
+                # with less room for it (the next piece is continued in turn), never the answer cut where it stopped
+                room_cuts += 1
+                continue
             new = _compacted(steps)
             if new == steps:
                 new = _compacted(steps, hard=True)
@@ -7147,7 +7193,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             log.info("lookup: a function was called where only an answer could be taken")
             return Final(failed=True, sources=box.opened[:12], steps=len(steps))
         if tool in LOOKUPS:
-            max_out = size.answer_tokens
+            grow, room_cuts = False, 0
             take(action)
             queued = more
             continue
@@ -7231,22 +7277,6 @@ def _list_problem(box: Mailbox, query: str) -> str:
 
 
 _NONE_TO_SHOW = "0 emails match that query"
-
-
-def _whole_lines(text) -> str:
-    """What a reply cut off at the length limit holds whole: its complete lines (or sentences); "" when that is
-    nothing, or a function call or the model's markers rather than an answer."""
-    if not isinstance(text, str):
-        return ""
-    if "\n" in text.strip():
-        kept = text[:text.rstrip().rfind("\n")]
-    else:
-        m = re.match(r"(.*[.!?])\s", text, re.S)
-        kept = m.group(1) if m else ""
-    kept = kept.strip()
-    if not kept or llm.call_in_text(kept) is not None or _MARKERS.search(kept):
-        return ""
-    return kept
 
 
 def _written(partial) -> tuple[str, bool]:

@@ -513,7 +513,8 @@ class _Job:
                     askplan.quick_route(request, today=self.today, stats=mails.mailbox_dates(self.conn))
                 if plan is None:
                     try:
-                        plan = askplan.make_plan(request, askplan.mailbox_stats(self.conn), self.call, self.today)
+                        plan = askplan.make_plan(request, askplan.mailbox_stats(self.conn), self.call, self.today,
+                                                 self.deep_chat())
                     finally:
                         self.limiter.release_probe()
             if plan.route == "person":
@@ -785,6 +786,27 @@ class _Job:
         except (OSError, sqlite3.Error):
             return False
 
+    def deep_chat(self) -> str:
+        """In depth, typed after an answer: the chat before it (its earlier questions and answers, as the lookup is
+        given them), for the PLAN call and every ANSWER call of its reading, so "and what about Marcus?" or "rename
+        the vendor column" is read with what it refers to. Fitted to a quarter of one request (the newest turns
+        first, askagent.fit_turns), so the conversations read still fill most of it. "" for any other question."""
+        if getattr(self, "_deep_chat", None) is not None:
+            return self._deep_chat
+        chat = ""
+        if self.deep() and self.store.get("earlier_ask"):
+            try:
+                turns, _ = self.earlier()
+            except Exception:           # the chat only helps: the question is read without it
+                log.info("ask %s earlier chat unavailable", self.tag, exc_info=True)
+                turns = []
+            if turns:
+                base = getattr(self, "_base_limits", None) or self.limits
+                room = int(base.max_request_tokens // DEEP_CHAT_SHARE * self.ledger.chars_per_token())
+                chat = askagent.fit_turns(turns, room)
+        self._deep_chat = chat
+        return chat
+
     def earlier(self) -> tuple[list[str], list[int]]:
         """The chat this question was typed in, before it: each earlier question with its answer, oldest first (a
         follow-up is asked as a new question after the one before it, which was asked after the one before that:
@@ -828,10 +850,13 @@ class _Job:
         above, _, under = text.partition(askagent.TABLE_MARK)
         if not rows:
             above, under = "\n\n".join(x for x in (above.strip(), under.strip()) if x), ""
-        out = [f"Q: {mask(q)}", f"A: {mask(above.strip())}", *map(mask, rows)]
+        # as the chat shows it: the words above the table, a blank line, the table, a blank line, the words under it
+        out = f"Q: {mask(q)}\nA: {mask(above.strip())}"
+        if rows:
+            out += "\n\n" + "\n".join(map(mask, rows))
         if under.strip():
-            out.append(mask(under.strip()))
-        return "\n".join(out)
+            out += "\n\n" + mask(under.strip())
+        return out
 
     def store_agent_answer(self, final: askagent.Final) -> None:
         """The answer, its numbered sources, and its table: the AI's own rows, the exact emails it asked to list,
@@ -1187,6 +1212,9 @@ class _Job:
         total, room = self.answer_room()
         overhead = llm.estimate_tokens(prompts.ANSWER_SYSTEM + json.dumps(prompts.answer_schema())) + \
             llm.estimate_tokens(str(self.store.get("request", "") or "")) + 200
+        chat = self.deep_chat()
+        if chat:
+            overhead += llm.estimate_tokens(chat) + 40
         return max(600, total - room - overhead)
 
     def answer_units(self, ranked: list, budget: int, used: int = 0) -> list:
@@ -1486,7 +1514,8 @@ class _Job:
                 self.deep_titles(self.store, todo, unit_dicts)
             system, schema = prompts.ANSWER_SYSTEM, prompts.answer_schema()
             user = prompts.answer_user(request, self.today, unit_dicts, owner,
-                                       earlier=str(earlier.get("text") or "") if earlier else "")
+                                       earlier=str(earlier.get("text") or "") if earlier else "",
+                                       chat=self.deep_chat())
             req = ChatRequest(purpose="answer", system=system, user=user, schema_name="answer", schema=schema,
                               max_output_tokens=room, effort="low",
                               est_input_tokens=llm.estimate_tokens(system + user + json.dumps(schema)))
@@ -1534,7 +1563,7 @@ class _Job:
             if failed:          # the next conversations gave no answer: the answer stays as it was
                 text, parts, shown = str(earlier["text"]), list(earlier.get("parts") or []), []
             else:
-                parts = list(earlier.get("parts") or []) + parts
+                parts = _merged_points(list(earlier.get("parts") or []), parts)
             shown = list(dict.fromkeys([*(earlier.get("items") or _part_items(earlier)), *shown]))
         rows, metas = mails.rows_for_items(self.conn, shown, tz_min=textutil.tz_minutes(self.store.get("tz_min")))
         for r, rid in zip(rows, self.store.row_ids_for([[r.row_key] for r in rows]), strict=True):
@@ -2540,13 +2569,7 @@ def _matched_of(steps, used: set[int]) -> int:
 
 
 EARLIER_TURNS = 200           # the earlier questions of one chat a follow-up is given, at most (fit_earlier fits them)
-EARLIER_CHARS = 1900          # the earlier question and answer a follow-up is given (askagent.head keeps 2,000)
-EARLIER_ROWS = 60
-# On the free plan the earlier answer takes less of the one request every lookup step shares (6,500 tokens): its
-# words are cut first, its table's rows are kept whole, so "the second one" still finds its row.
-EARLIER_FREE_CHARS = 800          # measured: a follow-up then keeps 3 lookups at 3.2 characters a token
-EARLIER_FREE_WORDS = 520          # its answer's words, with no table
-EARLIER_FREE_ROWS_WORDS = 200     # its answer's words beside a table: the rows get the rest
+DEEP_CHAT_SHARE = 4           # In depth: the earlier chat takes at most a quarter of one request (deep_chat)
 
 
 def _cut_words(text: str, limit: int) -> str:
@@ -2563,7 +2586,9 @@ def _cut_words(text: str, limit: int) -> str:
 
 
 def earlier_answer(store: AskStore) -> tuple[str, list[str], list[int]]:
-    """An answer as the next question is given it: its text, the rows of the table it showed ("| a | b | [#id]")
+    """An answer as the next question is given it: its text, the table it showed as the user sees it (its header
+    with the S.No every table gets, the "|---|" line under it, then each row numbered 1, 2, 3 …, its emails' cites
+    in its last cell: "| 2 | Ravi Kumar | $70/hr [#41] |", so "remove row 17" or "the 5th one" needs no counting)
     and the emails it cites. The lookup cites as [#id]: the [1] [2] of an answer it wrote are written back as the
     emails they number (a bare [1] would be read as email #1), and its table, split off its text when it was
     stored, comes with each row's emails ("the second one", "and their rates?"). What the lookup's check never read
@@ -2597,8 +2622,9 @@ def earlier_answer(store: AskStore) -> tuple[str, list[str], list[int]]:
         page = table.materialize(store, store.current_v(), "answer", limit=askagent.MAX_ROWS)
         cols = [c for c in page["columns"] if not c.get("hidden")]
         if cols and page["rows"]:
-            lines.append("| " + " | ".join(str(c.get("label") or "") for c in cols) + " |")
-        for r in page["rows"]:
+            lines.append("| S.No | " + " | ".join(str(c.get("label") or "") for c in cols) + " |")
+            lines.append("|" + "---|" * (len(cols) + 1))
+        for n, r in enumerate(page["rows"], 1):
             cells = [r["cells"].get(c["key"]) or {} for c in cols]
             # rows merged by the user: a value one row's had, or two rows' values that differ ("changed")
             merged = any(c.get("flag") == "changed" for c in cells) or \
@@ -2615,7 +2641,10 @@ def earlier_answer(store: AskStore) -> tuple[str, list[str], list[int]]:
                 elif v and merged:
                     v += "".join(f" [#{i}]" for i in list(dict.fromkeys(own(c)))[:3])
                 values.append(v)
-            lines.append("| " + " | ".join(values) + " |" + ("" if merged else "".join(f" [#{i}]" for i in row_ids)))
+            if values and not merged and row_ids:
+                # the row's emails in its last cell, where the chat shows them
+                values[-1] = (values[-1] + "".join(f" [#{i}]" for i in row_ids)).strip()
+            lines.append(f"| {n} | " + " | ".join(values) + " |")
             ids += row_ids
     return text, lines, list(dict.fromkeys(ids))
 
@@ -3077,6 +3106,26 @@ def read_note(read: int, total: int, newest: bool = False) -> str:
     if read >= total:
         return f"Read {read_all(total)}."
     return f"Read the {_n(read)} most relevant of {_count(total, 'matching conversation')}."
+
+
+def _merged_points(before: list, new: list) -> list:
+    """An In depth answer's points after another round: the earlier ones, then each new one, once. A point the AI
+    wrote again in the merged answer (the same words) is the earlier one, with the emails of both, never a second
+    bullet."""
+    out: list[dict] = []
+    seen: dict[str, dict] = {}
+    for p in [*before, *new]:
+        if not isinstance(p, dict) or not str(p.get("text") or "").strip():
+            continue
+        key = " ".join(str(p["text"]).split()).casefold()
+        src = [x for x in p.get("src") or [] if isinstance(x, dict)]
+        if key in seen:
+            have = {x.get("item_id") for x in seen[key]["src"]}
+            seen[key]["src"] = seen[key]["src"] + [x for x in src if x.get("item_id") not in have]
+            continue
+        seen[key] = {**p, "src": list(src)}
+        out.append(seen[key])
+    return out
 
 
 def answer_reading(store: AskStore) -> dict:

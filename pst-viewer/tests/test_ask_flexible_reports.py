@@ -157,7 +157,10 @@ def headings_from_page(page):
     return [c["label"] for c in page["columns"] if not c["hidden"]]
 
 
+@pytest.mark.check_repair
 def test_composer_headings_and_custom_columns():
+    """The old check path (config.ASK_CHECK_REPAIR, off on the site): the rules read the menu's columns and its
+    Excel line. The pass-through path never reads them: test_ask_fix_review covers what it does."""
     text = ("List projects\nColumns: Date, Vendor, Person, Technology, Email, Rate, Project start, Project end"
             "\nExport the answer as Excel.")
     want = ["Latest email date", "Vendor", "Person", "Technology", "Email", "Rate", "Start date", "End date"]
@@ -169,7 +172,10 @@ def test_composer_headings_and_custom_columns():
         "Team name", "Person", "Technology", "Vendor", "Office floor"]
 
 
+@pytest.mark.check_repair
 def test_generic_headings_keep_sources_and_missing_values():
+    """The old check path only (store_agent_answer reorders to the requested columns only when ASK_CHECK_REPAIR
+    is on); the pass-through path keeps the AI's columns as written (test_ask_fix_review)."""
     from pstviewer import askagent, askjob
     q = "Summarize travel\nColumns: Traveler, Destination, Seat, seat\nUse a table."
     final = askagent.Final(columns=["destination", "Traveler"], rows=[(["Paris", "Ana"], [1])])

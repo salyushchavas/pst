@@ -145,16 +145,16 @@ def test_every_earlier_message_of_the_chat_reaches_the_ai(site, monkeypatch):
 
 
 def test_the_earlier_chat_that_cannot_fit_keeps_its_newest_turns(monkeypatch):
-    """fit_earlier: when one request cannot hold the whole chat, the newest turns go (what the message most likely
-    refers to), whole, with a line saying how many earlier ones did not fit; never the oldest kept and the newest
-    cut."""
+    """fit_earlier: when one request cannot hold the whole chat beside the room of one lookup (audit D1: the
+    follow-up must still be able to look something up), the newest turns go (what the message most likely refers
+    to), whole, with a line saying how many earlier ones did not fit; never the oldest kept and the newest cut."""
     size = askagent.sizes(False, 6500, 1500)
     turns = [f"Q: question {k}\nA: " + f"answer {k} " * 300 for k in range(1, 9)]
     got = askagent.fit_earlier(turns, "and the last one?", askagent.date(2026, 12, 17), "dana@acmetalent.test",
                                {"n_items": 10}, size, 3.2)
     assert got.startswith("[") and "earlier messages of this chat do not fit one request]" in got
     assert got.endswith("Q: question 8\nA: " + "answer 8 " * 300) and "Q: question 1\n" not in got
-    assert got.startswith("[5 earlier messages of this chat do not fit one request]\n\nQ: question 6\n")
+    assert got.startswith("[6 earlier messages of this chat do not fit one request]\n\nQ: question 7\n")
     assert askagent.fit_earlier(turns[:1], "x", askagent.date(2026, 12, 17), "", {}, askagent.sizes(True, 60000, 4000),
                                 3.2) == turns[0]
 

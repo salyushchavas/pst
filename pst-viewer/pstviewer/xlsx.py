@@ -57,6 +57,7 @@ INDENT_PX = 10.0                         # one level of indent: three spaces
 SAFETY = 1.05                            # rather a line too many than one cut off (Excel on another screen, a Mac)
 
 INK, GREY, RULE, HEAD_FILL = "FF1C232E", "FF6B7582", "FFC5CDD6", "FFE7EDF4"
+CODE_FILL = "FFF4F6F8"                   # a code block's band
 DATE_FMT, DATETIME_FMT = 164, 165
 _BUILTIN_FMTS = {"0": 1, "0.00": 2, "#,##0": 3, "#,##0.00": 4}
 
@@ -123,9 +124,11 @@ class _Styles:
             items.append(xml)
         return items.index(xml)
 
-    def font(self, size: int = 11, *, bold: bool = False, italic: bool = False, color: str = INK) -> int:
+    def font(self, size: int = 11, *, bold: bool = False, italic: bool = False, color: str = INK,
+             mono: bool = False) -> int:
+        name, family = ("Consolas", 3) if mono else ("Calibri", 2)
         return self._add(self.fonts, f'<font>{"<b/>" if bold else ""}{"<i/>" if italic else ""}<sz val="{size}"/>'
-                                     f'<color rgb="{color}"/><name val="Calibri"/><family val="2"/></font>')
+                                     f'<color rgb="{color}"/><name val="{name}"/><family val="{family}"/></font>')
 
     def number_format(self, code: str | None) -> int:
         """The id of a number format ("#,##0" for 1,250, "0.00" for 4.50); 0 (General) for None."""
@@ -137,11 +140,11 @@ class _Styles:
 
     def xf(self, *, size: int = 11, bold: bool = False, italic: bool = False, color: str = INK, fill: str = "",
            border: bool = False, fmt: int = 0, h: str = "left", v: str = "center", wrap: bool = False,
-           indent: int = 0) -> int:
-        key = (size, bold, italic, color, fill, border, fmt, h, v, wrap, indent)
+           indent: int = 0, mono: bool = False) -> int:
+        key = (size, bold, italic, color, fill, border, fmt, h, v, wrap, indent, mono)
         if key in self._ids:
             return self._ids[key]
-        font = self.font(size, bold=bold, italic=italic, color=color)
+        font = self.font(size, bold=bold, italic=italic, color=color, mono=mono)
         fill_id = self._add(self.fills, f'<fill><patternFill patternType="solid"><fgColor rgb="{fill}"/>'
                                         '<bgColor indexed="64"/></patternFill></fill>') if fill else 0
         border_id = self._add(self.borders, "<border>" + "".join(
@@ -423,6 +426,23 @@ class _Writer:
             indent = 2 + 2 * depth
         elif kind == "quote":
             indent = 3
+        if kind == "code":
+            # a code block: its lines exactly as written (indents kept), fixed-width, on a light grey band; long
+            # ones as many rows as they need, cut between lines
+            style = self.st.xf(size=10, wrap=True, v="center", indent=2, fill=CODE_FILL, mono=True)
+            text = "".join(t for t, _ in runs)
+            lines, cur = [], []
+            for ln in text.split("\n"):
+                if cur and _lines("\n".join(cur + [ln]), self.span_w, 10, indent=2) * LINE[11] > MAX_ROW_H - 30:
+                    lines.append(cur)
+                    cur = []
+                cur.append(ln)
+            lines.append(cur)
+            for chunk in lines:
+                body = "\n".join(chunk)
+                n = _lines(body, self.span_w, 10, indent=2)
+                self._wide(f'<t xml:space="preserve">{escape(_clean(body))}</t>', style, _height(n, 10))
+            return
         style = self.st.xf(italic=italic, color=color, wrap=True, v="center", indent=indent)
         # a paragraph taller than a row can be goes on as many rows as it needs, one under the other
         for piece in _pieces(runs, self.span_w, indent):

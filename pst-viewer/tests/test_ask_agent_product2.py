@@ -52,7 +52,8 @@ def _csv(data: bytes) -> list[list[str]]:
 @pytest.mark.ai_first
 def test_a_count_in_words_keeps_its_emails_but_shows_no_grid(indexed_small, ask_runner):
     """owner-1: "We received 243 emails in September." came with a grid of all 243 under it (table=True). Now
-    the sentence is the answer; its emails are its rows for the files, the zips and "show me those emails"."""
+    the sentence is the answer; its emails are its rows for the zip of its emails. Audit C3: the files hold what
+    the chat shows, the sentence only, never a table of emails the app picked by matching a number in it."""
     _, ask_dir = ask_runner(indexed_small, COUNT_Q, _Lookup(indexed_small.truth))
     with AskStore(ask_dir) as st:
         ans = st.get("answer")
@@ -64,12 +65,15 @@ def test_a_count_in_words_keeps_its_emails_but_shows_no_grid(indexed_small, ask_
         assert sheet_names(data)[0] == "Answer" and "How this was made" not in sheet_names(data)
         answer = read_sheet(data, 1)
         assert any(r.get("A", ("", ""))[1].endswith("emails match.") for r in answer)
-        assert len(table_rows(answer)) == ans["listed"] + 1          # every email it counts, under a header
+        assert not tables_of(answer)                                  # the sentence alone, as the chat shows it
         rows = _csv(askexport.build_csv(st, v))
-        assert rows[0][0] == askexport.SNO and len(rows) == ans["listed"] + 1   # the CSV: the emails, as data
-        assert len(json.loads(askexport.build_json(st, v))["tables"][0]["rows"]) == ans["listed"]
+        # the CSV: its words as the chat shows them (it has no table), its **bold** read, never raw marks
+        assert rows == [[askexport.plain_words(ans["text"])]] and "**" not in rows[0][0]
+        assert json.loads(askexport.build_json(st, v))["tables"] == []
         doc = askexport.document(st, v)
-        assert str(doc.blocks[0]).endswith("emails match.") and len(doc.tables[0].rows) == ans["listed"]
+        # its words as the AI wrote them (Block.md), read as the chat shows them (str: **85** is bold 85)
+        assert [b.md for b in doc.blocks] == [ans["text"]] and not doc.tables
+        assert [str(b) for b in doc.blocks] == [askexport.plain_words(ans["text"])]
 
 
 # ---------------------------------------------------------------------------------------------- owner-2

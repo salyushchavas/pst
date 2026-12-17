@@ -261,12 +261,13 @@ def test_excel_tables_are_real_tables(made):
     for col, s in header_cells:
         st = styles[int(s)]
         assert st["bold"] and st["fill"] and st["border"] and st["v"] == "center"
-    # S.No centred; text left with an indent; real dates; amounts kept as words; a blank amount stays empty
+    # S.No centred; text left with an indent; the AI's days as it wrote them (the chat shows them so, never a date
+    # serial or "Jun 3, 2024" for its "2024-06-03"); amounts kept as words; a blank amount stays empty
     r1 = r0 + 1
     cell = dict(re.findall(rf'<c r="([A-Z]+){r1}" s="(\d+)"', xml))
     assert styles[int(cell["A"])]["h"] == "center"
     assert styles[int(cell["C"])]["indent"] == 1 and styles[int(cell["C"])]["wrap"]
-    assert first[1]["B"][0] == "date" and first[2]["B"][0] == "date"       # "2024-06-03" and "Jun 2, 2024"
+    assert first[1]["B"] == ("str", "2024-06-03") and first[2]["B"] == ("str", "Jun 2, 2024")
     assert first[1]["H"] == ("str", "$72/hr") and "H" not in first[3]
     # a number column: numbers, to the right
     second = tables_of(rows)[1]
@@ -341,7 +342,8 @@ def test_csv_is_the_main_table_as_data(made):
     assert data.startswith("﻿".encode())
     rows = list(csv.reader(io.StringIO(data.decode("utf-8-sig"))))
     assert rows[0] == ["S.No", "Date", "Vendor", "Contact", "Subject", "Candidate", "Role", "Rate"]
-    assert rows[1][:3] == ["1", "2024-06-03", "Bluepeak Systems"] and rows[2][1] == "2024-06-02"
+    # the AI's days as it wrote them, as the chat and every other file show them (qspace-files-rewrite-ai-dates)
+    assert rows[1][:3] == ["1", "2024-06-03", "Bluepeak Systems"] and rows[2][1] == "Jun 2, 2024"
     assert len(rows) == 4 and not any("Sources" in r or "Row ID" in r for r in rows)
 
 
@@ -696,7 +698,7 @@ def test_plain_text_tables_fit_a_110_character_line(made):
     lines = out["txt"].decode().split("\r\n")
     assert max(len(x) for x in lines if not x.startswith("Three vendors")) <= askexport.TXT_WIDTH
     i = lines.index("S.No        1")
-    assert lines[i + 1:i + 3] == ["Date        Jun 3, 2024", "Vendor      Bluepeak Systems"]
+    assert lines[i + 1:i + 3] == ["Date        2024-06-03", "Vendor      Bluepeak Systems"]
     assert lines[i + 4].startswith("Subject     RE: Submission - Kavya") and lines[i + 5].startswith("            ")
     rate = [x for x in lines if x.startswith("Rate")]
     assert rate == ["Rate        $72/hr", "Rate        $68/hr"]                # the blank rate is left out

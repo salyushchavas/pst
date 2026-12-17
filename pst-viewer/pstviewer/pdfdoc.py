@@ -23,8 +23,9 @@ from dataclasses import dataclass, field
 @dataclass
 class Para:
     """Words of the answer: kind "p" (a paragraph), "h" (a heading, its level), "li" (a list item, its depth and its
-    marker: "-" for a bullet, "3." for a number) or "quote". runs: (text, bold) pieces; a "\\n" in them is a line
-    break. A "note" is a short grey line (a table cut for this file)."""
+    marker: "-" for a bullet, "3." for a number), "quote" or "code" (a code block: its lines exactly as written, in
+    a fixed-width font). runs: (text, bold) pieces; a "\\n" in them is a line break. A "note" is a short grey line
+    (a table cut for this file)."""
     runs: list[tuple[str, bool]]
     kind: str = "p"
     level: int = 2
@@ -125,6 +126,9 @@ PARA_AFTER = 8.0
 HEAD_BEFORE = 16.0
 HEAD_AFTER = 6.0
 ITEM_AFTER = 4.0
+CODE_SIZE = 9.0                          # a code block's lines (Courier)
+CODE_PAD = 6.0                           # room around them on their grey band
+CODE_FILL = (0.957, 0.965, 0.973)
 TABLE_GAP = 12.0                         # before and after a table
 INDENT = 18.0                            # a list item under another
 MARK_W = 16.0                            # a list item's marker, before its words
@@ -154,8 +158,49 @@ _W = {
 }
 _W["F3"] = _W["F1"]                      # Helvetica-Oblique
 _W["F4"] = _W["F2"]                      # Helvetica-BoldOblique
+_W["F5"] = [600] * 95                    # Courier: a code block's lines, every letter as wide
 _EXTRA = {NBSP: 278, "•": 350, "–": 556, "—": 1000, "…": 1000, "‘": 222, "’": 222, "“": 333, "”": 333}
-_FOLD = str.maketrans({" ": " ", "\t": " ", "\r": " "})
+# characters Windows-1252 lacks that the AI writes (gpt-oss dates as "2024‑07‑15" with no-break hyphens, a minus
+# sign, thin spaces): their nearest look-alike it has, never "?"
+_FOLD = str.maketrans({"\u00a0": " ", "\t": " ", "\r": " ",
+                       "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2043": "-", "\u2212": "-", "\ufe63": "-",
+                       "\uff0d": "-", "\u2015": "—",
+                       "\u2000": " ", "\u2001": " ", "\u2002": " ", "\u2003": " ", "\u2004": " ", "\u2005": " ",
+                       "\u2006": " ", "\u2007": " ", "\u2008": " ", "\u2009": " ", "\u200a": " ", "\u202f": " ",
+                       "\u205f": " ", "\u3000": " ",
+                       "\u200b": "", "\u200c": "", "\u200d": "", "\u2060": "", "\ufeff": "",
+                       "\u2032": "'", "\u2033": '"', "\u2035": "'", "\u201b": "'", "\u201f": '"',
+                       "\u2024": ".", "\u2027": "-", "\u2044": "/", "\u2215": "/", "\u2217": "*",
+                       "\u2264": "<=", "\u2265": ">=", "\u2260": "!=", "\u2192": "->", "\u2190": "<-",
+                       "\u21d2": "=>", "\u2248": "~", "\u2713": "v", "\u2714": "v", "\u2717": "x", "\u2718": "x"})
+_CP1252_OK: dict[str, bool] = {}
+
+
+def _has_cp1252(ch: str) -> bool:
+    ok = _CP1252_OK.get(ch)
+    if ok is None:
+        try:
+            ch.encode("cp1252")
+            ok = True
+        except UnicodeEncodeError:
+            ok = False
+        _CP1252_OK[ch] = ok
+    return ok
+
+
+def _fold(text: str) -> str:
+    """Text as the built-in fonts (Windows-1252) can show it: a character they lack as its nearest look-alike
+    (_FOLD, else its plain form: "ﬁ" as "fi", "①" as "1"), "?" only when there is none."""
+    import unicodedata
+    out = []
+    for ch in str(text).translate(_FOLD):
+        if ord(ch) < 128 or _has_cp1252(ch):
+            out.append(ch)
+            continue
+        plain = unicodedata.normalize("NFKD", ch)
+        plain = "".join(c for c in plain if not unicodedata.combining(c))
+        out.append(plain if plain and all(_has_cp1252(c) for c in plain) else ch)
+    return "".join(out)
 
 
 def _char_width(font: str, ch: str) -> int:
@@ -178,7 +223,7 @@ def text_width(text: str, font: str = "F1", size: float = BODY_SIZE) -> float:
 def _clean(text) -> str:
     """One line of text as the built-in fonts can show it."""
     s = "" if text is None else str(text)
-    s = s.translate(_FOLD).replace("\n", " ")
+    s = _fold(s).replace("\n", " ")
     return "".join(c if c.isprintable() else " " for c in s)
 
 
@@ -188,7 +233,7 @@ def _glue(text: str) -> str:
 
 
 def _encode(text: str) -> bytes:
-    raw = text.replace(NBSP, " ").encode("cp1252", errors="replace")   # a glued dash's space is a space
+    raw = _fold(text).replace(NBSP, " ").encode("cp1252", errors="replace")   # a glued dash's space is a space
     return raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
 
 
@@ -698,6 +743,9 @@ class _Writer:
             self.y -= HEAD_AFTER
             self.fresh = False
             return
+        if kind == "code":
+            self.code(p.text)
+            return
         size = NOTE_SIZE if kind == "note" else TEXT_SIZE
         italic = kind in ("quote", "note")
         color = GREY if kind in ("quote", "note") else INK
@@ -736,6 +784,35 @@ class _Writer:
             self._line(text_x, ln, size, color, base)
             self.fresh = False
         self.y -= ITEM_AFTER if kind == "li" and nxt == "li" else PARA_AFTER
+
+    def code(self, text: str) -> None:
+        """A code block: its lines exactly as written (indents kept) in Courier on a light grey band; a line too
+        long for the page goes on under itself, never cut."""
+        size = CODE_SIZE
+        lead = size * 1.35
+        per = max(8, int((self.width - 2 * CODE_PAD) / (0.6 * size)))
+        lines: list[str] = []
+        for raw in _fold(str(text).replace("\t", "    ")).split("\n"):
+            raw = "".join(c if c.isprintable() else " " for c in raw).rstrip()
+            lines += [raw[k:k + per] for k in range(0, len(raw), per)] or [""]
+        self.space(2)
+        pad = CODE_PAD / 2
+        page = None
+        for k, ln in enumerate(lines):
+            last = k == len(lines) - 1
+            if not self.room(lead + pad * (2 if page is None or last else 1)):
+                return
+            if page is not self.page:           # the band starts (again, on a new page) with room above it
+                page = self.page
+                self.page.rect(MARGIN, self.y - pad, self.width, pad, CODE_FILL)
+                self.y -= pad
+            # the band behind this line (and the room under the last), drawn before its words
+            self.page.rect(MARGIN, self.y - lead - (pad if last else 0), self.width, lead + (pad if last else 0),
+                           CODE_FILL)
+            self.y -= lead
+            self.page.text(MARGIN + CODE_PAD, self.y + (lead - size) / 2 + size * 0.22, ln, "F5", size, INK)
+            self.fresh = False
+        self.y -= pad + PARA_AFTER
 
     def _line(self, x: float, line: list[tuple[str, str]], size: float, color: tuple = INK,
               base: float | None = None) -> None:
@@ -927,7 +1004,7 @@ def _assemble(pages: list[_Page], title: str, page_w: float, page_h: float) -> b
     tree = add(b"")
     fonts = {name: add(f"<< /Type /Font /Subtype /Type1 /BaseFont /{base} /Encoding /WinAnsiEncoding >>".encode())
              for name, base in (("F1", "Helvetica"), ("F2", "Helvetica-Bold"), ("F3", "Helvetica-Oblique"),
-                                ("F4", "Helvetica-BoldOblique"))}
+                                ("F4", "Helvetica-BoldOblique"), ("F5", "Courier"))}
     res = " ".join(f"/{k} {v} 0 R" for k, v in fonts.items())
     kids = []
     for p in pages:

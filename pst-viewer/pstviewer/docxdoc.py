@@ -158,6 +158,19 @@ def _words(p: Para, nxt: str | None) -> str:
                 f'{_rich(p.runs)}</w:p>')
     if p.kind == "quote":
         return f'<w:p><w:pPr><w:pStyle w:val="Quote"/></w:pPr>{_rich(p.runs)}</w:p>'
+    if p.kind == "code":
+        # a code block: its lines exactly as written (indents kept, no dash glued), fixed-width, on a grey band
+        rpr = ('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/><w:noProof/>'
+               '<w:sz w:val="18"/><w:szCs w:val="18"/>')
+        runs = []
+        for i, line in enumerate(_clean(p.text).replace("\t", "    ").split("\n")):
+            if i:
+                runs.append(f"<w:r><w:rPr>{rpr}</w:rPr><w:br/></w:r>")
+            if line:
+                runs.append(f'<w:r><w:rPr>{rpr}</w:rPr><w:t xml:space="preserve">{escape(line)}</w:t></w:r>')
+        ppr = ('<w:shd w:val="clear" w:color="auto" w:fill="F4F6F8"/><w:spacing w:before="60" w:after="160" '
+               'w:line="260" w:lineRule="auto"/><w:ind w:left="120" w:right="120"/>')
+        return f"<w:p><w:pPr>{ppr}</w:pPr>{''.join(runs)}</w:p>"
     if p.kind == "note":
         rpr = f'<w:i/><w:color w:val="{GREY}"/><w:sz w:val="17"/><w:szCs w:val="17"/>'
         return f'<w:p><w:pPr><w:spacing w:before="60"/></w:pPr>{_rich(p.runs, rpr)}</w:p>'

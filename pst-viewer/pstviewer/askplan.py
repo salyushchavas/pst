@@ -2192,19 +2192,21 @@ def known_companies(conn: sqlite3.Connection, limit: int = 40) -> list[str]:
 
 # --------------------------------------------------------------------------------------------- PLAN call
 
-def plan_request(request: str, stats: dict, today: date) -> ChatRequest:
+def plan_request(request: str, stats: dict, today: date, chat: str = "") -> ChatRequest:
     system = prompts.PLAN_SYSTEM
-    user = prompts.plan_user(request, stats, today)
+    user = prompts.plan_user(request, stats, today, chat)
     schema = prompts.plan_schema()
     est = estimate_tokens(system + user + json.dumps(schema))
     return ChatRequest(purpose="plan", system=system, user=user, schema_name="plan", schema=schema,
                        max_output_tokens=PLAN_MAX_OUTPUT, effort="low", est_input_tokens=est)
 
 
-def make_plan(request: str, stats: dict, call: Callable[[ChatRequest], ChatResult], today: date) -> Plan:
+def make_plan(request: str, stats: dict, call: Callable[[ChatRequest], ChatResult], today: date,
+              chat: str = "") -> Plan:
     """One PLAN call, validated. A bad, refused, cut-off or unusable answer is retried once, then the simple
-    rules are used. QuotaExhausted and the other pause/fail errors propagate to askjob."""
-    req = plan_request(request, stats, today)
+    rules are used. QuotaExhausted and the other pause/fail errors propagate to askjob. chat: the chat the question
+    was typed in, before it (prompts.plan_user)."""
+    req = plan_request(request, stats, today, chat)
     for _ in range(2):
         try:
             data = call(req).data

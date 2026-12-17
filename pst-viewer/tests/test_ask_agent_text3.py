@@ -333,8 +333,9 @@ def test_a_cell_the_user_edited_is_never_what_the_rows_email_says(indexed_small,
         table.apply_local(st, st.current_v(), [{"op": "edit_cell", "row": sofia["id"], "column": "c2",
                                                 "value": "$95/hr C2C"}])
         text, lines, ids = askjob.earlier_answer(st)
-    assert lines == ["| Candidate | Rate |", "| Bianca Holtz | $74/hr | [#85]",
-                     f"| Sofia Delacroix | $95/hr C2C {askagent.EDITED} | [#97]"]
+    # as the chat shows the table (E2E-5): S.No first, the "|---|" line, each row's emails in its last cell
+    assert lines == ["| S.No | Candidate | Rate |", "|---|---|---|", "| 1 | Bianca Holtz | $74/hr [#85] |",
+                     f"| 2 | Sofia Delacroix | $95/hr C2C {askagent.EDITED} [#97] |"]
     earlier = "\n".join(["Q: what are the rates of the two newest java submissions?", f"A: {text}", *lines])
     read = ("#97 | 2024-05-08 09:00 | From: Rhea Castellan <rhea@bluepeak.test> | To: Dana Whitfield "
             "<dana@acmetalent.test> | Subject: Submission - Sofia Delacroix - Java\nRate: $72/hr C2C.")
@@ -372,8 +373,8 @@ def test_a_merged_rows_cells_cite_their_own_emails(indexed_small, ask_runner):
         assert len(rows) == 2
         table.apply_local(st, st.current_v(), [{"op": "merge_rows", "rows": [r["id"] for r in rows]}])
         text, lines, ids = askjob.earlier_answer(st)
-    assert lines == ["| Candidate | Rate | Start |",
-                     "| Sofia Delacroix [#97] [#98] | $72/hr C2C [#97] | 06/17/2024 [#98] |"]
+    assert lines == ["| S.No | Candidate | Rate | Start |", "|---|---|---|---|",
+                     "| 1 | Sofia Delacroix [#97] [#98] | $72/hr C2C [#97] | 06/17/2024 [#98] |"]
     earlier = "\n".join(["Q: what is Sofia Delacroix's rate and start?", f"A: {text}", *lines])
     c = _check("put that in a sentence", earlier=earlier)
     assert c.unsupported("Sofia Delacroix starts on 06/17/2024 at $72/hr C2C [#97][#98].") == []

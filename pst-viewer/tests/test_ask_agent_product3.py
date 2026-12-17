@@ -230,8 +230,9 @@ def test_a_follow_up_is_given_the_rows_where_the_grid_stood(grouped, indexed_sma
     first = next(r for r in prov.requests if r.purpose == "agent")
     earlier = first.user.split("Earlier in this chat", 1)[1]
     above = earlier.index("The newest java emails came in two groups")
-    head = earlier.index("| From | Subject | Group |")
-    older = earlier.index("| Older |")
+    # as the chat shows the table: its S.No first, each row's emails in its last cell (askjob.earlier_answer)
+    head = earlier.index("| S.No | From | Subject | Group |")
+    older = earlier.index("| Older")
     under = earlier.index("All three are recent")
     assert above < head < older < under
 

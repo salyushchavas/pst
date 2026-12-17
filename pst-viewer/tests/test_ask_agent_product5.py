@@ -147,7 +147,7 @@ def test_an_ok_after_another_answer_never_presses_an_older_card(site, text):
 def test_the_page_follows_the_question_whose_card_was_started():
     from test_ask_agent_product import APP_JS
     js = APP_JS.read_text(encoding="utf-8")
-    i = js.index("    async follow(info, text) {")
+    i = js.index("    async follow(info, text, shown = text) {")
     body = js[i:js.index("\n    },\n", i)]
     assert "r.ask !== info.aid" in body and "this.info.get(r.ask)" in body and "await this.reload(other)" in body
 

@@ -2819,26 +2819,18 @@
   }
   const ASK_KEEP_SEEN = "pstv-chat-keep-seen";
 
-  /** A written answer as text nodes: paragraphs, lists ("- x" lines), and each point with numbered links to the
-   *  emails it came from (each opens in a new tab). Never HTML. The AI's words as it wrote them: no date rewritten. */
+  /** A written answer as nodes, in the shape the AI wrote it (askAgentNodes: paragraphs, headings, lists, tables,
+   *  bold, code, links), then each point (In depth) with numbered links to the emails it came from, numbered as its
+   *  Sources and every file number them (the server's n; each opens in a new tab). Never HTML. The AI's words as it
+   *  wrote them: no date rewritten. */
   function askAnswerNodes(ans, base) {
     if (ans.agent) return askAgentNodes(ans, base);
-    const out = [];
-    for (const block of String(ans.text || "").split(/\n\s*\n/)) {
-      const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
-      if (!lines.length) continue;
-      if (lines.length > 1 && lines.every((l) => ASK_BULLET.test(l))) {
-        out.push(h(/^\d/.test(lines[0]) ? "ol" : "ul", { class: "chat-list" },
-          lines.map((l) => h("li", null, l.replace(ASK_BULLET, "")))));
-      } else out.push(h("p", { class: "chat-answer" }, lines.join("\n")));
-    }
+    // its own words: a "[2]" in them is no link (its points cite the emails)
+    const out = askAgentNodes(Object.assign({}, ans, { sources: [] }), base);
     const parts = ans.parts || [];
     if (parts.length) {
-      out.push(h("ul", { class: "chat-list chat-points" }, parts.map((pt) => h("li", null, pt.text,
-        (pt.src || []).filter((x) => x && x.item_id).map((x, j) => h("a", { class: "chat-cite", target: "_blank", rel: "noopener",
-          href: `${base}/items/${encodeURIComponent(x.item_id)}/print`,
-          title: [fmtDate(x.date) || x.date, x.sender, x.subject].filter(Boolean).join(" · "),
-          "aria-label": `Source ${j + 1}: ${x.subject || "an email"} (opens in a new tab)` }, String(j + 1)))))));
+      out.push(h("ul", { class: "chat-list chat-points" }, parts.map((pt) => h("li", null, askInline(pt.text, { sources: [] }, base),
+        (pt.src || []).filter((x) => x && x.item_id).map((x, j) => askCite(x, x.n || j + 1, base))))));
     }
     return out;
   }
@@ -2963,12 +2955,21 @@
     return out;
   }
 
-  // an S.No column the AI wrote itself ("#", "S.No", "Sr. No", "No."): its 1, 2, 3 … are the table's own S.No
-  const ASK_SNO_HEAD = /^\s*(?:#|no\.?|s\.?\s?no\.?|sr\.?\s?no\.?|sl\.?\s?no\.?|serial(?:\s+(?:no\.?|number))?)\s*$/i;
-  /** Whether column 0 of these rows is an S.No the AI wrote: its header says so and its cells are 1, 2, 3 … */
+  // an S.No column the AI wrote itself, its heading's ** and punctuation aside ("#", "No.", "S.No", "S/N", "Sr. No",
+  // "Sl", "Serial #", "Number", "Row #", "Rank" …): one rule with the server and the files (askagent.sno_head)
+  const ASK_SNO_WORDS = new Set(["no", "nos", "num", "number", "sno", "snum", "sn", "srno", "sr", "slno", "sl", "serial",
+    "serialno", "serialnum", "serialnumber", "row", "rowno", "rownum", "rownumber", "rank"]);
+  const ASK_SNO_HASH = new Set(["", "s", "sr", "sl", "row", "serial", "no"]);
+  function askSnoHead(text) {
+    const t = String(text || "").replace(/\*/g, "").trim();
+    if (!t) return false;
+    const key = t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+    return ASK_SNO_WORDS.has(key) || (t.includes("#") && ASK_SNO_HASH.has(key));
+  }
+  /** Whether column 0 of these rows is an S.No the AI wrote: its header says so and its cells are exactly 1, 2, 3 … */
   function askOwnSno(head, body) {
-    return head.length > 1 && ASK_SNO_HEAD.test(String(head[0] || "").replace(/\*\*/g, "")) && body.length > 0 &&
-      body.every((r, i) => String(r[0] || "").replace(/\*\*/g, "").trim().replace(/\.$/, "") === String(i + 1));
+    return head.length > 1 && askSnoHead(head[0]) && body.length > 0 &&
+      body.every((r, i) => String(r[0] || "").replace(/\*/g, "").trim().replace(/[.)]$/, "") === String(i + 1));
   }
 
   /** "| a | b |" lines the AI wrote as a table: a real table, every row of it (the header row first, "|---|" lines
@@ -3526,6 +3527,8 @@
       const el = this.el;
       let text = el.input.value.trim();
       if (!text || this.sending) return;
+      // what was typed: the chat and the files' titles show it; the answer-format menu's lines go to the AI with it
+      const typed = text;
       // Keep the user's choices in the saved question, so replay, retries and downloads agree.
       const choice = useFormat && el.format && el.format.value;
       if (choice) {
@@ -3544,8 +3547,8 @@
       const early = target || this.forceNew ? null : this.understanding();
       this.forceNew = false;
       el.input.value = "";
-      if (early) { this.hold(early, text); return; }
-      await this.sendWith(text, () => (target ? this.follow(target, text) : this.ask(text)));
+      if (early) { this.hold(early, text, typed); return; }
+      await this.sendWith(typed, () => (target ? this.follow(target, text, typed) : this.ask(text, { shown: typed })));
     },
 
     /** The newest question while it is still being understood (no route yet, not finished): a message typed now
@@ -3556,8 +3559,8 @@
       return last && last.loaded && !(last.d && last.d.route) && !ASK_FINAL.has(last.st && last.st.state) ? last : null;
     },
     /** Keeps a message with its question until that question is understood; then it is sent to it (releaseHeld). */
-    hold(info, text) {
-      info.outbox.push({ text, state: "held", reply: "" });
+    hold(info, text, typed = text) {
+      info.outbox.push({ text: typed, sent: text, state: "held", reply: "" });
       this.stick = true;
       this.onInput();
       this.renderInfo(info);
@@ -3574,7 +3577,7 @@
       try {
         for (const f of info.outbox.filter((x) => x.state === "held")) {
           info.outbox = info.outbox.filter((x) => x !== f);
-          if (understood) await this.follow(info, f.text);
+          if (understood) await this.follow(info, f.sent || f.text, f.text);
           else {
             const box = this.el && this.el.input;
             if (box && !box.value.trim()) { box.value = f.text; this.onInput(); }
@@ -3618,7 +3621,7 @@
       if (this.sending || !this.el || this.el.form.hidden) return;
       info.outbox = info.outbox.filter((x) => x !== f);
       if (this.el.input.value.trim() === f.text) this.el.input.value = "";
-      this.sendWith(f.text, () => this.follow(info, f.text));
+      this.sendWith(f.text, () => this.follow(info, f.sent || f.text, f.text));
     },
 
     /** "moderate" (the emails the search finds) or "deep" (every conversation). Moderate each time the chat
@@ -3656,16 +3659,19 @@
       this.schedule(0);
     },
 
-    /** A message after an answer. The server keeps it with its reply; until then it shows as being worked on. */
-    async follow(info, text) {
-      const out = { text, state: "working", reply: "" };
+    /** A message after an answer. The server keeps it with its reply; until then it shows as being worked on.
+     *  shown: what was typed, when the answer-format menu added its lines to text (the bubble shows what was typed). */
+    async follow(info, text, shown = text) {
+      const out = { text: shown, sent: text, state: "working", reply: "" };
       info.outbox.push(out);
       this.renderInfo(info);
       this.scrollEnd();
       const lastN = () => Math.max(0, ...((info.d && info.d.chat) || []).map((e) => e.n));
       const before = lastN();
       const drop = () => { info.outbox = info.outbox.filter((x) => x !== out); };
-      const post = () => api(`${this.askUrl(info.aid)}/refine`, { method: "POST", body: { text, base_v: this.baseV(info), open: true } });
+      const body = { text, base_v: this.baseV(info), open: true };
+      if (shown && shown !== text) body.shown = shown;
+      const post = () => api(`${this.askUrl(info.aid)}/refine`, { method: "POST", body });
       try {
         let r;
         try { r = await post(); } catch (e) {
@@ -3681,13 +3687,13 @@
         if (other) await this.reload(other);
         drop();
         if (r.kind === "file" || r.download) this.download(info, (r.download && r.download.format) || r.fmt, r.download && r.download.url, r.n);
-        if (r.kind === "new") await this.askFrom(info, { n: r.n, text, reply: r.question });
+        if (r.kind === "new") await this.askFrom(info, { n: r.n, text: shown, reply: r.question });
         this.schedule(0);
       } catch (e) {
         if (e.code === "not_ready") {         // the last question is still being understood: this is a new one
           drop();
           this.renderInfo(info);
-          await this.ask(text);
+          await this.ask(text, { shown });
           return;
         }
         if (this.handle(e)) { drop(); this.renderInfo(info); return; }
@@ -3696,7 +3702,7 @@
         else Object.assign(out, { state: "error", reply: e.message });
         // like a failed question: the message is back in the box, to send again or change
         const box = this.el && this.el.input;
-        if (box && !box.value.trim()) { box.value = text; this.onInput(); }
+        if (box && !box.value.trim()) { box.value = shown; this.onInput(); }
       }
       this.renderInfo(info);
       this.scrollEnd();
@@ -4048,14 +4054,21 @@
         out.push(h("p", { class: "chat-status" }, state === "paused" ? null : crocDots(), plainDates(label)));
         const ahead = state === "queued" ? (st.ahead || 0) : 0;
         if (ahead && !/ahead of yours/.test(label)) out.push(h("p", { class: "chat-stats" }, `Waiting: ${plural(ahead, "question")} ahead of yours.`));
-        if (state === "paused" && st.total > 0) out.push(h("p", { class: "chat-stats" }, `Read ${num(st.done)} of ${plural(st.total, "conversation")} so far.`));
+        // In depth: of every conversation that matched (the Start card's count), not of this round's
+        const deep = d.deep_read;
+        if (state === "paused" && deep && deep.total > 0) out.push(h("p", { class: "chat-stats" }, `Read ${num(deep.read)} of ${plural(deep.total, "conversation")} so far.`));
+        else if (state === "paused" && st.total > 0) out.push(h("p", { class: "chat-stats" }, `Read ${num(st.done)} of ${plural(st.total, "conversation")} so far.`));
       }
       if (st.note) out.push(h("p", { class: "chat-stats" }, plainDates(st.note)));
       if (!askPlan(st, this.status).paid && (st.convs || 0) > ASK_FREE_PLAN_CONVS) {
         out.push(h("p", { class: "notice warn" }, icon("info"), h("span", null, ASK_FREE_PLAN)));
       }
+      // an answer in words read so far (In depth, round after round): the AI's words as written up to now, as the
+      // finished answer shows them, never a list of the emails it read
+      const sofar = d.answer && d.answer.text && !d.answer.failed && !d.answer.agent && d.route === "answer" ? d.answer : null;
+      if (sofar) out.push(...askAnswerNodes(sofar, this.base()));
       // "everyone except …" before the AI has narrowed it: everyone is not what was asked, so it is not shown
-      if (p && p.rows && p.rows.length && !st.narrowing) out.push(...this.previewNodes(info, "Found so far"));
+      else if (p && p.rows && p.rows.length && !st.narrowing && d.route !== "answer") out.push(...this.previewNodes(info, "Found so far"));
       out.push(this.actions(info, false));
       return out;
     },
@@ -4084,6 +4097,8 @@
         if (!(d.answer.sources || []).some((x) => x && x.item_id) && !rows.length) return null;
         return this.numberedSources(info, d.answer.sources || [], rows);
       }
+      // the emails an In depth answer's points cite, numbered as their badges are (and as every file lists them)
+      if (d.answer && (d.answer.cited || []).length) return this.numberedSources(info, d.answer.cited);
       const add = (x) => { if (x && x.item_id !== null && x.item_id !== undefined && !seen.has(x.item_id)) seen.set(x.item_id, x); };
       for (const pt of (d.answer && d.answer.parts) || []) (pt.src || []).forEach(add);
       for (const line of d.summary || []) (line.src || []).forEach(add);
@@ -4601,8 +4616,12 @@
         out.push(h("p", { class: "chat-answer" }, ASK_COLUMN_WAITS));
       }
       if (last && f.state === "done" && this.hasTable(info)) {
-        const p = info.preview;
-        if (p && p.rows && p.rows.length) out.push(...this.previewNodes(info, "The changed answer"));
+        const p = info.preview, d = info.d || {}, ans = d.answer;
+        // an answer in words (In depth's "Read the next ones"): its words were updated where it stands above; never
+        // the list of the emails it read, which the chat does not show as the answer
+        const prose = ans && ans.text && !ans.table && (ans.agent || d.route === "answer");
+        if (prose) out.push(h("p", { class: "chat-stats" }, "The answer above now includes them."));
+        else if (p && p.rows && p.rows.length) out.push(...this.previewNodes(info, "The changed answer"));
         out.push(this.fileButtons(info, null, key));
       }
       return out;
