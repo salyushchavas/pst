@@ -54,6 +54,13 @@ class _Cutter:
 
 def _rounds(session, runner, prov, clock, limits, n=40):
     code, ask_dir = runner(session, synth.Q_JAVA_2024, prov, clock=clock, limits=limits)
+    if _state(ask_dir).get("why") == "confirm":
+        # a free-plan read larger than the day's allowance shows its cost first (r2-product-1): Start is pressed,
+        # as sessions.continue_ask does
+        with AskStore(ask_dir) as st:
+            st.put("stopped", False)
+            st.put("confirmed", True)
+        code, _ = runner(session, synth.Q_JAVA_2024, prov, clock=clock, limits=limits, ask_dir=ask_dir)
     for _ in range(n):
         if code != askjob.EXIT_PAUSED:
             break

@@ -12,7 +12,7 @@ import re
 import sqlite3
 from datetime import date, timedelta
 
-from . import funnel, indexdb, people
+from . import funnel, indexdb, people, search
 from .askstore import ItemMeta, Plan, Row
 from .search import _fts_term
 from .textutil import email_day, loose, name_key, name_tokens
@@ -330,6 +330,15 @@ def _conditions(plan: Plan, pids: list[int], as_word: str, sent: str, tz_min: in
     if expr:
         where.append("i.id IN (SELECT rowid FROM fts WHERE fts MATCH ?)")
         args.append(expr)
+    if getattr(plan, "search", ""):
+        # the AI's search-box query for the question, run as the search box runs it
+        try:
+            clause, more = search.ask_clause(plan.search, has_index=True)
+        except search.SearchError:
+            clause, more = "", []
+        if clause:
+            where.append(clause)
+            args += more
     return where, args
 
 

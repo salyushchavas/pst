@@ -10,10 +10,13 @@ import re
 from . import skills
 from .textutil import GENERIC_SUBJECT_WORDS, norm, strip_subject_prefixes, title_case_caps
 
-EVENTS = ("requirement", "submitted", "interview", "offer", "offer_accepted", "placed", "start", "end",
+EVENTS = ("requirement", "submitted", "interview", "offer", "offer_accepted", "placed", "working", "start", "end",
           "rejected", "withdrawn", "other")
 PLACED_EVENTS = frozenset({"offer_accepted", "placed", "start"})
-EVENT_RANK = {"start": 8, "placed": 7, "offer_accepted": 6, "offer": 5, "interview": 4, "submitted": 3,
+# "working": a timesheet or an invoice for the consultant. It proves they work at the client, so "placed" counts
+# it too (PLACED_OR_WORKING), but never when they started: a start or a dated question never takes it.
+PLACED_OR_WORKING = PLACED_EVENTS | {"working"}
+EVENT_RANK = {"start": 8, "placed": 7, "working": 6.5, "offer_accepted": 6, "offer": 5, "interview": 4, "submitted": 3,
               "requirement": 2, "end": 1, "rejected": 1, "withdrawn": 1, "other": 0}
 
 STRONG_CUES: dict[str, tuple[str, ...]] = {
@@ -24,6 +27,9 @@ STRONG_CUES: dict[str, tuple[str, ...]] = {
     "placed": ("has been placed", "placement confirmed", "po issued", "po has been issued", "po is issued",
                "sow issued", "sow signed", "work order issued", "purchase order issued", "onboarding completed",
                "onboarding is complete"),
+    "working": ("timesheet", "timesheets", "time sheet", "time sheets", "time-sheet", "hours worked",
+                "approved hours", "billed hours", "billable hours", "invoice for", "invoice #", "invoice no",
+                "consultant invoice"),
     "offer_accepted": ("offer accepted", "accepted the offer", "accepted our offer", "accepted the offer letter",
                        "signed the offer"),
     "offer": ("offer letter", "offer extended", "extended an offer", "offer released", "rolled out an offer"),
@@ -59,6 +65,7 @@ EVENT_DOC_TYPES: dict[str, frozenset[str]] = {
     "offer": frozenset({"offer"}),
     "offer_accepted": PLACEMENT_TYPES,
     "placed": PLACEMENT_TYPES,
+    "working": frozenset({"timesheet_invoice"}),
     "start": PLACEMENT_TYPES,
     "end": frozenset(),
     "rejected": frozenset(),
@@ -120,6 +127,8 @@ def event_cue_ok(event: str, text: str, doc_type: str | None) -> bool:
         return True
     if event not in EVENT_RANK:
         return False
+    if event == "working" and doc_type in ("requirement", "hotlist", "newsletter"):
+        return False        # "weekly timesheets" in a job description proves nobody works anywhere
     t = norm(text)
     if _strong(event, t):
         return True
@@ -343,6 +352,6 @@ def generic_subject(subject: str) -> bool:
     return all(w in GENERIC_SUBJECT_WORDS for w in words)
 
 
-__all__ = ["EVENTS", "PLACED_EVENTS", "EVENT_RANK", "STRONG_CUES", "WEAK_CUES", "CONFIRM_WORDS", "DOC_TYPES",
+__all__ = ["EVENTS", "PLACED_EVENTS", "PLACED_OR_WORKING", "EVENT_RANK", "STRONG_CUES", "WEAK_CUES", "CONFIRM_WORDS", "DOC_TYPES",
            "PLACEMENT_TYPES", "EVENT_DOC_TYPES", "cues_in", "event_cue_ok", "doc_type_of", "NAME_STOPWORDS",
            "name_like", "filename_bonus", "generic_subject"]

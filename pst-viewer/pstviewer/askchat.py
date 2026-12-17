@@ -94,12 +94,80 @@ _AS_FORMAT = re.compile(r"(?i)\b(?:as|in|into|to)\s+(?:an?\s+|one\s+)?(?:pdf|exc
                         r"sheet|json|txt|plain\s+text|text|html?|web\s*page|markdown|md|zip)\b|\bzipped\b")
 
 
+_FMT = r"(?:pdf|excel|csv|word|docx?|xlsx?|spreadsheet|sheet|json|txt|text|html?|web\s*page|markdown|md)"
+# A format said as the answer's format in a question answered in words: "as a pdf", "in excel", "pdf please", "a
+# pdf of …", "give me an excel", "excel format". Not a kind of document the question is about ("what does the pdf
+# resume say", "the excel timesheet Selma sent", "did they sign the SOW pdf?", "which sheet has the rates?").
+_SAID_FORMAT = re.compile(
+    r"(?i)" + _AS_FORMAT.pattern + r"|"
+    r"\b" + _FMT + r"\s+(?:please|pls|plz)\b|"
+    r"\b(?:a|an)\s+" + _FMT + r"(?:\s+(?:file|sheet|document|doc|copy|version|report))?\s+(?:of|with|for|listing)\b|"
+    r"\b(?:give|send|make|create|export|download|generate|prepare|email)\s+(?:me\s+|us\s+)?(?:an?\s+)?" + _FMT +
+    r"(?:\s+(?:file|sheet|document|doc|copy|version|report))?(?:\s*[.?!]*\s*$|\s+(?:of|with|for)\b)|"
+    r"\b" + _FMT + r"\s+(?:format|version|copy|export)\b")
+
+
+# A format right after a sending verb ("was the resume attached in word?") or, in a question, right after a document
+# ("did Ravi send the SOW as a pdf?") is how that document was sent, not how to give the answer; unless the clause
+# asks for something ("summarize the offer letter as a pdf", "send me the SOW as a pdf") or the format stands alone
+# ("what did Rhea say about the timesheet? as a pdf").
+_DOC_NOUN = re.compile(
+    r"(?i)^(?:sows?|resumes?|r[eé]sum[eé]s?|cvs?|offers?|letters?|timesheets?|invoices?|contracts?|agreements?|"
+    r"documents?|docs?|files?|attachments?|forms?|statements?|reports?|proposals?|quotes?|pos?|msas?|ndas?|w-?2s?|"
+    r"w-?9s?|i-?9s?|paystubs?|payslips?|it|them|one|copy|version|sheets?|trackers?|matrix|matrices|packets?|"
+    r"packages?|notices?|descriptions?|jds?|confirmations?|approvals?|rtrs?|receipts?|checklists?|rosters?|slips?|"
+    r"certificates?|transcripts?|paperwork|i-?797s?|eads?|passports?|licen[cs]es?)$")
+_SENT_VERB = re.compile(
+    r"(?i)^(?:sent|send|sends|sending|attached|attach|attaches|attaching|signed|sign|signs|signing|uploaded|upload|"
+    r"uploads|uploading|forwarded|forward|forwards|forwarding|shared|share|shares|sharing|saved|scanned|scan|scans|"
+    r"submitted|submit|submits|submitting|emailed|email|emailing|mailed|mail|mailing|received|came|come|arrived)$")
+_ASKS_FOR = re.compile(
+    r"(?i)^\s*(?:please\s+|pls\s+|can\s+you\s+|could\s+you\s+|i\s+(?:want|need)\s+|i'?d\s+like\s+)?"
+    r"(?:give|make|export|download|put|create|generate|prepare|write|summari[sz]e|list|show|compile|draft|get|"
+    r"build|produce|turn|convert|save|send\s+(?:me|us)|email\s+(?:me|us))\b")
+_ASKS_IF = re.compile(r"(?i)^\s*(?:did|does|do|is|was|were|has|have|had|can|could|will|would|should|are|am|which|what|"
+                      r"who|whom|whose|when|where|why|how)\b")
+
+
+def _sent_doc(words: list[str]) -> bool:
+    """A sending verb with a document after it, however far ("did Selma send the rate sheet as an excel?", "did
+    Ben share the job description as a word doc?")."""
+    return any(_SENT_VERB.match(w) and any(_DOC_NOUN.match(x) for x in words[k + 1:]) for k, w in enumerate(words))
+
+
+def _said_as_answer(text: str) -> bool:
+    """A format said as the answer's (_SAID_FORMAT) anywhere in text, and not as how a document was sent."""
+    text = text or ""
+    for m in _SAID_FORMAT.finditer(text):
+        clause = re.split(r"[,;:?!.\n]", text[:m.start()])[-1]
+        every = re.findall(r"[\w'-]+", clause)
+        words = every[-3:]
+        if not words or _ASKS_FOR.match(clause):
+            return True
+        sentence = re.split(r"[?!.\n]", text[:m.start()])[-1]
+        asks_if = bool(_ASKS_IF.match(sentence)) or re.match(r"[^.!\n]*\?", text[m.end():]) is not None
+        if any(_SENT_VERB.match(w) for w in words) or \
+                (asks_if and (any(_DOC_NOUN.match(w) for w in words) or _sent_doc(every))):
+            continue
+        return True
+    return False
+
+
+def sent_as(text: str) -> bool:
+    """A format named only as how a document was sent ("did Ravi send the SOW as a pdf?"): never a file asked for."""
+    return bool(_SAID_FORMAT.search(text or "")) and not _said_as_answer(text)
+
+
 def wants_for(text: str, route: str | None) -> str | None:
     """The file a question's answer is downloaded as, once it is ready (the page's askWantFor): wants(), except
     that in a question for attachments a format word is a kind of file ("excel files we sent to ben") unless it
-    is said as a format ("as excel", "in a zip"). "zip": the files of a list of attachments, else the emails."""
+    is said as a format ("as excel", "in a zip"), and in a question answered in words ("answer") it is a kind of
+    document asked about ("what does the pdf resume say?") unless said as the answer's format ("as a pdf", "pdf
+    please", "a pdf of …"). "zip": the files of a list of attachments, else the emails."""
     fmt = wants(text)
     if route == "files" and fmt and fmt not in ("emails", "attachments") and not _AS_FORMAT.search(text or ""):
+        return None
+    if route == "answer" and fmt and fmt not in ("emails", "attachments", "zip") and not _said_as_answer(text):
         return None
     if fmt == "zip":
         return "attachments" if route == "files" else "emails"
@@ -129,6 +197,17 @@ def leans(text: str) -> bool:
     return bool(_LEANS.match(text or "") or BACK_REFERENCE.search(text or ""))
 
 
+def asks_alone(text: str) -> bool:
+    """A message that asks a question of its own by its first words ("who sent the most emails?", "list the
+    invoices from Bluepeak"), not one that leans on the answer before ("only the ones in 2024", "how many are
+    there?")."""
+    t = " ".join((text or "").split())
+    words = re.findall(r"[A-Za-z0-9@.']+", t)
+    if leans(t) or len(words) < 4 or (len(words) < 6 and re.match(r"(?i)(?:how\s+many|count|total)\b", t)):
+        return False
+    return bool(_ASKS_IF.match(t) or _ASKS_FOR.match(t))
+
+
 def glued(question: str) -> bool:
     """A question with_context wrote from a follow-up and the question before it ("Everyone in this mailbox
     (follow-up: and emails to selma?)"): the AI reads it, never the no-AI rules."""
@@ -154,16 +233,18 @@ def search_terms(question: str, terms: list[str]) -> list[str]:
     return [t for t in terms if not (isinstance(t, str) and _MARK_WORD.fullmatch(t.strip()))]
 
 
-def with_context(text: str, before: str, *, limit: int = 1000) -> str:
+def with_context(text: str, before: str, *, limit: int = 1000, always: bool = False) -> str:
     """The question to ask for a follow-up: as typed when it stands on its own; the question before with its
     address swapped when the follow-up only names another one ("and to selma@x.test?"); else the question
-    before with the follow-up added ("Emails we sent to Rhea in 2024 (follow-up: and in 2023?)")."""
+    before with the follow-up added ("Emails we sent to Rhea in 2024 (follow-up: and in 2023?)"). always: a
+    message that is about the answer before whatever its words ("add the visa status each email mentions" on a
+    list of emails) is never asked alone."""
     text = " ".join((text or "").split())
     before = " ".join((before or "").split())
     if not before:
         return text[:limit]
     words = re.findall(r"[A-Za-z0-9@.']+", text)
-    if len(words) > 6 and not leans(text):
+    if len(words) > 6 and not leans(text) and not always:
         return text[:limit]
     new_addr, old_addr = _ADDRESS.findall(text), _ADDRESS.findall(before)
     if len(new_addr) == 1 and len(set(a.lower() for a in old_addr)) == 1 \

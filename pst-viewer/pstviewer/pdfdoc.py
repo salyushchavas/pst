@@ -201,9 +201,12 @@ def _fit(columns: list[str], rows: list[list[str]]) -> tuple[float, float, float
 
 def build(title: str, meta: list[str] | None = None, columns: list[str] | None = None,
           rows: list[list[str]] | None = None, paragraphs: list[str] | None = None,
-          appendix: list[str] | None = None, appendix_title: str = "Sources") -> bytes:
+          appendix: list[str] | None = None, appendix_title: str = "Sources",
+          after: list[str] | None = None) -> bytes:
     """The PDF as bytes. `rows` are lists of cell texts in the order of `columns`; `appendix`: lines listed after
-    the table under `appendix_title` (the source emails)."""
+    the table under `appendix_title` (the source emails); `after`: paragraphs after the table (the words an answer
+    wrote under its table). A paragraph with a kind (askexport.Block) is shown as one: "h" a heading in bold, "li"
+    a list item indented as deep as it is, "quote" indented in grey."""
     meta, columns, rows, paragraphs = meta or [], columns or [], rows or [], paragraphs or []
     pages: list[_Page] = []
     page_w, page_h, size, widths = _fit(columns, rows) if columns else (PAGE_W, PAGE_H, BODY_SIZE, [])
@@ -225,13 +228,24 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
             y -= META_SIZE * LEADING
             page.text(MARGIN, y, ln, "F1", META_SIZE, 0.35)
     y -= 10
-    for para in paragraphs:
-        for ln in wrap(para, width, "F1", TEXT_SIZE):
-            if y - TEXT_SIZE * LEADING < bottom:
-                page, y = new_page()
-            y -= TEXT_SIZE * LEADING
-            page.text(MARGIN, y, ln, "F1", TEXT_SIZE)
-        y -= 6
+
+    def draw(paras: list[str]) -> None:
+        nonlocal page, y
+        for para in paras:
+            kind, depth = getattr(para, "kind", "p"), int(getattr(para, "depth", 0) or 0)
+            font, gray = ("F2", 0.0) if kind == "h" else ("F1", 0.35 if kind == "quote" else 0.0)
+            x = MARGIN + (16 * depth if kind == "li" else 14 if kind == "quote" else 0)
+            if kind == "li" and not getattr(para, "marker", "x"):
+                x += 10                         # an item's next line, under its words
+            y -= 4 if kind == "h" else 0
+            for ln in wrap(para, width - (x - MARGIN), font, TEXT_SIZE):
+                if y - TEXT_SIZE * LEADING < bottom:
+                    page, y = new_page()
+                y -= TEXT_SIZE * LEADING
+                page.text(x, y, ln, font, TEXT_SIZE, gray)
+            y -= 2 if kind == "li" else 6
+
+    draw(paragraphs)
 
     cut = False
     if columns:
@@ -271,6 +285,9 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
         if not rows:
             page.text(MARGIN, y - 16, "No rows.", "F1", TEXT_SIZE, 0.35)
             y -= 16
+    if after and not cut:
+        y -= 12
+        draw(after)
     if appendix and not cut:
         y -= 18
         if y - 2 * TITLE_SIZE * LEADING < bottom:

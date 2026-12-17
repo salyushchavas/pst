@@ -76,6 +76,53 @@ def _skill_cond(family: str, neg: bool, attachments_only: bool, query: Query) ->
     query.params.append(family)
 
 
+# A recipient's name and address as the index splits them into words ("Ravi Kumar ravi kumar bluepeak com"), so
+# cc:ravi, cc:"ravi kumar", cc:bluepeak.com and cc:ravi.kumar@bluepeak.com read as they do in the index.
+_SPLIT = ("@", ".", "-", "_", "+", "'", ",", "<", ">", "(", ")", '"')
+_RECIPIENT_WORDS = "lower(rc.name || ' ' || rc.email)"
+for _ch in _SPLIT:
+    _RECIPIENT_WORDS = f"replace({_RECIPIENT_WORDS}, '{_ch.replace(chr(39), chr(39) * 2)}', ' ')"
+
+
+def _recipient_cond(kind: str, value: str, phrase: bool, neg: bool, query: Query) -> bool:
+    """cc:x and bcc:x: the emails with x among the recipients of that kind only (the index has one column for
+    every recipient, which to:x reads). False when the value holds no word."""
+    words = " ".join(re.findall(r"[^\W_]+", value.lower()))
+    if not words:
+        return False
+    cond = (f"i.id IN (SELECT rc.item_id FROM recipients rc WHERE rc.kind = ? AND "
+            f"' ' || {_RECIPIENT_WORDS} || ' ' LIKE ?)")
+    query.where.append(f"NOT ({cond})" if neg else cond)
+    # a word also matches longer words it starts, as in the index; a quoted phrase is whole words
+    query.params += [kind, f"% {words} %" if phrase else f"% {words}%"]
+    return True
+
+
+def _sent_by_us() -> str:
+    """Sent by us as mails._sent_sql reads it (the owner's emails, or those in a Sent folder), with no connection."""
+    from .mails import SENT_FOLDER_NAMES        # here: mails imports this module
+    names = ", ".join("'" + n.replace("'", "''") + "'" for n in SENT_FOLDER_NAMES)
+    return f"(i.direction = 'sent' OR i.folder_id IN (SELECT id FROM folders WHERE lower(name) IN ({names})))"
+
+
+def unanswered(received: bool, sent: str = "") -> str:
+    """is:unanswered (received): an email sent to us with no email from us after it in its conversation (the
+    index's conversations); is:awaiting: one of ours with no email to us after it. sent: "sent by us" on alias i
+    (mails._sent_sql), else read from the folder names."""
+    sent = sent or _sent_by_us()
+    ours = sent.replace("i.", "j.")
+    later = ("EXISTS (SELECT 1 FROM ix.item_flags g JOIN items j ON j.id = g.item_id "
+             "WHERE g.conv = (SELECT h.conv FROM ix.item_flags h WHERE h.item_id = i.id) "
+             f"AND j.parent_item_id IS NULL AND j.date > i.date AND {ours if received else 'NOT ' + ours})")
+    # emails only (the index's conversations hold no calendar item or contact)
+    return f"{'NOT ' + sent if received else sent} AND i.id IN (SELECT item_id FROM ix.item_flags) AND NOT {later}"
+
+
+# has:resume and has:tracker: emails with an attachment the index read as a resume or a tracker
+_ATT_ROLE = ("i.id IN (SELECT a.item_id FROM attachments a JOIN ix.att_text t ON t.blob = a.blob "
+             "WHERE a.inline = 0 AND t.{col} = 1)")
+
+
 def parse_search(q: str, query: Query, *, has_index: bool = False) -> None:
     """Turn the search box text into an FTS5 MATCH expression plus SQL filters.
 
@@ -107,10 +154,23 @@ def parse_search(q: str, query: Query, *, has_index: bool = False) -> None:
         if fld in ("has",) and value.lower().startswith("attach"):
             query.where.append("i.att_count > 0" if not neg else "i.att_count = 0")
             continue
+        if fld == "has" and value.lower().rstrip("s") in ("resume", "tracker"):
+            if not has_index:
+                raise SearchError(PREPARING)
+            cond = _ATT_ROLE.format(col="is_" + value.lower().rstrip("s"))
+            query.where.append(f"NOT ({cond})" if neg else cond)
+            continue
+        if fld in ("cc", "bcc") and not in_or_group and _recipient_cond(fld, value, phrase is not None, bool(neg),
+                                                                        query):
+            continue
         if fld == "is":
             v = value.lower()
             cond = {"unread": "i.is_read = 0", "read": "i.is_read = 1", "flagged": "i.is_flagged = 1",
                     "important": "i.importance = 2", "encrypted": "i.crypto <> ''"}.get(v)
+            if v in ("unanswered", "awaiting"):
+                if not has_index:
+                    raise SearchError(PREPARING)
+                cond = unanswered(v == "unanswered")
             if cond:
                 query.where.append(f"NOT ({cond})" if neg else cond)
                 continue
@@ -262,6 +322,28 @@ def _where(query: Query, include_match: bool = True) -> tuple[str, list]:
         clauses.append("i.id NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?)")
         params.append(query.exclude_match)
     return " AND ".join(clauses) or "1=1", params
+
+
+def ask_clause(q: str, *, has_index: bool) -> tuple[str, list]:
+    """SQL "i.id IN (...)" for the emails the search box finds for `q`, run exactly as the search box runs it
+    (an Ask's search, written by the AI from the question). Raises SearchError for a query it cannot read."""
+    query = Query()
+    parse_search(str(q or "")[:500], query, has_index=has_index)
+    where, args = _where(query)
+    return f"i.id IN (SELECT i.id FROM items i WHERE i.parent_item_id IS NULL AND {where})", args
+
+
+def ask_check(q: str, *, has_index: bool = True) -> str:
+    """The query as the search box reads it, or "" when it reads nothing (no word, no filter) or cannot be read."""
+    text = " ".join(str(q or "").split())[:500]
+    if not text:
+        return ""
+    query = Query()
+    try:
+        parse_search(text, query, has_index=has_index)
+    except SearchError:
+        return ""
+    return text if (query.match or query.exclude_match or query.where) else ""
 
 
 LIST_COLUMNS = """i.id, i.folder_id, i.item_type, i.subject, i.sender_name, i.sender_email, i.to_text, i.cc_text, i.date,

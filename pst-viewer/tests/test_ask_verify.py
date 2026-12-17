@@ -5,7 +5,7 @@ from datetime import date
 import pytest
 
 from conftest import make_plan
-from pstviewer import verify
+from pstviewer import textutil, verify
 from pstviewer.askstore import Block, Link, Unit
 from pstviewer.verify import VerifyContext, check_value
 
@@ -934,3 +934,28 @@ def test_vendor_contact_is_never_one_of_our_own_people():
         assert got[bad].verdict == "bad_value" and verify.reason(got[bad]) == verify._OWN_PERSON
     for good in (("vendor_contact_name", "Rhea Castellan"), ("vendor_contact_email", "rhea@bluepeak.test")):
         assert got[good].verdict in verify.VERIFIED
+
+
+def test_tracker_row_contacts_are_read_by_code():
+    """A tracker sheet's own Email and Phone cells give the row's person their contacts, read by the program
+    (the AI often leaves them out of a long sheet); a recruiter's or a vendor's cells never do, and a sheet row of
+    another person gives nothing."""
+    ctx = make_ctx([{"e": 4, "doc_type": "other", "blocks": [
+        ("header", header("Rhea Castellan <rhea@bluepeak.test>", "Dana <dana@acmetalent.test>", "Active consultants")),
+        ("text", "Please find the active list attached.")],
+        "att": [("att_header", "Attachment: active_consultants.xlsx"),
+                ("tracker_row", "Consultant Name: Nikhil Varmaan | Status: Active | Email: nikhil.v@mailbox.test | "
+                                "Phone: (201) 555-0182 | Recruiter Email: dana@acmetalent.test | "
+                                "Vendor Phone: (201) 555-0111"),
+                ("tracker_row", "First Name: Lena | Last Name: Ortiz | Email ID: lena.ortiz@mailbox.test | "
+                                "Mobile: 201.555.0199"),
+                ("tracker_row", "Consultant Name: Arjun Mehta | Email: arjun.m@mailbox.test")]}])
+    facts = run(ctx, row("Nikhil Varmaan", "A4.B1", ("event", "placed", "A4.B1")),
+                row("Lena Ortiz", "A4.B2", ("event", "placed", "A4.B2")))
+    got = {(f.about, f.field, f.value_norm) for f in facts if f.origin == "tracker"}
+    assert got == {("Nikhil Varmaan", "candidate_email", "nikhil.v@mailbox.test"),
+                   ("Nikhil Varmaan", "candidate_phone", textutil.norm_phone("(201) 555-0182")),
+                   ("Lena Ortiz", "candidate_email", "lena.ortiz@mailbox.test"),
+                   ("Lena Ortiz", "candidate_phone", textutil.norm_phone("201.555.0199"))}
+    f = next(f for f in facts if f.origin == "tracker" and f.field == "candidate_email" and f.about == "Lena Ortiz")
+    assert f.quote[f.q_start:f.q_end] == "lena.ortiz@mailbox.test" and f.verdict == "ok" and f.block_id == "A4.B2"

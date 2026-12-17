@@ -166,6 +166,8 @@ class Plan:
     any_terms: bool = False       # files: any one of extra_terms is enough ("java or python"), not all of them
     any_names: bool = False       # files: any one of name_terms is enough ("named resume or tracker")
     folder: str = ""              # files: only the emails in this mailbox folder ("inbox", "sent items")
+    search: str = ""              # the AI's search-box query for the question: only conversations with an email
+                                  # it finds are read (search.ask_clause), as the search box would find them
 
     def filters(self) -> Filters:
         return Filters(events=list(self.events), event_filter_required=bool(self.event_filter_required),
@@ -185,6 +187,7 @@ class Plan:
             "date_from": None, "date_to": None, "date_meaning": "event", "person": None, "company": None,
             "extra_terms": [], "assumptions": [], "note": None, "source": "ai", "direction": "any",
             "file_kinds": [], "name_terms": [], "any_terms": False, "any_names": False, "folder": "",
+            "search": "",
         }
         names = {f.name for f in fields(cls)}
         merged = {**defaults, **{k: v for k, v in (data or {}).items() if k in names}}
@@ -349,6 +352,7 @@ class JobLimits:
     person_max_units: int
     wave: int
     owner_set: frozenset = frozenset()     # which of tpm, rpd, tpd the site's owner set (caps; see ratelimit)
+    batch_set: frozenset = frozenset()     # which batch sizes the owner set: kept as set on a paid plan
 
     # config attribute -> (field, spec default). Read with getattr so a missing setting falls back safely.
     _CONFIG = {
@@ -376,6 +380,7 @@ class JobLimits:
             except (TypeError, ValueError):
                 values[name] = default
         values["owner_set"] = frozenset(getattr(config, "GROQ_LIMITS_SET", frozenset()))
+        values["batch_set"] = frozenset(getattr(config, "ASK_BATCH_SET", frozenset()))
         return cls(**values)
 
 
@@ -976,14 +981,17 @@ class AskStore:
             c.execute("DELETE FROM chat WHERE n <= (SELECT MAX(n) FROM chat) - ?", (CHAT_MAX,))
             return int(cur.lastrowid)
 
-    def finish_chat(self, task_id: int, reply: str, state: str = "done", *, rows: int | None = None) -> None:
-        """The reply to a message the AI worked on (its task), once that work is over."""
+    def finish_chat(self, task_id: int, reply: str, state: str = "done", *, rows: int | None = None,
+                    fmt: str | None = None) -> None:
+        """The reply to a message the AI worked on (its task), once that work is over. fmt: the file it asked
+        for (state "file")."""
         if state not in CHAT_STATES:
             raise ValueError(state)
         with self._tx() as c:
             c.execute(CHAT_SCHEMA)
-            c.execute("UPDATE chat SET reply=?, state=?, rows=COALESCE(?, rows) WHERE task_id=? AND state='working'",
-                      (str(reply or "")[:1000], state, rows, int(task_id)))
+            c.execute("UPDATE chat SET reply=?, state=?, rows=COALESCE(?, rows), fmt=COALESCE(?, fmt) "
+                      "WHERE task_id=? AND state='working'",
+                      (str(reply or "")[:1000], state, rows, fmt, int(task_id)))
 
     def end_refines(self, reply: str, *, before: str | None = None) -> int:
         """Typed changes the AI will not make now (the work on this answer ended): their tasks fail and their

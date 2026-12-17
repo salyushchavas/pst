@@ -394,11 +394,12 @@ def test_a_list_the_ai_changed_says_so(site):
     assert "to narrow it as the question asks" in how["Sent to the AI later"]
 
 
-def test_the_page_says_changed_by_the_ai_only_from_the_answer_s_own_word():
+def test_the_page_keeps_how_an_answer_was_made_out_of_the_chat():
     js = APP_JS.read_text(encoding="utf-8")
-    # the list's own line keeps "without the AI"; the AI's change is a dated line of its own, from d.ai_changed only
-    assert "const line = d.ai_changed\n            ? [`Changed by the AI" in js
-    assert 'aiUsed ? "Made from the emails\' senders and recipients, then changed by the AI"' not in js
+    # the owner wants the chat clean: under an answer only the share of the day's AI allowance it used
+    for line in ("Made from the emails' senders and recipients", "Sent to the AI, which did not change it",
+                 "Listed straight from the mailbox", "in the full table"):
+        assert line not in js
 
 
 # --------------------------------------------------------- 21: a typed undo stops at the answer as found
@@ -444,7 +445,8 @@ def test_events_hold_no_reply_or_change_text_after_an_ai_change(site):
     a = _settled(s, aid)
     (e,) = a["chat"]
     label = "Only rows where Company does not contain acmetalent"
-    assert e["state"] == "done" and label in e["reply"] and reply in e["reply"], e     # kept in the chat
+    # kept in the chat: what was done, exactly as the table records it (not also the AI's own words for it)
+    assert e["state"] == "done" and label in e["reply"] and reply not in e["reply"], e
     text = (manager.ask_dir(s.sid, aid) / "events.jsonl").read_text(encoding="utf-8")
     for words in (reply, "Zephyrine", label, "does not contain", typed, "colleagues"):
         assert words not in text, words

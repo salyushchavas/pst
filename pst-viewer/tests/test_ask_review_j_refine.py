@@ -41,7 +41,7 @@ def test_a_malformed_draft_is_dropped_not_a_crash(done_ask, tmp_path, draft):
         assert st.current_v() == base
         # the reply is kept with the typed message; the event holds only the version and flags
         (e,) = st.chat()
-        assert "Some changes could not be applied." in e["reply"]
+        assert e["reply"] in ("Part of that could not be done.", "I could not tell which row you mean.")
         assert "{" not in e["reply"]
     events, _ = AskStore.events_after(ask_dir, 0, limit=100000)
     refined = [e for e in events if e.get("type") == "refined"][-1]

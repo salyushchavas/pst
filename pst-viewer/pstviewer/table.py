@@ -25,10 +25,15 @@ from . import cues, skills, textutil, verify
 from .askstore import Filters, Plan, ReviewEntry, Row, is_static
 
 LOCAL_OPS = ("filter_rows", "sort", "hide_column", "show_column", "rename_column", "delete_rows", "include_rows",
-             "exclude_rows", "edit_cell", "dedupe", "merge_rows", "add_column", "set_filters")
+             "exclude_rows", "edit_cell", "dedupe", "merge_rows", "add_column", "set_filters", "move_rows",
+             "move_column")
 AI_OPS = ("add_field", "read_more")
-COLUMN_OPS = frozenset({"hide_column", "show_column", "rename_column", "add_column"})
+COLUMN_OPS = frozenset({"hide_column", "show_column", "rename_column", "add_column", "move_column"})
+# Where move_rows puts its rows, and move_column its column: "first", "last", or (columns only) "before:<key>" or
+# "after:<key>", next to another column.
+_PLACES = ("first", "last")
 MAX_OPS = 20
+MAX_LIST_ROWS = 20000     # the most rows a follow-up looks through to find the rows it names
 # Every read replays every change of the version's chain, so the chain is bounded (spec 4.4.3 performance).
 MAX_VERSIONS = 200
 MAX_CHAIN_OPS = 400
@@ -48,15 +53,17 @@ DATE_FIELDS = frozenset({"event_date", "start_date", "end_date", "first_seen", "
 SAME_EVENT_DAYS = 45       # two dates for one event type this close together are one event that changed
 
 EVENT_LABELS = {"requirement": "Requirement", "submitted": "Submitted", "interview": "Interview", "offer": "Offer",
-                "offer_accepted": "Offer accepted", "placed": "Placed", "start": "Started", "end": "Ended",
+                "offer_accepted": "Offer accepted", "placed": "Placed", "working": "Working (timesheet or invoice)",
+                "start": "Started", "end": "Ended",
                 "rejected": "Rejected", "withdrawn": "Withdrawn", "other": "Other"}
 EVENT_NOUNS = {"requirement": "requirement", "submitted": "submission", "interview": "interview", "offer": "offer",
-               "offer_accepted": "accepted offer", "placed": "placement", "start": "start", "end": "end date",
+               "offer_accepted": "accepted offer", "placed": "placement", "working": "timesheet or invoice",
+               "start": "start", "end": "end date",
                "rejected": "rejection", "withdrawn": "withdrawal", "other": "event"}
 CHECK_LABELS = {"ok": "Verified", "ok_near": "Verified (next paragraph)", "ok_email": "Verified (same email)",
                 "ok_read": "Read by the app from the email's sentence", "header": "From the email header",
                 "resume": "From the resume", "subject": "From the submission subject", "edited": "Edited by you",
-                "mailbox": "From this person's own emails", "also": "Also seen"}
+                "mailbox": "From this person's own emails", "also": "Also seen", "tracker": "From the tracker sheet"}
 _FIELD_LABELS_FALLBACK = {"candidate_name": "Candidate", "candidate_email": "Email", "candidate_phone": "Phone",
                           "technology": "Technology", "job_title": "Job title", "event": "Event",
                           "event_date": "Event date", "start_date": "Start date", "end_date": "End date",
@@ -245,7 +252,7 @@ def rebuild(store) -> int:
                 verified.setdefault(f.grp, []).append(f)
             else:
                 unverified.setdefault(f.grp, []).append(f)
-        elif f.verdict == "ok" and f.origin == "header":
+        elif f.verdict == "ok" and f.origin in ("header", "tracker"):
             header.append(f)
         elif f.verdict == "ok" and f.origin in ("resume", "subject", "mailbox"):
             code.append(f)
@@ -281,10 +288,10 @@ def rebuild(store) -> int:
     for g in groups.values():
         by_key.setdefault(g.row_key, []).append(g)
     for f in header:
-        if f.field == "candidate_email":
+        if f.field in MULTI_FIELDS:
             for g in by_key.get(f.row_key, []):
                 if f.item_id in g.items:
-                    g.emails.add(f.value_norm)
+                    (g.emails if f.field == "candidate_email" else g.phones).add(f.value_norm)
     for f in code:
         # A resume sent in a conversation gives that person's email and phone to the rows about the same name in
         # that conversation: a person with no address in the AI's rows is still told apart from a namesake.
@@ -650,7 +657,7 @@ def _attach_code(code: list, identities: list[list[_Group]]) -> dict[int, list]:
             by_name.setdefault(k, []).append(i)
     by_bundle: dict[str, list] = {}
     for f in code:
-        bundle = f.grp if f.origin != "header" else f"{f.grp}|{f.row_key}"
+        bundle = f.grp if f.origin not in ("header", "tracker") else f"{f.grp}|{f.row_key}"
         by_bundle.setdefault(bundle, []).append(f)
     out: dict[int, list] = {}
     # By email (numeric item id), never by the bundle's text ("hdr:10" before "hdr:5"): the order is the same
@@ -661,7 +668,7 @@ def _attach_code(code: list, identities: list[list[_Group]]) -> dict[int, list]:
         emails = {f.value_norm for f in fs if f.field == "candidate_email"}
         phones = {f.value_norm for f in fs if f.field == "candidate_phone"}
         target = None
-        if fs[0].origin == "header":
+        if fs[0].origin in ("header", "tracker"):
             hits = set().union(*(at.get((fs[0].row_key, f.item_id), set()) for f in fs))
             target = next(iter(hits)) if len(hits) == 1 else None
         if target is None:
@@ -909,6 +916,8 @@ def _base_columns(store, plan: Plan | None) -> list[dict]:
             continue
         out.append({"key": c.get("key") or fld, "label": c.get("label") or field_label(fld), "field": fld,
                     "hidden": bool(c.get("hidden"))})
+        if c.get("kind") in ("date", "number"):
+            out[-1]["kind"] = c["kind"]          # a column of the AI's table: its dates or amounts sort as such
     return out
 
 
@@ -932,6 +941,9 @@ def _columns_after(columns: list[dict], ops: list[dict]) -> list[dict]:
         hit = next((c for c in cols if c["key"] == op.get("column")), None)
         if hit is None:
             continue
+        if name == "move_column":
+            _move_column(cols, hit, str(op.get("value") or "first"))
+            continue
         if name == "hide_column":
             hit["hidden"] = True
         elif name == "show_column":
@@ -939,6 +951,25 @@ def _columns_after(columns: list[dict], ops: list[dict]) -> list[dict]:
         elif name == "rename_column" and op.get("label"):
             hit["label"] = str(op["label"])[:60]
     return cols
+
+
+def _move_column(cols: list[dict], hit: dict, place: str) -> None:
+    """Move one column: to the front, to the end, or before or after another column (a missing one: no move)."""
+    side, _, other = place.partition(":")
+    if side in ("before", "after"):
+        if other == hit["key"] or not any(c["key"] == other for c in cols):
+            return
+        cols.remove(hit)
+        at = next(i for i, c in enumerate(cols) if c["key"] == other)
+        cols.insert(at + (side == "after"), hit)
+        hit["hidden"] = False
+        return
+    cols.remove(hit)
+    if place == "last":
+        cols.append(hit)
+    else:
+        cols.insert(0, hit)
+    hit["hidden"] = False
 
 
 def columns(store, v: int) -> list[dict]:
@@ -976,7 +1007,7 @@ class _Ctx:
         self.pending = pending
         events = set(filters.events or [])
         if "placed" in events:
-            events |= cues.PLACED_EVENTS
+            events |= cues.PLACED_OR_WORKING
         self.events = events
         self.person = _person_of(store, plan)
         # The groups of every identity a row names as its kin (see _identities): only those are kept.
@@ -1020,6 +1051,8 @@ def _dated(row: Row, g: dict, meaning: str) -> tuple[str | None, str]:
     cell would show with `g` as the winning event (_value_cell), so a row is never judged by a date it does not
     show. That is the event's stated date (the newest of that event in its conversation); for an offer
     accepted or a PO with none, the job's stated start date; for any other event, its email's sent date."""
+    if g.get("event") == "working":
+        return None, "email"    # a timesheet's date is not when they were placed: a dated question never takes it
     if meaning == "email":
         return _iso(g["email_date"]), "email"
     cell = _value_cell("event_date", row, g, False)
@@ -1280,17 +1313,31 @@ def _field_cell(field: str, row: Row, win: dict | None, evidence: list[list], cx
         return _cell(about, textutil.norm(about), [{"fact_id": x} for x in fids.get(about, [])[:5]], "ok", also)
     if field in MULTI_FIELDS:
         seen: dict[str, tuple] = {}
+        backed: Counter = Counter()      # how many sources give each value: the best-backed one shows first
+
+        def take(fid, value, norm) -> None:
+            seen.setdefault(norm or value, (value.strip(), fid))
+            backed[norm or value] += 1
+
         for g in sorted(groups, key=lambda g: (g["conv"] != win["conv"], g["email_date"] or "")):
             for fid, value, norm, _ in g["fields"].get(field, []):
-                seen.setdefault(norm or value, (value.strip(), fid))
+                take(fid, value, norm)
         for fid, value, norm, *_ in info.get("code", {}).get(field, []):
-            seen.setdefault(norm or value, (value.strip(), fid))
+            take(fid, value, norm)
         by_conv = info.get("identity", {}).get("contacts", {})
         for conv in sorted({g["conv"] for g in groups}, key=lambda c: (c != win["conv"], c)):
             for fid, value, norm, _ in by_conv.get(conv, {}).get(field, []):
-                seen.setdefault(norm or value, (value.strip(), fid))
+                take(fid, value, norm)
+        if not seen:
+            # none in this row's own conversations: the person's verified email or phone from their other
+            # conversations (a placement read from a tracker, the address from the submission email)
+            for conv in sorted(by_conv):
+                for fid, value, norm, _ in by_conv[conv].get(field, []):
+                    take(fid, value, norm)
         if not seen:
             return _missing(pending)
+        order = sorted(seen, key=lambda k: -backed[k])          # stable: ties keep the order found
+        seen = {k: seen[k] for k in order}
         values = list(seen.values())
         return _cell("; ".join(v for v, _ in values), "; ".join(seen), [{"fact_id": fid} for _, fid in values], "ok")
     if field == "technology":
@@ -1417,9 +1464,70 @@ def _sort_value(field: str, cell: dict):
     return str(cell.get("v") or "").casefold()
 
 
+# a column of a table the AI wrote (askjob._agent_table): its cells are text as the emails write them
+_AI_FIELD = re.compile(r"c\d{1,3}")
+_MONTH_NO = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+_MONTH_YEAR = re.compile(r"(?i)(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+((?:19|20)\d{2})")
+_WITH_YEAR = re.compile(r"\b(?:19|20)\d{2}\b|\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2}\b")
+# an amount or a number the cell starts with: "$100/hr C2C", "85", "12 emails", "1,200" (never "Req 4521")
+_LEADING_AMOUNT = re.compile(r"\s*(?:US\$|USD\s?|[$₹£€])?\s?\d[\d,]*(?:\.\d+)?(?:\s?[kK])?(?![\d/.-]\d)")
+
+
+def cell_day(value: str) -> str | None:
+    """A cell of the AI's table as a day (ISO), when it is one: "05/06/2024", "May 6, 2024", "2024-05-06",
+    "June 2024", "2024". A day written with no year sorts by its month and day."""
+    t = " ".join(str(value or "").split())
+    if not t or len(t) > 40:
+        return None
+    m = _MONTH_YEAR.fullmatch(t)
+    if m:
+        return f"{m.group(2)}-{_MONTH_NO[m.group(1).lower()]:02d}-01"
+    iso = _when(t)
+    if not iso:
+        return None
+    return iso if _WITH_YEAR.search(t) else "2000" + iso[4:]
+
+
+def cell_amount(value: str) -> float | None:
+    """A cell of the AI's table as an amount or a number, when it starts with one ("$100/hr C2C", "12 emails")."""
+    t = str(value or "")
+    if len(t) > 40 or not _LEADING_AMOUNT.match(t):
+        return None
+    amount, _ = verify._money(t)
+    return amount
+
+
+def column_kind(values: list[str]) -> str | None:
+    """"date" when most of a column's cells (two in three) are days, "number" when they are amounts or numbers,
+    else None (text): an AI table's sort then goes by date or by amount, never by the letters."""
+    present = [v for v in (str(x or "").strip() for x in values) if v and v != NOT_STATED]
+    if not present:
+        return None
+    if 3 * sum(cell_day(v) is not None for v in present) >= 2 * len(present):
+        return "date"
+    if 3 * sum(cell_amount(v) is not None for v in present) >= 2 * len(present):
+        return "number"
+    return None
+
+
+def _typed_values(rows: list[dict], key: str) -> list | None:
+    """The sort values of an AI table's column of dates or amounts (None for a cell that is neither: it goes
+    last), or None when the column is text."""
+    cells = [r["cells"].get(key, {}) for r in rows]
+    shown = [str(c.get("v") or "") if c.get("flag") not in ("missing", "pending") else "" for c in cells]
+    kind = column_kind(shown)
+    if kind is None:
+        return None
+    read = cell_day if kind == "date" else cell_amount
+    return [read(v) if v.strip() else None for v in shown]
+
+
 def _sort_rows(rows: list[dict], key: str, field: str, desc: bool) -> None:
-    """Stable sort by one column; empty cells always go last."""
-    keyed = [(_sort_value(field, r["cells"].get(key, {})), r) for r in rows]
+    """Stable sort by one column; empty cells always go last. A column of the AI's own table sorts by date or by
+    amount when its cells are dates or amounts ("05/06/2024", "$100/hr C2C"), never as text."""
+    typed = _typed_values(rows, key) if _AI_FIELD.fullmatch(str(field or "")) else None
+    keyed = [(typed[n] if typed is not None else _sort_value(field, r["cells"].get(key, {})), r)
+             for n, r in enumerate(rows)]
     present = [(v, r) for v, r in keyed if v is not None]
     absent = [r for v, r in keyed if v is None]
     try:
@@ -1664,6 +1772,18 @@ def _replay(state: dict, cols: list[dict], ops: list[dict]) -> int:
                 for _, r in moving:
                     r["reason"] = "marked not a match by you"
                 state["outside"] = [r for _, r in reversed(moving)] + state["outside"]
+        elif name == "move_rows":
+            # The named rows, in the order named, to the top (or the bottom) of their own tab.
+            want = list(dict.fromkeys(op.get("rows", [])))
+            found = _locate(state, set(want))
+            skipped += sum(1 for rid in want if rid not in found)
+            for tab in ("answer", "outside"):
+                moving = [found[rid][1] for rid in want if rid in found and found[rid][0] == tab]
+                if not moving:
+                    continue
+                gone = {id(r) for r in moving}
+                rest = [r for r in state[tab] if id(r) not in gone]
+                state[tab] = rest + moving if op.get("value") == "last" else moving + rest
         elif name == "edit_cell":
             tab, r = where(op.get("row"))
             key = op.get("column")
@@ -1833,6 +1953,86 @@ def counts(store, v: int) -> dict:
             "outside": len(composed["outside"]), "unread": len(unread_rows(store))}
 
 
+# words a company's name may end in that do not make it another company ("Northwind Bank" is Northwind)
+_COMPANY_TAIL = frozenset("""bank inc inc. llc l.l.c. ltd ltd. limited corp corp. corporation co co. company group
+technologies technology tech solutions systems services consulting global usa us financial pvt private""".split())
+COUNT_BY_SHOWN = 25          # groups a count by a column names in the chat; the rest are counted as "N more"
+
+
+def _group_key(value: str) -> str:
+    return " ".join(re.sub(r"[^\w@.&' -]+", " ", value.casefold()).replace("&", " and ").split())
+
+
+def count_by(store, v: int, key: str, *, period: str | None = None) -> tuple[list[tuple[str, int]], int, int]:
+    """The rows of version v's answer (what the table shows), counted by one column: ([(value, rows)], rows with no
+    value, all rows), most first. Values are grouped as written (case, spacing and punctuation aside); a company
+    named with a generic word after it ("Northwind Bank") counts with the same name alone ("Northwind").
+    period "month" or "year": a date column counted by its month (YYYY-MM) or year."""
+    rows = materialize(store, v, "answer", limit=10 ** 7)["rows"]
+    groups: dict[str, Counter] = {}
+    blank = 0
+    for r in rows:
+        cell = (r.get("cells") or {}).get(key) or {}
+        value = " ".join(str(cell.get("v") if cell.get("v") is not None else "").split())
+        if cell.get("flag") in ("missing", "pending") or not value or value == NOT_STATED:
+            blank += 1
+            continue
+        if period:
+            day = _iso(str(cell.get("norm") or "")) or _iso(value)
+            if not day:
+                blank += 1
+                continue
+            value = day[:7] if period == "month" else day[:4]
+        groups.setdefault(_group_key(value) or value, Counter())[value] += 1
+    if not period:
+        # "Northwind Bank" with "Northwind": the longer name's extra words are only generic company words. Only when
+        # it is the one such longer name: "Apex Systems" and "Apex Technologies" are two companies, and "Apex"
+        # alone could be either, so all three stay apart (r3-fixed-b-5)
+        base: dict[str, str] = {}
+        for k in groups:
+            words = k.split()
+            for cut in range(len(words) - 1, 0, -1):
+                short = " ".join(words[:cut])
+                if short in groups and all(w in _COMPANY_TAIL for w in words[cut:]):
+                    base[k] = short
+                    break
+        variants = Counter(base.values())
+        for k in sorted(base, key=lambda x: (-len(x.split()), x)):        # the longest first: a chain folds in
+            if variants[base[k]] == 1 and k in groups and base[k] in groups:
+                groups[base[k]].update(groups.pop(k))
+    out = [(c.most_common(1)[0][0], sum(c.values())) for c in groups.values()]
+    out.sort(key=(lambda x: x[0]) if period else (lambda x: (-x[1], x[0].casefold())))
+    return out, blank, len(rows)
+
+
+def count_by_text(store, v: int, col: dict, noun: tuple[str, str] | None = None, period: str | None = None) -> str:
+    """A count by one column as the chat says it: "12 rows by Client: Northwind Bank 5, Contoso 4, Fabrikam 3.
+    1 has no Client." Counted from the rows shown now; rows that need review are not among them, and it says so."""
+    one, many = noun or ("row", "rows")
+    groups, blank, total = count_by(store, v, col["key"], period=period)
+    label = "month" if period == "month" else "year" if period == "year" else str(col.get("label") or col["key"])
+    if not total:
+        return f"There are no {many} to count by {label}."
+    shown = groups[:COUNT_BY_SHOWN]
+    parts = [f"{name} {n:,}" for name, n in shown]
+    more = len(groups) - len(shown)
+    text = f"{total:,} {one if total == 1 else many} by {label}: " + ", ".join(parts)
+    if more:
+        text += f", and {more:,} more {label}{'' if label.endswith('s') else 's'} with " \
+                f"{sum(n for _, n in groups[COUNT_BY_SHOWN:]):,} between them"
+    text += "."
+    if blank:
+        text += f" {blank:,} {'has' if blank == 1 else 'have'} no {label}."
+    try:
+        review = int(counts(store, v).get("review") or 0)
+    except Exception:
+        review = 0
+    if review:
+        text += f" {review:,} more {'needs' if review == 1 else 'need'} review and {'is' if review == 1 else 'are'} " \
+                "not counted."
+    return text
+
+
 def sources(store, src: list[dict], *, limit: int | None = 5) -> list[dict]:
     """Display objects for a cell's sources: {fact_id} and {item_id} are resolved through facts, blocks and
     items_meta; {edited} becomes "Edited by you"."""
@@ -1985,7 +2185,7 @@ def validate_ops(ops: list[dict], columns: list[dict]) -> list[dict]:
         if any(op.get(k) is not None and not isinstance(op.get(k), str) for k in ("column", "field")):
             raise OpError("That column is not in this table.")      # a list or object is no column name
         anywhere = name == "filter_rows" and op.get("column") == ANY_COLUMN
-        if name in ("filter_rows", "sort", "hide_column", "show_column", "rename_column", "edit_cell"):
+        if name in ("filter_rows", "sort", "hide_column", "show_column", "rename_column", "edit_cell", "move_column"):
             if op.get("column") not in keys and not anywhere:
                 raise OpError("That column is not in this table.")
             clean["column"] = op["column"]
@@ -2000,6 +2200,15 @@ def validate_ops(ops: list[dict], columns: list[dict]) -> list[dict]:
             clean["order"] = "desc" if op.get("order") == "desc" else "asc"
         elif name == "rename_column":
             clean["label"] = _text(op.get("label"), 60, "The new column name")
+        elif name == "move_column":
+            place = str(op.get("value") or "first").strip().lower()
+            side, _, other = place.partition(":")
+            if place not in _PLACES and not (side in ("before", "after") and other in keys):
+                raise OpError("Say where the column goes: first, last, or next to another column.")
+            clean["value"] = place
+        elif name == "move_rows":
+            clean["rows"] = _int_list(op.get("rows"), "move")
+            clean["value"] = "last" if str(op.get("value") or "").strip().lower() == "last" else "first"
         elif name in ("delete_rows", "include_rows", "exclude_rows", "merge_rows"):
             clean["rows"] = _int_list(op.get("rows"), {"delete_rows": "delete", "include_rows": "include",
                                                        "exclude_rows": "mark", "merge_rows": "merge"}[name])
@@ -2132,7 +2341,8 @@ def describe(ops: list[dict], columns: list[dict]) -> str:
     """A plain label for a list of operations, such as "Hid Rate; sorted by Start date"."""
     label = {c["key"]: c["label"] for c in columns}
     label.update({c["field"]: label.get(c["key"], c["label"]) for c in columns})
-    date_cols = {c["key"] for c in columns if c["field"] in DATE_FIELDS}
+    date_cols = {c["key"] for c in columns if c["field"] in DATE_FIELDS or c.get("kind") == "date"}
+    number_cols = {c["key"] for c in columns if c.get("kind") == "number"}
 
     def col(k) -> str:
         return label.get(k) or field_label(str(k or ""))
@@ -2153,6 +2363,7 @@ def describe(ops: list[dict], columns: list[dict]) -> str:
         elif name == "sort":
             desc = op.get("order") == "desc"
             way = ("newest first" if desc else "oldest first") if op.get("column") in date_cols else \
+                  ("highest first" if desc else "lowest first") if op.get("column") in number_cols else \
                   ("Z to A" if desc else "A to Z")
             parts.append(f"sorted by {col(op.get('column'))}, {way}")
         elif name == "hide_column":
@@ -2161,6 +2372,13 @@ def describe(ops: list[dict], columns: list[dict]) -> str:
             parts.append(f"showed {col(op.get('column'))}")
         elif name == "rename_column":
             parts.append(f"renamed {col(op.get('column'))} to {op.get('label')}")
+        elif name == "move_column":
+            side, _, other = str(op.get("value") or "first").partition(":")
+            parts.append(f"moved {col(op.get('column'))} " + (f"{side} {col(other)}" if other else
+                                                                 "to the end" if side == "last" else "to the front"))
+        elif name == "move_rows":
+            parts.append(f"moved {rows(len(op.get('rows', [])))} to the "
+                         + ("bottom" if op.get("value") == "last" else "top"))
         elif name == "delete_rows":
             parts.append(f"deleted {rows(len(op.get('rows', [])))}")
         elif name == "include_rows":

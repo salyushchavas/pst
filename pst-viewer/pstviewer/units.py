@@ -29,6 +29,8 @@ from .textutil import (clean_text, emails_in, loose, name_tokens, pack_lines, ph
                        split_quoted, strip_boilerplate, strip_subject_prefixes)
 
 BLOCK_CHARS = 600
+ROW_CHARS = 1500            # one spreadsheet or table row stays one block: its name, email and phone together
+CELL_CHARS = 120            # a row longer than that has its long cells (notes, comments) shortened first
 SUBJECT_PART = " | Subject: "          # the header's last part (verify._SUBJECT finds it there)
 MAX_MESSAGES = 25            # emails read per conversation; the least relevant are left out first
 MAX_PARTS = 8                # unit parts per conversation (a backstop for very long threads)
@@ -251,15 +253,20 @@ def _segments(text: str) -> list[_Piece]:
             flush()
             row = line[len(ROW_MARK):].strip()
             if row:
-                out.extend(_Piece("table_row", chunk) for chunk in _cut(row, BLOCK_CHARS))
+                out.append(_Piece("table_row", fit_row(row)))
         else:
             buf.append(line)
     flush()
     return out
 
 
-def _cut(text: str, limit: int) -> list[str]:
-    return [text[i:i + limit] for i in range(0, len(text), limit)] or [""]
+def fit_row(row: str, limit: int = ROW_CHARS) -> str:
+    """A table or tracker row as one block. A row longer than `limit` has its long cells (notes, comments)
+    shortened first, so the short ones at its far end (an email, a phone) are kept; one still too long is cut."""
+    if len(row) <= limit:
+        return row
+    cells = [c if len(c) <= CELL_CHARS else c[:CELL_CHARS - 1].rstrip() + "…" for c in row.split(" | ")]
+    return " | ".join(cells)[:limit]
 
 
 def _without_signature(own: str, sig: list[str]) -> str:
@@ -503,17 +510,7 @@ class _Builder:
                     unreadable=unreadable)
 
     def _body(self, r) -> str:
-        if r["body_kind"] in ("html", "rtf-html"):
-            html = None
-            try:
-                if r["raw_html"]:
-                    html = zlib.decompress(r["raw_html"]).decode("utf-8", "replace")
-            except zlib.error:
-                html = None
-            converted = html_table_text(html or r["body_html"] or "")
-            if converted:
-                return converted
-        return full_text(r)
+        return email_body(r)
 
     # ------------------------------------------------------------------ attachments
     def _att_row(self, blob: str) -> tuple | None:
@@ -649,7 +646,7 @@ class _Builder:
         keys: list[str] = []
         over, used = 0, 0
         for line in _tracker_lines(att.text):
-            line = line[:BLOCK_CHARS]
+            line = fit_row(line)
             if not (self.all_rows or self.has_terms(line) or _names_candidate(line, unit_cands)):
                 continue
             key = tracker_key(self.mask(line))
@@ -691,20 +688,26 @@ _SHEET_LINE = re.compile(r"^\s*\[Sheet: .*\]\s*$")
 
 
 def _tracker_lines(text: str) -> list[str]:
-    """Tracker (xlsx or csv) text -> data rows as "Header: value | Header: value". Each sheet's first line is
-    its header; a sheet starts after a "[Sheet: name]" line (doctext's marker) or a blank line. Empty cells are
-    left out."""
+    """Tracker (xlsx or csv) text -> data rows as "Header: value | Header: value". Each sheet's first line of two
+    or more cells is its header (a one-cell title line above it is skipped); a sheet starts after a "[Sheet: name]"
+    line (doctext's marker) or a blank line. Empty cells are left out."""
     out: list[str] = []
     header: list[str] | None = None
+    title: list[str] | None = None      # a one-cell line above the header ("Active consultants, June")
     for raw in text.split("\n"):
         if not raw.strip() or _SHEET_LINE.match(raw):
-            header = None
+            header = title = None
             continue
         cells = [c.strip() for c in raw.split(" | ")] if " | " in raw else \
             [c.strip() for c in next(csv.reader([raw], delimiter="\t" if "\t" in raw else ","), [])]
         if header is None:
-            header = cells
-            continue
+            if sum(1 for c in cells if c) >= 2:
+                header, title = cells, None
+                continue
+            if title is None:
+                title = cells
+                continue
+            header, title = title, None     # two one-cell lines: a one-column sheet, its first line the header
         pairs = [f"{header[i] if i < len(header) and header[i] else f'Column {i + 1}'}: {v}"
                  for i, v in enumerate(cells) if v]
         if pairs:
@@ -928,6 +931,22 @@ def build_units(conn: sqlite3.Connection, blobs_dir: Path, ranked: list[Ranked],
         item_ids += [m.item_id for m in msgs]
         nu, ne, na = num.next_unit, num.next_e, num.next_a
     return units, blocks, item_metas(conn, item_ids)
+
+
+def email_body(r) -> str:
+    """An email's text as every Ask reading uses it: an HTML body with its tables kept as "Header: value" rows,
+    else the plain text. r: a row with body_kind, raw_html, body_html, body_text and body_full."""
+    if r["body_kind"] in ("html", "rtf-html"):
+        html = None
+        try:
+            if r["raw_html"]:
+                html = zlib.decompress(r["raw_html"]).decode("utf-8", "replace")
+        except zlib.error:
+            html = None
+        converted = html_table_text(html or r["body_html"] or "")
+        if converted:
+            return converted
+    return full_text(r)
 
 
 def item_metas(conn: sqlite3.Connection, item_ids: list[int]) -> list[ItemMeta]:

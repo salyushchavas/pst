@@ -35,7 +35,7 @@ DATE_FIELDS = frozenset({"event_date", "start_date", "end_date"})
 NAME_FIELDS = frozenset({"candidate_name", "recruiter_name", "vendor_contact_name"})
 SIGNATURE_WEAK_FIELDS = COMPANY_FIELDS | {"technology", "job_title"}
 VERIFIED = ("ok", "ok_near")
-CODE_ORIGINS = ("header", "resume", "subject")
+CODE_ORIGINS = ("header", "resume", "subject", "tracker")
 
 NAME_WINDOW = 80          # every token of a name must fall inside this many characters
 QUOTE_CONTEXT = 60        # characters kept on each side of a value in its quote
@@ -92,7 +92,8 @@ _EVENT_SYNONYMS = {"started": "start", "starting": "start", "joined": "start", "
                    "interviewed": "interview", "interviews": "interview", "offered": "offer",
                    "accepted": "offer_accepted", "offer_accept": "offer_accepted", "ended": "end",
                    "rejection": "rejected", "declined": "rejected", "withdraw": "withdrawn", "withdrew": "withdrawn",
-                   "req": "requirement", "job": "requirement"}
+                   "req": "requirement", "job": "requirement", "timesheet": "working", "timesheets": "working",
+                   "invoice": "working", "invoiced": "working", "billing": "working"}
 
 
 @dataclass(slots=True)
@@ -740,6 +741,7 @@ def verify_rows(raw: dict, ctx: VerifyContext, *, task_id: int, round_: int) -> 
     for row in parsed:
         out.extend(_verify_row(row, batch, people, multi))
     out.extend(_header_facts(parsed, batch, task_id, round_))
+    out.extend(_tracker_facts(parsed, batch, task_id, round_))
     return out
 
 
@@ -1357,8 +1359,8 @@ def _check_in_block(rf: _RawFact, block: Block, batch: _Batch, ref: date, row: _
         if not cues.event_cue_ok(ev, text, doc_type):
             # "Placed", "offer accepted" and "started" are one family: a placement the email states in other
             # words ("has joined") is kept under the code those words prove.
-            proved = next((e for e in sorted(cues.PLACED_EVENTS, key=lambda e: -cues.EVENT_RANK[e])
-                           if ev in cues.PLACED_EVENTS and cues.event_cue_ok(e, text, doc_type)), None)
+            proved = next((e for e in sorted(cues.PLACED_OR_WORKING, key=lambda e: -cues.EVENT_RANK[e])
+                           if ev in cues.PLACED_OR_WORKING and cues.event_cue_ok(e, text, doc_type)), None)
             if proved is None and block.kind == "tracker_row":
                 said = tracker_row_event(block.text or "", _sheet_name(batch, block))
                 if said is not None and (said == ev or (said in cues.PLACED_EVENTS and ev in cues.PLACED_EVENTS)):
@@ -1581,7 +1583,7 @@ def _own_line_differs(rf: _RawFact, where: Block, row: _RawRow, me: _Who, batch:
     shared opening line: another event, a rejection or withdrawal, a "not yet" word, or another date."""
     ref = batch.ref_date(where)
     claimed = rf.fact.value_norm
-    family = cues.PLACED_EVENTS if claimed in cues.PLACED_EVENTS else {claimed}
+    family = cues.PLACED_OR_WORKING if claimed in cues.PLACED_OR_WORKING else {claimed}
     others = _others(row, people)
     for b in batch.by_prefix.get(_prefix(where.block_id), []):
         if b.block_id == where.block_id or b.kind not in ("text", "table_row"):
@@ -1920,6 +1922,92 @@ def _code_from_header(head: Block, row: _RawRow, field: str, value: str, addr: s
                 value_norm=value.lower() if field != "recruiter_name" else textutil.norm(value),
                 cite=head.block_id, block_id=head.block_id, item_id=head.item_id, blob=None, quote=q, q_start=qs,
                 q_end=qe, verdict="ok", origin="header", round=round_)
+
+
+# A tracker row is "Header: value | Header: value" (units._tracker_lines). Its own person's email and phone are
+# copied by the program from the cells under such headers, never from a cell about someone else.
+_TRACKER_NAME = re.compile(r"(?i)\b(?:candidate|consultant|resource|employee|full\s*name|name)\b")
+_TRACKER_FIRST = re.compile(r"(?i)^\s*first\s*name\s*$")
+_TRACKER_LAST = re.compile(r"(?i)^\s*(?:last\s*name|surname)\s*$")
+_TRACKER_OTHER = re.compile(r"(?i)recruit|manager|vendor|client|account|sales|\blead\b|spoc|\bpoc\b|referr|"
+                            r"reference|\bhr\b|supervisor|report|emergency|company|employer|partner|owner|"
+                            r"\bam\b|\bbdm?\b|\bta\b|submitted\s*by|contact\s*person")
+_TRACKER_EMAIL = re.compile(r"(?i)e-?mail")
+_TRACKER_PHONE = re.compile(r"(?i)phone|mobile|\bcell\b|contact\s*(?:no|num|#)|\bph\b")
+
+
+def _tracker_cells(text: str) -> list[tuple[str, str, int]]:
+    """(header, value, where the value starts in text) for each cell of a tracker row."""
+    out: list[tuple[str, str, int]] = []
+    at = 0
+    for part in (text or "").split(" | "):
+        head, sep, value = part.partition(": ")
+        if sep and value.strip():
+            out.append((head.strip(), value.strip(), at + len(head) + len(sep) + (len(value) - len(value.lstrip()))))
+        at += len(part) + 3
+    return out
+
+
+def _tracker_person(cells: list[tuple[str, str, int]]) -> str:
+    """The name of the person a tracker row is about: its name cell, or its first and last name cells."""
+    first = next((v for h, v, _ in cells if _TRACKER_FIRST.match(h)), "")
+    last = next((v for h, v, _ in cells if _TRACKER_LAST.match(h)), "")
+    if first and last:
+        return f"{first} {last}"
+    return next((v for h, v, _ in cells if _TRACKER_NAME.search(h) and not _TRACKER_OTHER.search(h)
+                 and not _TRACKER_EMAIL.search(h) and not _TRACKER_PHONE.search(h)), "")
+
+
+def _tracker_facts(rows: list[_RawRow], batch: _Batch, task_id: int, round_: int) -> list[Fact]:
+    """Each row's email and phone copied from a tracker row of the batch that names the same person (by full
+    name): the AI often leaves those cells out of a long sheet."""
+    ctx = batch.ctx
+    sheets: dict[str, list[tuple[Block, list[tuple[str, str, int]]]]] = {}
+    for b in ctx.blocks.values():
+        if b.kind != "tracker_row":
+            continue
+        cells = _tracker_cells(b.text or "")
+        name = _tracker_person(cells)
+        key = textutil.name_key(name)
+        if key and len(textutil.name_tokens(name)) >= 2:       # a full name: "Ravi" alone could be anyone
+            sheets.setdefault(key, []).append((b, cells))
+    if not sheets:
+        return []
+    out: list[Fact] = []
+    seen: set[tuple[str, str, str]] = set()
+    for row in rows:
+        if not row.anchored or not row.row_key:
+            continue
+        for block, cells in sheets.get(row.row_key, []):
+            for head, value, start in cells:
+                if _TRACKER_OTHER.search(head):
+                    continue
+                if _TRACKER_EMAIL.search(head):
+                    found = textutil.emails_in(value)
+                    if len(found) != 1 or _owner_side(found[0], ctx):
+                        continue
+                    fld, val, norm = "candidate_email", found[0], found[0].lower()
+                    k = value.lower().find(norm)
+                    s0 = start + max(k, 0)
+                    e0 = s0 + (len(norm) if k >= 0 else len(value))
+                elif _TRACKER_PHONE.search(head):
+                    norm = textutil.norm_phone(value)
+                    if not norm:
+                        continue
+                    fld, val = "candidate_phone", textutil.phone_shown(value)
+                    s0, e0 = start, start + len(value)
+                else:
+                    continue
+                if (row.row_key, fld, norm) in seen:
+                    continue
+                seen.add((row.row_key, fld, norm))
+                q, qs, qe = _quote(block.text or "", s0, e0)
+                out.append(Fact(fact_id=None, task_id=task_id, unit_id=block.unit_id, grp=f"trk:{block.block_id}",
+                                row_key=row.row_key, about=row.about, field=fld, value=val, value_norm=norm,
+                                cite=block.block_id, block_id=block.block_id, item_id=block.item_id,
+                                blob=block.blob, quote=q, q_start=qs, q_end=qe, verdict="ok", origin="tracker",
+                                round=round_))
+    return out
 
 
 def code_facts(links: list[Link], round_: int) -> list[Fact]:

@@ -55,6 +55,12 @@ def _no_real_groq(request, monkeypatch):
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     monkeypatch.setattr(config, "_GROQ_KEY", "", raising=False)
     monkeypatch.setattr(config, "GROQ_BASE_URL", UNROUTABLE, raising=False)
+    # Most tests check the word rules, which read a question when the AI is off; tests marked ai_first check
+    # the AI reading every message first, as the site does when the AI is on (config.ASK_AI_FIRST)
+    monkeypatch.setattr(config, "ASK_AI_FIRST", "ai_first" in request.keywords, raising=False)
+    # Questions answered in words: most tests check the reading by conversations (answer_step, as In depth still
+    # does); tests marked agent check the AI looking things up itself (askagent), as the site does by default
+    monkeypatch.setattr(config, "ASK_AGENT", "agent" in request.keywords, raising=False)
     yield
 
 

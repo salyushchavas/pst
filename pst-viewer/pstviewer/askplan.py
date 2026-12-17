@@ -41,7 +41,8 @@ DEFAULT_COLUMNS: dict[str, tuple[str, ...]] = {
 
 EVENT_LABELS = {
     "requirement": "requirement", "submitted": "submitted", "interview": "interview", "offer": "offer",
-    "offer_accepted": "offer accepted", "placed": "placed", "start": "started", "end": "ended",
+    "offer_accepted": "offer accepted", "placed": "placed", "working": "working (timesheet or invoice)",
+    "start": "started", "end": "ended",
     "rejected": "rejected", "withdrawn": "withdrawn", "other": "other",
 }
 
@@ -162,6 +163,7 @@ _RULE_EVENTS: tuple[tuple[re.Pattern, tuple[str, ...]], ...] = (
     (re.compile(r"\b(submission\w*|submitted|submit\w*)\b", re.I), ("submitted",)),
     (re.compile(r"\binterview\w*\b", re.I), ("interview",)),
     (re.compile(r"\boffers?\b", re.I), ("offer", "offer_accepted")),
+    (re.compile(r"\b(time\s?sheets?|invoices?|invoiced)\b", re.I), ("working",)),
     (re.compile(r"\b(requirement\w*|job openings?|openings?|reqs?)\b", re.I), ("requirement",)),
 )
 
@@ -298,6 +300,46 @@ _ROLES = re.compile(r"(?i)(?<!their\s)(?<!with\s)(?<!and\s)\b(?:vendors?|clients
                     r"managers?|staff)\b")
 
 
+# "who sent or received everything", "senders and recipients of all mails", "to whom did we send it": the
+# emails themselves, each with who sent it and who got it, never the list of people in the mailbox.
+_SEND_WORDS = re.compile(r"(?i)\b(?:who|whom)\s+(?:\w+\s+){0,3}?(?:sent|sends?|sending|received|receives?|"
+                         r"receiving|got|gets|wrote|writes|e-?mailed|mailed|forwarded|replied|cc'?d)\b|"
+                         r"\bsenders?\b|\brecipients?\b|\breceivers?\b|\b(?:from|to)\s+whom\b|"
+                         r"\b(?:sent|received)\s+by\s+whom\b")
+# How many emails (or emails counted per month, sender, domain …): counted exactly by the lookup ("answer"), never
+# a table that reads every matching conversation ("how many emails we got each month in 2026, as a table" was
+# once planned as one: about 1,600 AI calls for a count the mailbox gives at once)
+EMAIL_COUNT = re.compile(
+    r"(?i)\b(?:how\s+many|number\s+of|count(?:\s+of)?|total(?:\s+number\s+of)?|the\s+most)\s+(?:\w+\s+){0,2}?"
+    r"(?:e-?mails|e-?mail\s+messages|messages|mails)\b|"
+    r"\b(?:e-?mails|messages|mails)\s+(?:(?:we|i)\s+(?:got|get|received|sent)\s+|came\s+in\s+|were\s+sent\s+)?"
+    r"(?:per|each|every|by)\s+(?:month|year|week|day|quarter|sender|domain|folder|person|vendor|client|company|"
+    r"recipient)\b|\bbusiest\s+(?:month|week|day|year|quarter)\b|"
+    r"\b(?:month|week|day|year|quarter)\s+(?:was|is|were)\s+(?:the\s+)?busiest\b")
+# A question made only of these words asks for every email with its sender and recipients.
+_ALL_MAIL_WORDS = re.compile(r"(?i)^(?:\s|[,?.!/&+-]|\b(?:show|list|give|tell|find|get|me|us|who|whom|all|"
+                             r"everything|every|each|both|and|or|of|the|this|our|my|in|is|are|was|were|has|have|"
+                             r"had|did|do|does|it|them|with|their|mailbox|pst|file|inbox|email|emails|e-mails?|"
+                             r"mails?|messages?|sent|send|sends|received|receive|receives|got|sender|senders|"
+                             r"recipient|recipients|receiver|receivers|from|to|whom|by|please|pls|plz|bro|"
+                             r"what|which|one|ones|that|ever|anything|everyone|everybody)\b)+$")
+
+
+def with_cc(plan: Plan, request: str) -> Plan:
+    """A question about who received emails shows the Cc column too: those people received them as well."""
+    if plan.route == "mails" and _SEND_WORDS.search(request or ""):
+        for c in plan.columns:
+            if c.get("key") == "cc":
+                c["hidden"] = False
+    return plan
+
+
+def asks_all_mail(request: str) -> bool:
+    """ "Who sent or received everything", "senders and recipients of all emails": every email, listed."""
+    text = request or ""
+    return bool(_SEND_WORDS.search(text) and _ALL_MAIL_WORDS.match(text.strip()))
+
+
 def directory_narrows(request: str) -> bool:
     """A question for everyone in the mailbox that also says which of them, or in what order."""
     text = request or ""
@@ -333,7 +375,11 @@ def quick_route(request: str, *, today: date | None = None, stats: dict | None =
         return files_plan_for(text, found_files, today=today, stats=stats)
     # "emails from everyone except rhea", "emails to all vendors": emails, never the list of everyone
     asks_mails = _mail_reading(text) is not None
-    if _DIRECTORY.search(text) and not _TABLE_WORDS.search(text) and not skills.scan(text) and not asks_mails:
+    if asks_all_mail(text):
+        return with_cc(mails_plan_for(text, {"person": None, "direction": "any", "terms": []}, today=today,
+                                      stats=stats), text)
+    if _DIRECTORY.search(text) and not _TABLE_WORDS.search(text) and not skills.scan(text) and not asks_mails \
+            and not _SEND_WORDS.search(text):
         return directory_plan(text)
     found = mails_request(text, known)
     if found is not None:
@@ -2191,7 +2237,7 @@ def fix_dates(d1: date | None, d2: date | None, request: str, stats: dict) -> tu
         # months without day numbers are whole months ("Jan to Jun" is Jan 1 to Jun 30)
         d1 = d1.replace(day=1)
         d2 = d2.replace(day=calendar.monthrange(d2.year, d2.month)[1]) if d2 else None
-    moved = False
+    moved = counted_back = False
     if open_start:
         # "since March": the latest March the mailbox holds, with no end (as the rules read it)
         n1 = _shift_year(d1, last.year - d1.year)
@@ -2202,6 +2248,14 @@ def fix_dates(d1: date | None, d2: date | None, request: str, stats: dict) -> tu
         # a relative date the AI counted from today is counted from the mailbox's last email, as the rules do
         # ("this year" is 2024 in a mailbox that ends in 2024)
         pick = rule_dates(request, last, stats) if relative else None
+        if relative and not (pick and any(pick)):
+            # "this week", "this month", "today": the rules above do not read them. Never a year back (an export
+            # read after its last email made "this week" a week of the year before): the mailbox's last week,
+            # month or day, else the same span ending on its last email
+            pick = relative_dates(request, last)
+            if not any(pick):
+                pick = (date.fromordinal(last.toordinal() - (d2 - d1).days), last)
+            counted_back = True
         if not pick or not any(pick):
             # the latest year the mailbox holds (closed ranges only), else the latest that overlaps it
             span = d2.year - d1.year
@@ -2217,7 +2271,11 @@ def fix_dates(d1: date | None, d2: date | None, request: str, stats: dict) -> tu
             (d1, d2), moved = pick, True
     d1, d2 = _clamped(d1, d2, lo_bound, hi_bound)
     note = None
-    if (d1, d2) != given and d1:
+    if (d1, d2) != given and (d1 or d2) and counted_back:
+        # said so: "this week" is then not this week, but the last one the mailbox holds
+        said = _day_label(d1) if d1 and d1 == d2 else _range_label(d1, d2) if d1 else f"up to {_day_label(d2)}"
+        note = f"Read the dates as {said}, counted back from this mailbox's last email ({_day_label(last)})."
+    elif (d1, d2) != given and d1:
         note = f"Read the dates as {_range_label(d1, d2)}" + \
             (", the latest such dates in this mailbox." if moved else ".")
     return d1, d2, note
@@ -2309,7 +2367,62 @@ def _as_list(data: dict, key: str) -> list:
     return v if isinstance(v, list) else []
 
 
+# Words for kinds of things, never written as such in the emails a question is about: a search for them would
+# find too little ("candidate details" finds no email that does not say "candidate").
+_SEARCH_GENERIC = frozenset("""candidate candidates consultant consultants people person persons details detail list
+lists email emails mail mails message messages info information everyone everybody everything all every each name
+names placement placements data record records received receive sent send sending got get us we our""".split())
+
+
+# Words of events: a table reads events from the emails itself (cues and the AI), so they never narrow its search
+# ("placed" misses the email that says "has joined").
+_SEARCH_EVENT_WORDS = frozenset("""place placed placement placements placing submit submits submitted submission
+submissions submittal submittals interview interviews interviewed interviewing start starts started starting joined
+joining onboard onboarded onboarding offer offers offered accepted hire hired hires hiring selected selection
+confirmed confirmation requirement requirements req reqs""".split())
+_SEARCH_DATE_FIELDS = frozenset({"after", "before", "year", "date", "on", "since", "until"})
+_SEARCH_PEOPLE_FIELDS = frozenset({"from", "to", "cc"})
+
+
+def plan_search(value, route: str, plan: Plan | None = None) -> str:
+    """The AI's search-box query for the question, as the search box will run it: generic words dropped, and ""
+    when nothing is left, the query cannot be read, or the route reads no emails by search (directory, person).
+    Its dates go when the plan has checked dates of its own (every route applies those; the AI's guess of a year
+    in the search can be off by one) and always for a table (its dates are when events happened, not when the
+    emails were sent); a table's search keeps no event or skill words (the table finds those in the emails
+    themselves, in any wording)."""
+    if route in ("directory", "person") or not isinstance(value, str):
+        return ""
+    from . import search as search_mod       # search sits beside askplan; imported here to keep the order light
+    kept = []
+    for m in search_mod._TOKEN.finditer(value[:500]):
+        neg, fld, phrase, word = m.group(1), (m.group(2) or "").lower(), m.group(3), m.group(4)
+        text = (phrase if phrase is not None else word or "").casefold().strip(".,;:!?")
+        if fld in _SEARCH_DATE_FIELDS and (route == "table" or (plan is not None and (plan.date_from or plan.date_to))):
+            continue
+        if not fld and phrase is None and not neg and text in _SEARCH_GENERIC:
+            continue
+        if route == "table" and not neg and fld in ("", "subject", "body") and \
+                (text in _SEARCH_EVENT_WORDS or skills.resolve(text) is not None
+                 or skills.resolve(phrase if phrase is not None else word or "") is not None):
+            continue
+        kept.append(m.group(0))
+    out = search_mod.ask_check(" ".join(kept))
+    if plan is not None and route in ("mails", "files") and any(
+            (m.group(2) or "").lower() in _SEARCH_PEOPLE_FIELDS and not m.group(1)
+            for m in search_mod._TOKEN.finditer(out)):
+        plan.direction = "any"    # the search names who sent or got them; a direction on top could only empty it
+    return out
+
+
 def validate(data: dict, request: str, stats: dict, today: date) -> Plan:
+    """_validate, with the AI's search-box query for the question (plan_search)."""
+    plan = _validate(data, request, stats, today)
+    plan.search = plan_search(data.get("search"), plan.route, plan)
+    return plan
+
+
+def _validate(data: dict, request: str, stats: dict, today: date) -> Plan:
     """The PLAN answer checked and normalised in code (5.2). Raises ValueError/TypeError/KeyError when the
     answer is unusable (the caller retries, then falls back to the rules)."""
     route = data.get("route")
@@ -2318,6 +2431,10 @@ def validate(data: dict, request: str, stats: dict, today: date) -> Plan:
     note = _clean(data.get("note"), 200) or None
     if route == "unsupported":
         route = "answer"         # nothing is refused: a question PLAN cannot place is answered in words
+    if route == "directory" and _SEND_WORDS.search(request or ""):
+        route = "mails"          # who sent or received them: the emails, each with its sender and recipients
+    if route == "table" and EMAIL_COUNT.search(request or ""):
+        route = "answer"         # emails counted (also "as a table"): the lookup counts them exactly at once
     if route == "directory":
         plan = directory_plan(request)
         plan.source = "ai"
@@ -2366,6 +2483,9 @@ def validate(data: dict, request: str, stats: dict, today: date) -> Plan:
         plan.skills, plan.skill_words, plan.company = families, words, company
         plan.extra_terms = _sanitised([*extra_terms, *own], 40, MAX_EXTRA_TERMS)
         plan.date_from, plan.date_to = (d1.isoformat() if d1 else None), (d2.isoformat() if d2 else None)
+        # when the dates say: the emails' own ("emails from May") are the lookup's search dates, an event's
+        # ("who started in March") never (the email telling it may be sent before)
+        plan.date_meaning = data.get("date_meaning") if data.get("date_meaning") in ("event", "email") else "email"
         plan.assumptions, plan.note = assumptions, None
         return plan
     row_kind = default_row_kind(route, events, request, data.get("row_kind"))
@@ -2414,7 +2534,7 @@ def validate(data: dict, request: str, stats: dict, today: date) -> Plan:
         if company and not who:
             plan.person = company          # "emails we sent to Northwind": the company, by its domain
         plan.assumptions = [a for a in assumptions if a != skill_note]
-        return plan
+        return with_cc(plan, request)
     # PLAN's sentence describes PLAN's row kind; when code chose another, say what one row now is.
     row_definition = (_clean(data.get("row_definition"), 200) if row_kind == data.get("row_kind") else "") \
         or _row_phrase(row_kind)
@@ -2698,9 +2818,9 @@ def rules_plan(request: str, today: date, stats: dict) -> Plan:
         plan = mails_plan_for(text, found, today=today, stats=stats, source="rules")
         plan.assumptions = [RULES_ASSUMPTION]
         return plan
-    if _mail_reading(text) is not None:
-        # emails asked for with words the rules do not read ("except from ben", "with attachments"): answered in
-        # words from the best-matching emails, never as a list that leaves those words out
+    if _mail_reading(text) is not None or EMAIL_COUNT.search(text):
+        # emails asked for with words the rules do not read ("except from ben", "with attachments"), or counted:
+        # answered in words from the best-matching emails, never as a list that leaves those words out
         plan = answer_plan(text, source="rules")
         plan.assumptions = [RULES_ASSUMPTION]
         return plan

@@ -7,7 +7,7 @@ import json
 import pytest
 
 from fake_ai import FakeClock
-from pstviewer import askjob, ratelimit
+from pstviewer import askjob, config, ratelimit
 from pstviewer.aitypes import ChatResult, QuotaExhausted, RateHeaders, RateLimited, Usage
 from pstviewer.ratelimit import DAY, LIMITS_MAX_AGE, Ledger, Limiter
 
@@ -306,10 +306,15 @@ class _EtaStore:
         return self.seconds
 
 
-def _eta_job(tmp_path, clock, *, paid, queued, seconds=None):
+def _eta_job(tmp_path, clock, *, paid, queued, seconds=None, same_batches=False):
+    """same_batches: the free plan's batch sizes kept on a paid plan (as when the site's owner set them)."""
+    import dataclasses
     from pstviewer.askstore import JobLimits
     job = askjob._Job.__new__(askjob._Job)
-    job.store, job.limits, job.provider = _EtaStore(queued, seconds), JobLimits.from_config(), None
+    limits = JobLimits.from_config()
+    if same_batches:
+        limits = dataclasses.replace(limits, batch_set=frozenset(askjob.PAID_BATCH))
+    job.store, job.limits, job.provider = _EtaStore(queued, seconds), limits, None
     job.limiter = limiter(tmp_path, clock)
     if paid:
         job.limiter.after(answer(clock, tpm=250_000, rpd=500_000))
@@ -323,9 +328,14 @@ def test_paid_time_estimate_counts_each_call(tmp_path, clock):
     calls = round(free_s / 60)                                # free plan: one call a minute
     assert calls >= 100
     assert paid_s < free_s                                    # the paid plan is faster...
-    assert paid_s >= calls * askjob.CALL_SECONDS - 1          # ...but each call still takes its time
-    slow = _eta_job(tmp_path / "s", clock, paid=True, queued=400, seconds=10.0)
-    assert slow.eta()[0] >= calls * 10 - 1                    # this ask's own measured call time wins
+    at_once = paid.parallel()                                 # calls sent at once on a paid plan
+    assert at_once == max(1, config.AI_CONCURRENCY)
+    same = _eta_job(tmp_path / "q", clock, paid=True, queued=400, same_batches=True)
+    same_s = same.eta()[0]
+    assert same_s >= calls * askjob.CALL_SECONDS / at_once - 1   # ...but each call still takes its time
+    assert paid_s < same_s                                    # bigger batches: fewer calls, sooner done
+    slow = _eta_job(tmp_path / "s", clock, paid=True, queued=400, seconds=10.0, same_batches=True)
+    assert slow.eta()[0] >= calls * 10 / at_once - 1          # this ask's own measured call time wins
 
 
 def test_store_call_seconds(tmp_path):

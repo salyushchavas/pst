@@ -141,6 +141,8 @@ def _check_request(req: ChatRequest) -> None:
 
 
 def _request_chars(req: ChatRequest) -> int:
+    if req.tools:
+        return len(req.system) + len(req.user) + len(json.dumps(list(req.tools), separators=(",", ":")))
     return len(req.system) + len(req.user) + len(json.dumps(req.schema, separators=(",", ":")))
 
 
@@ -205,7 +207,8 @@ class GroqProvider:
     __str__ = __repr__
 
     def body(self, req: ChatRequest) -> dict:
-        """The request body: exactly these keys (no tools, stream, reasoning_format, logprobs, n, seed, user)."""
+        """The request body: exactly these keys (no stream, reasoning_format, logprobs, n, seed, user). A request
+        with functions (req.tools) gets them in place of the strict JSON schema: the reply calls one, or is text."""
         body = {
             "model": self.model,
             "messages": [{"role": "system", "content": req.system}, {"role": "user", "content": req.user}],
@@ -215,6 +218,12 @@ class GroqProvider:
             "max_completion_tokens": max_output(self, req),
             "reasoning_effort": req.effort,
         }
+        if req.tools:
+            del body["response_format"]
+            body["tools"] = list(req.tools)
+            # a step is a call; the answer may be the reply's own text. "none" when only the answer can be taken:
+            # the functions are still sent (the cached prefix holds), and a call is refused by the service
+            body["tool_choice"] = req.tool_choice if req.tool_choice in ("auto", "none") else "auto"
         if self.send_include_reasoning:
             body["include_reasoning"] = False
         return body
@@ -248,24 +257,35 @@ class GroqProvider:
             raise _unavailable(type(e).__name__) from None
         except ValueError:
             raise Refused("The AI service address is not valid.") from None
-        return self._result(raw, headers, int((time.monotonic() - started) * 1000))
+        return self._result(raw, headers, int((time.monotonic() - started) * 1000), tools=bool(req.tools))
 
-    def _result(self, raw: bytes, headers: RateHeaders, ms: int) -> ChatResult:
+    def _result(self, raw: bytes, headers: RateHeaders, ms: int, *, tools: bool = False) -> ChatResult:
         if len(raw) > MAX_BODY:
             raise BadOutput("The AI service's answer was too large.")
         try:
             payload = json.loads(raw)
             choice = payload["choices"][0]
-            content = choice["message"]["content"]
+            content = choice["message"].get("content")
+            calls = choice["message"].get("tool_calls")
             finish = str(choice.get("finish_reason") or "")
-        except (ValueError, KeyError, IndexError, TypeError):
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             raise BadOutput() from None
         usage = _usage(payload.get("usage"))
         if finish == "length":
-            raise OutputTruncated(usage=usage)
+            # a reply written as text keeps what it wrote (the lookup keeps its whole lines if asking again fails)
+            partial = content if tools and not calls and isinstance(content, str) else ""
+            raise OutputTruncated(usage=usage, partial=partial)
         try:
-            data = json.loads(content)
-        except (TypeError, ValueError):
+            if calls:
+                data = _called(calls)
+            elif tools:
+                # no call: the reply's text is the answer ({"content": …}); an empty reply is no answer
+                if not isinstance(content, str) or not content.strip():
+                    raise ValueError("empty")
+                data = {"content": content}
+            else:
+                data = json.loads(content)
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError):
             raise BadOutput(usage=usage) from None
         if not isinstance(data, dict):
             raise BadOutput(usage=usage)
@@ -278,7 +298,7 @@ class GroqProvider:
         """Map an HTTP error to 5.5. The error message is read in memory only, to find a day signal, a
         "try again in" time or an include_reasoning complaint; it is never stored, logged or raised."""
         status = e.code
-        code = etype = message = ""
+        code = etype = message = failed = ""
         draft = None
         try:
             body = json.loads(e.read(MAX_ERROR_BODY) or b"{}")
@@ -286,7 +306,9 @@ class GroqProvider:
             if isinstance(err, dict):
                 code, etype = _safe_code(err.get("code")), _safe_code(err.get("type"))
                 message = str(err.get("message") or "")
-                draft = _draft(err.get("failed_generation")) if code == "json_validate_failed" else None
+                bad = code in ("json_validate_failed", "tool_use_failed")
+                draft = _draft(err.get("failed_generation"), calls=code == "tool_use_failed") if bad else None
+                failed = _failed_shape(err.get("failed_generation"), message) if bad else ""
         except (OSError, ValueError, http.client.HTTPException):
             pass
         finally:
@@ -294,6 +316,7 @@ class GroqProvider:
         error = self._error_for(status, code, message, e.headers)
         if isinstance(error, BadOutput):
             error.draft = draft
+            error.failed_shape = failed
         error.http_status = status
         error.error_code = code or etype
         return error
@@ -315,7 +338,7 @@ class GroqProvider:
         if status == 413:
             return RequestTooLarge()
         if status == 400:
-            if code == "json_validate_failed":
+            if code in ("json_validate_failed", "tool_use_failed"):
                 return BadOutput("The AI service's answer did not match the expected form.")
             if code == "context_length_exceeded":
                 return RequestTooLarge()
@@ -335,14 +358,100 @@ _OUTPUT_LIMIT = re.compile(r"(?i)output tokens per minute\b[^:]*:\s*limit\s+(\d{
 MIN_OUTPUT_CAP = 512
 
 
-def _draft(raw) -> dict | None:
-    """The answer a json_validate_failed error carries (Groq's failed_generation), as a JSON object, else None."""
+def _called(calls) -> dict:
+    """The function calls of an answer as data: the first as {"step": its name, **its arguments}; any further ones
+    (a model may make several in one reply), in order, under "_more" (one that cannot be read is left out)."""
+    first = _call_data(calls[0])
+    more = []
+    for c in calls[1:8]:
+        try:
+            more.append(_call_data(c))
+        except (TypeError, ValueError, KeyError, AttributeError):
+            continue
+    return {**first, "_more": more} if more else first
+
+
+def _call_data(call) -> dict:
+    fn = call["function"]
+    args = fn.get("arguments") or "{}"
+    args = json.loads(args) if isinstance(args, str) else args
+    if not isinstance(args, dict) or not isinstance(fn.get("name"), str):
+        raise ValueError("not a call")
+    return {**args, "step": function_name(fn["name"])}
+
+
+def function_name(name: str) -> str:
+    """A function's name as gpt-oss sometimes writes it ("functions.search", "search<|channel|>commentary",
+    "to=functions.read"): the name itself, in lower case."""
+    n = re.split(r"<\||\s", str(name or "").strip(), maxsplit=1)[0]
+    return re.sub(r"^(?:to=)?(?:functions\.)?", "", n).lower()
+
+
+_TO_FUNCTION = re.compile(r"\bto=(?:functions\.)?([A-Za-z_]+)[^{]{0,80}?<\|message\|>\s*(\{.*\})", re.S)
+_PAREN_CALL = re.compile(r"\A\s*(?:functions\.)?([A-Za-z_]+)\s*\(\s*(\{.*\})\s*\)\s*;?\s*\Z", re.S)
+
+
+def call_in_text(text) -> dict | None:
+    """A function call written out as the reply's text instead of made: JSON {"name", "arguments"}, gpt-oss's own
+    "to=functions.read … <|message|>{…}", or read({…}) as the whole reply. {"step": its name, **its arguments},
+    else None (the caller checks the name is one of its functions)."""
+    if not isinstance(text, str) or len(text) > MAX_ERROR_BODY:
+        return None
+    t = text.strip()
+    m = _TO_FUNCTION.search(t) or _PAREN_CALL.match(t)
+    if m:
+        args = _json_object(m.group(2))
+        return {**args, "step": function_name(m.group(1))} if args is not None else None
+    data = _json_object(t) if t.startswith("{") and t.endswith("}") else None
+    if data is not None and isinstance(data.get("name"), str):
+        args = data.get("arguments", data.get("parameters"))
+        args = _json_object(args) if isinstance(args, str) else args
+        if isinstance(args, dict):
+            return {**args, "step": function_name(data["name"])}
+    return None
+
+
+def _json_object(text) -> dict | None:
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _failed_shape(raw, message: str) -> str:
+    """What a refused answer looked like, by shape only (for the log; never a word of it): its length, whether
+    it is JSON, and whether it looks like a function call or the model's channel markers."""
+    if not isinstance(raw, str):
+        return "none" + (" (message says tool)" if re.search(r"(?i)\btool\b", message or "") else "")
+    kinds = []
+    if re.search(r"to=functions\.|<\|call\|>|<\|channel\|>|\"name\"\s*:\s*\"(?:search|read|count|thread)", raw):
+        kinds.append("call")
+    t = raw.strip()
+    if t.startswith("{"):
+        try:
+            json.loads(t)
+            kinds.append("json")
+        except ValueError:
+            kinds.append("json-broken" if t.rstrip().endswith("}") else "json-cut")
+    elif t:
+        kinds.append("text")
+    return f"{len(raw)} chars " + "+".join(kinds or ["empty"])
+
+
+def _draft(raw, *, calls: bool = False) -> dict | None:
+    """The answer a json_validate_failed error carries (Groq's failed_generation), as a JSON object, else None.
+    calls: a tool_use_failed error, whose draft may be a call written in the model's own markers."""
     if not isinstance(raw, str) or len(raw) > MAX_ERROR_BODY:
         return None
     try:
         data = json.loads(raw)
     except ValueError:
-        return None
+        # a call in gpt-oss's own markers ("to=functions.read … <|message|>{…}")
+        return call_in_text(raw) if calls else None
+    if isinstance(data, dict) and isinstance(data.get("name"), str) and isinstance(data.get("arguments"), dict):
+        # a function call the service would not take (tool_choice "none", or a name it does not know)
+        return {**data["arguments"], "step": function_name(data["name"])}
     return data if isinstance(data, dict) else None
 
 
@@ -488,7 +597,7 @@ def _wait(limiter: Limiter, seconds: float, why: str, should_stop: Callable[[], 
 
 
 def _purpose(req: ChatRequest) -> str:
-    return req.purpose if req.purpose in ("plan", "extract", "refine", "answer", "smoke") else "other"
+    return req.purpose if req.purpose in ("plan", "extract", "refine", "answer", "agent", "smoke") else "other"
 
 
 # Expected on the free plan and handled by waiting, pausing or splitting: logged at INFO, not as warnings.
@@ -502,8 +611,8 @@ def _log_failure(req: ChatRequest, e: AIError) -> None:
 
 # ------------------------------------------------------------------ live smoke test
 def smoke(provider: Provider) -> list[dict]:
-    """Live test only: one tiny request with each real schema (plan, extract, refine, answer), so the service itself
-    checks every schema shape. Returns counts and statuses only, never content."""
+    """Live test only: one tiny request with each real schema (plan, extract, refine, answer) and the lookup's
+    functions (agent), so the service itself checks every shape. Returns counts and statuses only, never content."""
     return [_smoke_one(provider, req) for req in _smoke_requests()]
 
 
@@ -541,7 +650,20 @@ def _smoke_requests() -> list[ChatRequest]:
             "refine", prompts.refine_schema([c["key"] for c in columns]), 700),
         req("answer", prompts.ANSWER_SYSTEM, prompts.answer_user("When did Nikhil Varmaan start?", date(2024, 7, 1),
                                                                  [unit]), "answer", prompts.answer_schema(), 700),
+        _smoke_agent(),
     ]
+
+
+def _smoke_agent() -> ChatRequest:
+    """A lookup step (askagent): the functions sent in place of a schema, the reply one call or text."""
+    from . import askagent
+    head = askagent.head("How many emails did Northwind send us?", date(2024, 7, 1), "recruiter@acmetalent.test",
+                         {"n_items": 220, "date_from": "2023-01-02", "date_to": "2024-06-30"})
+    user = head + "\nSteps left: 4. Call the next function, or answer when you can."
+    fns = askagent.functions()
+    return ChatRequest(purpose="agent", system=askagent.SYSTEM, user=user, schema_name="agent",
+                       schema=askagent.schema(), max_output_tokens=700, effort="low", tools=fns,
+                       est_input_tokens=estimate_tokens(askagent.SYSTEM + user + json.dumps(list(fns))))
 
 
 def _smoke_one(provider: Provider, req: ChatRequest) -> dict:

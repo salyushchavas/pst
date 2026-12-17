@@ -18,10 +18,11 @@ from datetime import date, timedelta
 from . import skills
 from .askplan import events_phrase, skill_labels, what_text
 from .askstore import Link, Plan, Ranked
-from .cues import EVENT_DOC_TYPES, PLACED_EVENTS, PLACEMENT_TYPES
+from .cues import EVENT_DOC_TYPES, PLACED_EVENTS, PLACED_OR_WORKING, PLACEMENT_TYPES
 from .emlbuild import full_text
 from .mask import Masker
 from .people import own_mentions
+from . import search as search_mod
 from .search import _fts_term
 from .textutil import emails_in, loose, name_key, signature_lines, split_quoted, strip_subject_prefixes
 
@@ -85,7 +86,7 @@ def event_targets(events: list[str]) -> tuple[frozenset[str], frozenset[str]]:
     placed or started. With no events: placements, submissions and interviews."""
     evs: set[str] = set()
     for e in events or DEFAULT_EVENTS:
-        evs |= set(PLACED_EVENTS) if e == "placed" else {e}
+        evs |= set(PLACED_OR_WORKING) if e == "placed" else {e}
     docs: set[str] = set()
     for e in evs:
         docs |= set(EVENT_DOC_TYPES.get(e, ()))
@@ -704,7 +705,56 @@ def _singular(phrase: str) -> str:
 
 def run(conn: sqlite3.Connection, plan: Plan, *, exclude_convs: set[str] = frozenset()) -> FunnelResult:
     """Every conversation that matches the plan, ranked (conn has ix attached)."""
-    return _Funnel(conn, plan, set(exclude_convs)).run()
+    return searched(conn, plan, _Funnel(conn, plan, set(exclude_convs)).run())
+
+
+SEARCH_STAGE = "emails the search for your question finds"
+
+
+def search_convs(conn: sqlite3.Connection, plan: Plan) -> list[str] | None:
+    """The conversations holding an email the plan's search finds (the AI's search-box query, run as the search
+    box runs it), newest first; None when the plan has no search."""
+    q = getattr(plan, "search", "")
+    if not q:
+        return None
+    try:
+        clause, args = search_mod.ask_clause(q, has_index=True)
+        rows = conn.execute(f"""SELECT f.conv, max(i.date) FROM ix.item_flags f JOIN items i ON i.id = f.item_id
+                                WHERE {clause} GROUP BY f.conv ORDER BY max(i.date) DESC, f.conv""", args).fetchall()
+    except (search_mod.SearchError, sqlite3.OperationalError):
+        return None
+    return [r[0] for r in rows if r[0]]
+
+
+def searched(conn: sqlite3.Connection, plan: Plan, res: FunnelResult, *, fill: int = 0) -> FunnelResult:
+    """Only the conversations the plan's search finds, in the funnel's order. fill: when none of the funnel's
+    are among them (a written answer whose words no found email holds), up to this many of the search's own,
+    newest first, stand in: the search is what the question asked for."""
+    convs = search_convs(conn, plan)
+    if convs is None:
+        return res
+    allowed = set(convs)
+    kept = [r for r in res.ranked if r.conv in allowed]
+    if not kept and fill and convs:
+        idx = _Index(conn)
+        conv_items = idx.conv_items(convs[:fill])
+        for conv in convs[:fill]:
+            its = conv_items.get(conv) or []
+            days = [it.day for it in its if it.day]
+            kept.append(Ranked(conv=conv, rank=0, score=0.0, match="found by the search",
+                               item_ids=sorted(it.item_id for it in its)[:MAX_IDS], cids=[],
+                               title=strip_subject_prefixes(its[0].subject if its else "")[:MAX_TITLE],
+                               first_date=min(days, default=""), last_date=max(days, default="")))
+    for n, r in enumerate(kept, start=1):
+        r.rank = n
+    links = res.links
+    if links:
+        frag, arg = _in(sorted({lk.item_id for lk in links}))
+        conv_of = dict(conn.execute(f"SELECT item_id, conv FROM ix.item_flags WHERE item_id IN {frag}", (arg,)))
+        links = [lk for lk in links if conv_of.get(lk.item_id) in allowed]
+    stages = [*res.stages, {"n": 8, "name": "search", "label": SEARCH_STAGE, "count": len(kept)}]
+    return FunnelResult(ranked=kept, stages=stages, piles=res.piles, links=links, matched=res.matched,
+                        set_aside=res.set_aside)
 
 
 # --------------------------------------------------------------------------------------------- written answers
@@ -986,6 +1036,14 @@ def _typed_inside(word: str, question: str) -> bool:
 def top_conversations(conn: sqlite3.Connection, plan: Plan, *, limit: int = 12,
                       fallback: bool = True, exact: frozenset[str] = frozenset(),
                       question: str = "") -> FunnelResult:
+    """_top_conversations, kept to the conversations the plan's search finds (see searched)."""
+    res = _top_conversations(conn, plan, limit=limit, fallback=fallback, exact=exact, question=question)
+    return searched(conn, plan, res, fill=max(limit, 12))
+
+
+def _top_conversations(conn: sqlite3.Connection, plan: Plan, *, limit: int = 12,
+                       fallback: bool = True, exact: frozenset[str] = frozenset(),
+                       question: str = "") -> FunnelResult:
     """The conversations that best match a question to answer in words (no staffing bias, no mass-mail set
     aside): ranked by how many of the words they hold, then by how many in the words' own forms rather than
     _more_forms, then by not being mass mail, then by text relevance.

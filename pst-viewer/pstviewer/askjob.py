@@ -17,16 +17,18 @@ import logging
 import math
 import re
 import sqlite3
+import threading
 import time
+from concurrent.futures import Future
 from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from . import (askchat, askplan, askread, config, files, funnel, indexdb, llm, mails, people, prompts, refine, skills,
-               table, textutil, units, verify)
+from . import (askagent, askchat, askplan, askread, config, files, funnel, indexdb, llm, mails, people, prompts,
+               refine, search, skills, table, textutil, units, verify)
 from .aitypes import (AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated, ProviderUnavailable,
                       QuotaExhausted, Refused, RequestTooLarge, Stopped, TlsFailed)
-from .askstore import AskStore, JobLimits, Plan, Task, Unit
+from .askstore import AskStore, JobLimits, Plan, Row, Task, Unit
 from .mask import Masker
 from .ratelimit import MINUTE_SHARE, Ledger, Limiter
 
@@ -72,7 +74,25 @@ LABEL_UNSUPPORTED = "Not answered: Ask answers only from the emails in this mail
 LABEL_ANSWERING = "Reading the conversations that match best…"
 ANSWER_CONVS = 12             # conversations a written answer may read (as many as fit in one request)
 ANSWER_PAID_REQUEST = 16_000  # one answer request's tokens on a paid plan (the free plan's request size otherwise)
+# Reading batches on a paid plan. The free plan's sizes keep each request under its 8,000 tokens a minute, so
+# every few emails repeat the whole instructions (about 1,300 tokens). A paid plan allows far bigger requests:
+# the same emails go in about a third as many requests, and the instructions are sent that much less often.
+# A size the site's owner set (JobLimits.batch_set) stays as set.
+PAID_BATCH = {"units_per_call": 8, "data_tokens": 7000, "max_request_tokens": 16_000, "max_output_tokens": 4000}
+# What a request holds besides its emails (instructions, JOB lines, schema: about 1,520 tokens), with room to spare,
+# and how much larger email text can come out when the request is counted (at 3.2 characters a token) than when
+# its units were cut (at the ledger's learned rate, up to 4.5): every grown batch still fits its request.
+PAID_RESERVE = 1800
+PAID_CPT_MARGIN = 1.4
 NO_ANSWER = "The AI service could not answer from these emails. Ask again, or say it another way."
+# The lookup ran (it searched or read) and ended with no answer written: the service did answer, with calls
+NO_ANSWER_LOOKED = ("The AI looked through the emails but did not write an answer from them. Ask again, or say it "
+                    "another way.")
+LABEL_NO_ANSWER_LOOKED = "Not answered: the AI looked through the emails but wrote no answer."
+# An answer the check left wholly out: every value in it was missing from the emails the AI was shown
+NOT_CONFIRMED = "The details could not be confirmed from the emails, so none is shown."
+LABEL_NOT_CONFIRMED = "Not confirmed: the details could not be confirmed from the emails."
+LABEL_AGENT_PARTIAL = "Not answered yet: the answer was not written."
 WHY_STOPPED = "Stopped by you."
 WHY_DEADLINE = "This mailbox session is ending."
 WHY_QUOTA = "The free AI allowance will not return before this file is deleted."
@@ -91,7 +111,8 @@ CALL_OVERHEAD = 1250
 CALL_REASONING = 330
 CALL_ANSWER = 450             # the rows one reading call writes, on average
 ESTIMATE_SAMPLE = 24          # conversations cut into units to estimate a read's size (the rest are scaled)
-PAID_TOKENS_PER_MINUTE = 130_000   # measured on Groq's Dev tier, one call at a time
+PAID_TOKENS_PER_MINUTE = 130_000
+AHEAD_MARGIN = 90           # seconds before the deadline when no more calls are sent ahead   # measured on Groq's Dev tier, one call at a time
 TYPICAL_UNIT = 900
 TYPICAL_EMAILS = 4
 # Seconds one reading call takes, for the time estimate until this ask has its own (measured live on
@@ -100,6 +121,20 @@ TYPICAL_EMAILS = 4
 CALL_SECONDS = 4.0
 REFUSED_NOTE = "the AI service refused this request"
 SAFETY_MARGIN_S = 60
+# A Moderate read of this many conversations or more (a table of every matching conversation), or of more than
+# BIG_READ_MIN estimated to cost more than config.AI_CONFIRM_COST, shows what it will send and cost first and
+# starts when Start reading is pressed, as In depth does (confirm_step). Smaller reads are never estimated.
+BIG_READ_CONVS = 150
+BIG_READ_MIN = 40
+# The free plan has a day of tokens, shared by everyone on the site (each browser at most config.ASK_USER_SHARE of
+# it): a read of a few dozen conversations can use it all. There a Moderate read waits for Start too when its
+# estimate is more than this browser can still spend today, or more than FREE_READ_DAY_SHARE of what is left of
+# the day: it would stop partway and lock the person out until tomorrow. Smaller reads start at once.
+FREE_READ_DAY_SHARE = 0.4
+FREE_ESTIMATE_MIN = 5           # free plan: fewer conversations than this start at once, unestimated
+# the Start card and its chat line when a read needs more than this browser's share has left today (a fact, no advice)
+OVER_SHARE = "That is more than your share has left today: the reading would stop part-way."
+SHARE_MARGIN = 1.25             # the estimate scales a sample: a read near the limit is read as over it
 
 
 class _Exit(Exception):
@@ -167,9 +202,15 @@ def confirm_label(est: dict) -> str:
     what = "every conversation" if est.get("deep") else "what the search found"
     cost = est.get("cost") or 0
     money = "under $0.01" if cost < 0.01 else f"${cost:,.2f}"
+    day = est.get("day_pct")
+    left = int(est.get("share_left_pct") or 0)
+    share = (f" That is about {day}% of today's AI allowance" +
+             (f" (your share is {est['share_pct']}%)" if est.get("share_pct") else "") +
+             (f", about {left}% of what your share has left" if left else "") + "." +
+             (f" {OVER_SHARE}" if left > 100 else "")) if day else ""
     return (f"Ready to read {what}: {_count(est.get('convs'), 'conversation')} ({_count(est.get('emails'), 'email')}, "
             f"{_count(est.get('atts'), 'attachment')}), about {_tokens(int(est.get('tokens') or 0))} tokens, about "
-            f"{money} and {_duration(60 * int(est.get('minutes') or 1))}. Press Start reading.")
+            f"{money} and {_duration(60 * int(est.get('minutes') or 1))}.{share} Press Start reading.")
 
 
 def _tag(ask_dir: Path) -> str:
@@ -187,6 +228,12 @@ def _event_noun(events: list[str]) -> str:
     return {"placements": "placement", "submissions": "submission", "interviews": "interview", "offers": "offer",
             "requirements": "requirement", "starts": "start", "accepted offers": "accepted offer"}.get(
         phrase, "matching event")
+
+
+def _event_nouns(plan) -> tuple[str, str]:
+    """The table's rows as a count names them: ("placement", "placements"), else ("row", "rows")."""
+    noun = _event_noun(list(getattr(plan, "events", None) or []))
+    return ("row", "rows") if noun == "matching event" else (noun, noun + "s")
 
 
 class _Job:
@@ -213,10 +260,12 @@ class _Job:
         self.round = 0
         self.sent: set[str] | None = None
         self.requeued: set[str] = set()
+        self.ahead: _Ahead | None = None     # reading calls sent ahead on a paid plan
         self.current: Task | None = None
         self.answered = False         # the service answered the current task this round (a cut-off answer too)
         self.last_state: str | None = None
         self.noted = False
+        self.usage0 = 0               # this question's tokens when the round started (read_room)
         self.narrowing = False        # the question's own narrowing of its list is being made
         self.broke: str | None = None  # "auth" or "tls": the AI service refused this server during a list change
 
@@ -241,6 +290,9 @@ class _Job:
         # what was left out of the conversations read is told with the answer (left_out), not here: this label
         # ends with why the reading stopped
         label = f"Read {_n(cp['read'])} of {_count(rc['all'], 'matching conversation')}. {why}"
+        if self.store.get("agent") and self.store.get("answer") is None:
+            # looked up by the AI step by step: no conversations are counted ("Read 0 of 0 …" said nothing true)
+            label = f"{LABEL_AGENT_PARTIAL} {why}"
         self.set_state("partial", label, why=None, resume_at=None, note=None, **self.progress())
         self.store.event("partial", label=label)
         self.end_refines(why)
@@ -295,8 +347,14 @@ class _Job:
             raise _Fail("ai_off", LABEL_AI_OFF)
         model = getattr(self.provider, "model", "") or ""
         started = time.monotonic()
+        sent = self.ahead.take(req) if self.ahead is not None else None
         try:
-            result = llm.call(self.provider, self.limiter, req, should_stop=self.should_stop, on_wait=self.on_wait)
+            if sent is not None:
+                fut, started = sent
+                result = fut.result()
+            else:
+                limiter = self.ahead.limiter if self.ahead is not None else self.limiter
+                result = llm.call(self.provider, limiter, req, should_stop=self.should_stop, on_wait=self.on_wait)
         except (BadOutput, OutputTruncated, Refused, RequestTooLarge) as e:
             self.store.add_usage(req.purpose, model, getattr(e, "usage", None),
                                  int((time.monotonic() - started) * 1000), e.code, self.round)
@@ -320,12 +378,22 @@ class _Job:
     # ------------------------------------------------------------------ the round
     def run(self) -> int:
         try:
+            return self._run()
+        finally:
+            if self.ahead is not None:
+                self.ahead.close()
+
+    def _run(self) -> int:
+        try:
             self.start_round()
             self.plan_step()
             if self.plan.route == "answer":
+                if self.uses_agent():
+                    return self.agent_step()
                 return self.answer_step()
             self.timeline_step()
             self.search_step()
+            self.changes_before_start()
             self.confirm_step(self.store.ranked("queued"))
             return self.task_loop()
         except _Exit as e:
@@ -380,6 +448,7 @@ class _Job:
         self.conn = indexdb.open_mail(self.session_dir)
         if not indexdb.has_index(self.conn):
             raise _Fail("index", LABEL_NO_INDEX)
+        self.usage0 = self._tokens_sent()
         model = getattr(self.provider, "model", "") or "default"
         self.ledger = Ledger(self.ledger_path, model)
         self.limiter = Limiter(self.ledger, tpm=self.limits.tpm, rpd=self.limits.rpd, tpd=self.limits.tpd,
@@ -402,7 +471,10 @@ class _Job:
             elif self.store.get("kind") == "files":
                 plan = _files_plan_for(request, self.conn, self.today)
             else:
-                plan = askplan.quick_route(request, today=self.today, stats=mails.mailbox_dates(self.conn))
+                # the AI reads the question first (config.ASK_AI_FIRST); the rules only without it
+                ai_first = config.ASK_AI_FIRST and self.provider is not None
+                plan = None if ai_first else \
+                    askplan.quick_route(request, today=self.today, stats=mails.mailbox_dates(self.conn))
                 if plan is None:
                     try:
                         plan = askplan.make_plan(request, askplan.mailbox_stats(self.conn), self.call, self.today)
@@ -587,6 +659,220 @@ class _Job:
         self.store.put("also_found", matches[1:6])
 
     # ------------------------------------------------------------------ a question answered in words
+    # ------------------------------------------------------------------ the AI looks things up (route "answer")
+    def uses_agent(self) -> bool:
+        """A question answered in words: the AI searches, counts and reads the emails itself (askagent), unless In
+        depth was chosen (every conversation is read, round after round: answer_step) or the ask was begun the
+        old way. Decided once, when the ask first answers."""
+        if self.store.get("agent") is not None:
+            return bool(self.store.get("agent"))
+        if self.store.get("answer") is not None or self.store.get("searched") is not None:
+            return False
+        use = bool(config.ASK_AGENT) and not self.deep()
+        self.store.put("agent", use)
+        return use
+
+    def agent_step(self) -> int:
+        """The answer the AI works out step by step (askagent.run), stored with the emails it cites; then the
+        changes typed after it (a row removed, "as a pdf"), each by one REFINE call, as for every list."""
+        if self.provider is None:
+            raise _Fail("ai_off", LABEL_AI_OFF)
+        plan = self.plan
+        if not plan.columns:
+            plan.columns = mails.mail_columns()
+            self.store.save_plan(plan)
+        if self.store.get("answer") is None:
+            self.set_state("reading", askagent.LABELS["think"])
+            final = self.agent_answer()
+            self.store_agent_answer(final)
+            # no checkpoint here: the answer is whole, and a Stop pressed while it was written (or the session's
+            # end) never turns it into a partial one. Typed changes below still see both (list_stop); the
+            # manager clears a Stop flag left behind.
+        self.list_changes()
+        raise _Exit(EXIT_DONE)
+
+    def agent_answer(self) -> askagent.Final:
+        request = str(self.store.get("request", "") or "")
+        base = getattr(self, "_base_limits", None) or self.limits
+        room = askread.max_output(base, getattr(self.provider, "output_cap", None))
+        # an owner's per-minute cap on a paid key stays in force (the limiter's tpm): a lookup never sizes past it
+        size = askagent.sizes(self._paid(), base.max_request_tokens, room,
+                              tpm=int(getattr(getattr(self, "limiter", None), "tpm", 0) or 0))
+        box = askagent.Mailbox(self.conn, size, tz_min=textutil.tz_minutes(self.store.get("tz_min")),
+                               cpt=self.ledger.chars_per_token(), today=self.today)
+        owner = indexdb.owner(self.conn).get("email") or ""
+        hint = agent_hint(self.plan)
+        earlier, seen = self.earlier()
+        # the emails the earlier answer cites ([#id] in it): this question may open them again ("the second one")
+        if seen:
+            box.ids |= {r[0] for r in self.conn.execute(
+                "SELECT id FROM items WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(seen),))}
+        head = askagent.head(request, self.today, owner, box.stats(), earlier, hint)
+        stored = self.store.get("agent_steps")
+        steps = list(stored) if isinstance(stored, list) else []
+
+        def label(text: str) -> None:
+            self.set_state("reading", text, **self.progress())
+
+        try:
+            try:
+                return askagent.run(self.call, box, question=request, head_text=head, steps=steps,
+                                    save=lambda st: self.store.put("agent_steps", st), label=label,
+                                    checkpoint=self.checkpoint)
+            finally:
+                self.limiter.release_probe()
+        except askagent.Stop as e:
+            log.info("ask %s lookup stopped: %s", self.tag, e)
+            return askagent.Final(failed=True, steps=len(steps))
+
+    def earlier(self) -> tuple[str, list[int]]:
+        """The question and answer this one was typed after (a follow-up asked as a new question), for what it
+        refers to ("and their rates?"), and the emails that answer cites. Read from that ask's own store; empty
+        when there is none."""
+        aid = self.store.get("earlier_ask")
+        if not isinstance(aid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", aid):
+            return "", []
+        path = self.dir.parent / aid
+        if not (path / "ask.db").exists():
+            return "", []
+        try:
+            with AskStore(path) as other:
+                q = str(other.get("request", "") or "")
+                # its table's rows go where its grid stood: under the label the AI wrote above it ("**Larkspur
+                # Tech**"), before the words under it, never after all of them as if theirs
+                text, rows, ids = earlier_answer(_TableMarked(other))
+        except (OSError, sqlite3.Error, table.OpError):
+            return "", []
+        if not q:
+            return "", []
+        if askagent.NOT_LOOKED_UP in text:     # said first, so an answer cut to fit still says it (askagent)
+            text = f"{askagent.NOT_LOOKED_UP} {text.replace(askagent.NOT_LOOKED_UP, '').strip()}"
+        # masked as everything Ask sends: a listed email's subject or sender comes straight from the mailbox
+        mask = lambda t: self.masker.mask(textutil.clean_text(t))      # noqa: E731
+        if self._paid():
+            total, q_max, a_max = EARLIER_CHARS, 400, EARLIER_CHARS // 2 if rows else EARLIER_CHARS
+        else:
+            # the free plan's one request is shared by every lookup step: its words are cut first, whole rows kept
+            total, q_max, a_max = EARLIER_FREE_CHARS, 160, EARLIER_FREE_ROWS_WORDS if rows else EARLIER_FREE_WORDS
+        above, _, under = text.partition(askagent.TABLE_MARK)
+        if not rows:
+            above, under = "\n\n".join(x for x in (above.strip(), under.strip()) if x), ""
+        above = _cut_words(above.strip(), a_max)
+        under = _cut_words(under.strip(), a_max - len(above)) if under.strip() and a_max - len(above) >= 40 else ""
+        out = [f"Q: {mask(_cut_words(q, q_max))}", f"A: {mask(above)}"]
+        room = total - sum(len(x) + 1 for x in out) - (len(mask(under)) + 1 if under else 0)
+        for line in map(mask, rows):         # whole rows only: a row cut short reads as a row with no values
+            if len(line) + 1 > room:
+                break
+            out.append(line)
+            room -= len(line) + 1
+        if under:
+            out.append(mask(under))
+        return "\n".join(out), ids
+
+    def store_agent_answer(self, final: askagent.Final) -> None:
+        """The answer, its numbered sources, and its table: the AI's own rows, the exact emails it asked to list,
+        or (a sentence answer) the emails it cites, kept for downloads and Sources but not shown as a table."""
+        tz = textutil.tz_minutes(self.store.get("tz_min"))
+        # where the AI's table stood in its words (askagent.TABLE_MARK): its grid is shown there, under the label
+        # it wrote above it and before the words it wrote after it
+        own_text, table_at = table_place(_cites_out_of_bold(final.text).strip(), bool(final.columns))
+        if not own_text and not final.rows and not final.emails_query:
+            final.failed = True         # only the place of a table whose every row was left out
+        # the AI did answer, and the check left every value of it out (none was in an email it was shown): never
+        # "the AI service could not answer", which sends people to ask again for the same answer
+        unconfirmed = final.failed and final.dropped > 0
+        if unconfirmed:
+            final.failed = False
+        # it looked things up and ended with calls, no answer (a call where only an answer could be taken, replies
+        # it could not read): never "the AI service gave no answer", which reads as a service that did nothing
+        looked = final.failed and int(final.steps or 0) > 0
+        text = own_text or (NOT_CONFIRMED if unconfirmed else NO_ANSWER_LOOKED if looked else
+                            NO_ANSWER if final.failed else "")
+        sources = list(final.sources) if own_text or not final.failed else []
+        if final.columns and not re.search(r"\[\d{1,4}\]", text):
+            # a table whose text cites no email: the AI's Sources would be the emails it opened, not those its rows
+            # came from; each row keeps its own emails (shown after the numbered ones)
+            sources = []
+        listed: list[int] = []
+        count = None
+        if final.emails_query:
+            try:
+                box = askagent.Mailbox(self.conn, askagent.sizes(True, 6500, 2500), tz_min=tz)
+                where, args, _ = box._where(final.emails_query)
+                count = box._total(where, args)
+                listed = [r[0] for r in self.conn.execute(
+                    f"SELECT i.id FROM items i WHERE {where} ORDER BY i.date DESC LIMIT ?", [*args, mails.MAX_MAILS])]
+            except (search.SearchError, sqlite3.Error):
+                listed, count = [], None
+        # A table is shown when the AI wrote one, or when the answer is the list itself (show_emails, no words).
+        # An answer in words that comes with its emails ("We received 243 emails in September.", whose count gives
+        # them) keeps them as its rows, for "as excel", the zip and "show me those emails", never as a grid under
+        # the sentence the user asked for.
+        shown_table = bool(final.columns) or (bool(listed) and not own_text)
+        row_items = [i for _, ids in final.rows for i in ids] if final.columns else []
+        metas = people.item_metas(self.conn, list(dict.fromkeys([*sources, *row_items, *listed])))
+        if final.columns:
+            cols, rows = _agent_table(final)
+            self.store.put("agent_table", True)
+        else:
+            ids = listed or sources
+            rows, more = mails.rows_for_items(self.conn, ids, tz_min=tz)
+            metas += more
+            cols = mails.mail_columns()
+        for r, rid in zip(rows, self.store.row_ids_for([[r.row_key] for r in rows]), strict=True):
+            r.row_id = rid
+        rev = self.store.replace_rows(rows, [])
+        self.store.add_items_meta(metas)
+        self.plan.columns = cols
+        self.store.save_plan(self.plan)
+        self.store.put("columns", cols)
+        if not final.file or final.file == "none":
+            # the format the question asks for, said as a format ("… in excel", "as a pdf"), as the chat reads it:
+            # never a kind of document it asks about ("what does the pdf resume say", "the excel timesheet")
+            # or one typed in the chat while the answer was looked up ("as a pdf", kept by app.ask_refine)
+            said = askchat.wants_for(str(self.store.get("request", "") or ""), "answer") or self.store.get(
+                "want_format")
+            final.file = said if said in askagent.FORMATS else "none"
+        if final.file != "none":
+            self.store.put("want_format", final.file)
+        if not text and listed:
+            text = f"{_count(count or len(listed), 'email')}."
+        if not text and final.columns:
+            # an answer that is only a table: a line to lead it, so the chat shows it as this answer (with what
+            # was left out) and never as "I found 3 emails"
+            text = f"{_count(len(final.rows), 'row')}."
+        answer = {"text": text, "parts": [], "sources": [{"item_id": i} for i in sources],
+                  "convs": 0, "emails": len(sources), "quoted": len(sources), "failed": final.failed,
+                  "items": sources, "agent": True, "table": shown_table, "dropped": final.dropped,
+                  "steps": final.steps, "file": final.file if final.file in askagent.FORMATS else "none",
+                  # words the AI wrote (not only the "12 rows." line that leads a table alone): the files keep them
+                  "own_text": bool(own_text)}
+        if count is not None:
+            answer["count"] = count
+        if final.columns and own_text and table_at is not None:
+            answer["table_at"] = table_at           # its grid goes after text[:table_at] (chat, files, follow-ups)
+        if listed and not final.columns:
+            answer["listed"] = len(listed)          # its rows are the emails it lists (or counts), not its cites
+        if unconfirmed:
+            answer["unconfirmed"] = True
+        used_ids = set(sources) | set(row_items)
+        matched = 0 if final.failed else _matched_of(self.store.get("agent_steps"), used_ids)
+        if matched:
+            # "Answered from 4 of the 28 emails that match": a summary of a few of many is never taken for all
+            answer["matched"] = matched
+        self.store.put("answer", answer)
+        self.store.put("searched", {"agent": True})
+        n = len(rows)
+        used = len(used_ids)
+        label = (LABEL_NO_ANSWER_LOOKED if looked else "Not answered: the AI service gave no answer." if final.failed
+                 else LABEL_NOT_CONFIRMED if unconfirmed else
+                 f"Answered from {used:,} of the {_count(matched, 'email')} that match." if matched else
+                 f"Answered from {_count(used, 'email')}." if used else "Answered.")
+        self.store.put("list_label", label)
+        self.store.put("empty_label", None if (n or text) else label)
+        self.store.event("rows", rows_rev=rev, rows=n, review=0, outside=0)
+
     def answer_step(self) -> int:
         """Search the conversations that match the question best, send as many as fit in one request, and
         keep the AI's written answer with the emails it quotes (as a mail-list table). Resumable: each part is
@@ -655,23 +941,107 @@ class _Job:
         return EXIT_DONE
 
     # ------------------------------------------------------------------ check before reading
+    def changes_before_start(self) -> None:
+        """Messages typed while a read waits for Start (a change to the table a typed change made bigger, "read
+        the rest"): made now, each by its REFINE call, before the read's cost is shown again (estimated again,
+        for what the change made of it). Never queued behind a read that has not started: there they were never
+        made, and their message said "Working on it…" for good. The reading they add waits for Start too."""
+        if self.store.get("confirmed") or not self.store.get("stopped"):
+            return
+        while self.store.tasks(status="pending", kinds=("refine",)):
+            self.checkpoint()
+            task = self.store.next_task()
+            if task is None:
+                return
+            if task.kind != "refine":           # a reading task first: it waits for Start with the read
+                self.store.requeue_task(task.task_id)
+                return
+            self.current = task
+            self.answered = False
+            self.dispatch(task)
+            self.current = None
+
     def confirm_step(self, convs: list, *, answer: bool = False, tried: set | None = None) -> None:
-        """Before the first read: what it will send and cost. In depth always waits for Start (Continue), and
-        so does a Moderate read costing over AI_CONFIRM_COST; a cheaper one starts at once. Start sets
-        "confirmed" (sessions.continue_ask), so later rounds read on."""
+        """Before the first read: what it will send and cost. In depth waits for Start (Continue); Moderate
+        starts at once, unless the read is big (big_read). Start sets "confirmed" (sessions.continue_ask), so
+        later rounds read on. A read that waited for Start for what a typed change added (widen, more) still
+        says so when its cost is shown again."""
         if self.store.get("confirmed") or not convs:
             return
-        est = self.estimate(convs, answer=answer, tried=tried or set())
-        if not self.deep() and est["cost"] <= config.AI_CONFIRM_COST:
-            self.store.put("confirmed", True)
-            return
+        before = self.store.get("estimate") if self.store.get("stopped") else None
+        kept = {k: before[k] for k in ("widen", "more") if isinstance(before, dict) and before.get(k)}
+        est = None
+        room = self.read_room()
+        if not self.deep():
+            # Moderate reads what the search found and starts at once: a question left waiting for a button reads
+            # as "not started" (the owner, 2026-12-16). Only a big read (hundreds of emails, hundreds of AI calls,
+            # or on the free plan more than today's allowance holds) shows its cost first: "how many emails each
+            # month, as a table" once started ~1,600 calls unasked; "list every placement" used a person's whole
+            # day on the free plan.
+            if len(convs) >= BIG_READ_MIN or (room is not None and len(convs) >= FREE_ESTIMATE_MIN):
+                est = self.estimate(convs, answer=answer, tried=tried or set())
+            if est is None or not self.big_read(len(convs), est, room):
+                self.store.put("confirmed", True)
+                return
+        est = est or self.estimate(convs, answer=answer, tried=tried or set())
+        self.wait_for_start(est, room, **kept)
+
+    def wait_for_start(self, est: dict, room: dict | None, **extra) -> None:
+        """The read waits for Start: its estimate (with what share of today's allowance it takes, on the free
+        plan) is kept for the page, and nothing is sent before."""
+        est = {**est, **self.room_facts(est, room), **extra}
         self.store.put("estimate", est)
+        self.store.put("confirmed", False)
         self.store.put("stopped", True)
         label = confirm_label(est)
         self.set_state("partial", label, why="confirm", note=None, resume_at=None, **self.progress())
         self.store.event("partial", label=label)
         log.info("ask %s waits for Start: %d conversations, about %d tokens", self.tag, est["convs"], est["tokens"])
         raise _Exit(EXIT_DONE)
+
+    def big_read(self, n: int, est: dict, room: dict | None) -> bool:
+        """A Moderate read that shows its cost first: BIG_READ_CONVS conversations or more, an estimate above
+        config.AI_CONFIRM_COST, or on the free plan more than this browser can still spend today or more than
+        FREE_READ_DAY_SHARE of what is left of the day (the estimate taken SHARE_MARGIN larger)."""
+        if n >= BIG_READ_CONVS or est["cost"] >= config.AI_CONFIRM_COST:
+            return True
+        if room is None:
+            return False
+        tokens = int(est.get("tokens") or 0) * SHARE_MARGIN
+        share, day = room.get("share"), room.get("day")
+        return (share is not None and tokens > share) or (day is not None and tokens > FREE_READ_DAY_SHARE * day)
+
+    def read_room(self) -> dict | None:
+        """What the free plan can still spend today, in tokens: {"day": left of the day's allowance (the whole
+        site), "share": left of this browser's share (sessions writes it when the round starts; less what this
+        round spent since), "tpd": the day's allowance}. None when no daily token limit holds (a paid plan)."""
+        limiter = getattr(self, "limiter", None)
+        if limiter is None or self._paid() or limiter.tpd is None:
+            return None
+        try:
+            day = limiter.allowance().get("tokens_left")
+        except Exception:
+            day = None
+        share = self.store.get("share_left")
+        if isinstance(share, (int, float)) and not isinstance(share, bool):
+            share = max(0, int(share) - max(0, self._tokens_sent() - int(getattr(self, "usage0", 0) or 0)))
+        else:
+            share = None
+        return {"day": None if day is None else int(day), "share": share, "tpd": int(limiter.tpd)}
+
+    def room_facts(self, est: dict, room: dict | None) -> dict:
+        """On the free plan, what share of today's AI allowance a read takes ("day_pct") and this browser's share
+        of the day ("share_pct", in server mode), for the Start card and its label."""
+        if room is None or not room.get("tpd"):
+            return {}
+        tokens = int(est.get("tokens") or 0)
+        out = {"day_pct": max(1, round(100 * tokens / room["tpd"]))}
+        if room.get("share") is not None:
+            out["share_pct"] = round(100 * config.ASK_USER_SHARE)
+            if room["share"] > 0:
+                # why it waits when the day is far from used: what this browser can still spend today
+                out["share_left_pct"] = max(1, min(999, round(100 * tokens / room["share"])))
+        return out
 
     def estimate(self, convs: list, *, answer: bool, tried: set) -> dict:
         """What reading these conversations will send: conversations, emails, attachments, tokens (a sample
@@ -690,11 +1060,17 @@ class _Job:
             prompt = data + calls * (CALL_OVERHEAD + room // 2)
             output = calls * (CALL_REASONING + room // 2)
         else:
-            calls = math.ceil(data / max(1, self.limits.data_tokens))
-            prompt = data + calls * CALL_OVERHEAD
-            output = calls * (CALL_REASONING + CALL_ANSWER)
+            # batched and split as they will be sent, answers counted per email (as eta does)
+            room = askread.max_output(self.limits, getattr(self.provider, "output_cap", None))
+            sent = self._calls(us, askread.answer_rate(self.store), room)
+            scale = n / max(1, len(sample))
+            calls = math.ceil(len(sent) * scale)
+            prompt = sum(p for p, _ in sent) * scale
+            output = sum(spent - p for p, spent in sent) * scale
         cost = prompt / 1e6 * config.AI_PRICE_INPUT + output / 1e6 * config.AI_PRICE_OUTPUT
-        rate = PAID_TOKENS_PER_MINUTE if self._paid() else max(1000, self.limits.tpm)
+        rate = max(1000, self.limits.tpm)
+        if self._paid():        # calls at once read faster, up to the plan's per-minute limit
+            rate = min(PAID_TOKENS_PER_MINUTE * self.parallel(), MINUTE_SHARE * self.limiter.tpm)
         arg = json.dumps([r.conv for r in convs])
         emails, atts = self.conn.execute(
             """SELECT count(DISTINCT f.item_id), count(a.blob) FROM ix.item_flags f
@@ -827,10 +1203,11 @@ class _Job:
         return result
 
     def answer_room(self) -> tuple[int, int]:
-        """(tokens one answer request may hold, its answer room): bigger on a paid plan."""
-        room = askread.max_output(self.limits, getattr(self.provider, "output_cap", None))
-        total = max(self.limits.max_request_tokens, ANSWER_PAID_REQUEST) if self._paid() \
-            else self.limits.max_request_tokens
+        """(tokens one answer request may hold, its answer room): bigger on a paid plan. The settings' sizes, not
+        the reading batches a paid plan grows (limits): a written answer is no longer for them."""
+        base = getattr(self, "_base_limits", None) or self.limits
+        room = askread.max_output(base, getattr(self.provider, "output_cap", None))
+        total = max(base.max_request_tokens, ANSWER_PAID_REQUEST) if self._paid() else base.max_request_tokens
         return total, room
 
     def answer_search(self) -> None:
@@ -1156,6 +1533,7 @@ class _Job:
                 return self.finish()
             self.current = task
             self.answered = False
+            self.send_ahead(task)
             self.dispatch(task)
             self.current = None
             self.after_task()
@@ -1173,7 +1551,8 @@ class _Job:
             if task.kind == "extract":
                 ctx = verify.context(self.store, self.conn, self.store.units_by_id(task.unit_ids), self.plan)
                 askread.read_batch(self.store, task, self.plan, self.call, ctx, self.round, self.limits,
-                                   lambda: getattr(self.provider, "output_cap", None))
+                                   lambda: getattr(self.provider, "output_cap", None),
+                                   ready=self.ahead.ready(task.task_id) if self.ahead is not None else None)
             elif task.kind == "refine":
                 refine.run_ai_refine(self.store, task, self.call, self.plan)
             elif task.kind == "ops":
@@ -1191,6 +1570,31 @@ class _Job:
         current = self.store.task(task.task_id)
         if current is not None and current.status == "running":
             self.store.finish_task(task.task_id, "done")
+
+    def send_ahead(self, task: Task) -> None:
+        """On a paid plan, sends the next reading calls while this task's call is out: config.AI_CONCURRENCY at
+        once. Never on the free plan (one call a minute is its pace), near a daily limit the owner set, or close
+        to the session's deadline (an answer that comes back after the round ends is paid for and lost)."""
+        if task.kind != "extract" or self.provider is None:
+            return
+        if self.ahead is None:
+            n = int(config.AI_CONCURRENCY)
+            if n < 2 or not self._paid() or self._capped():
+                return
+            self.ahead = _Ahead(self, n)
+        elif not self._paid() or self._capped():
+            return          # the plan turned free (or a cap is near) during the ask: one call at a time again
+        if self.clock() < self.deadline - AHEAD_MARGIN:
+            self.ahead.fill(task.task_id)
+
+    def parallel(self) -> int:
+        """Reading calls out at once: config.AI_CONCURRENCY on a paid plan, else one."""
+        return max(1, int(config.AI_CONCURRENCY)) if self._paid() and not self._capped() else 1
+
+    def _capped(self) -> bool:
+        """A daily limit the site's owner set on a paid plan (the limiter's daily_cap)."""
+        cap = getattr(self.limiter, "daily_cap", None)
+        return bool(cap() if callable(cap) else cap)
 
     def task_failed(self, task: Task, note: str) -> None:
         self.store.finish_task(task.task_id, "failed", note)
@@ -1283,14 +1687,30 @@ class _Job:
             label = "more conversations after your change"
             self.store.save_stage(8, "widened", label, len(result.ranked))
             self.store.event("stage", n=8, name="widened", count=len(result.ranked))
+            self.store.finish_task(task.task_id, "done")
+            # Start covered what was estimated then, not every read a typed change adds ("show every year"): a big
+            # new batch shows its cost first too; a small one ("and 2023 too") reads on at once
+            self.check_widened([r for r in result.ranked if r.status == "queued"])
+            return
         self.store.finish_task(task.task_id, "done")
+
+    def check_widened(self, convs: list, **extra) -> None:
+        """The conversations a typed change queued: read at once, unless they make a big read (big_read)."""
+        if not convs or self.deep():
+            return
+        room = self.read_room()
+        if len(convs) < BIG_READ_MIN and (room is None or len(convs) < FREE_ESTIMATE_MIN):
+            return
+        est = self.estimate(convs, answer=False, tried=set())
+        if self.big_read(len(convs), est, room):
+            self.wait_for_start(est, room, widen=True, **extra)
 
     def read_more(self, task: Task) -> None:
         try:
-            n = int(task.payload.get("n") or 50)
+            n = int(task.payload.get("n") or refine.READ_MORE_DEFAULT)
         except (TypeError, ValueError):
-            n = 50
-        n = max(1, min(n, 2000))
+            n = refine.READ_MORE_DEFAULT
+        n = max(1, min(n, refine.READ_MORE_MAX))
         self.store.put("cap", int(self.store.get("cap", self.limits.max_units) or 0) + n)
         more = self.store.ranked("over_cap", limit=n)
         self.store.set_ranked_status([r.conv for r in more], "queued")
@@ -1298,6 +1718,10 @@ class _Job:
             self.store.put("stopped", False)
             self.store.release_held()
         self.store.finish_task(task.task_id, "done")
+        # "read the rest" reads what Start never covered: a big read (hundreds of conversations, or on the free
+        # plan more than today's allowance or this browser's share holds) shows its cost first, as a widened
+        # search does. The task is done first, so Start never runs it (and adds to the cap) twice.
+        self.check_widened(more, more=True)
 
     # ------------------------------------------------------------------ steps 7-10: endings
     def quota_cause(self, source: str | None = None) -> str:
@@ -1358,6 +1782,7 @@ class _Job:
                 if "submitted" not in self.plan.events:
                     empty += " Say \"include submissions\" to widen."
             self.store.put("empty_label", empty)
+            self.store.put("count_by", self.count_by() if prog["rows"] else None)
             self.set_state("done", label, why=None, resume_at=None, note=None, **prog)
             self.store.event("done", label=label, empty=empty)
             return EXIT_DONE
@@ -1370,6 +1795,20 @@ class _Job:
             whys.append(f"{_n(failed)} could not be read.")
         self.partial(" ".join(whys) or WHY_STOPPED)
         return EXIT_DONE
+
+    def count_by(self) -> str | None:
+        """ "how many placements, by client": the rows found, counted by that column ("12 placements by Client:
+        Northwind 5, Contoso 4, …"), worked out here from the table itself, with no AI. None for other questions."""
+        try:
+            v = self.store.current_v()
+            by = refine.parse_count_by(str(self.store.get("request") or ""), table.columns(self.store, v),
+                                       question=True)
+            if by is None:
+                return None
+            return table.count_by_text(self.store, v, by["col"], noun=_event_nouns(self.plan), period=by["period"])
+        except Exception as e:
+            log.info("ask %s count by unavailable: %s", self.tag, type(e).__name__)
+            return None
 
     # ------------------------------------------------------------------ counts and labels
     def progress(self) -> dict:
@@ -1433,7 +1872,7 @@ class _Job:
                 minutes, used = minutes + 1, 0
             used += spent
         # Calls go one after another: each takes its own time even when the minute's tokens allow more.
-        seconds = max(minutes * 60, math.ceil(len(calls) * self.call_seconds()))
+        seconds = max(minutes * 60, math.ceil(len(calls) * self.call_seconds() / self.parallel()))
         tokens = sum(spent for _, spent in calls)
         over = False
         if self.limiter is not None and tokens:
@@ -1479,7 +1918,144 @@ class _Job:
 
     def _paid(self) -> bool:
         """Groq's stated limits (or the owner's settings) are above the free plan's."""
-        return bool(self.limiter is not None and self.limiter.paid)
+        limiter = getattr(self, "limiter", None)
+        return bool(limiter is not None and limiter.paid)
+
+    @property
+    def limits(self) -> JobLimits:
+        """The limits in force: the settings, with bigger reading batches once Groq has said the plan is paid."""
+        base = self._base_limits
+        if not self._paid():
+            return base
+        if self._paid_limits is None:
+            self._paid_limits = _paid_sizes(base, getattr(self, "limiter", None))
+        return self._paid_limits
+
+    @limits.setter
+    def limits(self, value: JobLimits) -> None:
+        self._base_limits = value
+        self._paid_limits = None
+
+
+class _Locked:
+    """The limiter behind one lock, for calls that are out at once: its minute window and ledger counts are not
+    thread-safe. sleep, clock and ledger pass through (llm.call sleeps between tries; the ledger locks its file)."""
+
+    _PASS = frozenset({"sleep", "clock", "ledger"})
+
+    def __init__(self, inner: Limiter):
+        self._inner = inner
+        self._lock = threading.RLock()
+
+    def __getattr__(self, name: str):
+        value = getattr(self._inner, name)
+        if name in self._PASS or not callable(value):
+            return value
+
+        def locked(*args, **kwargs):
+            with self._lock:
+                return value(*args, **kwargs)
+        return locked
+
+
+def _quiet_wait(seconds: float, why: str) -> None:
+    """A call sent ahead waits without a note: the ask's store and state belong to the main thread."""
+
+
+def _paid_sizes(base: JobLimits, limiter: Limiter | None) -> JobLimits:
+    """The reading batches of a paid plan, each size grown only as far as the others allow: a request never holds
+    more than the minute's tokens shared by the calls out at once, its answer room never more than a quarter of
+    it, and its emails always fit what is left (PAID_RESERVE, PAID_CPT_MARGIN). A size the owner set stays."""
+    owner = base.batch_set
+    share = None
+    if limiter is not None and limiter.tpm:
+        share = int(MINUTE_SHARE * limiter.tpm / max(1, int(config.AI_CONCURRENCY)))
+    request = base.max_request_tokens
+    if "max_request_tokens" not in owner:
+        request = max(request, min(PAID_BATCH["max_request_tokens"], share or PAID_BATCH["max_request_tokens"]))
+    output = base.max_output_tokens
+    if "max_output_tokens" not in owner:
+        output = max(output, min(PAID_BATCH["max_output_tokens"], request // 4))
+    data = base.data_tokens
+    if "data_tokens" not in owner:
+        data = max(data, min(PAID_BATCH["data_tokens"], int((request - output - PAID_RESERVE) / PAID_CPT_MARGIN)))
+    per_call = base.units_per_call
+    if "units_per_call" not in owner and data > base.data_tokens:
+        per_call = max(per_call, PAID_BATCH["units_per_call"])
+    return dataclasses.replace(base, max_request_tokens=request, max_output_tokens=output, data_tokens=data,
+                               units_per_call=per_call)
+
+
+class _Ahead:
+    """Reading calls sent ahead on a paid plan. Only the request itself runs on another thread: each task is
+    still run, checked and stored on the main thread, in its turn, with the answer that came back for it."""
+
+    def __init__(self, job: "_Job", size: int):
+        self.job = job
+        self.size = size
+        self.limiter = _Locked(job.limiter)
+        self.out: dict[int, tuple[ChatRequest, Future, float]] = {}
+        self.skip: set[int] = set()         # tasks that would not send their request as it is (a split, done)
+
+    def fill(self, current: int) -> None:
+        job = self.job
+        room = self.size - 1 - len(self.out)
+        if room <= 0:
+            return
+        cap = getattr(job.provider, "output_cap", None)
+        for t in job.store.tasks(status="pending", kinds=("extract",)):
+            if room <= 0:
+                break
+            if t.task_id == current or t.task_id in self.out or t.task_id in self.skip:
+                continue
+            ctx = verify.context(job.store, job.conn, job.store.units_by_id(t.unit_ids), job.plan)
+            req = askread.ready_request(job.store, t, job.plan, ctx, job.limits, cap)
+            if req is None:
+                self.skip.add(t.task_id)
+                continue
+            self.out[t.task_id] = (req, self._send(req), time.monotonic())
+            room -= 1
+
+    def _send(self, req: ChatRequest) -> Future:
+        fut: Future = Future()
+        job, limiter = self.job, self.limiter
+
+        def run() -> None:
+            if not fut.set_running_or_notify_cancel():
+                return
+            try:
+                fut.set_result(llm.call(job.provider, limiter, req, should_stop=job.should_stop,
+                                        on_wait=_quiet_wait))
+            except BaseException as e:      # raised again on the main thread, where the task runs
+                fut.set_exception(e)
+        # A daemon thread: a round that ends (Stop, taking turns) does not wait for an answer it will not use.
+        threading.Thread(target=run, name="ask-ahead", daemon=True).start()
+        return fut
+
+    def ready(self, task_id: int) -> ChatRequest | None:
+        entry = self.out.get(task_id)
+        return entry[0] if entry else None
+
+    def take(self, req: ChatRequest) -> tuple[Future, float] | None:
+        """The call sent ahead for exactly this request, once: a resend of it goes out as usual."""
+        for task_id, (sent, fut, started) in list(self.out.items()):
+            if sent is req:
+                del self.out[task_id]
+                return fut, started
+        return None
+
+    def close(self) -> None:
+        """Counts what the answers no task used cost (the round ended first); a call still out is not waited for."""
+        job = self.job
+        model = getattr(job.provider, "model", "") or ""
+        for req, fut, started in self.out.values():
+            if fut.done() and not fut.cancelled() and fut.exception() is None:
+                r = fut.result()
+                try:
+                    job.store.add_usage(req.purpose, r.model or model, r.usage, r.ms, "ok", job.round)
+                except Exception:       # the store may be closed already; the ledger counted it
+                    pass
+        self.out.clear()
 
 
 # --------------------------------------------------------------------------------------------- plans
@@ -1610,6 +2186,231 @@ def _build_directory(store: AskStore, ask_dir: Path, conn, set_state: Callable[.
         store.event("done", label=label)
 
 
+def table_place(text: str, has_table: bool) -> tuple[str, int | None]:
+    """An answer's words without askagent.TABLE_MARK, and where its table stood in them: the number of characters
+    before its grid (text[:at] is the words above it, text[at:] the words under it). None: it has no table, or the
+    mark was left out with what held it (the grid is then shown after the words)."""
+    mark = askagent.TABLE_MARK
+    if mark not in text:
+        return text, None
+    before, _, after = text.partition(mark)
+    before, after = before.strip(), after.replace(mark, "").strip()
+    words = "\n\n".join(x for x in (before, after) if x)
+    if not has_table:
+        return words, None
+    return words, (len(before) + 2 if before and after else len(before))
+
+
+def split_at_table(answer: dict) -> tuple[str, str] | None:
+    """(the words above the grid, the words under it) of an answer the AI looked up whose table stood inside its
+    words (table_at), else None (the grid goes after all of them)."""
+    text = str((answer or {}).get("text") or "")
+    at = (answer or {}).get("table_at")
+    if not (answer or {}).get("table") or isinstance(at, bool) or not isinstance(at, int) or not 0 <= at < len(text):
+        return None
+    return text[:at].strip(), text[at:].strip()
+
+
+class _TableMarked:
+    """An ask's store whose answer holds askagent.TABLE_MARK where its grid stood (split_at_table), for
+    earlier_answer: its rows then go there, between the words above the table and the words under it."""
+
+    def __init__(self, store: AskStore):
+        self._store = store
+        answer = store.get("answer")
+        parts = split_at_table(answer) if isinstance(answer, dict) else None
+        self._answer = {**answer, "text": f"{parts[0]}\n\n{askagent.TABLE_MARK}\n\n{parts[1]}".strip()} \
+            if parts else answer
+
+    def get(self, key, default=None):
+        return self._answer if key == "answer" else self._store.get(key, default)
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+
+_BOLD_CITES = re.compile(r"\*\*([^*\n]*?)((?:\s*\[\d{1,4}\])+)\s*\*\*")
+
+
+def _cites_out_of_bold(text: str) -> str:
+    """"**Rhea Kapoor [1]**" as "**Rhea Kapoor** [1]": a cite inside bold would show as plain text, not as the
+    link to its email."""
+    return _BOLD_CITES.sub(lambda m: (f"**{m.group(1).rstrip()}**" if m.group(1).strip() else "") + m.group(2),
+                           str(text or ""))
+
+
+_MATCH_LINE = re.compile(r"\A([\d,]+) emails? match")
+_RESULT_ID = re.compile(r"(?m)^#(\d+) \| ")          # an email's line in a search RESULT
+
+
+def _matched_of(steps, used: set[int]) -> int:
+    """How many emails match the search the answer's emails came from, when that search showed only some of them
+    (0 otherwise): "Answered from 4 of the 28 emails that match". Taken from the search whose pages listed every
+    email the answer uses, never from another (a broad first search would give "of 2,000"); the smallest such."""
+    if not used or not isinstance(steps, list):
+        return 0
+    found: dict[str, list] = {}
+    for s in steps:
+        action = s.get("action") if isinstance(s, dict) else None
+        if not isinstance(action, dict) or action.get("tool") != "search" or s.get("note") or s.get("draft"):
+            continue
+        result = str(s.get("result") or "")
+        m = _MATCH_LINE.match(result)
+        if not m:
+            continue
+        key = " ".join(str(action.get("query") or "").lower().split())
+        total, ids = found.setdefault(key, [int(m.group(1).replace(",", "")), set()])
+        ids |= {int(x) for x in _RESULT_ID.findall(result)}
+    totals = [total for total, ids in found.values() if used <= ids and total > len(ids)]
+    return min(totals) if totals else 0
+
+
+EARLIER_CHARS = 1900          # the earlier question and answer a follow-up is given (askagent.head keeps 2,000)
+EARLIER_ROWS = 60
+# On the free plan the earlier answer takes less of the one request every lookup step shares (6,500 tokens): its
+# words are cut first, its table's rows are kept whole, so "the second one" still finds its row.
+EARLIER_FREE_CHARS = 800          # measured: a follow-up then keeps 3 lookups at 3.2 characters a token
+EARLIER_FREE_WORDS = 520          # its answer's words, with no table
+EARLIER_FREE_ROWS_WORDS = 200     # its answer's words beside a table: the rows get the rest
+
+
+def _cut_words(text: str, limit: int) -> str:
+    """At most `limit` characters, cut after a whole word (never inside a cite or a value), "…" when cut."""
+    text = str(text or "")
+    if len(text) <= limit:
+        return text
+    cut = text[:max(1, limit - 1)]
+    space = cut.rfind(" ")
+    return (cut[:space] if space > limit // 2 else cut).rstrip() + "…"
+
+
+def earlier_answer(store: AskStore) -> tuple[str, list[str], list[int]]:
+    """An answer as the next question is given it: its text, the rows of the table it showed ("| a | b | [#id]")
+    and the emails it cites. The lookup cites as [#id]: the [1] [2] of an answer it wrote are written back as the
+    emails they number (a bare [1] would be read as email #1), and its table, split off its text when it was
+    stored, comes with each row's emails ("the second one", "and their rates?"). What the lookup's check never read
+    is said so, so the next one never takes it for what the emails say: an answer of another kind (In depth, the
+    rules) or one with nothing looked up leads with askagent.UNCHECKED; a cell the user edited ends with
+    askagent.EDITED, one a merge of rows changed with askagent.MERGED (a merged row's other cells cite their own
+    emails, not the row's)."""
+    answer = store.get("answer")
+    if not isinstance(answer, dict):
+        return "", [], []
+    text = str(answer.get("text") or "").strip()
+    if not answer.get("agent"):
+        return (f"{askagent.UNCHECKED} {text}" if text else text), [], []
+    if askagent.NOT_LOOKED_UP in text:
+        text = f"{askagent.UNCHECKED} {text}"
+    items = [i for i in (answer.get("items") or []) if isinstance(i, int) and not isinstance(i, bool)]
+
+    def cite(m: re.Match) -> str:
+        n = int(m.group(1))
+        return f"[#{items[n - 1]}]" if 0 < n <= len(items) else ""
+
+    def own(cell: dict) -> list[int]:
+        return [s["item_id"] for s in cell.get("src") or []
+                if isinstance(s, dict) and isinstance(s.get("item_id"), int)]
+
+    text = re.sub(r"\[(\d{1,4})\]", cite, text)
+    lines: list[str] = []
+    ids = list(items)
+    if answer.get("table"):
+        page = table.materialize(store, store.current_v(), "answer", limit=EARLIER_ROWS)
+        cols = [c for c in page["columns"] if not c.get("hidden")]
+        if cols and page["rows"]:
+            lines.append("| " + " | ".join(str(c.get("label") or "") for c in cols) + " |")
+        for r in page["rows"]:
+            cells = [r["cells"].get(c["key"]) or {} for c in cols]
+            # rows merged by the user: a value one row's had, or two rows' values that differ ("changed")
+            merged = any(c.get("flag") == "changed" for c in cells) or \
+                len({tuple(own(c)) for c in cells if c.get("v") and c.get("flag") != "edited"}) > 1
+            row_ids = list(dict.fromkeys(i for c in cells for i in own(c)))[:3]
+            values = []
+            for c in cells:
+                v = " ".join(str(c.get("v") if c.get("v") is not None else "").replace("|", "/").split())[:120]
+                if v and (c.get("flag") == "edited" or any(isinstance(s, dict) and s.get("edited")
+                                                           for s in c.get("src") or [])):
+                    v += " " + askagent.EDITED          # the user's value, never what the row's emails say
+                elif v and c.get("flag") == "changed":
+                    v += " " + askagent.MERGED          # one of two rows' values: which email's is not known
+                elif v and merged:
+                    v += "".join(f" [#{i}]" for i in list(dict.fromkeys(own(c)))[:3])
+                values.append(v)
+            lines.append("| " + " | ".join(values) + " |" + ("" if merged else "".join(f" [#{i}]" for i in row_ids)))
+            ids += row_ids
+    return text, lines, list(dict.fromkeys(ids))
+
+
+def agent_hint(plan: Plan | None) -> str:
+    """The search the question was first read as, for the lookup to start from (or ""). When the question's
+    dates are when the emails were sent ("emails Northwind sent us in 2023"), they are in it: the plan's search
+    loses its after:/before:/year: once the plan holds the dates checked against the mailbox, and a hint with no
+    dates invites counting every year. Never the dates of an event ("who started in March": the email telling
+    it may be sent before)."""
+    if plan is None:
+        return ""
+    hint = str(getattr(plan, "search", "") or "")
+    d1, d2 = getattr(plan, "date_from", None), getattr(plan, "date_to", None)
+    if getattr(plan, "date_meaning", None) == "email" and (d1 or d2) and \
+            not re.search(r"(?i)(?:^|\s)-?(?:after|before|year):", hint):
+        dates = []
+        try:
+            if d1:
+                dates.append(f"after:{date.fromisoformat(str(d1)[:10]).isoformat()}")
+            if d2:
+                end = date.fromisoformat(str(d2)[:10])
+                dates.append(f"before:{date.fromordinal(end.toordinal() + 1).isoformat()}")
+        except ValueError:
+            dates = []
+        hint = " ".join([hint, *dates]).strip()
+    return hint if hint and search.ask_check(hint, has_index=True) else ""
+
+
+def _cell_value(v: str) -> str:
+    """A cell of the AI's table as stored: two values it joined with "<br>" (askagent.CELL_BREAK) on two lines."""
+    v = str(v or "")
+    return "\n".join(p.strip() for p in v.split(askagent.CELL_BREAK.strip()) if p.strip()) \
+        if askagent.CELL_BREAK.strip() in v else v
+
+
+def _agent_table(final: askagent.Final) -> tuple[list[dict], list[Row]]:
+    """The AI's own table as a stored list: one column per label (keys c1, c2 …), each cell with the emails its
+    row came from. A date or a number is kept sortable (norm); a column of dates or amounts says so (kind: a sort
+    is then by date or by amount, "oldest first")."""
+    final.rows = [([_cell_value(c) for c in cells], ids) for cells, ids in final.rows]
+    cols = [{"key": f"c{i + 1}", "label": label, "field": f"c{i + 1}", "hidden": False}
+            for i, label in enumerate(final.columns)]
+    for i, col in enumerate(cols):
+        kind = table.column_kind([cells[i] for cells, _ in final.rows if i < len(cells)])
+        if kind:
+            col["kind"] = kind
+    rows = []
+    for n, (cells, ids) in enumerate(final.rows):
+        src = [{"item_id": i} for i in ids]
+        info = {"kind": "agent", "cells": {}}
+        for col, v in zip(cols, cells):
+            if v:
+                info["cells"][col["key"]] = {"v": v, "norm": _sortable(v), "src": src, "also": [], "flag": "ok"}
+            else:
+                info["cells"][col["key"]] = {"v": "", "norm": None, "src": [], "also": [], "flag": "missing"}
+        key = "agent:" + hashlib.sha1(f"{n}|{'|'.join(cells)}".encode("utf-8")).hexdigest()[:16]
+        rows.append(Row(row_id=0, row_key=key, anchored=True, info=info))
+    return cols, rows
+
+
+def _sortable(v: str):
+    t = v.strip()
+    m = re.fullmatch(r"[$₹£€]?\s?(\d[\d,]*(?:\.\d+)?)\s*(/\s?hr|/hour|per hour|k)?", t, re.I)
+    if m:
+        try:
+            return float(m.group(1).replace(",", "")) * (1000 if (m.group(2) or "").lower() == "k" else 1)
+        except ValueError:
+            return t.casefold()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", t):
+        return t
+    return t.casefold()
+
+
 def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., None] | None = None,
                  today: date | None = None) -> None:
     """A list of emails (route "mails"), counted and listed from the mailbox with no AI."""
@@ -1618,6 +2419,10 @@ def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., 
     if plan is None or plan.route != "mails":
         plan = mails.plan_for(request, conn, today or date.today()) or askplan.mails_plan(None)
     within = store.get("within_items")
+    if _REPLY_FILTER.search(str(getattr(plan, "search", "") or "")) and not _holds_sent(conn):
+        # "emails I have not replied to": an inbox alone cannot tell (every email would be listed as unanswered)
+        _no_sent_list(store, ask_dir, plan, set_state)
+        return
     info = mails.mail_rows(conn, plan, tz_min=textutil.tz_minutes(store.get("tz_min")),
                            within=within if isinstance(within, list) else None)
     if len(info.get("namesakes") or []) > 1 or info.get("several"):
@@ -1647,6 +2452,9 @@ def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., 
     store.put("searched", {"mails": True})
     store.put("mailbox_dates", mails.mailbox_dates(conn))   # what "in March" means in a message typed after it
     text = mails.headline(info, plan)
+    if getattr(plan, "source", None) == CITED_SOURCE:
+        # "show me those emails" after an answer (app._those_emails): the emails it cites, not a list changed
+        text = f"{_count(info['count'], 'email')}: the ones the answer it was asked after cites."
     store.put("answer", {"text": text, "parts": [], "count": info["count"]})
     store.put("empty_label", None if rows else text)
     n = len(rows)
@@ -1657,6 +2465,44 @@ def _build_mails(store: AskStore, ask_dir: Path, conn, set_state: Callable[..., 
               "resume_at": None, "note": None, "error": None}
     store.event("understood")
     store.event("rows", rows_rev=rev, rows=n, review=0, outside=0)
+    if set_state is not None:
+        set_state("done", label, **fields)
+    else:
+        AskStore.write_state(ask_dir, state="done", label=label, **fields)
+        store.event("state", state="done", label=label)
+    store.event("done", label=label)
+
+
+CITED_SOURCE = "cited"           # a list of the emails an answer cites ("show me those emails"): plan.source
+_REPLY_FILTER = re.compile(r"(?i)(?:^|[\s(])is:(?:unanswered|awaiting)\b")
+NO_SENT_MAIL = ("This mailbox holds no email sent by us (it has no Sent folder), so it cannot tell which emails were "
+                "answered and which were not. Open a mailbox file that includes the Sent folder to ask this.")
+
+
+def _holds_sent(conn) -> bool:
+    """The mailbox holds emails our side sent (a Sent folder, or the owner's own): is:unanswered can be told."""
+    try:
+        return conn.execute(f"SELECT 1 FROM items i WHERE {mails._BASE} AND {mails._sent_sql(conn)} LIMIT 1"
+                            ).fetchone() is not None
+    except sqlite3.Error:
+        return True
+
+
+def _no_sent_list(store: AskStore, ask_dir: Path, plan: Plan, set_state: Callable[..., None] | None) -> None:
+    """A list of emails not replied to (or awaiting a reply) from a mailbox with no sent email: none is listed,
+    and the answer says why, never every received email as "not replied to"."""
+    store.save_plan(plan)
+    rev = store.replace_rows([], [])
+    store.put("columns", plan.columns)
+    store.put("searched", {"mails": True})
+    store.put("answer", {"text": NO_SENT_MAIL, "parts": [], "count": 0})
+    store.put("empty_label", NO_SENT_MAIL)
+    label = "Not listed: this mailbox holds no email sent by us."
+    store.put("list_label", label)
+    fields = {"matched": 0, "set_aside": 0, "convs": 0, "cap": 0, "cap_hit": False, "done": 0, "total": 0,
+              "rows": 0, "review": 0, "outside": 0, "unread": 0, "eta_s": 0, "why": None, "resume_at": None,
+              "note": None, "error": None}
+    store.event("rows", rows_rev=rev, rows=0, review=0, outside=0)
     if set_state is not None:
         set_state("done", label, **fields)
     else:

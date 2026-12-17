@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from typing import Callable
 
@@ -22,8 +23,9 @@ from .askstore import AskStore, JobLimits, Plan, Task, Unit
 log = logging.getLogger("pstviewer.ask")
 
 MAX_FIELDS = 16
-MAX_ROWS = 40                 # rows kept from one answer
-MAX_UNVERIFIED = 50           # unchecked values kept from one answer (never dropped silently: a note says so)
+MAX_ROWS = 40                 # rows kept from one answer of up to CAP_UNITS units (more units, more rows)
+MAX_UNVERIFIED = 50           # unchecked values kept from one such answer (never dropped silently: a note says so)
+CAP_UNITS = 3                 # the free plan's batch: a paid plan's bigger batches keep the same room per unit
 RETRY_OUTPUT_MAX = 4000       # room for the answer when one unit is tried again alone
 MIN_OUTPUT = 600              # below this a request cannot hold a useful answer
 SCHEMA_NAME = "extract"
@@ -269,6 +271,14 @@ def _split(store: AskStore, task: Task, units: list[Unit], why: str, groups: lis
     return 0
 
 
+def _halves(units: list[Unit]) -> list[list[str]]:
+    """A batch cut in two, in order: a failed or too large batch is tried again in halves, not one by one (each
+    request repeats the instructions)."""
+    ids = [u.unit_id for u in units]
+    half = (len(ids) + 1) // 2
+    return [g for g in (ids[:half], ids[half:]) if g]
+
+
 def _give_up(store: AskStore, task: Task, units: list[Unit], code: str, note: str | None = None) -> int:
     if not task.fields:
         # Units read for an added column were read before; only a first reading can fail a unit.
@@ -290,7 +300,8 @@ def _single_retry(call: Callable[[ChatRequest], ChatResult], req: ChatRequest, l
                   cap: int | None) -> ChatResult | None:
     """The same unit once more with more room for the answer; None when no more room can be had (the output cap
     is not above what was just cut off) or the retry fails too."""
-    room = min(RETRY_OUTPUT_MAX, limits.max_request_tokens - req.est_input_tokens, cap or RETRY_OUTPUT_MAX)
+    most = max(RETRY_OUTPUT_MAX, req.max_output_tokens + req.max_output_tokens // 2)
+    room = min(most, limits.max_request_tokens - req.est_input_tokens, cap or most)
     if room < MIN_OUTPUT or room <= req.max_output_tokens:
         return None
     try:
@@ -299,33 +310,26 @@ def _single_retry(call: Callable[[ChatRequest], ChatResult], req: ChatRequest, l
         return None
 
 
-def read_batch(store: AskStore, task: Task, plan: Plan, call: Callable[[ChatRequest], ChatResult],
-               ctx: "verify.VerifyContext", round_: int, limits: JobLimits,
-               output_cap: Callable[[], int | None] = lambda: None) -> int:
-    """Run one extract task: one EXTRACT call (or a split), verify, store the facts. Returns facts stored.
-    `output_cap` gives the service's learned cap on output tokens a request (None: none known).
-
-    The task is always finished here (done or failed) unless an error that pauses or ends the ask
-    (QuotaExhausted, ProviderUnavailable, AuthFailed, TlsFailed, Stopped) is raised; then askjob puts it back,
-    with the attempt counted when the service already answered (a cut-off answer too)."""
+def _prepare(store: AskStore, task: Task, plan: Plan, ctx: "verify.VerifyContext", limits: JobLimits,
+             cap: int | None) -> tuple[list[Unit], ChatRequest | None, tuple | None]:
+    """What read_batch does before it sends: (units, request, None) to send the request, or (units, None, step)
+    with what to do instead: ("done", note), ("split", why, groups or None) or ("give_up", code, note)."""
     units = _task_units(store, task)
     if not units:
-        store.finish_task(task.task_id, "done", "nothing to read")
-        return 0
+        return units, None, ("done", "nothing to read")
     if not task.fields and all(u.status == "read" for u in units):
-        store.finish_task(task.task_id, "done", "already read")
-        return 0
+        return units, None, ("done", "already read")
     _ensure_context(ctx, store, units)
     fields = asked_fields(plan, _fields(store, plan, task))
     job = _job(store, plan, task, fields, our_side(ctx.owner_email, ctx.owner_domain))
-    req = _request(job, fields, [_unit_dict(store, u) for u in units], max_output(limits, output_cap()))
+    req = _request(job, fields, [_unit_dict(store, u) for u in units], max_output(limits, cap))
     over = req.est_input_tokens + req.max_output_tokens - limits.max_request_tokens
     if over > 0:
         if len(units) > 1:
-            return _split(store, task, units, "too large")
+            return units, None, ("split", "too large", _halves(units))
         room = limits.max_request_tokens - req.est_input_tokens
         if room < MIN_OUTPUT:
-            return _give_up(store, task, units, "too_large", "this conversation is too long to read in one piece")
+            return units, None, ("give_up", "too_large", "this conversation is too long to read in one piece")
         req = _with_output(req, room)
     elif len(units) > 1 and not task.fields:
         # Split before sending when the answer is not expected to fit: a cut-off answer costs the whole request.
@@ -334,7 +338,41 @@ def read_batch(store: AskStore, task: Task, plan: Plan, call: Callable[[ChatRequ
             groups = make_batches(units, data_budget=limits.data_tokens, per_call=limits.units_per_call,
                                   answer_room=room, answer_rate=rate)
             if len(groups) > 1:         # never queue the same batch again (rounding at the edge of the room)
-                return _split(store, task, units, "answer too long", groups)
+                return units, None, ("split", "answer too long", groups)
+    return units, req, None
+
+
+def ready_request(store: AskStore, task: Task, plan: Plan, ctx: "verify.VerifyContext", limits: JobLimits,
+                  cap: int | None) -> ChatRequest | None:
+    """The EXTRACT request read_batch would send for `task` now, or None when it would not send one as it is.
+    On a paid plan askjob sends it ahead, while another call is out, and hands it back to read_batch as `ready`."""
+    return _prepare(store, task, plan, ctx, limits, cap)[1]
+
+
+def read_batch(store: AskStore, task: Task, plan: Plan, call: Callable[[ChatRequest], ChatResult],
+               ctx: "verify.VerifyContext", round_: int, limits: JobLimits,
+               output_cap: Callable[[], int | None] = lambda: None, ready: ChatRequest | None = None) -> int:
+    """Run one extract task: one EXTRACT call (or a split), verify, store the facts. Returns facts stored.
+    `output_cap` gives the service's learned cap on output tokens a request (None: none known). `ready` is the
+    request ready_request made for this task when it was sent ahead: it is used as it is.
+
+    The task is always finished here (done or failed) unless an error that pauses or ends the ask
+    (QuotaExhausted, ProviderUnavailable, AuthFailed, TlsFailed, Stopped) is raised; then askjob puts it back,
+    with the attempt counted when the service already answered (a cut-off answer too)."""
+    units = _task_units(store, task) if ready is not None else []
+    if units and (task.fields or any(u.status != "read" for u in units)) and \
+            ready.schema == prompts.extract_schema(asked_fields(plan, _fields(store, plan, task))):
+        _ensure_context(ctx, store, units)
+        req, step = ready, None
+    else:       # nothing sent ahead, or a column was added since: the request is made again with it
+        units, req, step = _prepare(store, task, plan, ctx, limits, output_cap())
+    if step is not None:
+        if step[0] == "done":
+            store.finish_task(task.task_id, "done", step[1])
+            return 0
+        if step[0] == "split":
+            return _split(store, task, units, step[1], step[2])
+        return _give_up(store, task, units, step[1], step[2])
 
     result: ChatResult | None = None
     try:
@@ -346,11 +384,13 @@ def read_batch(store: AskStore, task: Task, plan: Plan, call: Callable[[ChatRequ
         if isinstance(e, OutputTruncated) and not task.fields:
             _note_answer(store, units, e.usage)
         if len(units) > 1:
-            return _split(store, task, units, e.code)
+            return _split(store, task, units, e.code, _halves(units))
         result = _single_retry(call, req, limits, output_cap())
         if result is None:
             return _give_up(store, task, units, e.code, "the AI could not read this conversation")
     except Refused:
+        if len(units) > 1:      # one conversation may be what it refused: the others are read in smaller batches
+            return _split(store, task, units, "refused", _halves(units))
         return _give_up(store, task, units, "refused", "the AI service refused this request")
     if not task.fields:
         _note_answer(store, units, result.usage)
@@ -361,9 +401,11 @@ def _store_result(store: AskStore, task: Task, units: list[Unit], result: ChatRe
                   ctx: verify.VerifyContext, round_: int) -> int:
     data = result.data if isinstance(result.data, dict) else {}
     rows = data.get("rows") if isinstance(data.get("rows"), list) else []
-    if len(rows) > MAX_ROWS:
+    scale = max(1, math.ceil(len(units) / CAP_UNITS))
+    max_rows, max_unverified = MAX_ROWS * scale, MAX_UNVERIFIED * scale
+    if len(rows) > max_rows:
         _add_note(store, units, task, "more rows than expected in this batch")
-        rows = rows[:MAX_ROWS]
+        rows = rows[:max_rows]
     facts = verify.verify_rows({"rows": rows}, ctx, task_id=task.task_id, round_=round_)
     if task.fields:
         wanted = set(task.fields)
@@ -373,11 +415,11 @@ def _store_result(store: AskStore, task: Task, units: list[Unit], result: ChatRe
     for f in facts:
         if f.origin == "ai" and f.verdict not in verify.VERIFIED:
             unverified += 1
-            if unverified > MAX_UNVERIFIED:
+            if unverified > max_unverified:
                 continue
         kept.append(f)
-    if unverified > MAX_UNVERIFIED:
-        extra = unverified - MAX_UNVERIFIED
+    if unverified > max_unverified:
+        extra = unverified - max_unverified
         _add_note(store, units, task, f"{extra} more unchecked value{'s' if extra != 1 else ''} in this batch "
                                       "were not kept")
     if kept:

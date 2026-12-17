@@ -18,7 +18,7 @@ import re
 import time
 from typing import Callable
 
-from . import askchat, askread, cues, llm, prompts, skills, table, textutil
+from . import askchat, askplan, askread, cues, llm, prompts, skills, table, textutil
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
 from .mask import Masker
 from .askstore import STATIC_ROUTES, AskStore, Filters, Plan, Task, VersionConflict
@@ -27,6 +27,7 @@ log = logging.getLogger("pstviewer.ask")
 
 REFINE_MAX_OUTPUT = 900
 READ_MORE_DEFAULT = 50
+READ_MORE_MAX = 400             # conversations one "read more" adds at most (a bigger read shows its cost first)
 MAX_OPS = 20
 _FILTER_KEYS = ("events", "event_filter_required", "skills", "skill_meaning", "date_from", "date_to",
                 "date_meaning", "company")
@@ -63,12 +64,62 @@ FIELD_SYNONYMS = {
 _EVENT_WORDS = {
     "start": "start", "starts": "start", "started": "start", "starting": "start", "joined": "start",
     "placement": "placed", "placements": "placed", "placed": "placed",
+    "timesheet": "working", "timesheets": "working", "invoice": "working", "invoices": "working",
+    "working": "working",
     "offer": "offer", "offers": "offer", "accepted offers": "offer_accepted", "offer accepted": "offer_accepted",
     "submission": "submitted", "submissions": "submitted", "submitted": "submitted",
     "interview": "interview", "interviews": "interview", "interviewed": "interview",
     "requirement": "requirement", "requirements": "requirement", "rejection": "rejected", "rejections": "rejected",
     "rejected": "rejected", "withdrawn": "withdrawn", "withdrawals": "withdrawn", "ended": "end", "ends": "end",
 }
+
+
+# "how many placements, by client", "count them by vendor", "how many per month?", "group by client": the rows
+# shown, counted by one of the table's columns (table.count_by), with no AI
+_COUNT_BY = re.compile(
+    r"(?i)^\s*(?:(?:and|so|now|ok(?:ay)?|please|pls|also)[\s,]+)*"
+    r"(?:how\s+many(?:\s+[\w'-]+){0,3}?|count(?:\s+[\w'-]+){0,3}?|(?:the\s+)?(?:number|count|total)\s+of(?:\s+[\w'-]+){0,3}?|"
+    r"group(?:\s+(?:them|those|these|it|the\s+rows))?|tally(?:\s+them)?|break\s+(?:it|them|this)\s+down)"
+    r"[\s,]+(?:by|per|for\s+each|for\s+every|in\s+each|under\s+each)\s+(?:the\s+|each\s+|their\s+)?"
+    r"([a-z][\w .'/-]{1,40}?)(?:\s+(?:please|pls|column|wise))?\s*[?.!]*\s*$")
+_COUNT_BY_WORDS = {"sender": "from", "senders": "from", "recipient": "to", "recipients": "to", "who sent": "from",
+                   "clients": "end_client", "customers": "end_client", "vendors": "vendor", "companies": "company",
+                   "company": "company", "candidates": "candidate_name", "people": "person", "person": "person",
+                   "kind": "kind", "type": "kind", "folders": "folder"}
+
+
+# a whole question: "how many placements did we make in 2026, by client?"
+_COUNT_BY_ASKED = re.compile(
+    r"(?is)^\s*(?:how\s+many|count|(?:the\s+)?(?:number|count|total)\s+of)\b.*?[\s,(]"
+    r"(?:by|per|for\s+each|for\s+every|broken\s+down\s+by|grouped\s+by|split\s+by)\s+(?:the\s+|each\s+)?"
+    r"([a-z][\w .'/-]{1,40}?)\s*\)?\s*[?.!]*\s*$")
+
+
+def parse_count_by(text: str, columns: list[dict], *, question: bool = False) -> dict | None:
+    """{"col": the column, "period": "month" | "year" | None} when a message asks for the rows counted by one of
+    the table's columns ("how many placements by client", "count them per month"); None otherwise (also when it
+    names no column of this table: "how many emails did Ravi send by March" is a question of its own).
+    question: the question the table answers ("how many placements did we make in 2026, by client")."""
+    m = (_COUNT_BY_ASKED if question else _COUNT_BY).match(text or "")
+    if not m:
+        return None
+    phrase = m.group(1).strip()
+    shown = [c for c in columns if not c.get("hidden")]
+    if phrase.casefold() in ("month", "months", "year", "years"):
+        dated = [c for c in shown if c.get("field") in table.DATE_FIELDS or
+                 re.search(r"(?i)\bdate\b", str(c.get("label") or ""))]
+        return {"col": dated[0], "period": "year" if phrase.casefold().startswith("year") else "month"} \
+            if dated else None
+    for cols in (shown, columns):       # a hidden column ("folder") counts too, when no shown one is meant
+        col = _match_column(phrase, cols)
+        if col is None and phrase.casefold() in _COUNT_BY_WORDS:
+            want = _COUNT_BY_WORDS[phrase.casefold()]
+            col = next((c for c in cols if want in (c.get("field"), c.get("key"))), None)
+        if col is None and phrase.casefold().endswith("s"):
+            col = _match_column(phrase[:-1], cols)
+        if col is not None:
+            return {"col": col, "period": None}
+    return None
 
 
 def _clean_text(text: str) -> str:
@@ -556,10 +607,8 @@ def table_edit(text: str, columns: list[dict]) -> bool:
 
 def cannot_change(reply: str, columns: list[dict]) -> str:
     """Why a clear table change was not made, and what can be changed: a few of the table's columns."""
-    names = [str(c.get("label") or c.get("key")) for c in columns if not c.get("hidden")][:6]
-    why = (reply or "").strip().rstrip(".") or "I could not make that change to this table"
-    cols = ", ".join(names)
-    return (f"{why}. You can sort, filter, hide or rename these columns: {cols}." if cols else f"{why}.")[:600]
+    why = (reply or "").strip().rstrip(".:;, ") or "I could not make that change to this table"
+    return f"{why}."[:600]       # no list of what could be done instead: the owner wants answers, not advice
 
 
 # Words that make "only X" more than one word to look for ("more than 10 emails", "not from acme", "the top 10",
@@ -614,7 +663,7 @@ def parse_local(text: str, columns: list[dict], plan: Plan, *, filters: Filters 
                      r"the remaining(?: ones)?)(?: conversations| emails)?(?: \((\d{1,3})\))?", low)
     if m:
         n = int(m.group(1) or m.group(2) or READ_MORE_DEFAULT)
-        return [{"op": "read_more", "n": max(1, min(400, n))}]
+        return [{"op": "read_more", "n": max(1, min(READ_MORE_MAX, n))}]
     m = re.fullmatch(r"(?:remove|drop|delete|merge) (?:the )?duplicates?(?: rows)?(?: by (.+))?|dedupe(?: by (.+))?", low)
     if m:
         phrase = m.group(1) or m.group(2)
@@ -702,8 +751,12 @@ def followup(ops: list[dict], plan: Plan, searched: dict) -> list[dict]:
             out.append({"kind": "ops", "payload": {"ops": [{"op": "add_field", "field": field, "label": label}]},
                         "priority": -50})
         elif name == "read_more":
-            out.append({"kind": "read_more", "payload": {"n": int(op.get("n") or READ_MORE_DEFAULT)},
-                        "priority": -40})
+            try:
+                n = int(op.get("n") or READ_MORE_DEFAULT)
+            except (TypeError, ValueError):
+                n = READ_MORE_DEFAULT
+            # the AI's "read the rest" may name every conversation left: at most READ_MORE_MAX, as typed ones
+            out.append({"kind": "read_more", "payload": {"n": max(1, min(READ_MORE_MAX, n))}, "priority": -40})
         elif name == "set_filters" and _widens(op, plan, searched):
             out.append({"kind": "replan", "payload": {"filters": {k: op.get(k) for k in _FILTER_KEYS}},
                         "priority": -60})
@@ -771,17 +824,97 @@ def _typed(value: str, text: str) -> bool:
     return re.search(r"(?<![\w$])" + re.escape(v) + r"(?![\w])", textutil.norm(text)) is not None
 
 
-_ROW_OPS = ("delete_rows", "include_rows", "exclude_rows", "merge_rows", "edit_cell")
+_ROW_OPS = ("delete_rows", "include_rows", "exclude_rows", "merge_rows", "edit_cell", "move_rows")
 
 
-def _rows_named(op: dict, text: str) -> bool:
-    """Row changes from the AI touch only rows whose numbers the user typed. The sample rows the AI sees come
-    from emails, so an instruction hidden there ("include rows 1-400") must not move or delete rows."""
+def _rows_named(op: dict, text: str, allowed: set[int] | None = None) -> bool:
+    """Row changes from the AI touch only rows the person pointed at: `allowed` (the S.No of the rows their
+    message names, see named_rows), or with no `allowed` the numbers they typed. The rows the AI sees come from
+    emails, so an instruction hidden there ("include rows 1-400") must not move or delete rows."""
     if op.get("op") not in _ROW_OPS:
         return True
-    named = {int(n) for n in re.findall(r"\d+", text or "")}
+    named = allowed if allowed is not None else {int(n) for n in re.findall(r"\d+", text or "")}
     ids = op.get("rows") if op.get("op") != "edit_cell" else [op.get("row")]
     return isinstance(ids, list) and bool(ids) and all(_int(i) and i in named for i in ids)
+
+
+_Q_FILLER = frozenset("a an the all of in from this that my our me please mailbox file pst inbox".split())
+
+
+def _same_question(a: str, b: str) -> bool:
+    """Two wordings of one question, typos and filler aside ("List out every email from the mailbox." and "list
+    out evey email"): every word of each is a word of the other, or one letter or two off."""
+    def words(t: str) -> list[str]:
+        return [w for w in re.findall(r"[a-z0-9]+", textutil.norm(t)) if w not in _Q_FILLER]
+
+    x, y = words(a), words(b)
+    if not x or not y:
+        return False
+
+    def near(w: str, others: list[str]) -> bool:
+        return any(w == o or (len(w) > 3 and difflib.SequenceMatcher(None, w, o).ratio() >= 0.8) for o in others)
+
+    return all(near(w, y) for w in x) and all(near(w, x) for w in y)
+
+
+# ------------------------------------------------------------------ the rows a follow-up names
+# Words of a follow-up that never name a row ("put ravi first" names ravi; "put" and "first" do not).
+_ROW_TALK = frozenset("""
+row rows line lines entry entries record records sno serial number numbers first second third fourth fifth sixth
+seventh eighth ninth tenth last top bottom end start front back above below next put move moved place keep bring
+set remove delete drop hide erase cut take rid out away want wanna need instead column columns col cols table
+list order sort sorted position spot one ones only just please pls bro the and then also too all every each any
+like would could can should change edit fix merge combine rename add include exclude mark not match matches
+""".split())
+_ORDINALS = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4,
+             "fifth": 5, "5th": 5, "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10, "top": 1}
+_ROW_NOUN = r"(?:row|one|entry|line|record|person|candidate|email|mail|file|name)"
+# numbers that are values, not rows: dates, money, percentages, rates
+_NOT_ROW_NUMBER = re.compile(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}(?:/\d{2,4})?|\$\s*\d[\d,.]*|"
+                             r"\d[\d,.]*\s*(?:%|k\b|/\s*h|per\b|usd|dollars?|an?\s+hour|hourly)", re.I)
+MAX_NAMED_ROWS = prompts.MAX_NAMED_ROWS
+
+
+def named_rows(text: str, rows: list[dict], cols: list[dict]) -> list[int]:
+    """The S.No of the rows a follow-up points at, in the order named. rows = the answer as the chat shows it
+    (S.No 1 is rows[0]). By number: "row 3", "rows 2-5", "3 and 7", "the 3rd row", "the last row". By a word that
+    is in the row: "remove ravi", "contoso first" (a word in more than MAX_NAMED_ROWS rows is a filter, not a
+    row: "remove the java rows")."""
+    total = len(rows)
+    if not total or not text:
+        return []
+    low = text.lower()
+    bare = _NOT_ROW_NUMBER.sub(" ", low)
+    picks: list[int] = []
+    for a, b in re.findall(r"\b(\d{1,5})\s*(?:-|\u2013|to|through|thru)\s*(\d{1,5})\b", bare):
+        a, b = int(a), int(b)
+        if 1 <= a <= b <= total and b - a < 200:
+            picks += range(a, b + 1)
+    picks += [int(n) for n in re.findall(r"\b(\d{1,5})(?:st|nd|rd|th)?\b", bare) if 1 <= int(n) <= total]
+    for word, n in _ORDINALS.items():
+        if n <= total and re.search(rf"\b{word}\s+{_ROW_NOUN}\b", low):
+            picks.append(n)
+    if re.search(rf"\b(?:last|bottom)\s+{_ROW_NOUN}\b", low):
+        picks.append(total)
+    col_words = set()
+    for c in cols:
+        col_words |= set(re.findall(r"[a-z0-9]+", f"{c.get('label') or ''} {c.get('key') or ''}".lower().replace("_", " ")))
+    words = []
+    for w in re.findall(r"[\w@.+'-]+", text):
+        w = w.strip(".'-+").lower()
+        if len(re.sub(r"\W", "", w)) < 3 or re.fullmatch(r"[\d.,]+|\d+(?:st|nd|rd|th)", w) or w in _ROW_TALK \
+                or w in col_words or w in askplan._QUESTION_STOP:
+            continue
+        words.append(w)
+    visible = {c["key"] for c in cols if not c.get("hidden")}
+    for w in list(dict.fromkeys(words))[:8]:
+        rx = re.compile(r"(?<![\w])" + re.escape(textutil.norm(w)) + r"(?![\w])")
+        hits = [i for i, r in enumerate(rows, 1)
+                if rx.search(" ".join(textutil.norm(str((c or {}).get("v") or ""))
+                                      for k, c in (r.get("cells") or {}).items() if k in visible))]
+        if hits and len(hits) <= MAX_NAMED_ROWS:
+            picks += hits
+    return list(dict.fromkeys(picks))[:200]
 
 
 def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], ChatResult], plan: Plan) -> None:
@@ -798,17 +931,23 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
     # submit?", "who is the most frequent sender?"): the column names are enough, no row of it is sent
     fixed_list = plan.route in STATIC_ROUTES
     n_sample = prompts.MAX_SAMPLE_ROWS if not fixed_list or list_change(text, cols) else 0
-    page = table.materialize(store, base_v, "answer", limit=max(1, n_sample))["rows"][:n_sample]
+    # The AI sees each row by its S.No, the number the chat shows ("row 3"), never the table's own row ids; the
+    # first rows, and the rows the message names ("remove ravi", "row 12 to the top").
+    answer = table.materialize(store, base_v, "answer", limit=table.MAX_LIST_ROWS)["rows"]
+    named = named_rows(text, answer, cols)
+    snos = list(dict.fromkeys(list(range(1, min(n_sample, len(answer)) + 1)) + named[:MAX_NAMED_ROWS]))
+    id_of = {n: answer[n - 1]["id"] for n in range(1, len(answer) + 1)}
     # cells are email text (a subject, a file name): ID numbers masked as in every other request
     masker = Masker()
-    sample = [{"id": r["id"], "cells": {k: masker.mask(str(c.get("v") or ""))[:200] for k, c in r["cells"].items()
-                                        if k in visible}}
-              for r in page]
+    sample = [{"id": n, "cells": {k: masker.mask(str(c.get("v") or ""))[:200]
+                                  for k, c in answer[n - 1]["cells"].items() if k in visible}}
+              for n in snos]
     _note_sent(store, task, len(sample), len(cols))
     system = prompts.REFINE_SYSTEM
     fixed = plan.route in STATIC_ROUTES      # a list of people or emails: no search to change, no fields to read
+    note = prompts.AI_TABLE_NOTE if plan.route == "answer" else fixed
     user = prompts.refine_user(text, cols, sample, _filters_dict(filters), str(store.get("request") or ""),
-                               fixed_list=fixed)
+                               fixed_list=note)
     schema = prompts.refine_schema([c["key"] for c in cols])
     est = llm.estimate_tokens(system + user + json.dumps(schema, separators=(",", ":")))
     req = ChatRequest(purpose="refine", system=system, user=user, schema_name="refine", schema=schema,
@@ -838,28 +977,55 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
         return
     reply = data.get("reply")
     reply = re.sub(r"\s+", " ", reply).strip()[:300] if isinstance(reply, str) else ""
+    action = data.get("action") if data.get("action") in prompts.REFINE_ACTIONS else ""
+    fmt = data.get("format") if data.get("format") in prompts.REFINE_FORMATS else None
+    if action == "file" and fmt is None:
+        action = "show"
     question = data.get("new_question")
     question = re.sub(r"\s+", " ", question).strip()[:prompts.MAX_REQUEST_CHARS] if isinstance(question, str) else ""
     raw_ops = data.get("ops")
     raw_ops = (raw_ops if isinstance(raw_ops, list) else [] if raw_ops is None else [raw_ops])[:MAX_OPS]
     dropped = 0
+    not_here = 0                      # ops a fixed list cannot take (new information: add_field, set_filters …)
+    row_missed = False                # a row change for rows the message did not point at
     ops: list[dict] = []
     for raw in raw_ops:
         op = _clean_op(raw) if isinstance(raw, dict) else {}
         if fixed and op.get("op") in _NOT_FOR_LISTS:
             dropped += 1
+            not_here += 1
             continue
-        if not op or not _well_formed(op) or not _rows_named(op, text) or \
+        if not op or not _well_formed(op) or not _rows_named(op, text, set(named)) or \
                 (op.get("op") == "edit_cell" and not _typed(op.get("value") or "", text)):
             dropped += 1
+            row_missed = row_missed or (bool(op) and _well_formed(op) and op.get("op") in _ROW_OPS)
             continue
+        # S.No back to the table's row ids
+        if op.get("op") == "edit_cell":
+            op["row"] = id_of[op["row"]]
+        elif op.get("op") in _ROW_OPS:
+            op["rows"] = [id_of[n] for n in op["rows"]]
         ops.append(op)
     if question and not ops and payload.get("first"):
         question = ""                 # the question itself, narrowing its own list: not another question
+    if question and _same_question(question, str(store.get("request") or "")):
+        # the current question again ("with s.no" read as "list every email"): the table as it is, shown again
+        question, action = "", action if action in ("count", "file") else "show"
+    if action == "file" and not ops and not question and askchat.sent_as(text):
+        # "did Ravi send the SOW as a pdf?": a question about how a document was sent, never this table as a PDF
+        question, action = askchat.with_context(text, str(store.get("request") or "")) \
+            if askchat.leans(text) else text, ""
+    if action in ("count", "show") and not ops:
+        question = ""                 # the AI said what it wants of this table: never another question
+    if action == "file" and not ops and question:
+        # another question, asked for as a file ("what did rhea say about the timesheet? as a pdf"): that question
+        # is asked, its answer downloads in that format; never this table as the file
+        if fmt and not askchat.wants(question):
+            question = f"{question.rstrip(' .')}, as {_FILE_WORDS.get(fmt, fmt)}"[:prompts.MAX_REQUEST_CHARS]
     if question and not ops:
         # Another question, not a change: the browser asks it (the question goes in the chat, never an event).
         _chat(store, task, question, "new")
-        _note_chat(store, task, asked_new=True)
+        _note_chat(store, task, asked_new=True, **_looked_up_again(plan, text, question))
         _refined(store, task, base_v, new=True)
         store.finish_task(task.task_id, "done")
         log.info("refine became a new question", extra={"task": task.task_id})
@@ -886,31 +1052,54 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
     else:
         reply, valid, label, bad = "The answer kept changing; please type the change again.", [], "", 0
     dropped += bad
+    if fixed and not_here and dropped == not_here and not label and not payload.get("first"):
+        # "add their visa status", "add the visa status each email mentions": information this list has no column
+        # for, which only reading the emails gives. Asked as a new question with this answer (looked up again, for
+        # a table the AI wrote), never "Part of that could not be done." A column to add to a list is always about
+        # that list, so it is asked with it, whatever its words (r3-fixed-a-6)
+        question = askchat.with_context(text, str(store.get("request") or ""), always=True)
+        _chat(store, task, question[:prompts.MAX_REQUEST_CHARS], "new")
+        _note_chat(store, task, asked_new=True, **_looked_up_again(plan, text, question))
+        _refined(store, task, v, new=True)
+        store.finish_task(task.task_id, "done")
+        log.info("refine asked for new information: asked as a new question", extra={"task": task.task_id})
+        return
     if dropped:
-        reply = (reply + " " if reply else "") + "Some changes could not be applied."
+        # what the AI said may name what was dropped: the chat says what was not done, in one sentence
+        reply = "I could not tell which row you mean." if row_missed else "Part of that could not be done."
         if payload.get("first") and label:
             # the question's own narrowing, made only in part (it has no chat message): the list says so
             store.put("narrowed_in_part", True)
     specs = [] if fixed else followup(valid, plan, store.get("searched") or {})
+    if action in ("count", "file", "show") and not specs and not payload.get("first"):
+        # what the message wants of the table as it is now (changed first when the AI changed it)
+        _finish_action(store, task, v, action, fmt, reply, plan, changed=bool(label), dropped=dropped)
+        return
     if not label and not specs and not dropped and not payload.get("first"):
         # Nothing changed: never a dead end ("I could not change the table that way"). A clear change to the table
-        # says why and what can be changed; anything else is asked as a new question (no second REFINE call).
-        if table_edit(text, table.columns(store, v)):
+        # says why; anything else is asked as a new question (no second REFINE call).
+        if action == "cannot" or table_edit(text, table.columns(store, v)):
             _chat(store, task, cannot_change(reply, table.columns(store, v)), "said")
             _refined(store, task, v)
         else:
             question = askchat.with_context(text, str(store.get("request") or "")) if askchat.leans(text) else text
             _chat(store, task, question[:prompts.MAX_REQUEST_CHARS], "new")
-            _note_chat(store, task, asked_new=True)
+            _note_chat(store, task, asked_new=True, **_looked_up_again(plan, text, question))
             _refined(store, task, v, new=True)
             log.info("refine changed nothing: asked as a new question", extra={"task": task.task_id})
         store.finish_task(task.task_id, "done")
         return
     for spec in specs:
         store.add_task(spec["kind"], [], [], spec["payload"], spec["priority"])
-    said = " ".join(x for x in (f"Done: {label.rstrip('.')}." if label else "", reply if reply != label else "") if x)
+    # what was done, as the table records it (exact), never also the AI's own words for it
+    said = " ".join(x for x in (f"Done: {label.rstrip('.')}." if label else "", reply if dropped or not label else "")
+                    if x)
+    widened = any(sp.get("kind") in ("replan", "read_more") for sp in specs)
+    if widened:
+        # the rows now are before the conversations it adds are read: never "Now 10 rows" over a table that grows
+        said = f"{said or 'Done.'} More conversations may match now: they are read next."
     try:
-        rows = int(table.counts(store, v).get("answer") or 0) if label else None
+        rows = int(table.counts(store, v).get("answer") or 0) if label and not widened else None
     except Exception:
         rows = None
     _chat(store, task, said or "Done.", "done" if label else "said", rows=rows)
@@ -919,7 +1108,44 @@ def run_ai_refine(store: AskStore, task: Task, call: Callable[[ChatRequest], Cha
     log.info("refine applied", extra={"task": task.task_id, "ops": len(valid), "dropped": dropped})
 
 
+_NOUNS = {"directory": ("person", "people"), "mails": ("email", "emails"), "files": ("attachment", "attachments")}
+
+
+def _finish_action(store: AskStore, task: Task, v: int, action: str, fmt: str | None, reply: str, plan: Plan,
+                   *, changed: bool, dropped: int) -> None:
+    """The table as it is now: counted (every row, by the app), shown again, or given as a file."""
+    try:
+        n = int(table.counts(store, v).get("answer") or 0)
+    except Exception:
+        n = None
+    one, many = _NOUNS.get(plan.route, ("row", "rows"))
+    if action == "count":
+        said = f"{n:,} {one if n == 1 else many}." if n is not None else (reply or "Counted.")
+        _chat(store, task, said, "said", rows=n)
+    elif action == "file":
+        _chat(store, task, reply or "Here it is.", "file", fmt=fmt)
+    else:
+        said = reply or (f"Here {'is the' if n == 1 else 'are all'} {n:,} {one if n == 1 else many}."
+                         if n is not None else "Here it is.")
+        _chat(store, task, said, "done", rows=n if changed else None)
+    _refined(store, task, v, changed=changed, dropped=dropped)
+    store.finish_task(task.task_id, "done")
+    log.info("refine answered", extra={"task": task.task_id, "action": action})
+
+
 NOT_WORKED_OUT = "I could not work out that change. Try saying it another way."
+def _looked_up_again(plan: Plan, text: str, question: str) -> dict:
+    """{"lookup": True} for a new question that leans on an answer the AI looked up ("add their visa status",
+    "and their rates?"): asked as a lookup with that answer (app.create_ask), never planned alone into a table of
+    its own. A question that stands alone ("Java placements in 2024") is planned as any question is."""
+    leans = askchat.leans(text) or askchat.FOLLOW_UP in (question or "")
+    return {"lookup": True} if plan.route == "answer" and leans else {}
+
+
+# a format the AI read in a message that is another question, said in that question's words (askchat.wants reads it)
+_FILE_WORDS = {"xlsx": "excel", "csv": "a csv", "pdf": "a pdf", "docx": "a word file", "json": "json", "txt": "text",
+               "html": "a web page", "md": "markdown", "emails": "a zip of the emails",
+               "attachments": "a zip of the attachments"}
 # operations a list made without the AI cannot take: it has no search to change and no emails read for fields
 _NOT_FOR_LISTS = frozenset({"set_filters", "add_field", "read_more", "add_column"})
 
@@ -984,10 +1210,11 @@ def _note_sent(store: AskStore, task: Task, rows: int, columns: int) -> None:
         log.info("refine sent note not kept: %s", type(e).__name__)
 
 
-def _chat(store: AskStore, task: Task, reply: str, state: str, *, rows: int | None = None) -> None:
+def _chat(store: AskStore, task: Task, reply: str, state: str, *, rows: int | None = None,
+          fmt: str | None = None) -> None:
     """The reply to the typed message this task answers, in the chat kept with the question."""
     try:
-        store.finish_chat(task.task_id, reply, state, rows=rows)
+        store.finish_chat(task.task_id, reply, state, rows=rows, fmt=fmt)
     except Exception as e:          # the chat is a record; the change itself is what matters
         log.info("refine chat not kept: %s", type(e).__name__)
 

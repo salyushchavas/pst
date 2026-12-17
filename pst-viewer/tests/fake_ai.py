@@ -197,6 +197,8 @@ class OracleProvider:
             data = self._refine(req)
         elif req.purpose == "answer":
             data = answer_from_data(req)
+        elif req.purpose == "agent":
+            data = answer_agent(req)
         else:
             data = {}
         return chat_result(data, req, model=self.model, request_id=f"oracle_{len(self.requests)}")
@@ -409,7 +411,70 @@ class OracleProvider:
         if "work authorization" in t:
             return {"ops": [full_op(op="add_field", field="work_authorization", label="Work authorization")],
                     "reply": "Adding work authorization."}
+        arranged = _arrange(req.user, t)
+        if arranged:
+            return arranged
+        if re.search(r"\bhow many\b|\bcount\b", t):
+            return {"action": "count", "ops": [], "reply": ""}
+        fmt = next((f for w, f in (("pdf", "pdf"), ("excel", "xlsx"), ("csv", "csv"), ("word", "docx")) if w in t), None)
+        if fmt:
+            return {"action": "file", "format": fmt, "ops": [], "reply": ""}
+        if re.search(r"s\.?\s?no|serial|\blist\b|\btable\b", t):
+            return {"action": "show", "ops": [], "reply": ""}
         return {"ops": [], "reply": "I could not change the table that way."}
+
+
+def _arrange(user: str, t: str) -> dict | None:
+    """Removing or moving a row or a column, as a person says it: "remove ravi", "row 3 to the top", "remove the
+    phone column", "email first", "rate after name". Rows are found in the rows sent (id = S.No)."""
+    cols_line = next((ln for ln in user.splitlines() if ln.startswith("Columns: ")), "")
+    cols = {}
+    for part in cols_line[len("Columns: "):].split(", "):
+        key, _, label = part.partition("=")
+        if key:
+            cols[key.strip()] = _norm(label.replace(" (hidden)", ""))
+    try:
+        rows = json.loads(between(user, "<<<DATA", "DATA>>>") or "[]")
+    except ValueError:
+        rows = []
+    removing = re.search(r"\b(remove|delete|drop|hide|without)\b", t)
+    m = re.search(r"\b(first|to the (?:top|front|start)|at the (?:top|front|start)|last|to the (?:bottom|end)|"
+                  r"at the (?:bottom|end)|(?:after|before) (?:the )?([a-z ]+?))(?: column)?$", t)
+    if not removing and not m:
+        return None
+    named_col = next((k for k, lab in cols.items() if re.search(rf"\b{re.escape(lab)}\b", t.split(" after ")[0]
+                                                                .split(" before ")[0]) and (
+        "column" in t or not removing or re.search(rf"\b(?:the )?{re.escape(lab)}s?\b$", t))), None)
+    if named_col and (removing or m) and ("column" in t or not any(
+            _norm(str(v)) and re.search(rf"\b{re.escape(_norm(str(v)))}\b", t) for r in rows
+            for v in (r.get("cells") or {}).values() if len(_norm(str(v))) > 2)):
+        if removing:
+            return {"action": "change", "ops": [full_op(op="hide_column", column=named_col)], "reply": "Done."}
+        where = m.group(1)
+        if m.group(2):
+            other = next((k for k, lab in cols.items() if lab == _norm(m.group(2)) or k == m.group(2).strip()), None)
+            if other:
+                return {"action": "change", "reply": "Done.", "ops": [
+                    full_op(op="move_column", column=named_col, value=f"{where.split()[0]}:{other}")]}
+        place = "last" if re.search(r"last|bottom|end", where) else "first"
+        return {"action": "change", "ops": [full_op(op="move_column", column=named_col, value=place)],
+                "reply": "Done."}
+    nums = {int(n) for n in re.findall(r"\b\d+\b", t)}
+    words = [w for w in re.findall(r"[a-z][a-z.'-]{2,}", t) if w not in _ROW_WORDS]
+    ids = [r["id"] for r in rows if r["id"] in nums] + [
+        r["id"] for r in rows for w in words
+        if any(re.search(rf"\b{re.escape(w)}\b", _norm(str(v))) for v in (r.get("cells") or {}).values())]
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return None
+    if removing:
+        return {"action": "change", "ops": [full_op(op="delete_rows", rows=ids)], "reply": "Done."}
+    place = "last" if m and re.search(r"last|bottom|end", m.group(1)) else "first"
+    return {"action": "change", "ops": [full_op(op="move_rows", rows=ids, value=place)], "reply": "Done."}
+
+
+_ROW_WORDS = frozenset("remove delete drop hide without row rows the and first last top bottom end front start put "
+                       "move send bring please column columns to at of this that one".split())
 
 
 def _reformat(field: str, value: str) -> str:
@@ -468,12 +533,76 @@ def answer_from_data(req: ChatRequest) -> dict:
     return {"answer": f"The emails mention it in {len(hits)} place{'s' if len(hits) != 1 else ''}.", "points": points}
 
 
+_AGENT_EMAIL = re.compile(r"^#(\d+) \| (\S+)[^\n|]*\| From: ([^|\n]*)\|.*?Subject: ([^|\n]*)", re.M)
+_AGENT_FORMATS = (("excel", "xlsx"), ("xlsx", "xlsx"), ("spreadsheet", "xlsx"), ("pdf", "pdf"), ("csv", "csv"),
+                  ("word", "docx"), ("docx", "docx"), ("json", "json"))
+
+
+def answer_agent(req: ChatRequest) -> dict:
+    """A lookup step (askagent) from the question and the results so far, no truth needed: "how many" counts
+    (by sender for "who"), anything else searches the question's words and reads the two best emails; then it
+    answers with what those emails show, each cited. "list"/"show" the emails calls show_emails (the app lists
+    them), "table" gives a table of the emails read, "as excel"/"pdf" names the file. A repair note is answered
+    with the subjects only (values the results hold)."""
+    user = req.user
+    question = (between(user, "Question:\n<<<", ">>>") or "").strip()
+    q = question.casefold()
+    done = [json.loads(s) for s in re.findall(r"^STEP \d+ (\{.*\})$", user, re.M)]
+    results = re.findall(r"<<<DATA\n(.*?)\nDATA>>>", user, re.S)
+    must = "Answer now" in user.rsplit("DATA>>>", 1)[-1]
+    words = [w for w in re.findall(r"[a-z0-9]{4,}", q) if w not in _ANSWER_STOP and w not in _AGENT_SKIP][:3]
+    query = " OR ".join(words)
+    act = {"step": "answer", "query": None, "order": None, "group_by": None, "ids": [], "answer": None,
+           "columns": [], "rows": [], "emails_query": None,
+           "file": next((f for k, f in _AGENT_FORMATS if re.search(rf"\b{k}\b", q)), "none")}
+    counting = bool(re.search(r"\bhow many\b|\bnumber of\b|\bcount\b", q))
+    tools = [d.get("step") for d in done]
+    if not must and not tools:
+        if counting:
+            return {**act, "step": "count", "query": query, "group_by": "sender" if "who" in q else None}
+        return {**act, "step": "search", "query": query, "order": "best"}
+    if not must and tools[-1] == "search":
+        ids = [int(i) for i in _AGENT_EMAIL_IDS.findall(results[-1])][:2]
+        if ids:
+            return {**act, "step": "read", "ids": ids}
+    seen = [m for r in results for m in _AGENT_EMAIL.findall(r)]
+    if counting:
+        total = next((m.group(1) for r in results for m in [re.search(r"Total: ([\d,]+) emails", r)] if m), "0")
+        return {"content": f"**{total}** emails match."}
+    if re.search(r"\b(?:list|show)\b.*\bemails?\b", q):
+        return {"step": "show_emails", "query": query}
+    read = list({int(i): (int(i), day, sender.strip(), subject.strip())
+                 for i, day, sender, subject in seen}.values())[-2:]
+    if not read:
+        return {"content": "No email in this mailbox is about that."}
+    if re.search(r"\btable\b", q):
+        rows = [f"| {sender} | {subject} | {day[:10]} [#{i}] |" for i, day, sender, subject in read]
+        return {"content": "These emails are about it:\n\n| From | Subject | Date |\n|---|---|---|\n" + "\n".join(rows)}
+    lines = [f"- **{subject or '(no subject)'}**, from {sender} on {day[:10]} [#{i}]" for i, day, sender, subject in read]
+    return {"content": "These emails are about it:\n" + "\n".join(lines)}
+
+
+_AGENT_EMAIL_IDS = re.compile(r"^#(\d+) \|", re.M)
+_AGENT_SKIP = frozenset("excel pdf csv word table spreadsheet json docx xlsx".split())
+
+
 _ANSWER_START = re.compile(r"(?i)^\s*(?:what|why|how|when|did|does|do|is|was|were|who|summari[sz]e|tell|explain)\b")
 _LIST_WORDS = re.compile(r"(?i)\b(?:list|all|every|table|placements?|placed|submissions?|candidates?|consultants?)\b")
 
 
 def fallback_plan(question: str) -> dict:
-    """A plan for questions the truth does not list (dev server use): simple keyword reading."""
+    """A plan for questions the truth does not list (dev server use): the word rules' reading when they read it
+    (a list of people, emails or files), else simple keyword reading."""
+    from pstviewer import askplan
+    quick = askplan.quick_route(question)
+    if quick is not None and quick.route in ("directory", "mails", "files"):
+        return {"route": quick.route, "row_kind": "candidate", "direction": quick.direction, "row_definition": "",
+                "columns": [], "skills": [], "skill_meaning": "any", "events": [], "event_filter_required": False,
+                "date_from": quick.date_from, "date_to": quick.date_to, "date_meaning": "email",
+                "person": quick.person, "company": quick.company, "extra_terms": list(quick.extra_terms),
+                "assumptions": [], "note": None, "file_kinds": list(quick.file_kinds),
+                "name_terms": list(quick.name_terms), "any_words": quick.any_terms, "folder": quick.folder or None,
+                "search": ""}
     q = question.casefold()
     skills = [s for s in ("Java", "Salesforce", "Guidewire", ".NET", "Python", "SAP", "React") if s.casefold() in q]
     placed = any(w in q for w in ("placement", "placed", "started", "joined"))
@@ -684,15 +813,37 @@ class FakeGroqServer:
         fmt = (body.get("response_format") or {}).get("json_schema") or {}
         msgs = {m.get("role"): m.get("content") or "" for m in body.get("messages") or []}
         name = str(fmt.get("name") or "")
-        req = ChatRequest(purpose=name if name in ("plan", "extract", "refine", "answer") else "smoke",
+        tools = tuple(body.get("tools") or ())
+        if tools:
+            name = "agent"          # askagent's steps: the only requests sent with functions
+        req = ChatRequest(purpose=name if name in ("plan", "extract", "refine", "answer", "agent") else "smoke",
                           system=msgs.get("system", ""), user=msgs.get("user", ""), schema_name=name,
                           schema=fmt.get("schema") or {}, max_output_tokens=int(body.get("max_completion_tokens") or 0),
-                          effort=str(body.get("reasoning_effort") or "low"))
+                          effort=str(body.get("reasoning_effort") or "low"), tools=tools,
+                          tool_choice=str(body.get("tool_choice") or ""))
         res = self.answer_with.chat(req)
         u = res.usage
+        message = {"role": "assistant", "content": json.dumps(res.data)}
+        if tools and "content" in res.data and not (res.data.get("step") or res.data.get("tool")):
+            message = {"role": "assistant", "content": res.data["content"]}     # the answer, as the reply's text
+        elif tools:
+            args = {k: v for k, v in res.data.items() if k not in ("step", "tool") and v not in (None, [], "")}
+            fn = res.data.get("step") or res.data.get("tool")
+            names = {(t.get("function") or {}).get("name") for t in tools if isinstance(t, dict)}
+            if body.get("tool_choice") == "none" or fn not in names:
+                # as Groq does: a call where none may be made, or of a function it was not given, is refused
+                # (400 tool_use_failed) with the call in failed_generation
+                why = ("Tool choice is none, but model called a tool" if body.get("tool_choice") == "none" else
+                       f"attempted to call tool '{fn}' which was not in request.tools")
+                err = {"message": why, "type": "invalid_request_error", "code": "tool_use_failed",
+                       "failed_generation": json.dumps({"name": fn, "arguments": args})}
+                return 400, {}, json.dumps({"error": err}).encode(), 0.0
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call_fake", "type": "function", "function": {"name": fn, "arguments": json.dumps(args)}}]}
         payload = {"id": "chatcmpl-fake", "object": "chat.completion", "model": body.get("model"),
-                   "choices": [{"index": 0, "finish_reason": res.finish_reason,
-                                "message": {"role": "assistant", "content": json.dumps(res.data)}}],
+                   "choices": [{"index": 0, "finish_reason": "tool_calls" if message.get("tool_calls") else
+                                res.finish_reason,
+                                "message": message}],
                    "usage": {"prompt_tokens": u.prompt, "completion_tokens": u.completion,
                              "total_tokens": u.prompt + u.completion,
                              "completion_tokens_details": {"reasoning_tokens": u.reasoning},

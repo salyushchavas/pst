@@ -178,6 +178,12 @@ ASK_UNITS_PER_CALL = _bounded(_int("PSTV_ASK_UNITS_PER_CALL", 3), 1, 5)
 ASK_DATA_TOKENS = _bounded(_int("PSTV_ASK_DATA_TOKENS", 2600), 300, AI_MAX_REQUEST_TOKENS)
 ASK_UNIT_TOKENS = _bounded(_int("PSTV_ASK_UNIT_TOKENS", 1300), 200, ASK_DATA_TOKENS)
 ASK_RESUME_TOKENS = _bounded(_int("PSTV_ASK_RESUME_TOKENS", 700), 100, ASK_UNIT_TOKENS)
+# Which batch sizes the site's owner set: on a paid plan the others grow (askjob.PAID_BATCH), these stay as set.
+ASK_BATCH_SET = frozenset(name for env, name in (("PSTV_ASK_UNITS_PER_CALL", "units_per_call"),
+                                                 ("PSTV_ASK_DATA_TOKENS", "data_tokens"),
+                                                 ("PSTV_AI_MAX_REQUEST_TOKENS", "max_request_tokens"),
+                                                 ("PSTV_AI_MAX_OUTPUT_TOKENS", "max_output_tokens"))
+                          if _positive_set(env))
 
 # Queue and fairness. One ask child runs at a time on the whole server, so the per-minute limit is never shared.
 ASK_MAX_ASKS_PER_SESSION = _bounded(_int("PSTV_ASK_MAX_ASKS_PER_SESSION", 20), 1, 200)
@@ -186,7 +192,14 @@ ASK_MAX_ASKS_PER_SESSION = _bounded(_int("PSTV_ASK_MAX_ASKS_PER_SESSION", 20), 1
 AI_PRICE_INPUT = _float("PSTV_AI_PRICE_INPUT", 0.15)
 AI_PRICE_OUTPUT = _float("PSTV_AI_PRICE_OUTPUT", 0.60)
 AI_CONFIRM_COST = _float("PSTV_AI_CONFIRM_COST", 0.25)   # Moderate: a read costing more waits for Start
-AI_CONCURRENCY = 1                     # PSTV_AI_CONCURRENCY: only 1 is supported in this version
+# Reading calls one ask sends at once on a paid plan (the free plan always sends one at a time).
+AI_CONCURRENCY = _bounded(_int("PSTV_AI_CONCURRENCY", 3), 1, 6)
+# The AI reads every question first and says what to search for (PLAN); the word rules answer only when the AI
+# service is off or cannot be reached. 0: the rules first, as before (the tests of the rules set this).
+ASK_AI_FIRST = _int("PSTV_ASK_AI_FIRST", 1) != 0
+# A question answered in words: the AI searches, counts and reads the emails itself, step by step (askagent),
+# instead of one answer from the best-matching conversations. Off (0): the one-request answer.
+ASK_AGENT = _int("PSTV_ASK_AGENT", 1) != 0
 AI_QUEUE_MAX = _bounded(_int("PSTV_AI_QUEUE_MAX", 10), 1, 100)
 # On the office site, one browser, or one network address, may use at most this share of the day's AI allowance
 # (tokens and requests, over a rolling 24 hours), so one person cannot use it up for everyone. 1 = no limit.

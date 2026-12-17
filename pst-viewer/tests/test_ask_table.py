@@ -302,7 +302,8 @@ def _person_ask(new_ask, email="nikhil.varmaan@freemail.test", name="Nikhil Varm
 def test_person_event_one_row_per_event_across_conversations(new_ask):
     """Person view: the start told in its thread and again in a weekly tracker (another conversation) is one row,
     and the summary tells that placement once; two submissions on the same day to two clients stay two rows; the
-    Email cell of an event row shows the address stated in its conversation."""
+    Email cell of an event row shows the address stated in its conversation, and a row whose own thread states
+    none shows the person's verified address from their other conversations, with that source."""
     from pstviewer import people
     store, b = _person_ask(new_ask)
     b.conv("t:submission - nikhil varmaan - java#1", [(1, "2024-02-02"), (3, "2024-03-12")])
@@ -325,7 +326,8 @@ def test_person_event_one_row_per_event_across_conversations(new_ask):
     assert cell(started, "candidate_email")["v"] == "nikhil.varmaan@freemail.test"
     assert cell(started, "candidate_email")["src"]
     contoso = next(r for r in rows if cell(r, "end_client")["v"] == "Contoso Health")
-    assert cell(contoso, "candidate_email")["flag"] == "missing"    # nothing links that thread to the address
+    other = cell(contoso, "candidate_email")      # the same person: their address, from the thread that states it
+    assert other["v"] == "nikhil.varmaan@freemail.test" and other["src"] == cell(started, "candidate_email")["src"]
     texts = [s["text"] for s in people.template_summary(rows, [], {"n_items": 5})]
     assert sum(t.startswith("Placed") for t in texts) == 1
     assert any(t.startswith("Submitted 2 times") for t in texts)

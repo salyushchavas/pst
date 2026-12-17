@@ -42,4 +42,6 @@ pstviewer = ["static/*"]
 testpaths = ["tests"]
 markers = [
     "live: calls the real Groq API; skipped unless GROQ_API_KEY is set, and run only by the lead engineer",
+    "ai_first: the AI reads every message first (config.ASK_AI_FIRST on), as the site does when the AI is on",
+    "agent: questions answered in words are looked up by the AI itself (config.ASK_AGENT on), as the site does",
 ]

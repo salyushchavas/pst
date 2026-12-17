@@ -17,7 +17,7 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class ChatRequest:
-    purpose: str                # plan|extract|refine|answer|smoke
+    purpose: str                # plan|extract|refine|answer|agent|smoke
     system: str
     user: str
     schema_name: str            # ^[a-z_]{1,40}$
@@ -25,6 +25,13 @@ class ChatRequest:
     max_output_tokens: int
     effort: str = "low"         # low|medium|high
     est_input_tokens: int = 0   # llm.estimate_tokens(system + user + json(schema)); llm.call also checks it
+    # Function specs (OpenAI form). When given, the reply is one call of one of them, returned as data
+    # {"step": its name, **its arguments}, instead of JSON shaped by `schema` (askagent's steps: gpt-oss is made
+    # to call functions, and left to write JSON there it sometimes tries a call and answers nothing).
+    tools: tuple = ()
+    # With tools: "auto" (a call or text) when empty; "none" when only an answer can be taken (the functions stay
+    # in the request, so the cached prefix holds, but the reply must be text).
+    tool_choice: str = ""
 
 
 @dataclass(slots=True)
@@ -108,13 +115,16 @@ class RequestTooLarge(AIError):
 
 
 class OutputTruncated(AIError):
-    """The answer was cut off (finish_reason "length"). `usage` says what it cost, when known."""
+    """The answer was cut off (finish_reason "length"). `usage` says what it cost, when known. `partial` is the
+    text written before the cut, for a request with functions whose reply was text (in memory only: never logged);
+    askagent keeps its whole lines when asking again does not help."""
     code = "truncated"
     default_message = "The AI service's answer was cut off."
 
-    def __init__(self, message: str = "", *, usage: Usage | None = None):
+    def __init__(self, message: str = "", *, usage: Usage | None = None, partial: str = ""):
         super().__init__(message)
         self.usage = usage
+        self.partial = partial
 
 
 class BadOutput(AIError):

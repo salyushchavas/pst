@@ -96,8 +96,8 @@ def test_a_clear_table_change_that_cannot_apply_says_why_and_what_can_change(sit
     aid = _list(s, "Everyone in this mailbox", "directory")
     assert _type(s, aid, "sort the shoe size column")["kind"] == "queued"
     e = _settled(s, aid)["chat"][-1]
-    assert e["state"] == "said" and "You can sort, filter, hide or rename these columns:" in e["reply"]
-    assert "Company" in e["reply"] and "note" not in e
+    assert e["state"] == "said" and "You can sort, filter, hide or rename" not in e["reply"]
+    assert "note" not in e
 
 
 def test_the_new_question_is_asked_once_from_the_chat(site):
@@ -121,8 +121,8 @@ def test_refine_no_op_unit_paths():
         assert not refine.table_edit(text, cols), text
     for text in ("sort by phone", "hide the second column", "remove duplicates", "remove phone"):
         assert refine.table_edit(text, cols), text
-    assert refine.cannot_change("", cols) == ("I could not make that change to this table. You can sort, filter, "
-                                              "hide or rename these columns: Company, Phone.")
+    # the reason only: no list of what could be done instead (the owner wants answers, not advice)
+    assert refine.cannot_change("", cols) == "I could not make that change to this table."
 
 
 # ------------------------------------------------------------- 2: provenance stays; sends are dated turn facts

@@ -272,15 +272,15 @@ def test_ai_refine_lands_on_the_version_current_after_the_call(done_ask, tmp_pat
 
 
 def test_ai_row_changes_only_for_rows_the_person_named(done_ask, tmp_path):
-    """Row operations from the AI need the row's number in what the person typed: "hide that row" must not let
-    the model pick rows (or all of them)."""
+    """Row operations from the AI need the row's S.No (the number the chat shows) in what the person typed: "hide
+    that row" must not let the model pick rows (or all of them)."""
     ask_dir = _copy(done_ask, tmp_path)
     with AskStore(ask_dir) as st:
         rows = table.materialize(st, st.current_v(), "answer")["rows"]
         named, other = rows[0]["id"], rows[1]["id"]
-        st.add_task("refine", [], [], {"text": f"remove row {named} please", "base_v": st.current_v()}, -100)
+        st.add_task("refine", [], [], {"text": "remove row 1 please", "base_v": st.current_v()}, -100)
         task = st.next_task()
-        ops = [fake_ai.full_op(op="delete_rows", rows=[named]), fake_ai.full_op(op="delete_rows", rows=[other])]
+        ops = [fake_ai.full_op(op="delete_rows", rows=[1]), fake_ai.full_op(op="delete_rows", rows=[2])]
         prov = fake_ai.ScriptedProvider([fake_ai.chat_result({"ops": ops, "reply": "ok"})])
         refine.run_ai_refine(st, task, prov.chat, st.plan())
         left = {r["id"] for r in table.materialize(st, st.current_v(), "answer", limit=500)["rows"]}

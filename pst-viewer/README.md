@@ -46,8 +46,10 @@ How it works:
 Everything in the table shows where it came from: click a cell to see the email and the sentence, and "Open
 email" to read it. Changes such as "hide rate", "sort by start date", "only 2025" or "remove duplicates" happen at
 once, with no AI; "Undo" steps back. Every answer downloads as Excel, CSV, PDF or Word, and under "More formats" as
-JSON, plain text, a web page, Markdown, a zip of the emails behind it (`.eml` files) or a zip of their attachments;
-typing "as json" or "make it a text file" in the chat gives just that file. A download made before reading has
+JSON, plain text, a web page, Markdown, a zip of the emails behind it (`.eml` files) or a zip of their attachments
+(a zip is offered only when it holds something); typing "as json" or "make it a text file" in the chat gives just
+that file, with no AI. "How many by client" (or by any column, or "per month") under a table counts its rows by
+that column, with no AI; "show me those emails" under an answer lists exactly the emails it cites. A download made before reading has
 finished says "partial" in its file name and on its "How this was made" sheet. "Everyone in this mailbox" (the
 directory) is built from email headers and attachments only, with no AI.
 
@@ -62,10 +64,13 @@ with the email it came in, each with its own download and all of them in one zip
   over HTTPS, so it can read them. Nothing is sent until someone asks a question. With **Moderate** (the default,
   under the typing box) only the conversations the search picked are sent. With **In depth** the whole mailbox is
   sent: every conversation (bulk mail and no-reply notices too), every email of a long thread, every readable
-  attachment whole and every tracker row. Before an In depth read, or a Moderate read estimated to cost more than
-  $0.25 (`PSTV_AI_CONFIRM_COST`), Ask shows how many conversations, emails and attachments it will send, about how
-  many tokens, what that costs at Groq's list price (`PSTV_AI_PRICE_INPUT`, `PSTV_AI_PRICE_OUTPUT`, dollars per
-  million tokens) and how long it takes, and sends nothing until someone presses **Start reading**. For a table of candidates, conversations carrying a
+  attachment whole and every tracker row. Before an In depth read, or a big Moderate read (150 conversations or
+  more, or estimated to cost more than $0.25: `PSTV_AI_CONFIRM_COST`), Ask shows how many conversations, emails
+  and attachments it will send, about how many tokens, what that costs at Groq's list price (`PSTV_AI_PRICE_INPUT`, `PSTV_AI_PRICE_OUTPUT`, dollars per
+  million tokens) and how long it takes, and sends nothing until someone presses **Start reading**. On Groq's free
+  plan a read also waits for Start when it would take more than 40% of what is left of the day's AI allowance, or
+  more than this browser's share of it, and says what part of the day it takes; and so does a change typed under a
+  table that makes it read many more conversations ("show every year"). For a table of candidates, conversations carrying a
   tracker spreadsheet that fits the question are read first, and a tracker row's Status ("Active", "Bench",
   "Inactive") says whether that person is placed.
 * To spend fewer tokens on the same text, a reply's repeated subject, a signature already sent, quoted copies of
@@ -313,14 +318,15 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_GROQ_TOKENS_PER_MINUTE` | 8000 | per-minute token limit used until Groq states its own (in its first answer); if set, Ask never uses more than this |
 | `PSTV_GROQ_REQUESTS_PER_DAY` | 1000 | daily request limit used until Groq states its own (rolling 24 hours); if set, a cap like the one above |
 | `PSTV_GROQ_TOKENS_PER_DAY` | 200000 | daily token limit (rolling 24 hours). Groq states none: this one applies on the free plan, and on the paid plan only if you set it (a spending cap) |
-| `PSTV_AI_MAX_REQUEST_TOKENS` | 6500 | largest single AI request (text sent plus the longest answer allowed); at most the per-minute limit |
-| `PSTV_AI_MAX_OUTPUT_TOKENS` | 2500 | longest answer allowed when reading emails |
+| `PSTV_AI_MAX_REQUEST_TOKENS` | 6500 | largest single AI request (text sent plus the longest answer allowed); at most the per-minute limit. On a paid Groq plan up to 16000 unless set (a written answer looked up by the AI: 48000) |
+| `PSTV_AI_MAX_OUTPUT_TOKENS` | 2500 | longest answer allowed when reading emails; on a paid Groq plan 4000 unless set |
 | `PSTV_AI_TIMEOUT_SECONDS` | 60 | how long to wait for one AI answer |
 | `PSTV_ASK_MAX_UNITS` | 400 | most conversations one question reads ("read more" raises it) |
 | `PSTV_ASK_PERSON_MAX_UNITS` | 40 | the same, for questions about one person |
 | `PSTV_ASK_WAVE` | 30 | conversations prepared for reading at a time |
-| `PSTV_ASK_UNITS_PER_CALL` | 3 | conversations (or parts) per AI request (1 to 5) |
-| `PSTV_ASK_DATA_TOKENS` | 2600 | email text per AI request |
+| `PSTV_ASK_UNITS_PER_CALL` | 3 | conversations (or parts) per AI request (1 to 5); on a paid Groq plan 8 unless set |
+| `PSTV_ASK_DATA_TOKENS` | 2600 | email text per AI request; on a paid Groq plan 7000 unless set (the same emails in fewer requests, so the instructions are sent less often) |
+| `PSTV_ASK_AGENT` | 1 | 1: a question answered in words is looked up by the AI itself, step by step (it searches, counts and reads the emails and files, then writes the answer in the shape the question needs, each fact linked to its email and checked by the program). How many emails (per month, sender or domain, also "as a table") is counted this way, exactly; how many placements, candidates, submissions or requirements is a table, whose rows are counted. A message typed after such an answer that leans on it ("put it in a table", "and their rates?") is looked up again with that answer; its Excel and CSV files hold the answer itself with its numbered sources. 0: the most relevant conversations are read in one request instead. In depth always reads every conversation |
 | `PSTV_ASK_UNIT_TOKENS` | 1300 | longer conversations are cut into parts of this size |
 | `PSTV_ASK_RESUME_TOKENS` | 700 | longest resume sent in full |
 | `PSTV_ASK_MAX_ASKS_PER_SESSION` | 20 | questions kept per open mailbox |
@@ -328,7 +334,7 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_AI_QUEUE_MAX` | 10 | questions that can wait for the AI at once |
 | `PSTV_ASK_USER_SHARE` | 0.4 | office site: the largest share of the day's AI allowance one browser, or one network address, may use over 24 hours (1 = no limit) |
 | `PSTV_AI_SLICE_SECONDS` | 300 | when others are waiting, a question takes turns after this long |
-| `PSTV_AI_CONCURRENCY` | 1 | questions read at once on the server; only 1 is supported |
+| `PSTV_AI_CONCURRENCY` | 3 | reading calls one question sends at once on a paid Groq plan (1 to 6); the free plan always sends one at a time |
 | `PSTV_PREINDEX_PARALLEL` | 1 | mailboxes prepared for Ask at the same time (never ahead of a file being read) |
 | `PSTV_PREINDEX_WORKERS` | 0 | processes that read attachment text while preparing (0 = 2, or 1 on a one-CPU server) |
 | `PSTV_DOC_SECONDS` | 20 | time allowed to read one attachment |

@@ -90,15 +90,31 @@ def _layout(columns: list[str], rows: list[list[str]]) -> tuple[int, int, int, l
     return int(pw * 20), int(ph * 20), max(12, round(size * 2)), twips
 
 
+def _block(p) -> str:
+    """A paragraph as Word shows it; one with a kind (askexport.Block): "h" a heading in bold, "li" a list item
+    indented as deep as it is, "quote" indented in grey italics."""
+    kind, depth = getattr(p, "kind", "p"), int(getattr(p, "depth", 0) or 0)
+    if kind == "h":
+        return _para(p, '<w:b/><w:sz w:val="26"/>', '<w:keepNext/><w:spacing w:before="240"/>')
+    if kind == "li":
+        return _para(p, "", f'<w:spacing w:before="60" w:after="0"/><w:ind w:left="{360 + 360 * depth}" '
+                            'w:hanging="240"/>')
+    if kind == "quote":
+        return _para(p, '<w:i/><w:color w:val="595959"/>', '<w:spacing w:before="120"/><w:ind w:left="567"/>')
+    return _para(p, ppr='<w:spacing w:before="120"/>')
+
+
 def build(title: str, meta: list[str] | None = None, columns: list[str] | None = None,
           rows: list[list[str]] | None = None, paragraphs: list[str] | None = None,
-          appendix: list[str] | None = None, appendix_title: str = "Sources") -> bytes:
+          appendix: list[str] | None = None, appendix_title: str = "Sources",
+          after: list[str] | None = None) -> bytes:
     """The .docx as bytes. `rows` are lists of cell texts in the order of `columns`; `appendix`: lines listed
-    after the table under the heading `appendix_title` (the source emails)."""
+    after the table under the heading `appendix_title` (the source emails); `after`: paragraphs after the table
+    (the words an answer wrote under its table)."""
     meta, columns, rows, paragraphs = meta or [], columns or [], rows or [], paragraphs or []
     body = [_para(title or "Answer", ppr='<w:pStyle w:val="Title"/>')]
     body += [_para(m, '<w:color w:val="595959"/><w:sz w:val="18"/>') for m in meta]
-    body += [_para(p, ppr='<w:spacing w:before="120"/>') for p in paragraphs]
+    body += [_block(p) for p in paragraphs]
     page_w, page_h = PAGE_W, PAGE_H
     if columns:
         shown = rows[:MAX_ROWS]
@@ -133,6 +149,7 @@ def build(title: str, meta: list[str] | None = None, columns: list[str] | None =
                               "every row.", '<w:i/><w:color w:val="595959"/>', '<w:spacing w:before="120"/>'))
         else:
             body.append(_para(""))          # Word needs a paragraph after a table that ends the document
+    body += [_block(p) for p in after or []]
     if appendix:
         body.append(_para(appendix_title, "<w:b/>", '<w:pStyle w:val="Heading1"/><w:spacing w:before="240"/>'))
         body += [_para(x, '<w:sz w:val="17"/><w:szCs w:val="17"/>', '<w:spacing w:after="0"/>') for x in appendix]

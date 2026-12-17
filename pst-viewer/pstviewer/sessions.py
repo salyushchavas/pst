@@ -843,8 +843,11 @@ class Manager:
         return indexdb.status(s.dir)
 
     def start_ask(self, sid: str, owner: str, request: str, kind: str = "question", *,
-                  tz_min: int = 0, shown: str = "", depth: str = "moderate") -> tuple[str, str]:
-        """Create an ask and start it with no other call. Returns (aid, state). A directory ask returned in state
+                  tz_min: int = 0, shown: str = "", depth: str = "moderate",
+                  earlier: str | None = None, plan: askstore.Plan | None = None) -> tuple[str, str]:
+        """Create an ask and start it with no other call. Returns (aid, state). `earlier`: the ask this question
+        was typed after (a follow-up asked as a new question), whose answer it may refer to. `plan`: the plan it is
+        answered by, already decided (no PLAN call; kept before it is queued). A directory ask returned in state
         "searching" is built by the caller with build_directory (the index is ready). `tz_min` is the user's time
         zone (minutes east of UTC): email dates in the answer are days of that zone. `depth` "deep" reads every
         conversation of the mailbox, not only those the search finds ("moderate")."""
@@ -866,7 +869,7 @@ class Manager:
         try:
             ask_dir.parent.mkdir(mode=0o700, exist_ok=True)
             ask_dir.mkdir(mode=0o700)
-            self._create_store(ask_dir, request, kind, now, tz_min, shown, depth)
+            self._create_store(ask_dir, request, kind, now, tz_min, shown, depth, earlier, plan)
         except (OSError, sqlite3.Error) as exc:
             shutil.rmtree(ask_dir, ignore_errors=True)
             self._check_still_open(s)
@@ -1222,6 +1225,20 @@ class Manager:
                 reset = at if reset is None else max(reset, at)
         return reset
 
+    def share_left(self, owner: str, client: str, now: float) -> int | None:
+        """The tokens this browser and address may still use today (the less of the two), None when no share
+        limits them. A read on the free plan larger than this waits for Start (askjob.confirm_step)."""
+        try:
+            limits = self._share_limits()
+            if limits is None or limits[1] is None:
+                return None
+            ledger, cap_tokens, _ = limits
+            used = [sum(int(b[2]) for b in ledger.used(key, now)) for key in _user_keys(owner, client)]
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            log.warning("ai share not read (%s)", type(exc).__name__)
+            return None
+        return max(0, int(cap_tokens) - max(used, default=0))
+
     def _check_share(self, owner: str, client: str, now: float) -> None:
         reset = self.share_reset_at(owner, client, now)
         if reset is not None:
@@ -1275,10 +1292,14 @@ class Manager:
 
     @staticmethod
     def _create_store(ask_dir: Path, request: str, kind: str, now: float, tz_min: int = 0, shown: str = "",
-                      depth: str = "moderate") -> None:
+                      depth: str = "moderate", earlier: str | None = None, plan: askstore.Plan | None = None) -> None:
         st = askstore.AskStore(ask_dir, create=True)
         try:
             st.put("request", request)
+            if plan is not None:
+                st.save_plan(plan)
+            if earlier and re.fullmatch(r"[A-Za-z0-9_-]{6,40}", earlier):
+                st.put("earlier_ask", earlier)
             if depth == "deep":
                 st.put("depth", "deep")
             if shown:
@@ -1685,6 +1706,15 @@ class Manager:
                 self._fail(ask_dir, "internal", LABEL_INTERNAL)
             return False
         self._charge_ai(now)          # the baseline: what the ledger counts from now on is this ask's
+        try:
+            # what this browser may still spend today: a free-plan read larger than it shows its cost first
+            st = askstore.AskStore(ask_dir)
+            try:
+                st.put("share_left", self.share_left(e.owner, s.client, now))
+            finally:
+                st.close()
+        except Exception as exc:          # a guard only: the ask runs without it
+            log.info("ask %s share not noted (%s)", _tag(e.aid), type(exc).__name__)
         try:
             p = self.ask_launcher(AskLaunch(ask_dir=ask_dir, session_dir=s.dir, ledger=self.ledger_path(),
                                             deadline=deadline, ai=ai, debug=_debug()))

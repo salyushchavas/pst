@@ -49,8 +49,14 @@ def directory_columns(request: str) -> list[dict]:
             low = re.sub(pattern, " ", low)
     if wanted:
         wanted.add("person")  # every row needs to say who it is, even when only emails or phones were asked for
+    # A list of companies ("all vendors", "every client") starts with the company; a list of people with the person.
+    order = DIRECTORY_COLUMNS if _COMPANY_LIST.search(request or "") else \
+        ["person"] + [k for k in DIRECTORY_COLUMNS if k != "person"]
     return [{"key": k, "label": DIRECTORY_LABELS[k], "field": k, "hidden": bool(wanted) and k not in wanted}
-            for k in DIRECTORY_COLUMNS]
+            for k in order]
+
+
+_COMPANY_LIST = re.compile(r"(?i)\b(?:vendors?|compan(?:y|ies)|clients?|firms?|partners?|employers?|domains?)\b")
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -209,10 +215,11 @@ def _person_row(members: list, resume_skills: dict, hires: dict, seen: dict) -> 
         for n in [m[2]] + [x for x in _json_list(m[3]) if isinstance(x, str)]:
             if n and n.strip() and "@" not in n:
                 names[n.strip()] += 1
-    person = names.most_common(1)[0][0] if names else ""
     domain = members[0][5] or ""
     company = PERSONAL if members[0][6] == "freemail" else domain
     emails = sorted({m[1].lower() for m in members if m[1]})
+    # no display name in any email: the address says who it is (never a "Not stated" person)
+    person = names.most_common(1)[0][0] if names else (emails[0] if emails else "")
     phones: list[str] = []
     for m in members:
         for ph in _json_list(m[7]):

@@ -58,7 +58,7 @@ class OneRealExtract:
 
 def test_smoke_every_schema(provider, record_property):
     results = llm.smoke(provider)
-    assert [r["purpose"] for r in results] == ["plan", "extract", "refine"]
+    assert [r["purpose"] for r in results] == ["plan", "extract", "refine", "answer", "agent"]
     for r in results:
         for k in ("status", "ms", "prompt", "completion", "reasoning", "include_reasoning"):
             record_property(f"smoke_{r['purpose']}_{k}", r[k])
