@@ -388,6 +388,7 @@ function h(tag, props, ...kids) {
 const plainDates = (s) => String(s), plural = (n, w) => `${n} ${w}s`, num = (n) => String(n);
 const ASK_BULLET = /^(?:[-*•]|\d{1,2}[.)])\s+/;
 function askCite(x, n) { return x ? h("cite", null, String(n)) : null; }
+function askRowOpen() { return null; }
 function render(n) {
   if (typeof n === "string") return n;
   return `<${n.tag}>${n.kids.map(render).join("")}</${n.tag}>`;

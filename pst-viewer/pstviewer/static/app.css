@@ -152,11 +152,6 @@ mark { background: var(--mark); color: inherit; padding: 0 1px; border-radius: 2
 .in-viewer .topbar { display: none; }
 .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--text); font-weight: 650; font-size: 15.5px; }
 .brand span { white-space: nowrap; }
-.badge-temp {
-  display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ok); background: var(--ok-soft);
-  border-radius: 999px; padding: 3px 10px 3px 8px; white-space: nowrap; font-weight: 500;
-}
-.badge-temp::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .spacer { flex: 1; }
 main { flex: 1; min-height: 0; overflow: auto; outline: none; }
 
@@ -822,6 +817,11 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-table tbody tr:first-child td { border-top: 0; }
 .chat-table tbody tr:nth-child(even) td { background: var(--surface-2); }
 .chat-table tbody tr:hover td { background: var(--hover); }
+/* a row made from emails opens the email it came from: it says so when pointed at or reached by Tab */
+.chat-table tbody tr.chat-row-open { cursor: pointer; }
+.chat-table tbody tr.chat-row-open:hover td { background: var(--accent-soft); }
+.chat-table tbody tr.chat-row-open:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.chat-table tbody tr.chat-row-open:focus-visible td { background: var(--accent-soft); }
 /* S.No, then the first column (who or what the row is), stay in view while the rest scroll sideways */
 .chat-table { --sno-w: 58px; }
 .chat-table :is(th, td).chat-sno {
@@ -886,6 +886,11 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-src-list a:hover { background: var(--hover); }
 .chat-src-list span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-src-date { color: var(--text-3); font-variant-numeric: tabular-nums; }
+/* the emails one table row came from: each opens in a new tab */
+.chat-src-list.chat-row-srcs { margin: 0; }
+.chat-src-list.chat-row-srcs a { grid-template-columns: 7.5em minmax(0, 11em) minmax(0, 1fr) 18px; align-items: center; }
+.chat-src-list.chat-row-srcs .chat-row-src-go { display: inline-flex; color: var(--accent); overflow: visible; }
+.chat-src-list.chat-row-srcs .chat-row-src-go svg { width: 16px; height: 16px; }
 .chat-src-from { color: var(--text-2); }
 /* an answer the AI looked up: its sources numbered as its [1] [2] are */
 .chat-src-numbered a { grid-template-columns: 2em 7.5em minmax(0, 11em) minmax(0, 1fr); }
@@ -1018,6 +1023,9 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
   .chat-src-subj { grid-column: 1 / -1; }
   .chat-src-numbered a { grid-template-columns: 2em minmax(7.5em, max-content) minmax(0, 1fr); }
   .chat-src-numbered .chat-src-subj { grid-column: 2 / -1; }
+  .chat-src-list.chat-row-srcs a { grid-template-columns: minmax(7.5em, max-content) minmax(0, 1fr) 18px; }
+  .chat-src-list.chat-row-srcs .chat-src-subj { grid-column: 1 / -2; }
+  .chat-src-list.chat-row-srcs .chat-row-src-go { grid-column: -2; grid-row: 1 / span 2; }
 }
 
 /* an answer's whole table, in its own tab */
@@ -1211,7 +1219,6 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 }
 @media (max-width: 860px) {
   body { overflow: auto; }
-  .badge-temp { display: none; }
   .home { padding-top: 28px; }
   .file-card { grid-template-columns: 26px minmax(0, 1fr); }
   .file-card .actions { grid-row: auto; grid-column: 2; margin-top: 6px; }

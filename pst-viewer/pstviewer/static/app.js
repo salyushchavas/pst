@@ -2835,11 +2835,57 @@
     return out;
   }
 
+  /** Where an email opens: the mailbox itself, at that email (its folder, attachments and all), in a new tab. */
+  function askMailHref(base, id) {
+    const m = /\/api\/sessions\/([^/]+)/.exec(String(base || ""));
+    if (!m) return `${base}/items/${encodeURIComponent(id)}/print`;
+    return `${location.pathname}${location.search}#/f/${m[1]}?item=${encodeURIComponent(id)}`;
+  }
+
+  /** The emails a row of a table came from, each once, in order: the row's own, then its cells'. */
+  function askRowSources(r) {
+    const seen = new Map();
+    const add = (x) => { if (x && x.item_id !== null && x.item_id !== undefined && !seen.has(x.item_id)) seen.set(x.item_id, x); };
+    ((r && r.src) || []).forEach(add);
+    for (const c of Object.values((r && r.cells) || {})) ((c && c.src) || []).forEach(add);
+    return [...seen.values()];
+  }
+
+  /** A row of a table the AI made from emails opens the email it came from, in the mailbox, in a new tab: a click
+   *  anywhere on it (not on a link in it, not when text was selected to copy) or Enter. A row from several emails
+   *  lists them first. A row no email is named for is left as it is. */
+  function askRowOpen(srcs, base) {
+    const list = (srcs || []).filter((x) => x && x.item_id !== null && x.item_id !== undefined);
+    if (!list.length) return {};
+    const one = list.length === 1;
+    const go = () => {
+      if (one) { window.open(askMailHref(base, list[0].item_id), "_blank", "noopener"); return; }
+      openDialog({ title: `This row comes from ${list.length} emails`, body: h("ul", { class: "chat-src-list chat-row-srcs" }, list.map((x) => h("li", null,
+        h("a", { href: askMailHref(base, x.item_id), target: "_blank", rel: "noopener", title: "Open this email in a new tab", onclick: () => dlg.close() },
+          h("span", { class: "chat-src-date" }, fmtDate(x.date) || ""),
+          h("span", { class: "chat-src-from" }, askNameOnly(x.sender) || "Unknown sender"),
+          h("span", { class: "chat-src-subj" }, x.subject || "(no subject)"),
+          h("span", { class: "chat-row-src-go", "aria-hidden": "true" }, icon("open")))))) });
+    };
+    return {
+      class: "chat-row-open", tabindex: "0",
+      title: one ? "Open the email this row comes from" : `See the ${list.length} emails this row comes from`,
+      onclick: (e) => {
+        if (e.target.closest("a, button, input, select, textarea, summary")) return;
+        if (String((window.getSelection && window.getSelection()) || "").trim()) return;
+        go();
+      },
+      onkeydown: (e) => {
+        if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); go(); }
+      },
+    };
+  }
+
   /** One numbered link to an email an answer used: [3] opens the third of its sources in a new tab. */
   function askCite(x, n, base) {
     if (!x || x.item_id === null || x.item_id === undefined) return null;
     return h("a", { class: "chat-cite", target: "_blank", rel: "noopener",
-      href: `${base}/items/${encodeURIComponent(x.item_id)}/print`,
+      href: askMailHref(base, x.item_id),
       title: [fmtDate(x.date) || x.date, askNameOnly(x.sender), x.subject].filter(Boolean).join(" · "),
       "aria-label": `Source ${n}: ${x.subject || "an email"} (opens in a new tab)` }, String(n));
   }
@@ -2972,6 +3018,16 @@
       body.every((r, i) => String(r[0] || "").replace(/\*/g, "").trim().replace(/[.)]$/, "") === String(i + 1));
   }
 
+  /** The emails a row of a table in the AI's words cites ([2] in any cell, as askInline links it), each once. */
+  function askRowCites(cells, ans) {
+    const src = (ans && ans.sources) || [], out = [];
+    for (const c of cells) for (const m of String(c || "").matchAll(/\[(\d{1,4})\]/g)) {
+      const x = src[Number(m[1]) - 1];
+      if (x && x.item_id !== null && x.item_id !== undefined && !out.includes(x)) out.push(x);
+    }
+    return out;
+  }
+
   /** "| a | b |" lines the AI wrote as a table: a real table, every row of it (the header row first, "|---|" lines
    *  skipped), as wide as its widest row (a cell past the header is never dropped), with one S.No column first. */
   function askPipeTable(lines, ans, base) {
@@ -2984,7 +3040,7 @@
     const at = (r, i) => r[i] || "";
     return h("div", { class: "chat-grid chat-grid-text" }, h("div", { class: "chat-table-wrap chat-table-all", tabindex: "0", role: "region", "aria-label": "Table in the answer" }, h("table", { class: "chat-table" },
       h("thead", null, h("tr", null, h("th", { scope: "col", class: "chat-sno" }, "S.No"), Array.from({ length: width }, (_, i) => h("th", { scope: "col" }, askInline(at(head, i), ans, base))))),
-      h("tbody", null, body.map((r, k) => h("tr", null, h("td", { class: "chat-sno" }, num(k + 1)), Array.from({ length: width }, (_, i) => h("td", null, askInline(at(r, i), ans, base)))))))));
+      h("tbody", null, body.map((r, k) => h("tr", askRowOpen(askRowCites(r, ans), base), h("td", { class: "chat-sno" }, num(k + 1)), Array.from({ length: width }, (_, i) => h("td", null, askInline(at(r, i), ans, base)))))))));
   }
 
   // "1. ", "2) ", "- ", "* ", "• " and the indent before it
@@ -4118,7 +4174,7 @@
       h("summary", null, `Sources (${plural(full ? full.total : list.length, "email")}${fromRows && !full ? " in the first rows" : ""})`),
       fromRows && !full ? h("p", { class: "small muted" }, "Loading…") : null,
       h("ul", { class: "chat-src-list" }, list.map((x) => h("li", null,
-        h("a", { href: `${this.base()}/items/${encodeURIComponent(x.item_id)}/print`, target: "_blank", rel: "noopener",
+        h("a", { href: askMailHref(this.base(), x.item_id), target: "_blank", rel: "noopener",
           title: "Open this email in a new tab" },
         h("span", { class: "chat-src-date" }, fmtDate(x.date) || ""),
         h("span", { class: "chat-src-from" }, askNameOnly(x.sender) || "Unknown sender"),
@@ -4141,7 +4197,7 @@
     /** The emails an answer the AI looked up cites, numbered as its [1] [2] are, each opening in a new tab; then
      *  (rows) the emails of its table's rows that its text does not number. */
     numberedSources(info, list, rows = []) {
-      const link = (x, n) => h("a", { href: `${this.base()}/items/${encodeURIComponent(x.item_id)}/print`, target: "_blank", rel: "noopener",
+      const link = (x, n) => h("a", { href: askMailHref(this.base(), x.item_id), target: "_blank", rel: "noopener",
         title: "Open this email in a new tab" },
       n ? h("span", { class: "chat-src-n" }, `${n}`) : null,
       h("span", { class: "chat-src-date" }, fmtDate(x.date) || ""),
@@ -4392,7 +4448,7 @@
       const table = h("table", { class: "chat-table", "aria-rowcount": String(total + 1) },
         h("caption", { class: "sr-only" }, `${title || "The answer"}: ${plural(total, "row")}, ${plural(cols.length, "column")}`),
         h("thead", null, h("tr", null, h("th", { scope: "col", class: "chat-sno" }, "S.No"), cols.map((c) => h("th", { scope: "col" }, whole ? md(c.label) : c.label)))),
-        h("tbody", null, rows.map((r, i) => h("tr", null, h("td", { class: "chat-sno" }, num(i + 1)), cols.map((c, k) => {
+        h("tbody", null, rows.map((r, i) => h("tr", askRowOpen(askRowSources(r), this.base()), h("td", { class: "chat-sno" }, num(i + 1)), cols.map((c, k) => {
           const cell = (r.cells || {})[c.key];
           const full = askCellText(cell, c), t = askNameOnly(full);
           const dim = !cell || cell.flag === "missing" || cell.flag === "pending";
@@ -4941,11 +4997,11 @@
       this.guard(this.loadTable(true));
     },
 
-    /** An email from a source opens in its own tab, as a page that can also be printed or saved as PDF. */
+    /** An email from a source opens in its own tab, in the mailbox (where it can also be printed or saved as PDF). */
     openEmail(id) {
       if (!id) return;
       this.closePop(false);
-      window.open(`${this.base()}/items/${encodeURIComponent(id)}/print`, "_blank", "noopener");
+      window.open(askMailHref(this.base(), id), "_blank", "noopener");
     },
 
     // ---------------------------------------------------------------- popover (sources, menus, small forms)

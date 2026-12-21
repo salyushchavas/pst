@@ -341,6 +341,7 @@ function h(tag, props, ...kids) {
 }
 const plainDates = (s) => String(s).replace(/\d{4}-\d{2}-\d{2}/g, "REWRITTEN"), plural = (n, w) => `${n} ${w}s`, num = (n) => String(n);
 function askCite(x, n) { return x ? h("a", null, String(n)) : null; }
+function askRowOpen() { return null; }
 function render(n) {
   if (typeof n === "string") return n;
   const href = n.props && n.props.href ? ` href="${n.props.href}"` : "";

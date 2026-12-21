@@ -323,6 +323,7 @@ function h(tag, props, ...kids) {
 }
 const plainDates = (s) => s, plural = (n, w) => `${n} ${w}s`, num = (n) => String(n);
 function askCite(x, n) { return x ? h("a", null, String(n)) : null; }
+function askRowOpen() { return null; }
 const ASK_BULLET = /^(?:[-*•]|\d{1,2}[.)])\s+/;
 function render(n) {
   if (typeof n === "string") return n;
