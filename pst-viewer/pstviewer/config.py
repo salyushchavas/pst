@@ -71,6 +71,11 @@ READ_MINUTES_MIN = _int("PSTV_READ_MINUTES_MIN", 60)        # time allowed to re
 READ_MINUTES_PER_GB = _float("PSTV_READ_MINUTES_PER_GB", 10)  # ...or this per GB of file, whichever is more
 STALL_MINUTES = _int("PSTV_STALL_MINUTES", 10)              # stopped if no progress for this long (0 = never)
 
+# The Python sandbox (sandbox.py) for code the AI writes. Strict: refuse to run code unless an OS-level sandbox
+# that isolates files (macOS Seatbelt, or Linux Landlock with seccomp; seccomp alone is not enough) is in force as
+# well as the in-process checks.
+SANDBOX_STRICT = os.environ.get("PSTV_SANDBOX_STRICT", "").strip().lower() in ("1", "true", "yes", "on")
+
 # Optional shared access code (for example, an office-wide code). Empty = open to anyone
 # who can reach the server, so protect it with your network or a reverse proxy.
 ACCESS_CODE = os.environ.get("PSTV_ACCESS_CODE", "")
@@ -192,13 +197,38 @@ ASK_BATCH_SET = frozenset(name for env, name in (("PSTV_ASK_UNITS_PER_CALL", "un
 AI_CHILDREN = _bounded(_int("PSTV_AI_CHILDREN", 3), 1, 8)
 AI_CHILDREN_FREE = _bounded(_int("PSTV_AI_CHILDREN_FREE", 1), 1, 8)
 ASK_MAX_ASKS_PER_SESSION = _bounded(_int("PSTV_ASK_MAX_ASKS_PER_SESSION", 20), 1, 200)
-# Groq's list price of the default model (openai/gpt-oss-120b), dollars per million tokens: Ask's estimate of
-# what a read costs before it starts. Change these if Groq changes its price or another model is used.
-AI_PRICE_INPUT = _float("PSTV_AI_PRICE_INPUT", 0.15)
-AI_PRICE_OUTPUT = _float("PSTV_AI_PRICE_OUTPUT", 0.60)
+# Groq's list price of the default model (openai/gpt-oss-120b), dollars per million tokens (console.groq.com model
+# page, read 2026-12-21): Ask's estimate of what a step costs before it starts. Cached input is a prompt prefix
+# Groq already holds (it caches exact prefixes automatically, not guaranteed): estimates never count on it.
+# Change these if Groq changes its price or another model is used.
+AI_PRICE_INPUT = _float("PSTV_AI_PRICE_INPUT", 0.33)
+AI_PRICE_CACHED = _float("PSTV_AI_PRICE_CACHED", 0.17)
+AI_PRICE_OUTPUT = _float("PSTV_AI_PRICE_OUTPUT", 0.71)
+
+
+def ai_cost(input_tokens: float, output_tokens: float, cached_tokens: float = 0) -> float:
+    """Dollars for this many tokens at the prices above: cached_tokens is the part of input_tokens Groq served from
+    its prompt cache (billed at AI_PRICE_CACHED)."""
+    cached = max(0.0, min(float(cached_tokens or 0), float(input_tokens or 0)))
+    fresh = max(0.0, float(input_tokens or 0) - cached)
+    return (fresh * AI_PRICE_INPUT + cached * AI_PRICE_CACHED + max(0.0, float(output_tokens or 0)) * AI_PRICE_OUTPUT) / 1e6
+
+
+# Ask's agent: a step that would send more than this many tokens (read_all over everything in scope, collect's
+# email reading past its own budget) is not run until the user presses Continue under its estimate.
+AGENT_AUTO_TOKENS = _bounded(_int("PSTV_AGENT_AUTO_TOKENS", 400_000), 1_000, 100_000_000)
+# The Moderate / In depth choice: gone (Ask always lets the AI decide). On (1): a new ask may still be started In
+# depth through the API, the old path old stored asks keep (its tests turn it on).
+ASK_DEPTH_CHOICE = _int("PSTV_ASK_DEPTH_CHOICE", 0) != 0
 AI_CONFIRM_COST = _float("PSTV_AI_CONFIRM_COST", 0.25)   # Moderate: a read costing more waits for Start
 # Reading calls one ask sends at once on a paid plan (the free plan always sends one at a time).
 AI_CONCURRENCY = _bounded(_int("PSTV_AI_CONCURRENCY", 3), 1, 6)
+# collect (every record of a kind, collect.py): the tokens one call may spend without asking (input and output;
+# past it the best-ranked sources are read and "continue" reads the rest), the data tokens of one extraction
+# request, and how many requests it sends at once when the job's call path is thread-safe.
+COLLECT_AUTO_TOKENS = _bounded(_int("PSTV_COLLECT_AUTO_TOKENS", 400_000), 0, 100_000_000)
+COLLECT_BATCH_TOKENS = _bounded(_int("PSTV_COLLECT_BATCH_TOKENS", 6_000), 500, 100_000)
+COLLECT_PARALLEL = _bounded(_int("PSTV_COLLECT_PARALLEL", 4), 1, 8)
 # The AI reads every question first and says what to search for (PLAN); the word rules answer only when the AI
 # service is off or cannot be reached. 0: the rules first, as before (the tests of the rules set this).
 ASK_AI_FIRST = _int("PSTV_ASK_AI_FIRST", 1) != 0
@@ -222,6 +252,10 @@ PREINDEX_WORKERS = _bounded(_int("PSTV_PREINDEX_WORKERS", 0), 0, 16)          # 
 DOC_SECONDS = _bounded(_float("PSTV_DOC_SECONDS", 20), 1.0, 600.0)             # per attachment
 DOC_MEMORY_GB = _bounded(_float("PSTV_DOC_MEMORY_GB", 1), 0.0, 64.0)           # Linux only; 0 = no limit
 PREINDEX_PDF_PAGES = _bounded(_int("PSTV_PREINDEX_PDF_PAGES", 6), 1, 60)
+# OCR of pictures and scanned pages while the index is built, used only when a `tesseract` program is on PATH (the
+# Docker image may add it). PSTV_OCR=0 turns it off; PSTV_OCR_SECONDS is the OCR time allowed per file.
+OCR = os.environ.get("PSTV_OCR", "1").strip().lower() not in ("0", "off", "false", "no")
+OCR_SECONDS = _bounded(_float("PSTV_OCR_SECONDS", 60), 1.0, 600.0)
 
 # Tracebacks in the ask and index children. Honoured only in local mode; the parent decides and passes it on.
 ASK_DEBUG = os.environ.get("PSTV_ASK_DEBUG", "0") == "1"

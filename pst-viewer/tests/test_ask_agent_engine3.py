@@ -336,15 +336,18 @@ def test_a_repeated_call_uses_up_no_lookup(indexed_small):
         lambda req: fake_ai.chat_result(
             {"step": "read", "ids": [int(re.findall(r"^#(\d+) \|", req.user, re.M)[0])]}, req),
         {"content": "Done."})
-    _run(_box(indexed_small, paid=True, result_tokens=2000), prov)
+    box = _box(indexed_small, paid=True, result_tokens=2000)
+    # a paid plan's lookups as sizes() gives them (8, then 16 since the owner's 2026-12-21 directive): what is
+    # checked is which calls use one up
+    n = box.size.steps
+    _run(box, prov)
     tails = _tails(prov)
-    assert [t.split(".")[0] for t in tails] == ["Steps left: 8", "Steps left: 7", "Steps left: 7",
-                                               "Steps left: 6", "Steps left: 6"], tails
+    assert [t.split(".")[0] for t in tails] == [f"Steps left: {n - k}" for k in (0, 1, 1, 2, 2)], tails
     # still never without end: two free calls at most (repeats and calls that could not run together)
     bad = {"step": "count", "query": "", "group_by": "hour"}
     prov = _scripted(first, again, again, bad, bad, {"content": "Done."})
     _run(_box(indexed_small, paid=True, result_tokens=2000), prov)
-    assert [t.split(".")[0] for t in _tails(prov)][-1] == "Steps left: 5"
+    assert [t.split(".")[0] for t in _tails(prov)][-1] == f"Steps left: {n - 3}"
 
 
 # ---------------------------------------------------------------------------------------------- r3-merge-4

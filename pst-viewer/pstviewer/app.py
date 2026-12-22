@@ -11,6 +11,7 @@ import io
 import ipaddress
 import json
 import logging
+import os
 import re
 import secrets
 import sqlite3
@@ -33,8 +34,8 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from . import (__version__, askagent, askchat, askexport, askjob, askplan, askstore, config, emlbuild, export, files,
-               indexdb, picker, ratelimit, refine, search, store, table, textutil, triage, workfolder)
+from . import (__version__, askagent, askchat, askexport, askjob, askplan, askstore, askwork, config, emlbuild, export,
+               files, indexdb, picker, ratelimit, refine, search, store, table, textutil, triage, workfolder)
 from .sessions import (ASK_GONE, BROKEN_LABELS, FINAL_STATES, NOT_PST, Session, SessionError, index_failed_label,
                        index_label, index_stage_words, manager)
 from .worker import read_json
@@ -1368,6 +1369,8 @@ DOWNLOAD_NAMES = {"xlsx": "an Excel file", "csv": "a CSV file", "pdf": "a PDF", 
                   "emails": "a zip of its emails (.eml files)", "attachments": "a zip of its attachments"}
 ZIPS = ("emails", "attachments")
 MAX_DOWNLOAD_ROWS = 50_000
+# the rows of a version 2 answer's saved results one file holds (Excel's own limit is 1,048,576 a sheet)
+MAX_V2_DOWNLOAD_ROWS = int(os.environ.get("PSTV_V2_DOWNLOAD_ROWS", "500000"))
 MAX_ZIP_FILES = 5_000                 # emails or attachments in one zip; the rest are named in _left-out.txt
 MAX_ZIP_BYTES = 1024 ** 3             # bytes of attachments in one zip (before it is compressed)
 _ask_locks = [threading.Lock() for _ in range(64)]
@@ -1590,6 +1593,13 @@ def _answer(st: askstore.AskStore) -> dict | None:
                    file=raw.get("file") if raw.get("file") in askagent.FORMATS[1:] else None)
         if askjob.split_at_table(raw):
             out["table_at"] = raw["table_at"]       # its grid goes where it was written (askjob.table_place)
+        if raw.get("v") == 2:
+            # docs/ask-answer-contract.md: marker lines in the text place these blocks; tables load from /results
+            blocks = raw.get("blocks") if isinstance(raw.get("blocks"), dict) else {}
+            out.update(v=2, blocks={k: dict(blocks.get(k) or {}) for k in ("tables", "charts", "files")},
+                       estimate=raw.get("estimate") if isinstance(raw.get("estimate"), dict) else None)
+            if isinstance(raw.get("checks"), dict) and raw["checks"]:
+                out["checks"] = raw["checks"]   # the quiet prose check: numbers in no RESULT (for review)
         # the AI's reply alone: no line of the app's under it ("Answered from 4 of the 28 emails that match.")
         out["left_out"] = None
         return out
@@ -1766,7 +1776,8 @@ async def create_ask(request: Request, sid: str):
         return _err("Please keep the question under 1,000 characters.", 400)
     if kind not in ("question", "directory"):
         return _err("Unknown kind of question.", 400)
-    depth = "deep" if body.get("depth") == "deep" else "moderate"
+    # no Moderate / In depth choice: the AI decides (config.ASK_DEPTH_CHOICE keeps the old path for its tests)
+    depth = "deep" if config.ASK_DEPTH_CHOICE and body.get("depth") == "deep" else "moderate"
     tz = textutil.tz_minutes(body.get("tz")) if isinstance(body.get("tz"), int) else 0
     shown = body.get("shown") if isinstance(body.get("shown"), str) else ""
     shown = shown.strip()[:1000] if shown.strip() != text.strip() else ""
@@ -1864,6 +1875,8 @@ def get_ask(request: Request, sid: str, aid: str):
             "progress": {k: st.get(k) for k in ("matched", "convs", "done", "total", "rows", "review", "outside",
                                                 "unread", "eta_s", "cap", "cap_hit", "plan", "daily_cap",
                                                 "tokens", "set_aside", "narrowing")},
+            # real counts of the step being worked on (rows, emails_done, emails_total, step); may be missing
+            "counts": st.get("counts") if isinstance(st.get("counts"), dict) else None,
             "understood": askexport.understood(a, v), "assumptions": list(plan.assumptions) if plan else [],
             # a list the AI changed (a version it made is in this one's chain), not only one it was sent
             "ai_changed": askexport.ai_changed(a, v),
@@ -1950,6 +1963,36 @@ def ask_table(request: Request, sid: str, aid: str, v: int = 0, tab: str = "answ
         return {"columns": page.get("columns") or [], "rows": _Sources(a).rows(page.get("rows") or []),
                 "total": page.get("total") or 0, "v": v, "rows_rev": rows_rev, "tab": tab,
                 "filters": _jsonable(page.get("filters")), "counts": table.counts(a, v), "note": page.get("note")}
+
+
+@app.get("/api/sessions/{sid}/asks/{aid}/results/{rs}")
+def ask_results(request: Request, sid: str, aid: str, rs: str, offset: int = 0, limit: int = 500):
+    """One page of a table block of the answer (docs/ask-answer-contract.md), read from the chat's saved result."""
+    s = _ask_session(request, sid)
+    if not askwork.BLOCK_ID.fullmatch(rs):
+        return _err("Unknown table.", 404)
+    with _ask_store(sid, aid) as a:
+        answer = a.get("answer")
+    page = askwork.results_page(s.dir, manager.ask_dir(sid, aid), answer if isinstance(answer, dict) else {}, rs,
+                                offset=offset, limit=limit)
+    if page is None:
+        return _err("This table is not part of the answer.", 404)
+    return page
+
+
+@app.get("/api/sessions/{sid}/asks/{aid}/files/{fid}")
+def ask_file(request: Request, sid: str, aid: str, fid: str):
+    """A file block of the answer, as a download with its name and media type."""
+    _ask_session(request, sid)
+    with _ask_store(sid, aid) as a:
+        answer = a.get("answer")
+    found = askwork.file_of(manager.ask_dir(sid, aid), answer if isinstance(answer, dict) else {}, fid)
+    if found is None:
+        return _err("This file is not part of the answer.", 404)
+    path, entry = found
+    return FileResponse(path, media_type=str(entry.get("media_type") or "application/octet-stream"),
+                        headers={"Content-Disposition": _disposition("attachment", str(entry.get("name") or fid)),
+                                 "Cache-Control": "no-store"})
 
 
 ASK_SOURCES_ROWS = 50_000     # rows read for the Sources list of an answer (every row of any real answer)
@@ -2534,9 +2577,17 @@ def ask_download(request: Request, sid: str, aid: str, fmt: str = Query("xlsx", 
         if not _has_table(a):
             return _err(NOT_READY, 409, code="not_ready")
         counts = table.counts(a, v)
+        # a version 2 answer's files hold every row of each of its tables too (askexport.v2_rows)
         if sum(int(counts.get(k) or 0) for k in ("answer", "review", "outside")) > MAX_DOWNLOAD_ROWS:
             return _err(f"This answer has more than {MAX_DOWNLOAD_ROWS:,} rows, too many for one file. Narrow it "
                         "first, for example to one year or one client.", 413, code="too_many_rows")
+        # a version 2 answer's saved results: every row in Excel, CSV, JSON and the text files (a PDF and a Word
+        # file hold the first askexport.MAX_DOC_ROWS of each), up to MAX_V2_DOWNLOAD_ROWS
+        if (fmt not in ("pdf", "docx", "zip") and fmt not in ZIPS
+                and askexport.v2_rows(a) > MAX_V2_DOWNLOAD_ROWS):
+            return _err(f"This answer's tables have more than {MAX_V2_DOWNLOAD_ROWS:,} rows, too many for one file. "
+                        "Ask for a narrower table, or download it as a PDF (its first rows).", 413,
+                        code="too_many_rows")
         if fmt == "zip":
             # "as a zip": the files themselves for a list of attachments, else the emails (as the chat reads it)
             plan = a.plan()

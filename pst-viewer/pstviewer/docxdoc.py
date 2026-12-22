@@ -5,7 +5,11 @@ numbers in the footer. Letter paper with 0.75 in margins: portrait, or landscape
 table gets smaller text, never larger paper). No dependency: a .docx is a zip of a few XML files.
 
 Text is written as plain runs (never fields or links), so nothing from a mailbox can run in Word; the only fields
-are the footer's own page numbers."""
+are the footer's own page numbers.
+
+Every row of every table is written (the document is streamed into the file, so a long table is never held whole
+as text), and a chart (a pdfdoc Figure that carries its chart) is a native Word chart with its data in an embedded
+workbook, so Word can show and edit it."""
 
 from __future__ import annotations
 
@@ -15,10 +19,11 @@ from io import BytesIO
 from xml.sax.saxutils import escape
 
 from . import pdfdoc
-from .pdfdoc import Grid, Para
+from .pdfdoc import Figure, Grid, Para
 
-MAX_ROWS = 5_000              # rows written; a longer table ends with a line saying how many were left out
-MAX_CELL_CHARS = 2_000
+MAX_ROWS = 0                  # when above 0: rows written, a longer table ending with a line saying how many were not
+SPLIT_CHARS = 1_500           # a row holding a value longer than this may go on over a page break
+CHART_W, CHART_H = 468.0, 280.0   # a chart's size, points
 KEEP_ROWS = 25                # a table with no more rows than this is kept on one page
 _BAD_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
 _SURROGATES = re.compile(r"[\ud800-\udfff]")
@@ -113,8 +118,19 @@ _FOOTER = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr {_W}>
 
 
 def _clean(text) -> str:
-    text = _BAD_XML.sub("", _SURROGATES.sub("", "" if text is None else str(text)))
-    return text if len(text) <= MAX_CELL_CHARS else text[:MAX_CELL_CHARS - 1] + "…"
+    """Text as Word can hold it: every line break one "\n" ("\r\n" and "\r" too), no control characters or lone
+    surrogates. Word has no cell limit, so a long value is kept whole."""
+    text = "" if text is None else str(text)
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _BAD_XML.sub("", _SURROGATES.sub("", text))
+
+
+def _hex(color) -> str:
+    """A fill as Word writes it ("E7EDF4"), from "#E7EDF4" or (r, g, b) in 0-1."""
+    if isinstance(color, tuple):
+        return "".join(f"{round(c * 255):02X}" for c in color)
+    return str(color).lstrip("#").upper()[-6:]
 
 
 def _runs(text: str, rpr: str = "") -> str:
@@ -179,18 +195,23 @@ def _words(p: Para, nxt: str | None) -> str:
 
 def _table(g: Grid, total_twips: int, page_h: float = 792.0) -> str:
     """A Word table; page_h is the page height in points."""
+    return "".join(_table_parts(g, total_twips, page_h))
+
+
+def _table_parts(g: Grid, total_twips: int, page_h: float = 792.0):
+    """A Word table as pieces of XML, its rows made as they are written."""
     size, widths = pdfdoc.grid_layout(g, total_twips / 20)
     twips = [max(200, int(w * 20)) for w in widths]
     half_pts = max(13, round(size * 2))
     border = '<w:{0} w:val="single" w:sz="4" w:space="0" w:color="' + RULE + '"/>'
     borders = "".join(border.format(k) for k in ("top", "left", "bottom", "right", "insideH", "insideV"))
-    out = [f'<w:tbl><w:tblPr><w:tblW w:w="{sum(twips)}" w:type="dxa"/><w:tblInd w:w="0" w:type="dxa"/>'
+    yield (f'<w:tbl><w:tblPr><w:tblW w:w="{sum(twips)}" w:type="dxa"/><w:tblInd w:w="0" w:type="dxa"/>'
            f'<w:tblBorders>{borders}</w:tblBorders><w:tblLayout w:type="fixed"/>'
            '<w:tblCellMar><w:top w:w="80" w:type="dxa"/><w:left w:w="120" w:type="dxa"/>'
            '<w:bottom w:w="80" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tblCellMar>'
            '<w:tblLook w:val="0000" w:firstRow="0" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="1" '
-           'w:noVBand="1"/></w:tblPr>',
-           "<w:tblGrid>" + "".join(f'<w:gridCol w:w="{w}"/>' for w in twips) + "</w:tblGrid>"]
+           'w:noVBand="1"/></w:tblPr>'
+           + "<w:tblGrid>" + "".join(f'<w:gridCol w:w="{w}"/>' for w in twips) + "</w:tblGrid>")
     small = f'<w:sz w:val="{half_pts}"/><w:szCs w:val="{half_pts}"/>'
     jc = {"right": "right", "center": "center"}
 
@@ -200,83 +221,155 @@ def _table(g: Grid, total_twips: int, page_h: float = 792.0) -> str:
     together = (len(g.rows) <= KEEP_ROWS
                 and pdfdoc.grid_height(g, total_twips / 20, room) <= room * 0.6)
 
-    starts = set(g.groups)
-    ends = {b - 1 for b in g.groups[1:]} | {len(g.rows) - 1}
-
     def cell(text: str, w: int, i: int, head: bool, fill: str, muted: bool, last: bool = False,
-             r: int = -1) -> str:
+             r: int = -1, bold: bool = False) -> str:
         shade = f'<w:shd w:val="clear" w:color="auto" w:fill="{fill}"/>' if fill else ""
-        rpr = ("<w:b/>" if head else "") + (f'<w:i/><w:color w:val="{GREY}"/>' if muted else "") + small
+        rpr = ("<w:b/>" if head or bold else "") + (f'<w:i/><w:color w:val="{GREY}"/>' if muted else "") + small
         align = jc.get(g.alignment(i))
         # a record's rows (a table too wide for the page) stay together, with no line between them
-        inner = bool(g.groups) and r >= 0 and r not in ends
+        inner = bool(g.groups) and r >= 0 and not g.is_end(r)
         edges = ""
         if g.groups and r >= 0:
-            edges = (("" if r in starts else '<w:top w:val="nil"/>') + ('<w:bottom w:val="nil"/>' if inner else ""))
+            edges = (("" if g.is_start(r) else '<w:top w:val="nil"/>') + ('<w:bottom w:val="nil"/>' if inner else ""))
             edges = f"<w:tcBorders>{edges}</w:tcBorders>" if edges else ""
         ppr = ('<w:pStyle w:val="TableText"/>' + ("<w:keepNext/>" if (together and not last) or head or inner else "")
                + (f'<w:jc w:val="{align}"/>' if align else ""))
         return (f'<w:tc><w:tcPr><w:tcW w:w="{w}" w:type="dxa"/>{edges}{shade}<w:vAlign w:val="center"/></w:tcPr>'
                 f'{_para(text, rpr, ppr)}</w:tc>')
 
-    out.append('<w:tr><w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>'
-               + "".join(cell(c, w, i, True, HEAD_FILL, False) for i, (c, w) in enumerate(zip(g.columns, twips)))
-               + "</w:tr>")
-    shown = g.rows[:MAX_ROWS]
-    for r, row in enumerate(shown):
+    yield ('<w:tr><w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>'
+           + "".join(cell(c, w, i, True, HEAD_FILL, False) for i, (c, w) in enumerate(zip(g.columns, twips)))
+           + "</w:tr>")
+    shown = len(g.rows) if not MAX_ROWS else min(MAX_ROWS, len(g.rows))
+    batch: list[str] = []
+    for r in range(shown):
+        row = g.rows[r]
         cells = [str(row[i]) if i < len(row) and row[i] is not None else "" for i in range(len(g.columns))]
-        out.append("<w:tr><w:trPr><w:cantSplit/></w:trPr>"
-                   + "".join(cell(c, w, i, False, ZEBRA if g.group_of(r) % 2 else "", (r, i) in g.muted,
-                                  r == len(shown) - 1, r)
-                             for i, (c, w) in enumerate(zip(cells, twips))) + "</w:tr>")
-    out.append("</w:tbl>")
-    return "".join(out)
+        bold = r in g.strong
+        base = TOTAL_FILL if bold else ZEBRA if g.group_of(r) % 2 else ""
+        # a row with a very long value may go on over a page break (Word would otherwise cut it at the page)
+        split = any(len(c) > SPLIT_CHARS for c in cells)
+        batch.append(("<w:tr>" if split else "<w:tr><w:trPr><w:cantSplit/></w:trPr>")
+                     + "".join(cell(c, w, i, False, (_hex(g.shade(r, i)) if g.shade is not None and g.shade(r, i)
+                                                     else base),
+                                     (r, i) in g.muted, r == shown - 1, r, bold)
+                               for i, (c, w) in enumerate(zip(cells, twips))) + "</w:tr>")
+        if not g.groups or g.is_end(r):
+            g.tally[0] += 1
+        if len(batch) >= 200:
+            yield "".join(batch)
+            batch = []
+    if batch:
+        yield "".join(batch)
+    yield "</w:tbl>"
+
+
+TOTAL_FILL = "F1F4F8"
+_WP = 'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"'
+
+
+def _chart_run(k: int, f: Figure, usable_pt: float) -> str:
+    """A chart as an inline drawing (its part is word/charts/chart{k}.xml)."""
+    w = min(usable_pt, CHART_W)
+    h = w * (CHART_H / CHART_W)
+    title = escape(_clean(f.title or "Chart"), {'"': "&quot;"})
+    return ('<w:p><w:pPr><w:keepNext/><w:spacing w:before="120" w:after="120"/></w:pPr><w:r><w:drawing>'
+            f'<wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{int(w * 12700)}" '
+            f'cy="{int(h * 12700)}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>'
+            f'<wp:docPr id="{k}" name="Chart {k}" descr="{title}"/><wp:cNvGraphicFramePr/>'
+            '<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+            '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+            f'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rIdC{k}"/>'
+            "</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>")
 
 
 def render(title: str, blocks: list) -> bytes:
-    """The .docx as bytes: the title, then each block (a pdfdoc Para or Grid) in order."""
+    """The .docx as bytes: the title, then each block (a pdfdoc Para, Grid or Figure) in order."""
     blocks = pdfdoc.prepare(blocks)
     grids = [b for b in blocks if isinstance(b, Grid)]
     pw, ph = pdfdoc.page_for(grids)
     page_w, page_h = int(pw * 20), int(ph * 20)
     usable = page_w - 2 * MARGIN
-    body = [f'<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr>{_runs(title or "Answer")}</w:p>']
     kinds = [b.kind if isinstance(b, Para) else "table" for b in blocks]
-    for k, b in enumerate(blocks):
-        nxt = kinds[k + 1] if k + 1 < len(kinds) else None
-        if isinstance(b, Grid):
-            if k and kinds[k - 1] != "h":
-                body.append(_spacer(4))
-            body.append(_table(b, usable, ph))
-            if len(b.rows) > MAX_ROWS:
-                body.append(_words(Para([(f"{len(b.rows) - MAX_ROWS:,} more rows are not shown here. The Excel and "
-                                          "CSV files have every row.", False)], "note"), nxt))
-            body.append(_spacer(12))
-        else:
-            body.append(_words(b, nxt))
-    if not blocks or isinstance(blocks[-1], Grid):
-        body.append("<w:p/>")              # Word needs a paragraph after a table that ends the document
+    charts = [b for b in blocks if isinstance(b, Figure) and b.chart is not None]
+
+    def body():
+        yield f'<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr>{_runs(title or "Answer")}</w:p>'
+        k_chart = 0
+        for k, b in enumerate(blocks):
+            nxt = kinds[k + 1] if k + 1 < len(kinds) else None
+            if isinstance(b, Grid):
+                if k and kinds[k - 1] != "h":
+                    yield _spacer(4)
+                yield from _table_parts(b, usable, ph)
+                if MAX_ROWS and len(b.rows) > MAX_ROWS:
+                    yield _words(Para([(f"{len(b.rows) - MAX_ROWS:,} more rows are not shown here. The Excel and "
+                                        "CSV files have every row.", False)], "note"), nxt)
+                yield _spacer(12)
+            elif isinstance(b, Figure):
+                if b.chart is not None:
+                    k_chart += 1
+                    yield _chart_run(k_chart, b, usable / 20)
+            else:
+                yield _words(b, nxt)
+        if not blocks or isinstance(blocks[-1], Grid):
+            yield "<w:p/>"              # Word needs a paragraph after a table that ends the document
+
     orient = ' w:orient="landscape"' if page_w > page_h else ""
     sect = (f'<w:sectPr><w:footerReference w:type="default" r:id="rId3"/>'
             f'<w:pgSz w:w="{page_w}" w:h="{page_h}"{orient}/>'
             f'<w:pgMar w:top="{MARGIN}" w:right="{MARGIN}" w:bottom="{MARGIN}" w:left="{MARGIN}" w:header="432" '
             'w:footer="432" w:gutter="0"/></w:sectPr>')
-    document = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-                f"<w:document {_W} {_R}><w:body>{''.join(body)}{sect}</w:body></w:document>")
     core = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
             'xmlns:dc="http://purl.org/dc/elements/1.1/">'
             f"<dc:title>{escape(_clean(title)[:200])}</dc:title></cp:coreProperties>")
+    types, rels = _CONTENT_TYPES, _DOC_RELS
+    if charts:
+        types = types.replace("<Override ", '<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-'
+                              'officedocument.spreadsheetml.sheet"/><Override ', 1).replace(
+            "</Types>", "".join(f'<Override PartName="/word/charts/chart{k}.xml" ContentType="application/vnd.'
+                                'openxmlformats-officedocument.drawingml.chart+xml"/>'
+                                for k in range(1, len(charts) + 1)) + "</Types>")
+        rels = rels.replace("</Relationships>", "".join(
+            f'<Relationship Id="rIdC{k}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+            f'chart" Target="charts/chart{k}.xml"/>' for k in range(1, len(charts) + 1)) + "</Relationships>")
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("[Content_Types].xml", _CONTENT_TYPES)
+        z.writestr("[Content_Types].xml", types)
         z.writestr("_rels/.rels", _RELS)
-        z.writestr("word/_rels/document.xml.rels", _DOC_RELS)
+        z.writestr("word/_rels/document.xml.rels", rels)
         z.writestr("word/styles.xml", _STYLES)
         z.writestr("word/settings.xml", _SETTINGS)
         z.writestr("word/footer1.xml", _FOOTER)
-        z.writestr("word/document.xml", document)
+        with z.open("word/document.xml", "w") as out:
+            pending: list[str] = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                                  f"<w:document {_W} {_R} {_WP}><w:body>"]
+            size = 0
+            for piece in body():
+                pending.append(piece)
+                size += len(piece)
+                if size >= 1 << 20:
+                    out.write("".join(pending).encode("utf-8"))
+                    pending, size = [], 0
+            pending.append(f"{sect}</w:body></w:document>")
+            out.write("".join(pending).encode("utf-8"))
         z.writestr("docProps/core.xml", core)
+        if charts:
+            from . import charts as chartmod
+            from . import xlsx
+            for k, f in enumerate(charts, 1):
+                cols, rows, _ = f.chart.table()
+                z.writestr(f"word/charts/chart{k}.xml", chartmod.chart_xml(f.chart, "Sheet1", 2, external="rId1"))
+                z.writestr(f"word/charts/_rels/chart{k}.xml.rels",
+                           '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                           '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                           '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                           f'relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet{k}.xlsx"/>'
+                           "</Relationships>")
+                z.writestr(f"word/embeddings/Microsoft_Excel_Worksheet{k}.xlsx",
+                           xlsx.workbook([("Sheet1", [list(cols)] + [list(r) for r in rows])]))
     return buf.getvalue()
 
 

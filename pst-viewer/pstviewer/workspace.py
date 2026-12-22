@@ -1,0 +1,2104 @@
+"""The chat workspace: every table a tool makes during one chat, kept whole with its evidence, and the read-only SQL
+tool over the whole dataset and those tables (no AI here).
+
+Where it lives. A chat is a chain of asks: a follow-up typed under an answer that turned out to be a new question
+is asked as a new ask whose `earlier_ask` is the one it was typed after (app.py create_ask, sessions.start_ask). The
+chat's id is the id of the chain's first ask, kept in each ask.db as "chat" when the ask is made (chat_for_new); an
+older ask without it finds its chat by walking the chain (chat_of). The workspace is one SQLite file per chat in the
+session folder, `<session>/chats/<chat id>/workspace.db`: follow-ups share it, other chats cannot see it, and it is
+removed with the session (and with the chat's last ask, remove_chat_if_unused). Asks made before this existed simply
+have no workspace until a tool first needs one.
+
+Result sets. A result set is an immutable named table with a catalog row (name, title, columns, n_rows, made_by
+{tool, args, ask}, parents, created, state, note, stats, content hash). Its rows are kept in their own table with
+three reserved columns:
+- `_row`: 1..n, the order the tool wrote them in;
+- `_src`: the row's evidence, a JSON list of source refs (below), or NULL;
+- `_cells`: per-cell evidence and flags, JSON {column: {"src": [refs], "flag": ok|missing|by_name|conflict|
+  unverified, "also": [other values], "also_src": [their refs], "note": text}}, or NULL.
+Rows are written as they come (ResultWriter: chunks, never the whole list in memory) and read page by page. The only
+row cap is MAX_RESULT_ROWS, a safety cap; reaching it sets state "truncated" with a note, never silently.
+
+Source refs (the documented provenance convention):
+- "e:<email id>" an email (any item of mail.db; the emails view's id);
+- "f:<file id>"  an attached file as a whole (file id = the attachment's content hash, attachments.blob);
+- "s:<file id>:<tab>:<table>:<row>" one spreadsheet row (tab = sheet position from 0, table = the sheet's table
+  number, row = the sheet's own row number; the sheet_rows view's file_id, tab, table_id, row_no).
+SQL keeps evidence when the query keeps a column named `_src` (every dataset view and result set has one; several
+`_src` columns, as a join gives, are merged; src_union(_src) merges them over a GROUP BY). Without `_src`, a column
+named email_id gives "e:" refs, and file_id with tab, table_id and row_no gives "s:" refs (file_id alone, "f:").
+
+The SQL tool (run_sql). One SELECT / WITH / VALUES statement, run on a fresh connection that has, attached read-only
+by our code before any check is set: mail.db as "mail", index.db as "ix" (when built) and this chat's workspace as
+"ws". Then: temp views over the dataset (DATASET_VIEWS, described to the AI by schema_text) and one view per result
+set, deterministic helper functions (values.py), `PRAGMA query_only`, SQLite's defensive mode, low limits (no new
+attachments, bounded string length), an authorizer that allows only reads of those databases, functions and
+recursive CTEs (writes, ATTACH/DETACH, PRAGMA, transactions and schema changes are denied; load_extension is off),
+and a progress handler that stops the query at its time limit (a running regular expression is stopped at the same
+limit by values.RegexClock, since SQLite's handler cannot reach into it). Memory is bounded by a small page cache with temp
+data on disk, by SQLite's heap limit (MAX_SQLITE_HEAP), and by fetching and writing the output in batches of bounded
+bytes as it streams; disk use by caps per result, per chat and per session (storage_room). The whole output is saved
+as a new result set; the AI gets the result's name, size and columns, per-column summaries and the first rows, masked
+by the caller's function. Per-cell evidence keeps a fingerprint of its value (value_hash), so a query carries it only
+onto a column that still holds that value."""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import threading
+import time
+import urllib.parse
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator, Sequence
+
+from . import config, indexdb, textutil, values
+from .mask import column_token, mask_row
+
+log = logging.getLogger("pstviewer.workspace")
+
+CHATS_DIR = "chats"
+WORKSPACE_FILE = "workspace.db"
+SCHEMA_VERSION = 1
+
+MAX_RESULT_ROWS = 20_000_000     # safety cap per result set (reported as "truncated", never silent)
+MAX_RESULT_BYTES = 2 * 1024 ** 3  # and on its size (text and bytes values), so one query cannot fill the disk
+MAX_COLUMNS = 400
+MAX_ROW_SOURCES = 50_000         # refs kept per row (or cell); more are counted in stats["sources_cut"]
+MAX_NAME = 48
+CHUNK_ROWS = 2_000               # rows per INSERT batch (and the most per fetch from a query)
+COMMIT_ROWS = 50_000             # rows per transaction while a result set is written
+FLUSH_BYTES = 16 * 1024 ** 2     # and bytes: a batch of wide rows is written before it holds more than this
+COMMIT_BYTES = 256 * 1024 ** 2
+FETCH_BYTES = 32 * 1024 ** 2     # a query's rows are fetched in batches of about this size (fewer rows when wide)
+HASH_BY_REPR = 65_536            # rows up to this size are hashed whole by repr(); wider ones value by value
+MAX_CHAT_BYTES = 8 * 1024 ** 3   # storage budget of one chat's saved results (approximate data size)
+MAX_SESSION_CHAT_BYTES = 32 * 1024 ** 3   # and of all chats of one session together
+DISTINCT_CAP = 10_000            # distinct values counted per column; past it the count reads "10,000+"
+DISTINCT_BUDGET = 200_000        # distinct values counted per result over all its columns (bounds memory when wide)
+DISTINCT_MIN = 500               # but at least this many per column
+
+SQL_SECONDS = 30.0               # default time limit of one query (including saving its output)
+MAX_SQL_SECONDS = 600.0
+MAX_SQL_CHARS = 20_000
+MAX_VALUE_BYTES = 32 * 1024 * 1024   # longest string or blob a query may make (SQLITE_LIMIT_LENGTH)
+# SQLite's hard heap limit is one budget for the WHOLE process (every connection: other users' queries, index
+# builds, memory stores), not one per query. So it is set once, sized for SQL_SLOTS queries at a time with
+# QUERY_HEAP each plus room for everything else, and run_sql lets at most SQL_SLOTS queries run at once (a query
+# waits for a slot within its own time limit). One heavy query can then not take the room every other query of
+# the server needs. (A query is not held to QUERY_HEAP by SQLite itself; the length, column, cache and temp-file
+# limits keep ordinary ones far below it.)
+SQL_SLOTS = max(1, int(os.environ.get("PSTV_SQL_SLOTS", "4") or 4))
+QUERY_HEAP = 512 * 1024 ** 2         # what one query is planned to need at most (one wide row of many 32 MB values
+                                     # would otherwise be built whole in memory before any check could run)
+MAX_SQLITE_HEAP = SQL_SLOTS * QUERY_HEAP + 512 * 1024 ** 2
+BUSY_MS = 30_000                     # how long a workspace write waits for another writer (less under run_sql)
+QUERY_CACHE_KIB = 8 * 1024           # page cache per attached database of a query connection (bounds sorting
+                                     # and grouping memory; the rest spills to temporary files)
+PROGRESS_OPS = 10_000                # VM steps between time checks
+PREVIEW_ROWS = 15
+PREVIEW_CELL = 160
+
+FLAGS = ("ok", "missing", "by_name", "conflict", "unverified")
+_CHAT_ID = re.compile(r"[A-Za-z0-9_-]{6,40}")
+_HEX = r"[0-9a-f]{64}"
+REF_RE = re.compile(rf"e:\d{{1,19}}|f:{_HEX}|s:{_HEX}:-?\d{{1,6}}:\d{{1,6}}:\d{{1,9}}")
+_REF_FULL = re.compile(rf"(?:{REF_RE.pattern})\Z")
+_REF_FIND = re.compile(rf"(?<![\w:])(?:{REF_RE.pattern})(?![\w:])")      # refs inside other text
+_NAME_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
+RESERVED_COLUMNS = ("_row", "_src", "_cells")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS results(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL DEFAULT '',
+  columns TEXT NOT NULL,
+  n_rows INTEGER NOT NULL DEFAULT 0,
+  made_by TEXT NOT NULL DEFAULT '{}',
+  parents TEXT NOT NULL DEFAULT '[]',
+  created TEXT NOT NULL,
+  state TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  stats TEXT NOT NULL DEFAULT '{}',
+  content_hash TEXT NOT NULL DEFAULT '',
+  pid INTEGER,
+  tbl TEXT NOT NULL);
+"""
+# results.state: writing (being written; never shown) | ok | truncated (stopped at the safety cap: note says so)
+
+# Names a result set cannot take: the dataset views and words SQL reads as its own.
+_SQL_WORDS = frozenset("""abort action add after all alter always analyze and as asc attach autoincrement before begin
+between by cascade case cast check collate column commit conflict constraint create cross current current_date
+current_time current_timestamp database default deferrable deferred delete desc detach distinct do drop each else end
+escape except exclude exclusive exists explain fail filter first following for foreign from full generated glob group
+groups having if ignore immediate in index indexed initially inner insert instead intersect into is isnull join key
+last left like limit match materialized natural no not nothing notnull null nulls of offset on or order others outer
+over partition plan pragma preceding primary query raise range recursive references regexp reindex release rename
+replace restrict returning right rollback row rows savepoint select set table temp temporary then ties to transaction
+trigger unbounded union unique update using vacuum values view virtual when where window with without""".split())
+# and the table names a query reads without a schema: SQLite's table-valued functions (a result's temp view named
+# json_each would hide the function the sheet_cells view is built on, for the rest of the chat) and the raw tables
+_TABLE_FUNCTIONS = frozenset(("json_each", "json_tree", "jsonb_each", "jsonb_tree", "generate_series", "dbstat",
+                              "carray", "completion", "series", "fts3", "fts4", "fts5", "rtree", "geopoly"))
+_RESERVED_PREFIXES = ("sqlite", "pragma_", "json", "fts", "rs_")
+
+
+def _raw_tables() -> frozenset[str]:
+    """The tables of mail.db and index.db by name (read from their schemas, so a new table is covered)."""
+    from . import store
+    found = re.findall(r"CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)",
+                       store.SCHEMA + indexdb.SCHEMA, re.I)
+    return frozenset(n.lower() for n in found) | {"meta", "results"}
+
+
+def reserved_name(name: str) -> bool:
+    """A name a result set cannot take (it would hide something a query needs)."""
+    return (name in _SQL_WORDS or name in DATASET_VIEWS or name in _FUNCTION_NAMES or name in _TABLE_FUNCTIONS
+            or name in _RAW_TABLE_NAMES or name.startswith(_RESERVED_PREFIXES))
+
+
+class WorkspaceError(Exception):
+    """A request the workspace refuses (a bad name, an unknown result set); the message can be told to the AI."""
+
+
+# ------------------------------------------------------------------------------------------------ chats
+def valid_chat_id(chat_id: str | None) -> bool:
+    return isinstance(chat_id, str) and _CHAT_ID.fullmatch(chat_id) is not None
+
+
+def chat_dir(session_dir: Path, chat_id: str) -> Path:
+    if not valid_chat_id(chat_id):
+        raise WorkspaceError("Not a chat id.")
+    return Path(session_dir) / CHATS_DIR / chat_id
+
+
+def _ask_meta(ask_dir: Path, keys: tuple[str, ...]) -> dict | None:
+    """Values of these meta keys in an ask.db, read-only (never upgrading or creating it); None without one."""
+    path = Path(ask_dir) / "ask.db"
+    if not path.exists():
+        return None
+    try:
+        conn = sqlite3.connect(indexdb.ro_uri(path), uri=True, timeout=5)
+        try:
+            rows = conn.execute(f"SELECT key, value FROM meta WHERE key IN ({','.join('?' * len(keys))})",
+                                keys).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    out: dict = {}
+    for key, raw in rows:
+        try:
+            out[key] = json.loads(raw) if raw is not None else None
+        except ValueError:
+            out[key] = None
+    return out
+
+
+MAX_CHAIN = 500
+
+
+def chat_of(ask_dir: Path) -> str | None:
+    """The chat an ask belongs to: its stored "chat", else the first ask of its earlier_ask chain (asks made
+    before chats were kept), even when that ask has since been deleted. None when the ask has no ask.db."""
+    ask_dir = Path(ask_dir)
+    meta = _ask_meta(ask_dir, ("chat", "earlier_ask"))
+    if meta is None:
+        return None
+    if valid_chat_id(meta.get("chat")):
+        return meta["chat"]
+    root, seen = ask_dir.name, {ask_dir.name}
+    earlier = meta.get("earlier_ask")
+    while valid_chat_id(earlier) and earlier not in seen and len(seen) < MAX_CHAIN:
+        seen.add(earlier)
+        root = earlier
+        other = _ask_meta(ask_dir.parent / earlier, ("chat", "earlier_ask"))
+        if other is None:
+            # that ask was deleted: it was still the chain's first ask, so the chat keeps its id (as a stored
+            # "chat" does); else deleting it would move the chat and drop the workspace its follow-ups use
+            break
+        if valid_chat_id(other.get("chat")):
+            return other["chat"]
+        earlier = other.get("earlier_ask")
+    return root
+
+
+def chat_for_new(asks_dir: Path, aid: str, earlier: str | None) -> str:
+    """The chat a new ask joins: the chat of the ask it was typed after, or a new chat named after itself."""
+    if valid_chat_id(earlier):
+        found = chat_of(Path(asks_dir) / earlier)
+        if valid_chat_id(found):
+            return found
+    return aid
+
+
+def remove_chat_if_unused(session_dir: Path, chat_id: str | None) -> bool:
+    """Remove a chat's workspace once no ask of the session belongs to it (its last ask was deleted)."""
+    if not valid_chat_id(chat_id):
+        return False
+    folder = Path(session_dir) / CHATS_DIR / chat_id
+    if not folder.exists():
+        return False
+    asks = Path(session_dir) / "asks"
+    for ask_dir in (asks.iterdir() if asks.is_dir() else ()):
+        if ask_dir.is_dir() and chat_of(ask_dir) == chat_id:
+            return False
+    shutil.rmtree(folder, ignore_errors=True)
+    log.info("chat %s workspace removed", chat_id[:6])
+    return True
+
+
+# ------------------------------------------------------------------------------------------------ provenance
+def parse_src(value: Any) -> tuple[list[str], int]:
+    """(refs, n_bad) of a provenance value as SQL or a tool gives it: an email id (int or digits), a ref, a JSON list
+    of either (nested lists flattened), or text holding refs (as group_concat makes). Each ref once, in order."""
+    out: list[str] = []
+    bad = 0
+
+    def add(ref: str) -> None:
+        out.append(ref)
+
+    def walk(v: Any, depth: int = 0) -> None:
+        nonlocal bad
+        if v is None or v == "":
+            return
+        if isinstance(v, bool):
+            bad += 1
+        elif isinstance(v, int):
+            if 0 <= v < 2 ** 63:
+                add(f"e:{v}")
+            else:
+                bad += 1
+        elif isinstance(v, float):
+            if v.is_integer() and 0 <= v < 2 ** 53:
+                add(f"e:{int(v)}")
+            else:
+                bad += 1
+        elif isinstance(v, (list, tuple)):
+            if depth > 20:
+                bad += 1
+                return
+            for x in v:
+                walk(x, depth + 1)
+        elif isinstance(v, str):
+            s = v.strip()
+            if s.isdigit() and len(s) <= 19:
+                add(f"e:{int(s)}")
+            elif _REF_FULL.match(s):
+                add(s)
+            elif s.startswith("[") and depth <= 20:
+                try:
+                    walk(json.loads(s), depth + 1)
+                    return
+                except (ValueError, RecursionError):
+                    pass
+                _text_refs(s)
+            else:
+                _text_refs(s)
+        else:
+            bad += 1
+
+    def _text_refs(s: str) -> None:
+        nonlocal bad
+        found = _REF_FIND.findall(s)
+        if found:
+            out.extend(found)
+            return
+        parts = [p for p in re.split(r"[\s,;]+", s) if p]
+        if parts and all(p.isdigit() and len(p) <= 19 for p in parts):
+            out.extend(f"e:{int(p)}" for p in parts)
+        else:
+            bad += 1
+
+    walk(value)
+    return list(dict.fromkeys(out)), bad
+
+
+def email_ids(refs: Iterable[str]) -> list[int]:
+    """The email ids named directly by refs ("e:" only; see source_emails for files and sheet rows)."""
+    return [int(r[2:]) for r in refs if r.startswith("e:")]
+
+
+def source_emails(conn: sqlite3.Connection, refs: Iterable[str]) -> list[int]:
+    """Every email a set of refs points to, newest first: "e:" refs themselves, and for "f:"/"s:" refs every email
+    that carries the file (mail.attachments.blob). conn: mail.db (indexdb.open_mail)."""
+    ids = set(email_ids(refs))
+    blobs = sorted({r.split(":")[1] for r in refs if r[:2] in ("f:", "s:")})
+    for i in range(0, len(blobs), 500):
+        part = blobs[i:i + 500]
+        ids.update(r[0] for r in conn.execute(
+            f"SELECT DISTINCT item_id FROM attachments WHERE blob IN ({','.join('?' * len(part))})", part))
+    if not ids:
+        return []
+    order: list[tuple[str, int]] = []
+    id_list = sorted(ids)
+    for i in range(0, len(id_list), 500):
+        part = id_list[i:i + 500]
+        order += [(r[1] or "", r[0]) for r in conn.execute(
+            f"SELECT id, date FROM items WHERE id IN ({','.join('?' * len(part))})", part)]
+    order.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [i for _, i in order]
+
+
+def value_hash(v: Any) -> str:
+    """A short fingerprint of one stored value, kept in its cell's evidence ("h"). A query that selects _cells
+    carries an entry only onto an output column holding the very value the entry was written for, so evidence
+    never lands on a value it is not about (swapped names, coalesce() from another table, a literal named like the
+    source column). Empty (NULL or '') is one value; 10 and 10.0 are one value, as in SQL."""
+    if v is None or v == "":
+        key = b"n"
+    elif type(v) is str:
+        key = b"s" + v.encode("utf-8", "surrogatepass")
+    elif type(v) is bytes:
+        key = b"b" + v
+    elif type(v) is float and v.is_integer() and abs(v) < 2 ** 63:
+        key = b"i%d" % int(v)
+    elif type(v) is int:
+        key = b"i%d" % v
+    elif type(v) is float:
+        key = b"f" + repr(v).encode()
+    else:
+        key = b"s" + str(v).encode("utf-8", "surrogatepass")
+    return hashlib.blake2b(key, digest_size=6).hexdigest()
+
+
+def _clean_cells(cells: Any, columns: Sequence[str], counts: dict, vals: Sequence | None = None) -> str | None:
+    """A row's per-cell evidence as stored: only known columns, refs parsed, flags checked, and each entry with the
+    fingerprint of the value it is for (value_hash; any "h" given is replaced by the stored value's own)."""
+    if cells is None or cells == "":
+        return None
+    if isinstance(cells, str):
+        try:
+            cells = json.loads(cells)
+        except ValueError:
+            counts["bad_cells"] += 1
+            return None
+    if not isinstance(cells, dict):
+        counts["bad_cells"] += 1
+        return None
+    where = {c: i for i, c in enumerate(columns)}
+    out: dict = {}
+    for col, info in cells.items():
+        if col not in where:
+            _count_dropped(counts, col, info)
+            continue
+        if not isinstance(info, dict):
+            counts["bad_cells"] += 1
+            continue
+        entry: dict = {}
+        if info.get("src") not in (None, "", []):
+            refs, bad = parse_src(info.get("src"))
+            counts["bad_src"] += bad
+            if len(refs) > MAX_ROW_SOURCES:
+                counts["sources_cut"] += len(refs) - MAX_ROW_SOURCES
+                refs = refs[:MAX_ROW_SOURCES]
+            if refs:
+                entry["src"] = refs
+        flag = info.get("flag")
+        if flag is not None:
+            if flag in FLAGS:
+                entry["flag"] = flag
+                counts["flags"][flag] = counts["flags"].get(flag, 0) + 1
+            else:
+                counts["bad_cells"] += 1
+        also = info.get("also")
+        if isinstance(also, list) and also:
+            entry["also"] = [x if isinstance(x, (int, float)) and not isinstance(x, bool) else str(x)[:2000]
+                             for x in also[:50]]
+            if info.get("also_src") not in (None, "", []):
+                arefs, bad = parse_src(info.get("also_src"))
+                counts["bad_src"] += bad
+                if arefs:
+                    entry["also_src"] = arefs[:MAX_ROW_SOURCES]
+        note = info.get("note").strip() if isinstance(info.get("note"), str) else ""
+        if note:
+            entry["note"] = note[:500]
+        if isinstance(also, list) and len(also) > 50 or len(note) > 500:
+            counts["cells_shortened"] = counts.get("cells_shortened", 0) + 1     # said, never silent
+        if entry:
+            if vals is not None:
+                entry["h"] = value_hash(vals[where[col]])
+            out[col] = entry
+            counts["cells"] = counts.get("cells", 0) + 1
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":")) if out else None
+
+
+# ------------------------------------------------------------------------------------------------ catalog
+@dataclass
+class ResultInfo:
+    id: int
+    name: str
+    title: str
+    columns: list[str]
+    n_rows: int
+    made_by: dict
+    parents: list[str]
+    created: str
+    state: str
+    note: str
+    stats: dict
+    content_hash: str
+    table: str
+
+    @property
+    def truncated(self) -> bool:
+        return self.state == "truncated"
+
+    def as_dict(self) -> dict:
+        return {"name": self.name, "title": self.title, "columns": list(self.columns), "n_rows": self.n_rows,
+                "made_by": dict(self.made_by), "parents": list(self.parents), "created": self.created,
+                "state": self.state, "note": self.note, "stats": dict(self.stats), "content_hash": self.content_hash}
+
+
+@dataclass
+class Row:
+    n: int                      # _row, from 1
+    values: list
+    src: list[str]
+    cells: dict
+
+
+@dataclass
+class Page:
+    name: str
+    columns: list[str]
+    total: int
+    offset: int
+    rows: list[Row]
+
+
+MAX_MADE_BY = 100_000            # characters of a result's made_by (a query is at most MAX_SQL_CHARS: always whole)
+MAX_ARG_TEXT = 20_000            # characters kept of one long text argument when made_by is too long
+
+
+def _made_by_text(made: dict) -> str:
+    """made_by as stored: valid JSON whatever its size. When too long, each long text argument is cut (marked with
+    "_truncated" and its full length), never the JSON itself, and "tool" and "ask" are always kept."""
+    text = json.dumps(made, ensure_ascii=False, default=str)
+    if len(text) <= MAX_MADE_BY:
+        return text
+    args = made.get("args")
+    cut: dict = {"_truncated": True, "_chars": len(text)}
+    if isinstance(args, dict):
+        for k, v in list(args.items())[:200]:
+            v = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, default=str)
+            cut[str(k)[:200]] = v if len(v) <= MAX_ARG_TEXT else v[:MAX_ARG_TEXT] + "…"
+    else:
+        cut["text"] = json.dumps(args, ensure_ascii=False, default=str)[:MAX_ARG_TEXT]
+    short = {k: (str(v)[:500] if not isinstance(v, (int, float)) else v) for k, v in made.items() if k != "args"}
+    short["args"] = cut
+    text = json.dumps(short, ensure_ascii=False, default=str)
+    if len(text) > MAX_MADE_BY:              # very many long arguments: keep only the lineage keys
+        text = json.dumps({"tool": str(made.get("tool", ""))[:200], "ask": str(made.get("ask", ""))[:200],
+                           "args": {"_truncated": True, "_chars": cut["_chars"]}}, ensure_ascii=False)
+    return text
+
+
+def _info(r: sqlite3.Row | tuple) -> ResultInfo:
+    def j(v, default):
+        try:
+            got = json.loads(v) if v else default
+        except ValueError:
+            got = default
+        return got if isinstance(got, type(default)) else default
+    return ResultInfo(id=int(r[0]), name=r[1], title=r[2] or "", columns=j(r[3], []), n_rows=int(r[4] or 0),
+                      made_by=j(r[5], {}), parents=j(r[6], []), created=r[7] or "", state=r[8], note=r[9] or "",
+                      stats=j(r[10], {}), content_hash=r[11] or "", table=r[12])
+
+
+_INFO_COLS = "id, name, title, columns, n_rows, made_by, parents, created, state, note, stats, content_hash, tbl"
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _qi(name: str) -> str:
+    """A quoted SQL identifier."""
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError):
+        return True
+    return True
+
+
+class Workspace:
+    """One chat's workspace.db (read and write). Open with Workspace.open(session_dir, chat_id)."""
+
+    def __init__(self, session_dir: Path, chat_id: str, *, create: bool = True):
+        self.session_dir = Path(session_dir)
+        self.chat_id = chat_id
+        self.dir = chat_dir(self.session_dir, chat_id)
+        self.path = self.dir / WORKSPACE_FILE
+        if not create and not self.path.exists():
+            raise FileNotFoundError("This chat has no workspace yet.")
+        if create:
+            (self.session_dir / CHATS_DIR).mkdir(mode=0o700, exist_ok=True)
+            self.dir.mkdir(mode=0o700, exist_ok=True)
+        uri = "file:" + urllib.parse.quote(str(self.path.resolve())) + ("?mode=rwc" if create else "?mode=rw")
+        self.conn = sqlite3.connect(uri, uri=True, timeout=BUSY_MS / 1000, isolation_level=None,
+                                    check_same_thread=False)
+        self.conn.execute(f"PRAGMA busy_timeout={BUSY_MS}")
+        self._lock = threading.RLock()
+        try:
+            if self.conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.executescript(SCHEMA)
+            self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('version', ?)", (str(SCHEMA_VERSION),))
+            self._drop_abandoned()
+        except Exception:
+            self.conn.close()
+            raise
+
+    @classmethod
+    def open(cls, session_dir: Path, chat_id: str, *, create: bool = True) -> "Workspace | None":
+        """The chat's workspace; None when create is False and it has none yet."""
+        try:
+            return cls(session_dir, chat_id, create=create)
+        except FileNotFoundError:
+            return None
+
+    @classmethod
+    def for_ask(cls, ask_dir: Path, *, create: bool = True) -> "Workspace | None":
+        """The workspace of the chat an ask belongs to (ask_dir = <session>/asks/<aid>)."""
+        ask_dir = Path(ask_dir)
+        cid = chat_of(ask_dir)
+        if not valid_chat_id(cid):
+            return None
+        return cls.open(ask_dir.parent.parent, cid, create=create)
+
+    def close(self) -> None:
+        try:
+            self.conn.close()
+        except sqlite3.Error:
+            pass
+
+    def __enter__(self) -> "Workspace":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def _drop_abandoned(self) -> None:
+        """A result set left "writing" by a process that is gone (a crash, a kill) never becomes visible: its rows
+        are dropped so a retry starts clean under the same name."""
+        stale = [(i, tbl) for i, tbl, pid in self.conn.execute(
+            "SELECT id, tbl, pid FROM results WHERE state='writing'") if not _pid_alive(pid)]
+        for rid, tbl in stale:
+            self.conn.execute(f"DROP TABLE IF EXISTS {_qi(tbl)}")
+            self.conn.execute("DELETE FROM results WHERE id=?", (rid,))
+        if stale:
+            log.info("workspace %s: %d abandoned result sets dropped", self.chat_id[:6], len(stale))
+
+    # -------------------------------------------------------------------------------------------- catalog
+    def catalog(self) -> list[ResultInfo]:
+        """Every finished result set, oldest first."""
+        return [_info(r) for r in self.conn.execute(
+            f"SELECT {_INFO_COLS} FROM results WHERE state IN ('ok','truncated') ORDER BY id")]
+
+    def info(self, name: str) -> ResultInfo | None:
+        r = self.conn.execute(f"SELECT {_INFO_COLS} FROM results WHERE name=? AND state IN ('ok','truncated')",
+                              (str(name or "").lower(),)).fetchone()
+        return _info(r) if r else None
+
+    def _need(self, name: str) -> ResultInfo:
+        info = self.info(name)
+        if info is None:
+            raise WorkspaceError(f"There is no result set named {str(name)[:60]!r} in this chat.")
+        return info
+
+    def unique_name(self, base: str) -> str:
+        """A free result-set name from `base`: lowercased, letters, digits and _ only, never a reserved name
+        (a dataset view, a helper, an SQL word, a table-valued function, a raw table: reserved_name) -> "r_name";
+        "name_2", "name_3"... when it is taken."""
+        name = re.sub(r"[^a-z0-9_]+", "_", textutil.norm(str(base or "")).replace(" ", "_")).strip("_")
+        if not name or not name[0].isalpha():
+            name = "r_" + name if name else "result"
+        name = name[:MAX_NAME].rstrip("_") or "result"
+        if reserved_name(name):
+            name = "r_" + name
+        taken = {r[0] for r in self.conn.execute("SELECT name FROM results")}
+        if name not in taken:
+            return name
+        n = 2
+        while f"{name[:MAX_NAME - 6]}_{n}" in taken:
+            n += 1
+        return f"{name[:MAX_NAME - 6]}_{n}"
+
+    def create(self, name: str, columns: Sequence[str], *, title: str = "", made_by: dict | None = None,
+               parents: Sequence[str] = (), ask: str = "", max_rows: int = MAX_RESULT_ROWS,
+               max_bytes: int = MAX_RESULT_BYTES) -> "ResultWriter":
+        """A new result set, written through the returned ResultWriter (use it as a context manager: an error inside
+        drops the set). `name` is made unique (see unique_name); the writer's .name is the one used."""
+        cols = unique_columns(columns)
+        if not cols:
+            raise WorkspaceError("A result set needs at least one column.")
+        if len(cols) > MAX_COLUMNS:
+            raise WorkspaceError(f"A result set can have at most {MAX_COLUMNS} columns.")
+        made = dict(made_by or {})
+        if ask:
+            made.setdefault("ask", ask)
+        room, budget = self.storage_room()
+        if room <= 0:
+            raise WorkspaceError(_BUDGET_FULL[budget])
+        with self._lock:
+            if self.conn.in_transaction:
+                # a ResultWriter holds this connection's write transaction until it is closed: one at a time
+                raise WorkspaceError("Another result set of this chat is being written; finish it first.")
+            self.conn.execute("BEGIN IMMEDIATE")      # the name is chosen inside the write lock: no two take it
+            try:
+                final = self.unique_name(name)
+                cur = self.conn.execute(
+                    "INSERT INTO results(name, title, columns, made_by, parents, created, state, pid, tbl) "
+                    "VALUES(?,?,?,?,?,?,'writing',?,'')",
+                    (final, str(title or "")[:300], json.dumps(cols, ensure_ascii=False),
+                     _made_by_text(made),
+                     json.dumps([str(p) for p in parents][:200]), _now_iso(), os.getpid()))
+                rid = int(cur.lastrowid)
+                tbl = f"rs_{rid}"
+                body = ", ".join(_qi(c) for c in cols)
+                self.conn.execute(f"CREATE TABLE {_qi(tbl)}(_row INTEGER PRIMARY KEY, {body}, _src TEXT, _cells TEXT)")
+                self.conn.execute("UPDATE results SET tbl=? WHERE id=?", (tbl, rid))
+                self.conn.execute("COMMIT")
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
+        try:
+            cap, which = (room, budget) if room < max_bytes else (max_bytes, "result")
+            return ResultWriter(self, rid, final, tbl, cols, max_rows, cap, which)
+        except sqlite3.OperationalError:
+            # the write lock could not be had (another process held it past the busy timeout): undo the reservation
+            try:
+                self.conn.execute(f"DROP TABLE IF EXISTS {_qi(tbl)}")
+                self.conn.execute("DELETE FROM results WHERE id=?", (rid,))
+            except sqlite3.Error:
+                pass                        # left "writing": dropped by the next open once this process is gone
+            raise
+
+    def storage_room(self) -> tuple[int, str]:
+        """(bytes a new result may still take, which budget sets it: "chat" | "session" | "disk"). Results are
+        bounded one by one (MAX_RESULT_BYTES), and their sum too, so many results cannot fill a disk that other
+        sessions share: this chat's files (MAX_CHAT_BYTES), all chats of the session (MAX_SESSION_CHAT_BYTES)
+        and the disk's free space less the app's reserve (config.DISK_RESERVE_GB)."""
+        chat = _tree_bytes(self.dir)
+        chats = _tree_bytes(self.session_dir / CHATS_DIR)
+        try:
+            free = shutil.disk_usage(self.dir).free - int(config.DISK_RESERVE_GB * config.GB)
+        except OSError:
+            free = MAX_CHAT_BYTES
+        return min((MAX_CHAT_BYTES - chat, "chat"), (MAX_SESSION_CHAT_BYTES - chats, "session"), (free, "disk"),
+                   key=lambda x: x[0])
+
+    def rows(self, name: str, offset: int = 0, limit: int = 100) -> Page:
+        """One page of a result set, in its order (offset from 0)."""
+        info = self._need(name)
+        offset, limit = max(0, int(offset)), max(0, min(int(limit), 10_000))
+        cols = ", ".join(_qi(c) for c in info.columns)
+        rows = [self._row(r, len(info.columns)) for r in self.conn.execute(
+            f"SELECT _row, {cols}, _src, _cells FROM {_qi(info.table)} WHERE _row > ? ORDER BY _row LIMIT ?",
+            (offset, limit))]
+        return Page(name=info.name, columns=list(info.columns), total=info.n_rows, offset=offset, rows=rows)
+
+    def iter_rows(self, name: str, batch: int = CHUNK_ROWS) -> Iterator[Row]:
+        """Every row of a result set, in order, read in batches (a fresh pass each call; the set never changes)."""
+        info = self._need(name)
+        cols = ", ".join(_qi(c) for c in info.columns)
+        last = 0
+        while True:
+            got = self.conn.execute(f"SELECT _row, {cols}, _src, _cells FROM {_qi(info.table)} WHERE _row > ? "
+                                    f"ORDER BY _row LIMIT ?", (last, batch)).fetchall()
+            if not got:
+                return
+            for r in got:
+                yield self._row(r, len(info.columns))
+            last = got[-1][0]
+
+    @staticmethod
+    def _row(r: tuple, n: int) -> Row:
+        src = []
+        if r[n + 1]:
+            try:
+                src = json.loads(r[n + 1])
+            except ValueError:
+                src = []
+        cells = {}
+        if r[n + 2]:
+            try:
+                cells = json.loads(r[n + 2])
+            except ValueError:
+                cells = {}
+        if isinstance(cells, dict):
+            # the value fingerprint is the workspace's own check (value_hash), not evidence: readers never see it
+            cells = {k: ({x: y for x, y in e.items() if x != "h"} if isinstance(e, dict) else e)
+                     for k, e in cells.items()}
+        return Row(n=int(r[0]), values=list(r[1:n + 1]), src=src if isinstance(src, list) else [],
+                   cells=cells if isinstance(cells, dict) else {})
+
+    def source(self, name: str, describe: Callable[[list[str]], str] | None = None) -> "ResultSource":
+        """The result set as a table source for make_file (columns, title, rows(), rows_with_source())."""
+        return ResultSource(self, self._need(name), describe)
+
+    def schema_text(self) -> str:
+        """The SQL tool's description for the AI, naming only the views this session's index allows."""
+        conn, views = open_query_connection(self, _Guard(time.monotonic() + 30, None))
+        conn.close()
+        return schema_text(views)
+
+    def catalog_text(self, max_chars: int = 3_000) -> str:
+        """The chat's result sets for the AI, newest first, one line each: name, size, title, columns, how made.
+        Bounded; the line count left out is said."""
+        infos = list(reversed(self.catalog()))
+        if not infos:
+            return "No saved results in this chat yet."
+        lines: list[str] = []
+        used = 0
+        for k, info in enumerate(infos):
+            made = info.made_by.get("tool") or "tool"
+            cols = ", ".join(info.columns[:30]) + (f", … ({len(info.columns)} columns)" if len(info.columns) > 30 else "")
+            extra = " (cut at the safety cap)" if info.truncated else ""
+            from_ = f"; from {', '.join(info.parents[:5])}" if info.parents else ""
+            title = f" — {info.title}" if info.title and info.title != info.name else ""
+            line = f"- {info.name}{title}: {info.n_rows:,} rows{extra}; columns: {cols}; made by {made}{from_}"
+            if used + len(line) + 1 > max_chars and lines:
+                lines.append(f"- … {len(infos) - k:,} older results not listed")
+                break
+            lines.append(line[:max_chars])
+            used += len(line) + 1
+        return "Saved results in this chat (query them by name in sql):\n" + "\n".join(lines)
+
+
+def _tree_bytes(folder: Path) -> int:
+    """Bytes of the files under a folder (a chat's workspace and WAL, its tool folders)."""
+    total, stack = 0, [str(folder)]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as entries:
+                for e in entries:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        elif e.is_file(follow_symlinks=False):
+                            total += e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
+
+
+_BUDGET_FULL = {
+    "chat": f"This chat's saved results have reached its storage budget ({MAX_CHAT_BYTES // 1024 ** 3} GB); "
+            "nothing more can be saved in it. Start a new chat, or save smaller results.",
+    "session": f"The saved results of all chats of this upload have reached their storage budget "
+               f"({MAX_SESSION_CHAT_BYTES // 1024 ** 3} GB); nothing more can be saved.",
+    "disk": "The disk is nearly full, so no result can be saved right now.",
+}
+
+
+def unique_columns(columns: Sequence[str]) -> list[str]:
+    """Column names as stored: trimmed, blank -> "column_N", reserved names (_row, _src, _cells) and repeats
+    (compared without case, as SQLite does) -> "name_2", "name_3"..."""
+    out: list[str] = []
+    seen: set[str] = set(RESERVED_COLUMNS)
+    for i, raw in enumerate(columns, 1):
+        name = " ".join(str(raw if raw is not None else "").split())[:120] or f"column_{i}"
+        base, n = name, 2
+        while name.lower() in seen:
+            name = f"{base}_{n}"
+            n += 1
+        seen.add(name.lower())
+        out.append(name)
+    return out
+
+
+_NUMBER_START = frozenset("0123456789$€£¥₹(+-−. ")
+
+
+def distinct_cap(n_columns: int) -> int:
+    """Distinct values counted per column of a result this wide: DISTINCT_BUDGET shared by its columns."""
+    return max(DISTINCT_MIN, min(DISTINCT_CAP, DISTINCT_BUDGET // max(1, n_columns)))
+
+
+class _ColumnStats:
+    """Per-column summary built while rows are written. Memory is bounded: distinct values are counted up to `cap`
+    per column (distinct_cap: a wide result counts fewer per column). Numbers are kept as themselves (1 and 1.0 are
+    one value, as in SQL; -1 and -2 two, which their hashes are not), text and bytes by their hash."""
+
+    __slots__ = ("filled", "distinct", "hashes", "cap", "capped", "n_num", "num_min", "num_max", "int_sum", "float_sum",
+                 "float_comp", "n_date", "date_min", "date_max", "num_text")
+
+    _ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?Z?)?\Z")
+
+    def __init__(self, cap: int = DISTINCT_CAP) -> None:
+        self.filled = 0
+        self.distinct: set = set()      # numbers, as themselves
+        self.hashes: set = set()        # text and bytes, by hash (a set of ints: small)
+        self.cap = cap
+        self.capped = False
+        self.n_num = 0
+        self.num_min = self.num_max = None
+        self.int_sum = 0
+        self.float_sum = 0.0
+        self.float_comp = 0.0           # Neumaier compensation: the float sum stays exact to the last digit
+        self.n_date = 0
+        self.date_min = self.date_max = None
+        self.num_text = 0
+
+    def add(self, v: Any) -> None:
+        # Called once per cell of every row written (millions of times): type checks by identity, cheap pre-checks
+        # before any regular expression, and a hash in place of the value for the distinct count.
+        if v is None:
+            return
+        t = type(v)
+        if t is str and not v:
+            return
+        if t is float and v != v:
+            return                      # NaN: not a value
+        self.filled += 1
+        if not self.capped:
+            if t is int or t is float:
+                self.distinct.add(v)
+            else:
+                self.hashes.add(hash(v))
+            if len(self.distinct) + len(self.hashes) > self.cap:
+                self.capped = True
+                self.distinct, self.hashes = set(), set()
+        if t is int:
+            self.n_num += 1
+            if self.num_min is None or v < self.num_min:
+                self.num_min = v
+            if self.num_max is None or v > self.num_max:
+                self.num_max = v
+            self.int_sum += v
+        elif t is float:
+            self.n_num += 1
+            if self.num_min is None or v < self.num_min:
+                self.num_min = v
+            if self.num_max is None or v > self.num_max:
+                self.num_max = v
+            total = self.float_sum + v
+            if abs(self.float_sum) >= abs(v):
+                self.float_comp += (self.float_sum - total) + v
+            else:
+                self.float_comp += (v - total) + self.float_sum
+            self.float_sum = total
+        elif t is str:
+            n = len(v)
+            if 10 <= n <= 32 and v[4] == "-" and v[:4].isdigit() and self._ISO_DAY.match(v):
+                self.n_date += 1
+                if self.date_min is None or v < self.date_min:
+                    self.date_min = v
+                if self.date_max is None or v > self.date_max:
+                    self.date_max = v
+            elif n <= 40 and v[0] in _NUMBER_START and values.to_number(v) is not None:
+                self.num_text += 1
+
+    def as_dict(self) -> dict:
+        out: dict = {"filled": self.filled,
+                     "distinct": f"{self.cap:,}+" if self.capped else len(self.distinct) + len(self.hashes)}
+        if self.n_num:
+            floats = self.float_sum + self.float_comp
+            total = self.int_sum + floats if floats else self.int_sum
+            out["numbers"] = {"n": self.n_num, "min": self.num_min, "max": self.num_max,
+                              "sum": round(total, 6) if isinstance(total, float) else total}
+        if self.n_date:
+            out["dates"] = {"n": self.n_date, "min": self.date_min, "max": self.date_max}
+        if self.num_text:
+            out["numbers_as_text"] = self.num_text
+        return out
+
+
+class ResultWriter:
+    """Writes one result set row by row (Workspace.create). Rows go to disk in chunks; close() makes the set
+    visible, abort() (or an exception inside `with`) drops it."""
+
+    def __init__(self, ws: Workspace, rid: int, name: str, table: str, columns: list[str], max_rows: int,
+                 max_bytes: int = MAX_RESULT_BYTES, budget: str = "result"):
+        self.ws, self.id, self.name, self.table, self.columns = ws, rid, name, table, columns
+        self.max_rows = max(1, int(max_rows))
+        self.max_bytes = max(1, int(max_bytes))
+        self.budget = budget                # which cap max_bytes is: "result" | "chat" | "session" | "disk"
+        self.size = 0                       # approximate bytes written (text/bytes lengths, 8 a number)
+        self._width = len(columns)
+        self.n = 0
+        self.capped = False
+        self._buf: list[tuple] = []
+        self._buf_bytes = 0
+        self._since_commit = 0
+        self._since_commit_bytes = 0
+        # the content hash covers the column names too: the same values under other columns are another input
+        # for a calculation that reuses results by hash
+        self._hash = hashlib.sha256(json.dumps(columns, ensure_ascii=False).encode("utf-8", "surrogatepass"))
+        cap = distinct_cap(len(columns))
+        self._stats = [_ColumnStats(cap) for _ in columns]
+        self.counts: dict = {"rows_with_src": 0, "bad_src": 0, "sources_cut": 0, "bad_cells": 0, "flags": {}}
+        self._done = False
+        placeholders = ", ".join("?" * (len(columns) + 3))
+        self._insert = f"INSERT INTO {_qi(table)}(_row, {', '.join(_qi(c) for c in columns)}, _src, _cells) " \
+                       f"VALUES({placeholders})"
+        self.ws.conn.execute("BEGIN IMMEDIATE")
+
+    def __enter__(self) -> "ResultWriter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._done:
+            return
+        if exc_type is None:
+            self.close()
+        else:
+            self.abort()
+
+    def add(self, row: Sequence, src: Any = None, cells: Any = None) -> bool:
+        """Add one row (values in column order; missing trailing values are NULL). False once the safety cap is
+        reached (the row is not kept, and the set will say it was cut)."""
+        if self._done:
+            raise WorkspaceError("This result set is finished.")
+        if self.n >= self.max_rows or self.size > self.max_bytes:
+            self.capped = True
+            return False
+        row = row if type(row) in (list, tuple) else list(row)
+        if len(row) > self._width:
+            # more values than columns: the ones past the last column are not kept, and that is said (stats and
+            # the result's note), never silent; trailing empty values lose nothing and are not counted
+            lost = sum(1 for v in row[self._width:] if v is not None and v != "")
+            if lost:
+                self.counts["rows_too_wide"] = self.counts.get("rows_too_wide", 0) + 1
+                self.counts["values_cut"] = self.counts.get("values_cut", 0) + lost
+            row = row[:self._width]
+        vals = [v if type(v) in _PLAIN or (type(v) is int and -_BIG <= v < _BIG) else _storable(v) for v in row]
+        if len(vals) < self._width:
+            vals += [None] * (self._width - len(vals))
+        if src is None:
+            refs: list[str] = []
+        elif type(src) is str and _REF_FULL.match(src):
+            refs = [src]                                  # the common case: one ref, as every view gives
+        else:
+            refs, bad = parse_src(src)
+            self.counts["bad_src"] += bad
+            if len(refs) > MAX_ROW_SOURCES:
+                self.counts["sources_cut"] += len(refs) - MAX_ROW_SOURCES
+                refs = refs[:MAX_ROW_SOURCES]
+        if refs:
+            self.counts["rows_with_src"] += 1
+            src_text = '["' + '","'.join(refs) + '"]'      # refs hold only [a-z0-9:-]: no JSON escaping needed
+        else:
+            src_text = None
+        cells_text = _clean_cells(cells, self.columns, self.counts, vals) if cells is not None else None
+        self.n += 1
+        size = 16 + (len(src_text) if src_text else 0) + (len(cells_text) if cells_text else 0)
+        for st, v in zip(self._stats, vals):
+            st.add(v)
+            size += len(v) if type(v) is str or type(v) is bytes else 8
+        self.size += size
+        if size <= HASH_BY_REPR:
+            self._hash.update(repr((vals, src_text, cells_text)).encode("utf-8", "surrogatepass"))
+        else:
+            self._hash_wide(vals, src_text, cells_text)
+        self._buf.append((self.n, *vals, src_text, cells_text))
+        self._buf_bytes += size
+        if len(self._buf) >= CHUNK_ROWS or self._buf_bytes >= FLUSH_BYTES:
+            self._flush()
+        return True
+
+    def _hash_wide(self, vals: list, src_text: str | None, cells_text: str | None) -> None:
+        """A wide row into the content hash value by value: bytes and text as they are, without repr() (4 characters
+        a byte for bytes), so a row of big values costs one pass over them. Which way a row is hashed depends only
+        on its content, so the same content still gives the same hash."""
+        up = self._hash.update
+        up(b"\x00wide")
+        for v in (*vals, src_text, cells_text):
+            if type(v) is bytes:
+                up(b"b%d:" % len(v))
+                up(v)
+            elif type(v) is str:
+                data = v.encode("utf-8", "surrogatepass")
+                up(b"s%d:" % len(data))
+                up(data)
+            else:
+                up(b"v" + repr(v).encode() + b";")
+
+    def _flush(self) -> None:
+        if self._buf:
+            self.ws.conn.executemany(self._insert, self._buf)
+            self._since_commit += len(self._buf)
+            self._since_commit_bytes += self._buf_bytes
+            self._buf = []
+            self._buf_bytes = 0
+        if self._since_commit >= COMMIT_ROWS or self._since_commit_bytes >= COMMIT_BYTES:
+            self.ws.conn.execute("COMMIT")      # still "writing": nobody sees the rows yet
+            self.ws.conn.execute("BEGIN IMMEDIATE")
+            self._since_commit = self._since_commit_bytes = 0
+
+    def summaries(self) -> dict:
+        return {c: st.as_dict() for c, st in zip(self.columns, self._stats)}
+
+    def close(self, *, note: str = "", extra_stats: dict | None = None) -> ResultInfo:
+        """Finish the set: it becomes visible, immutable, with its row count, stats and content hash."""
+        if self._done:
+            raise WorkspaceError("This result set is finished.")
+        try:
+            self._flush()
+            state = "truncated" if self.capped else "ok"
+            if self.capped and self.size > self.max_bytes:
+                cap = {"chat": f"Stopped at this chat's storage budget for saved results "
+                               f"({MAX_CHAT_BYTES // 1024 ** 3} GB) after {self.n:,} rows; more rows were not saved.",
+                       "session": f"Stopped at this upload's storage budget for saved results "
+                                  f"({MAX_SESSION_CHAT_BYTES // 1024 ** 3} GB) after {self.n:,} rows; more rows were "
+                                  "not saved.",
+                       "disk": f"Stopped because the disk is nearly full after {self.n:,} rows; more rows were not "
+                               "saved."}.get(self.budget) or \
+                      (f"Stopped at the safety cap of {self.max_bytes // 1024 ** 2:,} MB of data after {self.n:,} "
+                       "rows; more rows were not saved.")
+            elif self.capped:
+                cap = f"Stopped at the safety cap of {self.max_rows:,} rows; more rows were not saved."
+            if self.capped:
+                note = f"{cap} {note}".strip()
+            if self.counts.get("values_cut"):
+                note = (f"{note} {self.counts['rows_too_wide']:,} rows had more values than the {self._width:,} "
+                        f"columns; {self.counts['values_cut']:,} values past the last column were not kept.").strip()
+            stats = {**self.counts, "columns": self.summaries(), **(extra_stats or {})}
+            self.ws.conn.execute(
+                "UPDATE results SET n_rows=?, state=?, note=?, stats=?, content_hash=?, pid=NULL WHERE id=?",
+                (self.n, state, note[:2000], json.dumps(stats, ensure_ascii=False, default=str),
+                 self._hash.hexdigest(), self.id))
+            self.ws.conn.execute("COMMIT")
+        except BaseException:
+            self.abort()
+            raise
+        self._done = True
+        log.info("workspace %s: result %d saved (%d rows, %d columns%s)", self.ws.chat_id[:6], self.id, self.n,
+                 len(self.columns), ", capped" if self.capped else "")
+        info = self.ws.info(self.name)
+        assert info is not None
+        return info
+
+    def abort(self) -> None:
+        """Drop the set and its rows (nothing of it stays visible)."""
+        if self._done:
+            return
+        self._done = True
+        self._buf = []
+        c = self.ws.conn
+        try:
+            if c.in_transaction:
+                c.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute(f"DROP TABLE IF EXISTS {_qi(self.table)}")
+            c.execute("DELETE FROM results WHERE id=?", (self.id,))
+            c.execute("COMMIT")
+        except sqlite3.Error:
+            try:
+                c.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            log.warning("workspace %s: result %d not dropped (left for the next open)", self.ws.chat_id[:6], self.id)
+
+
+_PLAIN = frozenset((str, float, type(None), bytes))     # stored as they are (int is range-checked)
+_BIG = 2 ** 63
+
+
+def _storable(v: Any) -> Any:
+    if v is None or isinstance(v, (int, float, str, bytes)):
+        if isinstance(v, bool):
+            return int(v)
+        if isinstance(v, int) and not -2 ** 63 <= v < 2 ** 63:
+            return str(v)
+        return v
+    if isinstance(v, (list, dict, tuple)):
+        return json.dumps(v, ensure_ascii=False, default=str)
+    return str(v)
+
+
+class ResultSource:
+    """A saved result set as make_file's TableSource: columns, title, rows() (a fresh pass each call) and
+    rows_with_source() ((values, provenance text) pairs)."""
+
+    def __init__(self, ws: Workspace, info: ResultInfo, describe: Callable[[list[str]], str] | None):
+        self.ws, self.info, self._describe = ws, info, describe
+        self.columns = list(info.columns)
+        self.title = info.title or info.name
+        self.name = info.name
+
+    def __len__(self) -> int:
+        return self.info.n_rows
+
+    def rows(self) -> Iterator[list]:
+        for r in self.ws.iter_rows(self.info.name):
+            yield r.values
+
+    def rows_with_source(self) -> Iterator[tuple[list, str]]:
+        for r in self.ws.iter_rows(self.info.name):
+            yield r.values, (self._describe(r.src) if self._describe else "; ".join(r.src))
+
+
+# ------------------------------------------------------------------------------------------------ dataset views
+_ELIGIBLE = indexdb.eligible_sql("i")
+
+# name -> (needs, columns with a short meaning, SQL). needs: "" (mail.db), "ix" (any index), "sheets" (v4 index).
+DATASET_VIEWS: dict[str, tuple[str, str, str]] = {
+    "emails": ("", "id, date (UTC ISO), day/month/year (user's time zone), sender_name, sender_email, to_text, "
+               "cc_text, subject, folder, conversation, parent_id (the email it is attached to), n_attachments, "
+               "has_attachments, direction (sent|internal|external), type, body (whole plain text)",
+               f"""SELECT i.id AS id, i.date AS date, ws_day(i.date) AS day, substr(ws_day(i.date), 1, 7) AS month,
+                  CAST(substr(ws_day(i.date), 1, 4) AS INTEGER) AS year, i.sender_name AS sender_name,
+                  lower(i.sender_email) AS sender_email, i.to_text AS to_text, i.cc_text AS cc_text,
+                  i.subject AS subject, f.path AS folder, {{conv}} AS conversation, i.parent_item_id AS parent_id,
+                  i.att_count AS n_attachments, (i.att_count > 0) AS has_attachments, i.direction AS direction,
+                  i.item_type AS type, {{body_fn}}(i.body_text, i.body_full) AS body, 'e:' || i.id AS _src
+                  FROM mail.items i LEFT JOIN mail.folders f ON f.id = i.folder_id {{conv_join}}
+                  WHERE {_ELIGIBLE}"""),
+    "items": ("", "id, type (mail|meeting|appointment|task|contact|note|post|report|...), date (UTC ISO), day (user's "
+              "time zone), subject, sender_name, sender_email, folder, parent_id, start_at, end_at (UTC ISO: "
+              "calendar items, meetings, tasks), all_day, location, recurrence, details (JSON: the item's own fields), "
+              "fields_text, body: every item of the mailbox of any kind (emails holds only messages)",
+              """SELECT i.id AS id, i.item_type AS type, i.date AS date, ws_day(i.date) AS day, i.subject AS subject,
+                 i.sender_name AS sender_name, lower(i.sender_email) AS sender_email, f.path AS folder,
+                 i.parent_item_id AS parent_id, i.start_at AS start_at, i.end_at AS end_at, i.all_day AS all_day,
+                 i.location AS location, i.recurrence AS recurrence, i.details AS details,
+                 i.extra_text AS fields_text, {body_fn}(i.body_text, i.body_full) AS body, 'e:' || i.id AS _src
+                 FROM mail.items i LEFT JOIN mail.folders f ON f.id = i.folder_id WHERE i.dup_of IS NULL"""),
+    "recipients": ("", "email_id, kind (to|cc|bcc), name, email",
+                   f"""SELECT r.item_id AS email_id, r.kind AS kind, r.name AS name, lower(r.email) AS email,
+                       'e:' || r.item_id AS _src
+                       FROM mail.recipients r JOIN mail.items i ON i.id = r.item_id WHERE {_ELIGIBLE}"""),
+    "attachments": ("", "email_id, file_id, name, type (extension), mime, size, inline (1 = a picture in the body)",
+                    f"""SELECT a.item_id AS email_id, a.blob AS file_id, a.filename AS name, a.ext AS type,
+                        a.mime AS mime, a.size AS size, a.inline AS inline,
+                        CASE WHEN a.blob IS NULL THEN json_array('e:' || a.item_id)
+                             ELSE json_array('e:' || a.item_id, 'f:' || a.blob) END AS _src
+                        FROM mail.attachments a JOIN mail.items i ON i.id = a.item_id WHERE {_ELIGIBLE}"""),
+    "email_search": ("", "id, terms, rank: full-text search over subject, people, body and attachment names "
+                     "(WHERE terms MATCH 'word1 word2' / 'a OR b' / '\"exact phrase\"' / 'pref*'; ORDER BY rank: "
+                     "best first); join emails ON emails.id = email_search.id for the rest",
+                     f"""SELECT f.rowid AS id, f.fts AS terms, f.rank AS rank, 'e:' || f.rowid AS _src
+                         FROM mail.fts f JOIN mail.items i ON i.id = f.rowid WHERE {_ELIGIBLE}"""),
+    "files": ("ix", "file_id, name, type, status (ok|truncated|scanned|empty|locked|failed|...), chars, pages_read, "
+              "pages_total, note, text (extracted text; capped per file; spreadsheets: read sheet_rows instead)",
+              """SELECT t.blob AS file_id, t.filename AS name, t.ext AS type, t.status AS status, t.chars AS chars,
+                 t.pages_read AS pages_read, t.pages_total AS pages_total, t.note AS note, t.text AS text,
+                 'f:' || t.blob AS _src FROM ix.att_text t"""),
+    "sheets": ("sheets", "file_id, file_name, tab (position from 0; -1 = a file that could not be read), sheet, "
+               "hidden, status, note, n_rows, n_tables, title",
+               """SELECT b.blob AS file_id, x.filename AS file_name, b.tab AS tab, b.name AS sheet, b.hidden AS hidden,
+                  b.status AS status, b.note AS note, b.n_rows AS n_rows, b.n_tables AS n_tables, b.title AS title,
+                  'f:' || b.blob AS _src
+                  FROM ix.sheet_tabs b LEFT JOIN ix.att_text x ON x.blob = b.blob"""),
+    "sheet_tables": ("sheets", "file_id, file_name, tab, sheet, table_id, kind (table|text), header (JSON list), "
+                     "title, first_row, last_row, n_rows",
+                     """SELECT t.blob AS file_id, x.filename AS file_name, t.tab AS tab, b.name AS sheet,
+                        t.seg AS table_id, t.kind AS kind, t.header AS header, t.title AS title,
+                        t.first_row AS first_row, t.last_row AS last_row, t.n_rows AS n_rows, 'f:' || t.blob AS _src
+                        FROM ix.sheet_tables t JOIN ix.sheet_tabs b ON b.blob = t.blob AND b.tab = t.tab
+                        LEFT JOIN ix.att_text x ON x.blob = t.blob"""),
+    "sheet_rows": ("sheets", "file_id, file_name, tab, sheet, table_id, kind, row_no (the sheet's row number), role "
+                   "(header|data|summary|note|text), cells (JSON list aligned to header), header (JSON list), "
+                   "title, row_hash (the row's cells: equal rows in two files, or twice in one table, share it). "
+                   "Records: kind='table' AND role IN ('data','summary'); cell(cells, header, 'Column name'). "
+                   "A file sent again (a weekly tracker, a cumulative roster) repeats its rows: count or sum "
+                   "records over sheet_records, not sheet_rows",
+                   """SELECT r.blob AS file_id, x.filename AS file_name, r.tab AS tab, b.name AS sheet,
+                      r.seg AS table_id, t.kind AS kind,
+                      r.row_no AS row_no, r.role AS role, r.cells AS cells, t.header AS header, t.title AS title,
+                      r.row_hash AS row_hash,
+                      's:' || r.blob || ':' || r.tab || ':' || r.seg || ':' || r.row_no AS _src
+                      FROM ix.sheet_rows r JOIN ix.sheet_tables t ON t.blob = r.blob AND t.tab = r.tab AND t.seg = r.seg
+                      JOIN ix.sheet_tabs b ON b.blob = r.blob AND b.tab = r.tab
+                      LEFT JOIN ix.att_text x ON x.blob = r.blob"""),
+    "sheet_records": ("sheets", "file_id, file_name, tab, sheet, table_id, row_no, cells, header, title, row_hash, "
+                      "copies, file_date: each data row of every table once across the files that repeat it (the "
+                      "same header and cells in two versions of a file are one record, kept from the newest file; "
+                      "copies = how many files hold it). A row twice in one table stays twice (two events, or a "
+                      "copy: compare its cells). Count and sum records here",
+                      """WITH f AS (SELECT a.blob AS blob, max(i.date) AS newest FROM mail.attachments a
+                                    JOIN mail.items i ON i.id = a.item_id
+                                    WHERE a.blob IN (SELECT blob FROM ix.sheet_tabs) GROUP BY a.blob),
+                         d AS (SELECT r.blob, r.tab, r.seg, r.row_no, r.cells, r.row_hash, t.header, t.title,
+                                      row_number() OVER (PARTITION BY r.blob, r.tab, r.seg, r.row_hash
+                                                         ORDER BY r.row_no) AS k
+                               FROM ix.sheet_rows r JOIN ix.sheet_tables t
+                                    ON t.blob = r.blob AND t.tab = r.tab AND t.seg = r.seg
+                               WHERE t.kind = 'table' AND r.role = 'data'),
+                         p AS (SELECT d.*, f.newest AS newest,
+                                      row_number() OVER (PARTITION BY d.header, d.row_hash, d.k
+                                                         ORDER BY f.newest DESC, d.blob, d.tab, d.seg) AS pick,
+                                      count(*) OVER (PARTITION BY d.header, d.row_hash, d.k) AS copies
+                               FROM d LEFT JOIN f ON f.blob = d.blob)
+                      SELECT p.blob AS file_id, x.filename AS file_name, p.tab AS tab, b.name AS sheet,
+                             p.seg AS table_id, p.row_no AS row_no, p.cells AS cells, p.header AS header,
+                             p.title AS title, p.row_hash AS row_hash, p.copies AS copies,
+                             substr(p.newest, 1, 10) AS file_date,
+                             's:' || p.blob || ':' || p.tab || ':' || p.seg || ':' || p.row_no AS _src
+                      FROM p JOIN ix.sheet_tabs b ON b.blob = p.blob AND b.tab = p.tab
+                      LEFT JOIN ix.att_text x ON x.blob = p.blob
+                      WHERE p.pick = 1"""),
+    "sheet_cells": ("sheets", "file_id, tab, sheet, table_id, row_no, role, col (from 1), column_name (its "
+                    "header name), value: one row per non-empty cell",
+                    """SELECT r.blob AS file_id, r.tab AS tab, b.name AS sheet, r.seg AS table_id, r.row_no AS row_no,
+                       r.role AS role, CAST(c.key AS INTEGER) + 1 AS col,
+                       json_extract(t.header, '$[' || c.key || ']') AS column_name, c.value AS value,
+                       's:' || r.blob || ':' || r.tab || ':' || r.seg || ':' || r.row_no AS _src
+                       FROM ix.sheet_rows r JOIN ix.sheet_tables t ON t.blob = r.blob AND t.tab = r.tab AND t.seg = r.seg
+                       JOIN ix.sheet_tabs b ON b.blob = r.blob AND b.tab = r.tab, json_each(r.cells) c
+                       WHERE c.value IS NOT NULL AND c.value <> ''"""),
+    "people": ("ix", "email, name, names (JSON list), domain, kind (owner|internal|external|freemail|role), phones "
+               "(JSON list), n_from, n_to, first_at, last_at: every address seen in the mail",
+               """SELECT p.email AS email, p.name AS name, p.names AS names, p.domain AS domain, p.kind AS kind,
+                  p.phones AS phones, p.n_from AS n_from, p.n_to AS n_to, p.first_at AS first_at,
+                  p.last_at AS last_at, NULL AS _src FROM ix.people p"""),
+    "person_emails": ("ix", "person (address), email_id, role: which emails each address sent or received",
+                      """SELECT p.email AS person, x.item_id AS email_id, x.role AS role, 'e:' || x.item_id AS _src
+                         FROM ix.person_items x JOIN ix.people p ON p.pid = x.pid"""),
+    "contacts": ("", "id, name, first_name, last_name, company, job_title, department, emails (JSON list), "
+                 "phones (JSON object), addresses (JSON object), web_page: the address book",
+                 """SELECT i.id AS id, coalesce(nullif(json_extract(i.details, '$.name'), ''), i.subject) AS name,
+                    json_extract(i.details, '$.first_name') AS first_name,
+                    json_extract(i.details, '$.last_name') AS last_name,
+                    json_extract(i.details, '$.company') AS company,
+                    json_extract(i.details, '$.job_title') AS job_title,
+                    json_extract(i.details, '$.department') AS department,
+                    json_extract(i.details, '$.emails') AS emails, json_extract(i.details, '$.phones') AS phones,
+                    json_extract(i.details, '$.addresses') AS addresses,
+                    json_extract(i.details, '$.web_page') AS web_page, 'e:' || i.id AS _src
+                    FROM mail.items i WHERE i.item_type = 'contact' AND i.dup_of IS NULL
+                    AND json_valid(i.details)"""),
+    "found_people": ("ix", "name, emails (JSON list), phones (JSON list), how, file_id, email_id: people found in "
+                     "attached documents and subjects",
+                     """SELECT c.name AS name, c.emails AS emails, c.phones AS phones, c.how AS how, c.blob AS file_id,
+                        c.item_id AS email_id,
+                        CASE WHEN c.blob IS NOT NULL THEN json_array('e:' || c.item_id, 'f:' || c.blob)
+                             ELSE 'e:' || c.item_id END AS _src
+                        FROM ix.candidates c"""),
+}
+
+_HELPERS = [
+    ("num(x)", "a number written any way ('$1,234.50', '(1,200)', '1.234,5', '12%' -> 12, '120k'); NULL if not one"),
+    ("find_num(text)", "the first number in free text"),
+    ("percent(x)", "'12%' -> 0.12"),
+    ("currency(x)", "'USD', 'EUR', ... or '$'"),
+    ("iso_date(x [, 'dmy'|'mdy'])", "'YYYY-MM-DD' from any written day (month first unless it cannot be)"),
+    ("iso_datetime(x)", "'YYYY-MM-DDTHH:MM:SS'"),
+    ("iso_month(x)", "'YYYY-MM'"),
+    ("iso_year(x)", "the year"),
+    ("excel_date(n)", "an Excel day number as a day"),
+    ("days_between(a, b)", "days from a to b"),
+    ("email_day(date)", "an email's UTC date as the user's day"),
+    ("name_key(x)", "the same key for 'Ravi Kumar' and 'KUMAR, RAVI'"),
+    ("norm(x)", "lowercased, accents and extra spaces removed"),
+    ("loose(x)", "norm() without punctuation or spaces"),
+    ("email_of(x) / domain_of(x)", "the first address in text / its domain"),
+    ("phone_key(x)", "a phone as +digits"),
+    ("x REGEXP 'pattern'", "Python regular expression found anywhere (also regexp(pattern, x, 'i'))"),
+    ("regex_find(x, pattern [, group [, flags]]), regex_count(x, pattern)", "first match / number of matches"),
+    ("cell(cells, header, 'Column')", "a spreadsheet row's value by its column name"),
+    ("src_union(_src)", "aggregate: every source of the grouped rows"),
+]
+_FUNCTION_NAMES = frozenset(("num", "find_num", "percent", "currency", "iso_date", "iso_datetime", "iso_month",
+                             "iso_year", "excel_date", "days_between", "email_day", "name_key", "norm", "loose",
+                             "email_of", "domain_of", "phone_key", "regexp", "regex_find", "regex_count", "cell",
+                             "src_union", "ws_day", "ws_body"))
+_RAW_TABLE_NAMES = _raw_tables()
+
+
+def available_views(conn: sqlite3.Connection) -> list[str]:
+    """The dataset views a query connection has (it depends on the index: none, version 2, version 4)."""
+    have_ix = indexdb.has_index(conn)
+    have_sheets = have_ix and indexdb.has_sheets(conn)
+    out = []
+    for name, (needs, _cols, _sql) in DATASET_VIEWS.items():
+        if needs == "ix" and not have_ix or needs == "sheets" and not have_sheets:
+            continue
+        out.append(name)
+    return out
+
+
+def schema_text(views: Sequence[str] | None = None) -> str:
+    """The compact description of the SQL tool for the AI: views with their columns, helper functions, rules."""
+    names = list(views) if views is not None else list(DATASET_VIEWS)
+    lines = ["Read-only SQL (SQLite) over the whole dataset and this chat's saved results. Views:"]
+    for name in names:
+        if name in DATASET_VIEWS:
+            lines.append(f"- {name}: {DATASET_VIEWS[name][1]}")
+    lines.append("Every view and saved result has _src (the row's evidence): keep it in your SELECT "
+                 "(or src_union(_src) when grouping) so rows keep their sources. Saved results are views by name.")
+    lines.append("Helpers: " + "; ".join(f"{sig}: {what}" for sig, what in _HELPERS))
+    lines.append("Prefer JOIN or x [NOT] IN (SELECT ...) to correlated subqueries ([NOT] EXISTS (... WHERE "
+                 "a.file_id = s.file_id)): the views have no indexes, so a correlated subquery rescans per row.")
+    lines.append("One SELECT or WITH statement; the whole output is saved as a new result.")
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------------------------------------ the SQL tool
+@dataclass
+class SqlResult:
+    ok: bool
+    text: str                                   # for the AI: masked, compact
+    error: str = ""
+    info: ResultInfo | None = None
+    columns: list[str] = field(default_factory=list)
+    preview: list[list[str]] = field(default_factory=list)      # masked cell texts of the first rows
+    summaries: dict = field(default_factory=dict)
+    seconds: float = 0.0
+    capped: bool = False
+    provenance: str = ""                        # "_src" | "email_id" | "sheet ids" | "file_id" | ""
+
+
+class _Guard:
+    """The authorizer and progress handler of one query, with what they saw (for clear messages and lineage)."""
+
+    ALLOWED_DBS = frozenset(("temp", "mail", "ix", "ws", "main"))
+    DENIED_TABLES = frozenset(("sqlite_dbpage", "dbstat", "sqlite_stmt"))
+    DENIED_FUNCTIONS = frozenset(("load_extension", "fts3_tokenizer", "readfile", "writefile", "edit", "fsdir",
+                                  "zipfile", "sqlar_compress", "sqlar_uncompress", "sqlite_offset"))
+    _ACTIONS = {sqlite3.SQLITE_ATTACH: "ATTACH", sqlite3.SQLITE_DETACH: "DETACH", sqlite3.SQLITE_PRAGMA: "PRAGMA",
+                sqlite3.SQLITE_TRANSACTION: "transactions", sqlite3.SQLITE_SAVEPOINT: "savepoints",
+                sqlite3.SQLITE_INSERT: "writing", sqlite3.SQLITE_UPDATE: "writing", sqlite3.SQLITE_DELETE: "writing"}
+
+    def __init__(self, deadline: float, should_stop: Callable[[], bool] | None):
+        self.deadline = deadline
+        self.should_stop = should_stop
+        self.denied: str = ""
+        self.read_tables: set[tuple[str, str]] = set()
+        self.timed_out = False
+        self.stopped = False
+        self.function_error = ""
+        self.armed = False
+        self.sources_cut = 0            # sources src_union() could not keep (past MAX_ROW_SOURCES in one group)
+
+    def authorize(self, action: int, a1, a2, db, src) -> int:
+        if not self.armed:
+            return sqlite3.SQLITE_OK
+        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_RECURSIVE):
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_READ:
+            if (db is None or db in self.ALLOWED_DBS) and str(a1 or "").lower() not in self.DENIED_TABLES:
+                self.read_tables.add((db or "", a1 or ""))
+                return sqlite3.SQLITE_OK
+            self.denied = self.denied or f"reading {a1}"
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_FUNCTION:
+            if str(a2 or "").lower() in self.DENIED_FUNCTIONS:
+                self.denied = self.denied or f"the function {a2}"
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_PRAGMA and str(a1 or "").lower() == "data_version" and a2 is None:
+            return sqlite3.SQLITE_OK        # read by FTS5 itself when a full-text table is queried
+        self.denied = self.denied or self._ACTIONS.get(action, "changing the database")
+        return sqlite3.SQLITE_DENY
+
+    def progress(self) -> int:
+        if time.monotonic() > self.deadline:
+            self.timed_out = True
+            return 1
+        if self.should_stop is not None and self.should_stop():
+            self.stopped = True
+            return 1
+        return 0
+
+
+def _strip_comments(sql: str) -> str:
+    """The query without leading comments and spaces (to read its first word)."""
+    s = sql.lstrip()
+    while True:
+        if s.startswith("--"):
+            nl = s.find("\n")
+            s = "" if nl < 0 else s[nl + 1:].lstrip()
+        elif s.startswith("/*"):
+            end = s.find("*/")
+            s = "" if end < 0 else s[end + 2:].lstrip()
+        else:
+            return s
+
+
+def _check_query(query: str) -> str:
+    """"" when the text is one SELECT/WITH/VALUES statement, else why not (the authorizer checks everything else)."""
+    if not isinstance(query, str) or not query.strip():
+        return "The query is empty."
+    if len(query) > MAX_SQL_CHARS:
+        return f"The query is longer than {MAX_SQL_CHARS:,} characters."
+    if "\x00" in query:
+        return "The query holds a NUL character."
+    first = re.match(r"[A-Za-z]+", _strip_comments(query))
+    if not first or first.group(0).upper() not in ("SELECT", "WITH", "VALUES"):
+        return "Only one SELECT (or WITH ... SELECT) statement can be run: the data can be read, never changed."
+    return ""
+
+
+class _SrcUnion:
+    """Aggregate src_union(_src): the sources of every grouped row, each once (capped per row like any row's
+    sources; what is cut is counted on the query's guard, so the result's stats and the AI are told)."""
+
+    guard: "_Guard | None" = None       # set on the subclass _register makes for one query
+
+    def __init__(self) -> None:
+        self.refs: dict[str, None] = {}
+        self.cut = 0
+
+    def step(self, value) -> None:
+        refs, _bad = parse_src(value)
+        for r in refs:
+            if len(self.refs) >= MAX_ROW_SOURCES:
+                self.cut += 1
+            else:
+                self.refs[r] = None
+
+    def finalize(self):
+        if self.cut and self.guard is not None:
+            self.guard.sources_cut += self.cut
+        return json.dumps(list(self.refs), separators=(",", ":")) if self.refs else None
+
+
+class _ValueTooBig(Exception):
+    """A helper's output would pass MAX_VALUE_BYTES (told to the AI like SQLite's own "too big")."""
+
+
+def _body(text, full):
+    """An email's whole text: body_full (zlib) when there is one, else body_text. Inflated with a cap: SQLite's
+    length limit is checked only after a function returns, so an unbounded inflate of a crafted blob (16 MB can
+    inflate to 16 GB) would fill memory first. The function is registered under a random name per connection, used
+    only by the dataset views, so a query cannot hand it a blob of its own (the cap is the second wall)."""
+    if full:
+        try:
+            d = zlib.decompressobj()
+            out = d.decompress(full, MAX_VALUE_BYTES + 1)
+        except (zlib.error, TypeError):
+            return text or ""
+        if len(out) > MAX_VALUE_BYTES:
+            raise _ValueTooBig()
+        return out.decode("utf-8", "replace")
+    return text or ""
+
+
+def _register(conn: sqlite3.Connection, guard: _Guard, tz_min: int) -> str:
+    """Register the helpers on a query connection. Returns the random name the email-body function has on it."""
+    def safe(fn):
+        def run(*args):
+            try:
+                return fn(*args)
+            except _ValueTooBig:
+                guard.function_error = guard.function_error or \
+                    f"a value grew past {MAX_VALUE_BYTES // (1024 * 1024)} MB; narrow the query"
+                raise
+            except values.RegexTimeout as exc:     # the RegexClock run_sql set: the query's own time limit
+                if exc.reason == "stop":
+                    guard.stopped = True
+                else:
+                    guard.timed_out = True
+                raise
+            except values.PatternError as exc:
+                guard.function_error = guard.function_error or f"regular expression refused: {exc}"
+                raise
+            except Exception as exc:          # a helper never takes the query down with a wrong type
+                guard.function_error = guard.function_error or f"{fn.__name__}: {type(exc).__name__}"
+                raise
+        run.__name__ = getattr(fn, "__name__", "helper")
+        return run
+
+    def day(iso):
+        return (textutil.email_day(str(iso), tz_min) or None) if iso else None
+
+    def regexp(pattern, text, flags=""):
+        return values.regexp(pattern, text, flags or "")
+
+    def regex_find(text, pattern, group=0, flags=""):
+        return values.regex_find(text, pattern, group, flags or "")
+
+    def regex_count(text, pattern, flags=""):
+        return values.regex_count(text, pattern, flags or "")
+
+    def iso_date(x, order=""):
+        return values.to_date(x, order or "")
+
+    det = {"deterministic": True}
+    for name, n, fn in [
+        ("num", 1, values.to_number), ("find_num", 1, values.find_number), ("percent", 1, values.percent),
+        ("currency", 1, values.currency), ("iso_date", 1, iso_date), ("iso_date", 2, iso_date),
+        ("iso_datetime", 1, values.to_datetime), ("iso_datetime", 2, values.to_datetime),
+        ("iso_month", 1, values.to_month), ("iso_month", 2, values.to_month), ("iso_year", 1, values.to_year),
+        ("iso_year", 2, values.to_year), ("excel_date", 1, values.excel_date),
+        ("days_between", 2, values.days_between), ("name_key", 1, values.name_key), ("norm", 1, values.norm),
+        ("loose", 1, values.loose), ("email_of", 1, values.email_of), ("domain_of", 1, values.domain_of),
+        ("phone_key", 1, values.phone_key), ("regexp", 2, regexp), ("regexp", 3, regexp),
+        ("regex_find", 2, regex_find), ("regex_find", 3, regex_find), ("regex_find", 4, regex_find),
+        ("regex_count", 2, regex_count), ("regex_count", 3, regex_count), ("cell", 3, values.cell),
+        ("email_day", 1, day), ("ws_day", 1, day),
+    ]:
+        conn.create_function(name, n, safe(fn), **det)
+    body_fn = "ws_body_" + os.urandom(8).hex()        # unknown to the query: only the views can call it
+    conn.create_function(body_fn, 2, safe(_body), **det)
+    conn.create_aggregate("src_union", 1, type("SrcUnion", (_SrcUnion,), {"guard": guard}))
+    return body_fn
+
+
+def _set_limits(conn: sqlite3.Connection, n_attached: int) -> None:
+    if hasattr(conn, "setlimit"):
+        conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, n_attached)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_CHARS * 4 + 1000)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, max(MAX_COLUMNS * 2, 2000))
+        conn.setlimit(sqlite3.SQLITE_LIMIT_WORKER_THREADS, 0)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_TRIGGER_DEPTH, 1)
+
+
+_HEAP_LOCK = threading.Lock()
+_HEAP_SET = [False]
+_SQL_SLOTS = threading.BoundedSemaphore(SQL_SLOTS)
+
+
+def _set_heap_limit(conn: sqlite3.Connection) -> None:
+    with _HEAP_LOCK:
+        if not _HEAP_SET[0]:
+            conn.execute(f"PRAGMA hard_heap_limit={MAX_SQLITE_HEAP}")
+            _HEAP_SET[0] = True
+
+
+def open_query_connection(ws: Workspace, guard: _Guard, tz_min: int = 0) -> tuple[sqlite3.Connection, list[str]]:
+    """A connection for one query (see the module notes): the sources attached read-only, the dataset views and
+    one view per result set, helpers, limits, then the authorizer and the time limit. Returns (conn, views)."""
+    # URI mode: the databases are attached by read-only URIs (a plain connection would take "file:..." as a name)
+    conn = sqlite3.connect("file::memory:", uri=True, check_same_thread=False, isolation_level=None)
+    try:
+        if hasattr(conn, "enable_load_extension"):
+            conn.enable_load_extension(False)
+        if hasattr(conn, "setconfig"):
+            conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
+            conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+        conn.execute(f"PRAGMA cache_size=-{QUERY_CACHE_KIB}")
+        conn.execute(f"PRAGMA temp.cache_size=-{QUERY_CACHE_KIB}")
+        conn.execute("PRAGMA temp_store=FILE")
+        conn.execute("PRAGMA mmap_size=0")
+        n = 0
+        conn.execute("ATTACH DATABASE ? AS mail", (indexdb.ro_uri(ws.session_dir / "mail.db"),))
+        n += 1
+        if indexdb.readable(ws.session_dir):
+            conn.execute("ATTACH DATABASE ? AS ix", (indexdb.ro_uri(indexdb.db_path(ws.session_dir)),))
+            n += 1
+        conn.execute("ATTACH DATABASE ? AS ws", (indexdb.ro_uri(ws.path),))
+        n += 1
+        for name in ("mail", "ws") + (("ix",) if n == 3 else ()):
+            conn.execute(f"PRAGMA {name}.cache_size=-{QUERY_CACHE_KIB}")
+        # SQLite's heap for this process (shared by every connection, see SQL_SLOTS): set once, the same value
+        # each time (SQLite only ever lowers it); a query past it fails with MemoryError.
+        _set_heap_limit(conn)
+        body_fn = _register(conn, guard, tz_min)
+        views = available_views(conn)
+        have_flags = indexdb.has_index(conn)
+        for name in views:
+            sql = DATASET_VIEWS[name][2].replace("{body_fn}", body_fn)
+            if name == "emails":
+                sql = sql.replace("{conv}", "coalesce(g.conv, i.thread_key)" if have_flags else "i.thread_key")
+                sql = sql.replace("{conv_join}", "LEFT JOIN ix.item_flags g ON g.item_id = i.id" if have_flags else "")
+            conn.execute(f"CREATE TEMP VIEW {_qi(name)} AS {sql}")
+        for name, tbl in conn.execute("SELECT name, tbl FROM ws.results WHERE state IN ('ok','truncated')").fetchall():
+            # a name reserved after it was saved (a workspace made before) gets no view: it would hide what the
+            # name now means; that result is still read as ws.rs_<id>
+            if not reserved_name(name):
+                conn.execute(f"CREATE TEMP VIEW {_qi(name)} AS SELECT * FROM ws.{_qi(tbl)}")
+        _set_limits(conn, n)
+        conn.execute("PRAGMA query_only=1")
+        conn.set_authorizer(guard.authorize)
+        conn.set_progress_handler(guard.progress, PROGRESS_OPS)
+        guard.armed = True
+        return conn, views
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _provenance(columns: list[str]) -> tuple[list[int], Callable[[tuple], Any] | None, str]:
+    """(indexes of _src columns, a function making a row's refs from id columns when there is none, its name)."""
+    low = [c.lower() for c in columns]
+    srcs = [i for i, c in enumerate(low) if c == "_src"]
+    if srcs:
+        return srcs, None, "_src"
+    if "email_id" in low:
+        k = low.index("email_id")
+        return [], (lambda r: r[k]), "email_id"
+    if "file_id" in low:
+        f = low.index("file_id")
+        if all(x in low for x in ("tab", "table_id", "row_no")):
+            t, s, n = low.index("tab"), low.index("table_id"), low.index("row_no")
+            return [], (lambda r: f"s:{r[f]}:{r[t]}:{r[s]}:{r[n]}" if r[f] and None not in (r[t], r[s], r[n])
+                        else (f"f:{r[f]}" if r[f] else None)), "sheet ids"
+        return [], (lambda r: f"f:{r[f]}" if r[f] else None), "file_id"
+    return [], None, ""
+
+
+_IDENT = r'(?:"(?:[^"]|"")+"|\[[^\]]+\]|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)'
+_ALIAS_RE = re.compile(rf"(?<![\w.\"'\]`])(?:{_IDENT}\s*\.\s*)?({_IDENT})\s+AS\s+({_IDENT}|'(?:[^']|'')+')", re.I)
+
+
+def _unquote(ident: str) -> str:
+    if ident[:1] in "\"'`[":
+        inner = ident[1:-1]
+        return inner.replace('""', '"') if ident[0] == '"' else inner.replace("''", "'")
+    return ident
+
+
+def _aliases(query: str) -> dict[str, list[str]]:
+    """Plain renames in a query's text, `column AS alias` (or `t.column AS "Alias"`), by the column's lowercased
+    name: how per-cell evidence keyed by a source column finds the output column it became."""
+    out: dict[str, list[str]] = {}
+    for col, alias in _ALIAS_RE.findall(query or ""):
+        out.setdefault(_unquote(col).lower(), []).append(_unquote(alias))
+    return out
+
+
+class _CellMap:
+    """Carries the _cells of a query's rows over to its output columns. _cells is keyed by the source result's
+    column names; a query renames columns (`amount AS "Amount (USD)"`) and a join gives two of the same name
+    (amount, amount_2). The candidate output columns of an entry are, in order: the columns selected just before
+    its _cells column (as `SELECT a.*, b.*` gives them: each result's columns, then its _src and _cells), any output
+    column of that name, then the query's plain renames (`col AS alias`). An entry goes to the first candidate that
+    holds the very value it was written for (its fingerprint "h", value_hash): a name alone proves nothing, since a
+    query can give a source column's name to another value (swapped aliases, coalesce() from another table, a
+    literal). Entries with no such column (the value was changed, computed or dropped) and entries without a
+    fingerprint (_cells written by hand in the query) are not kept, and are counted with their flags so the AI is
+    told what evidence the output lost."""
+
+    def __init__(self, raw_cols: list[str], keep: list[int], out_cols: list[str], cells_idx: list[int], query: str):
+        out_of = dict(zip(keep, out_cols))
+        self.pos = {c: k for k, c in enumerate(out_cols)}
+        self.anywhere: dict[str, str] = {}
+        for i in keep:
+            self.anywhere.setdefault(raw_cols[i].lower(), out_of[i])
+        self.renamed = {src: [self.anywhere[a.lower()] for a in names if a.lower() in self.anywhere]
+                        for src, names in _aliases(query).items()}
+        self.parts: list[dict[str, str]] = []
+        prev = -1
+        for p in cells_idx:
+            seg: dict[str, str] = {}
+            for i in range(prev + 1, p):
+                if i in out_of:
+                    seg.setdefault(raw_cols[i].lower(), out_of[i])
+            self.parts.append(seg)
+            prev = p
+        self._cache: dict[tuple[int, str], list[str]] = {}
+
+    def _targets(self, k: int, key: str) -> list[str]:
+        got = self._cache.get((k, key))
+        if got is None:
+            low = key.lower()
+            got = [c for c in (self.parts[k].get(low), self.anywhere.get(low), *self.renamed.get(low, ())) if c]
+            got = self._cache[(k, key)] = list(dict.fromkeys(got))
+        return got
+
+    def row(self, parts: list, counts: dict, vals: Sequence) -> dict | None:
+        """One row's _cells keyed by output column (vals: the row's output values, in column order). An entry is
+        kept only on a column holding its own value; a second entry for the same column is dropped and counted."""
+        out: dict = {}
+        hashes: dict[str, str] = {}
+        for k, p in enumerate(parts):
+            if p is None or p == "":
+                continue
+            if isinstance(p, str):
+                try:
+                    p = json.loads(p)
+                except ValueError:
+                    counts["bad_cells"] += 1
+                    continue
+            if not isinstance(p, dict):
+                counts["bad_cells"] += 1
+                continue
+            for key, entry in p.items():
+                want = entry.get("h") if isinstance(entry, dict) else None
+                col = None
+                if isinstance(want, str):
+                    for cand in self._targets(k, str(key)):
+                        if cand not in hashes:
+                            hashes[cand] = value_hash(vals[self.pos[cand]])
+                        if hashes[cand] == want:
+                            col = cand
+                            break
+                if col is None:
+                    counts["cells_unmatched"] = counts.get("cells_unmatched", 0) + 1
+                    _count_dropped(counts, str(key), entry)
+                elif col in out:
+                    _count_dropped(counts, col, entry)
+                else:
+                    out[col] = entry
+        return out or None
+
+
+def _count_dropped(counts: dict, col: str, entry: Any) -> None:
+    """Per-cell evidence that could not be kept: counted (bad_cells, as before), with its flag and column."""
+    counts["bad_cells"] += 1
+    counts["cells_dropped"] = counts.get("cells_dropped", 0) + 1
+    flag = entry.get("flag") if isinstance(entry, dict) else None
+    if flag in FLAGS:
+        fl = counts.setdefault("cells_dropped_flags", {})
+        fl[flag] = fl.get(flag, 0) + 1
+    names = counts.setdefault("cells_dropped_columns", [])
+    if col not in names and len(names) < 10:
+        names.append(str(col)[:120])
+
+
+def _clip(v: Any, n: int = PREVIEW_CELL) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, bytes):
+        return f"<{len(v):,} bytes>"
+    s = " ".join(str(v).split())
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def _preview_row(columns: Sequence[str], vals: Sequence[Any], mask: Callable[[str], str] | None) -> list[str]:
+    """A preview row for the AI, masked before it is put on one line: the whole value is masked (a text's table
+    layout, header over values, is still there), every value of an ID column (by name) is its token, and so are the
+    cells of sheet_rows' JSON lists under an ID header and sheet_cells' values of an ID column (mask.mask_row)."""
+    if mask is None:
+        return [_clip(v) for v in vals]
+    texts = [v if v is None or isinstance(v, bytes) else str(v)[:PREVIEW_CELL * 4 + 2000] for v in vals]
+    return [_clip(v) for v in mask_row(list(columns), texts, mask)]
+
+
+def _num_text(v: Any) -> str:
+    """A summary number as the AI should read it: 6626 not 6626.0, 0.1 + 0.2 as 0.3, never 1e+16 for a sum."""
+    if isinstance(v, float):
+        if v.is_integer() and abs(v) < 1e15:
+            return f"{int(v)}"
+        return f"{v:.10g}" if abs(v) < 1e15 else f"{v:.15g}"
+    return str(v)
+
+
+def _summary_line(name: str, s: dict) -> str:
+    parts = [f"{s.get('filled', 0):,} filled", f"{s.get('distinct')} distinct" if isinstance(s.get("distinct"), str)
+             else f"{s.get('distinct', 0):,} distinct"]
+    if s.get("numbers"):
+        nu = s["numbers"]
+        parts.append(f"numbers {nu['n']:,}: min {_num_text(nu['min'])}, max {_num_text(nu['max'])}, "
+                     f"sum {_num_text(nu['sum'])}")
+    if s.get("dates"):
+        d = s["dates"]
+        parts.append(f"dates {d['n']:,}: {d['min']} to {d['max']}")
+    if s.get("numbers_as_text"):
+        parts.append(f"{s['numbers_as_text']:,} numbers written as text (use num())")
+    return f"- {name}: " + ", ".join(parts)
+
+
+def _ai_text(info: ResultInfo, preview: list[list[str]], summaries: dict, seconds: float, provenance: str,
+             capped: bool) -> str:
+    cols = info.columns
+    lines = [f"Saved as result \"{info.name}\": {info.n_rows:,} rows, {len(cols)} columns, in {seconds:.2f} s."]
+    if capped:
+        lines.append(f"WARNING: {info.note}")
+    st = info.stats
+    if provenance:
+        lines.append(f"Row sources kept for {st.get('rows_with_src', 0):,} of {info.n_rows:,} rows (from {provenance}).")
+    else:
+        lines.append("The rows keep no sources: add _src (or src_union(_src) when grouping) to keep evidence.")
+    if st.get("bad_src"):
+        lines.append(f"{st['bad_src']:,} _src values were not source references and were left out.")
+    if st.get("sources_cut"):
+        lines.append(f"WARNING: {st['sources_cut']:,} sources past {MAX_ROW_SOURCES:,} per row were not kept "
+                     "(group into smaller groups to keep them all).")
+    if st.get("cells"):
+        fl = ", ".join(f"{k} {v:,}" for k, v in sorted(st.get("flags", {}).items()))
+        lines.append(f"Per-cell evidence kept for {st['cells']:,} cells" + (f" (flags: {fl})." if fl else "."))
+    if st.get("cells_dropped"):
+        fl = ", ".join(f"{k} {v:,}" for k, v in sorted(st.get("cells_dropped_flags", {}).items()))
+        cols = ", ".join(st.get("cells_dropped_columns", []))
+        lines.append(f"WARNING: per-cell evidence of {st['cells_dropped']:,} cells was not kept: no output column "
+                     f"holds the value it was for (source column {cols})" + (f"; their flags: {fl}" if fl else "") +
+                     ". Select that column unchanged (renaming it with `column AS alias` keeps it) to keep them.")
+    if st.get("values_cut"):
+        lines.append(f"WARNING: {st['rows_too_wide']:,} rows had more values than columns; "
+                     f"{st['values_cut']:,} values past the last column were not kept.")
+    if st.get("cells_shortened"):
+        lines.append(f"{st['cells_shortened']:,} cells had more than 50 other values or a note over 500 characters; "
+                     "those were shortened.")
+    lines.append("Columns:")
+    lines += [_summary_line(c, summaries.get(c, {})) for c in cols]
+    if preview:
+        shown = len(preview)
+        lines.append(f"First {shown:,} rows:" if shown < info.n_rows else "All rows:")
+        lines.append(" | ".join(cols))
+        lines += [" | ".join(r) for r in preview]
+    else:
+        lines.append("No rows.")
+    return "\n".join(lines)
+
+
+_FRIENDLY = (
+    ("not authorized", "Only reading is allowed here: {denied} is not."),
+    ("authorization denied", "Only reading is allowed here: {denied} is not."),
+    ("interrupted", ""),
+    ("string or blob too big", f"A value grew past {MAX_VALUE_BYTES // (1024 * 1024)} MB; narrow the query."),
+    ("too many attached", "ATTACH is not allowed here."),
+    ("database is locked", "Another result of this chat is being saved right now, so this one could not be; nothing "
+                           "was saved. Run the query again in a moment."),
+    ("database or disk is full", "The disk is full, so the result could not be saved; nothing was saved."),
+)
+
+
+def _error_text(exc: BaseException, guard: _Guard, seconds: float) -> str:
+    if guard.timed_out:
+        return (f"The query ran longer than its time limit ({seconds:g} s) and was stopped; nothing was saved. "
+                "Narrow it, filter earlier, or aggregate before joining.")
+    if guard.stopped:
+        return "The query was stopped; nothing was saved."
+    if guard.function_error:
+        return f"The query failed: {guard.function_error}."
+    msg = str(exc).strip() or type(exc).__name__
+    if isinstance(exc, sqlite3.ProgrammingError) and "one statement" in msg:
+        return "Only one statement can be run at a time."
+    for needle, text in _FRIENDLY:
+        if needle in msg.lower() and text:
+            return text.format(denied=guard.denied or "that")
+    return f"The query failed: {msg[:500]}"
+
+
+def run_sql(ws: Workspace, query: str, *, save_as: str = "", title: str = "", seconds: float = SQL_SECONDS,
+            mask: Callable[[str], str] | None = None, ask: str = "", tz_min: int = 0,
+            preview_rows: int = PREVIEW_ROWS, should_stop: Callable[[], bool] | None = None,
+            max_rows: int = MAX_RESULT_ROWS, max_bytes: int = MAX_RESULT_BYTES) -> SqlResult:
+    """Run one read-only query over the dataset and this chat's results and save its whole output as a result set
+    (see the module notes). Never raises for the query's own faults: the SqlResult says what went wrong, in words
+    the AI can act on. mask: applied to everything the AI is shown (the caller's ID-number masker)."""
+    started = time.monotonic()
+    seconds = max(0.1, min(float(seconds or SQL_SECONDS), MAX_SQL_SECONDS))
+    hide = mask or (lambda s: s)
+    why = _check_query(query)
+    if why:
+        return SqlResult(ok=False, text=hide(why), error=hide(why))
+    guard = _Guard(started + seconds, should_stop)
+    # one of SQL_SLOTS places for a query in this process (SQLite's heap is shared by all of them)
+    while not _SQL_SLOTS.acquire(timeout=0.25):
+        if time.monotonic() > guard.deadline or (should_stop is not None and should_stop()):
+            text = (f"{SQL_SLOTS} other queries were running on this server for the whole time limit, so this one "
+                    "did not start; nothing was saved. Run it again in a moment.")
+            return SqlResult(ok=False, text=text, error=text, seconds=time.monotonic() - started)
+    try:
+        return _run_sql(ws, query, guard, started, seconds, hide, save_as=save_as, title=title, mask=mask, ask=ask,
+                        tz_min=tz_min, preview_rows=preview_rows, should_stop=should_stop, max_rows=max_rows,
+                        max_bytes=max_bytes)
+    finally:
+        _SQL_SLOTS.release()
+
+
+_AGGREGATE = re.compile(r"\b(?:count|sum|avg|total|group_concat|group\s+by)\b", re.I)
+
+
+def _repeat_warning(conn: sqlite3.Connection, query: str) -> str:
+    """A line for a count or sum over sheet_rows when some data row is in two files (a file sent again): those
+    rows are counted once per file; sheet_records holds each once. "" otherwise (or when it cannot be told)."""
+    if not (re.search(r"\bsheet_rows\b", query, re.I) and _AGGREGATE.search(query)):
+        return ""
+    try:
+        hit = conn.execute(
+            "SELECT 1 FROM ix.sheet_rows a JOIN ix.sheet_rows b ON b.row_hash = a.row_hash AND b.blob <> a.blob "
+            "WHERE a.role = 'data' AND b.role = 'data' LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return ""
+    if not hit:
+        return ""
+    return ("\nWARNING: some spreadsheet rows are in more than one file (a file sent again, or a newer version of "
+            "it): a count or sum over sheet_rows counts each once per file. Count records over sheet_records (each "
+            "row once, from the newest file) unless every copy is wanted.")
+
+
+_CELL_NAME = re.compile(r"\bcell\s*\(\s*[^,()]+,\s*[^,()]+,\s*'((?:[^']|'')+)'\s*\)", re.I)
+
+
+def _column_hint(conn: sqlite3.Connection, query: str) -> str:
+    """A line for cell(cells, header, 'Name') naming a column that no spreadsheet table has (cell() is then
+    empty on every row, and the result looks like "no such rows"): the closest real column names. "" otherwise."""
+    names = list(dict.fromkeys(m.replace("''", "'") for m in _CELL_NAME.findall(query)))[:20]
+    if not names:
+        return ""
+    try:
+        headers = [str(h) for (h,) in conn.execute(
+            "SELECT DISTINCT header FROM ix.sheet_tables WHERE header IS NOT NULL LIMIT 5000")]
+    except sqlite3.Error:
+        return ""
+    if not headers:
+        return ""
+    missing = [n for n in names if not any(values.header_index(h, n) is not None for h in headers)]
+    if not missing:
+        return ""
+    cols: dict[str, int] = {}
+    for h in headers:
+        try:
+            got = json.loads(h)
+        except ValueError:
+            continue
+        for c in set(str(x) for x in got if x not in (None, "")) if isinstance(got, list) else ():
+            cols[c] = cols.get(c, 0) + 1
+    by_loose: dict[str, str] = {}
+    for c in sorted(cols, key=lambda c: -cols[c]):
+        by_loose.setdefault(textutil.loose(c), c)
+    parts = []
+    for n in missing[:8]:
+        close = [by_loose[k] for k in difflib.get_close_matches(textutil.loose(n), list(by_loose), n=4, cutoff=0.5)]
+        words = [w for w in re.findall(r"[^\W_]+", n.lower()) if len(w) > 2]
+        near = [c for c in sorted(cols, key=lambda c: -cols[c]) if any(w in c.lower() for w in words)][:4]
+        sugg = list(dict.fromkeys(close + near))[:6]
+        parts.append(f"'{n}'" + (f" (closest column names: {', '.join(repr(x) for x in sugg)})" if sugg else ""))
+    common = sorted(cols, key=lambda c: (-cols[c], c))[:30]
+    return ("\nNo spreadsheet table has a column named " + "; ".join(parts) + ": cell() is empty for it on every "
+            "row. Use the tables' own column names (sql over sheet_tables lists every header). The most common: "
+            + ", ".join(repr(c) for c in common) + ".")
+
+
+def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: float, hide, *, save_as: str,
+             title: str, mask, ask: str, tz_min: int, preview_rows: int, should_stop, max_rows: int,
+             max_bytes: int) -> SqlResult:
+    try:
+        conn, _views = open_query_connection(ws, guard, tz_min)
+    except (sqlite3.Error, OSError) as exc:
+        log.warning("workspace %s: query connection not opened (%s)", ws.chat_id[:6], type(exc).__name__)
+        text = "The data could not be opened for reading right now."
+        return SqlResult(ok=False, text=text, error=text)
+    writer: ResultWriter | None = None
+    busy_set = False
+    clock = values.RegexClock(guard.deadline, should_stop)       # a hard limit on regexp() & co. (see values.py)
+    try:
+        clock.__enter__()
+        try:
+            cur = conn.execute(query)
+        except (sqlite3.Error, sqlite3.Warning) as exc:
+            text = hide(_error_text(exc, guard, seconds))
+            return SqlResult(ok=False, text=text, error=text, seconds=time.monotonic() - started)
+        raw_cols = [d[0] for d in (cur.description or [])]
+        if not raw_cols:
+            text = "The statement returns no columns."
+            return SqlResult(ok=False, text=text, error=text)
+        src_idx, make_src, prov = _provenance(raw_cols)
+        cells_idx = [i for i, c in enumerate(raw_cols) if c.lower() == "_cells"]
+        keep = [i for i, c in enumerate(raw_cols) if c.lower() not in RESERVED_COLUMNS]
+        if not keep:
+            text = "The query returns only reserved columns (_row, _src, _cells): select at least one other column."
+            return SqlResult(ok=False, text=text, error=text)
+        out_cols = unique_columns([raw_cols[i] for i in keep])
+        cell_map = _CellMap(raw_cols, keep, out_cols, cells_idx, query) if cells_idx else None
+        parents = _parents(ws, guard)
+        # waiting for another writer of this chat counts against the query's own time limit (not BUSY_MS)
+        ws.conn.execute(f"PRAGMA busy_timeout={int(max(0.05, guard.deadline - time.monotonic()) * 1000)}")
+        busy_set = True
+        try:
+            # the whole query (at most MAX_SQL_CHARS): the calculation log will reuse it as it was run
+            writer = ws.create(save_as or "result", out_cols, title=title or save_as or "",
+                               made_by={"tool": "sql", "args": {"query": query}}, parents=parents, ask=ask,
+                               max_rows=max_rows, max_bytes=max_bytes)
+        except WorkspaceError as exc:         # too many columns, another writer open: told, never raised
+            text = hide(str(exc))
+            return SqlResult(ok=False, text=text, error=text, seconds=time.monotonic() - started)
+        preview: list[list[str]] = []
+        # Memory and time are bounded by bytes, not rows: a batch starts at one row and grows while rows are narrow,
+        # to about FETCH_BYTES of data (CHUNK_ROWS at most); the writer flushes by bytes too; the deadline is
+        # checked after every row, so Python's own work on wide rows cannot run past the limit either.
+        fetch = 1
+        while True:
+            batch = cur.fetchmany(fetch)
+            if not batch:
+                break
+            got = len(batch)
+            before = writer.size
+            for r in batch:
+                if src_idx:
+                    src = [r[i] for i in src_idx] if len(src_idx) > 1 else r[src_idx[0]]
+                else:
+                    src = make_src(r) if make_src else None
+                vals = [r[i] for i in keep]
+                cells = cell_map.row([r[i] for i in cells_idx], writer.counts, vals) if cell_map else None
+                if not writer.add(vals, src, cells):
+                    break
+                if len(preview) < preview_rows:
+                    preview.append(_preview_row(out_cols, vals, mask))
+                if time.monotonic() > guard.deadline:
+                    guard.timed_out = True
+                    raise sqlite3.OperationalError("interrupted")
+            batch = r = vals = None                    # the batch is let go before the next one is fetched
+            if writer.capped:
+                break
+            if guard.progress():                       # the deadline, and the caller's stop, once a batch
+                raise sqlite3.OperationalError("interrupted")
+            per_row = max(1, (writer.size - before) // got)
+            fetch = max(1, min(CHUNK_ROWS, fetch * 2, FETCH_BYTES // per_row))
+        capped = writer.capped
+        writer.counts["sources_cut"] += guard.sources_cut
+        info = writer.close()
+        writer = None
+        took = time.monotonic() - started
+        summaries = info.stats.get("columns", {})
+        if mask is not None:
+            # an ID column's (SSN, DOB ...) smallest and largest values are its values: not shown
+            summaries = {c: {k: v for k, v in s.items() if k not in ("numbers", "dates")}
+                         if column_token(c) else s for c, s in summaries.items()}
+        text = hide(_ai_text(info, preview, summaries, took, prov, capped) + _repeat_warning(conn, query) +
+                    _column_hint(conn, query))
+        log.info("workspace %s: sql saved result %d (%d rows) in %.2f s", ws.chat_id[:6], info.id, info.n_rows, took)
+        return SqlResult(ok=True, text=text, info=info, columns=list(info.columns), preview=preview,
+                         summaries=summaries, seconds=took, capped=capped, provenance=prov)
+    except (sqlite3.Error, sqlite3.Warning) as exc:
+        if writer is not None:
+            writer.abort()
+        text = hide(_error_text(exc, guard, seconds))
+        log.info("workspace %s: sql failed (%s%s)", ws.chat_id[:6], type(exc).__name__,
+                 ", time limit" if guard.timed_out else "")
+        return SqlResult(ok=False, text=text, error=text, seconds=time.monotonic() - started)
+    except MemoryError:
+        # SQLite's heap limit (MAX_SQLITE_HEAP) or Python's own: a query making huge values, many at a time
+        if writer is not None:
+            writer.abort()
+        text = (f"The query needed more memory than one query may use (about {QUERY_HEAP // 1024 ** 2:,} MB); "
+                "nothing was saved. Select fewer or smaller columns, or filter earlier.")
+        log.info("workspace %s: sql failed (out of memory)", ws.chat_id[:6])
+        return SqlResult(ok=False, text=text, error=text, seconds=time.monotonic() - started)
+    except BaseException:
+        if writer is not None:
+            writer.abort()
+        raise
+    finally:
+        if busy_set:
+            try:
+                ws.conn.execute(f"PRAGMA busy_timeout={BUSY_MS}")
+            except sqlite3.Error:
+                pass
+        clock.__exit__(None, None, None)
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def _parents(ws: Workspace, guard: _Guard) -> list[str]:
+    """The saved results a query read (its lineage), by name."""
+    tables = {t for db, t in guard.read_tables if db == "ws" and t.startswith("rs_")}
+    if not tables:
+        return []
+    names = [r[0] for r in ws.conn.execute(
+        f"SELECT name FROM results WHERE tbl IN ({','.join('?' * len(tables))}) ORDER BY id", sorted(tables))]
+    return names
+
+
+__all__ = ["Workspace", "ResultWriter", "ResultInfo", "ResultSource", "Row", "Page", "SqlResult", "WorkspaceError",
+           "run_sql", "schema_text", "available_views", "open_query_connection", "parse_src", "email_ids",
+           "source_emails", "unique_columns", "chat_of", "chat_for_new", "chat_dir", "valid_chat_id",
+           "remove_chat_if_unused", "DATASET_VIEWS", "FLAGS", "REF_RE", "MAX_RESULT_ROWS", "SQL_SECONDS",
+           "CHATS_DIR", "WORKSPACE_FILE"]

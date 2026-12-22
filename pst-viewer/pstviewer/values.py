@@ -1,0 +1,822 @@
+"""Deterministic value parsing shared by the SQL tool (workspace.run_sql) and, later, the Python sandbox.
+
+Every function here is pure: the same input always gives the same output, nothing is logged, nothing is stored,
+and nothing raises for a value it cannot read (it returns None). That is what lets SQL helpers such as num() or
+iso_date() run over a million rows written by people, where most cells are clean and some are not.
+
+Conventions (told to the AI in the schema text):
+- num("$1,234.50") -> 1234.5; "(1,200)" and "1,200-" are negative; "1.234,5" (comma decimal) -> 1234.5; "12%" -> 12
+  (the number as written; percent() gives 0.12); "120k" -> 120000, "2.5m"/"2.5 million" -> 2500000, "1bn" -> 1e9.
+  Text that is not a single number ("about 12 or 13") -> None; find_num() takes the first number in free text.
+- iso_date(text, order) -> "YYYY-MM-DD". A date needs its year. Numeric dates are month first ("03/11/2024" is
+  March 11) unless the first part is over 12, the separator is a dot (11.03.2024: day first), or order is "dmy".
+  Excel serial numbers are read only by excel_date(): a bare number is never guessed to be a date.
+- name_key("KUMAR, Ravi K.") == name_key("Ravi Kumar"): the same key for the same name written another way
+  (textutil.name_key), never a fuzzy match.
+- regexp(pattern, text): Python's re, searched anywhere in the whole text. Patterns that can take exponential time are
+  refused early (repeats inside repeats, alternatives inside repeats, backreferences), and a RegexClock puts a hard
+  time limit on every search, because a running match cannot be interrupted by the code that started it and even
+  ordinary patterns are quadratic on long text. (A pure function except for that clock, which only stops it.)"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import re
+import signal
+import threading
+import time
+from datetime import date, datetime, timedelta
+from functools import lru_cache
+
+from . import textutil
+
+MAX_NUMBER_TEXT = 120           # longer text is not one number (num() returns None; find_num() searches it)
+MAX_DATE_TEXT = 200
+MAX_PATTERN = 500               # characters of a regular expression
+MAX_UNBOUNDED_REPEATS = 4       # "*", "+", "{n,}" in one pattern: more can take polynomial time on long text
+MAX_VARIABLE_REPEATS = 12       # any repeat of variable length ("?", "{0,3}" too): a long run of them is exponential
+
+# ---------------------------------------------------------------------------------------------------------
+# Numbers and money
+
+_SYMBOLS = {"$": "$", "US$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY", "₹": "INR", "RS": "INR", "RS.": "INR",
+            "C$": "CAD", "A$": "AUD", "₩": "KRW", "₽": "RUB", "₺": "TRY", "R$": "BRL", "CHF": "CHF"}
+_CODES = frozenset(("USD", "EUR", "GBP", "JPY", "INR", "CAD", "AUD", "NZD", "CHF", "CNY", "RMB", "HKD", "SGD", "SEK",
+                    "NOK", "DKK", "ZAR", "AED", "SAR", "MXN", "BRL", "KRW", "RUB", "TRY", "PLN", "ILS", "PHP", "MYR",
+                    "THB", "IDR", "PKR", "BDT", "LKR", "NGN", "KES", "EGP", "QAR", "KWD", "CZK", "HUF", "TWD"))
+_MULT = {"k": 1_000, "thousand": 1_000, "m": 1_000_000, "mm": 1_000_000, "mn": 1_000_000, "mil": 1_000_000,
+         "million": 1_000_000, "b": 1_000_000_000, "bn": 1_000_000_000, "billion": 1_000_000_000,
+         "lakh": 100_000, "lakhs": 100_000, "crore": 10_000_000, "crores": 10_000_000, "cr": 10_000_000}
+_MINUS = "\\-\u2212\u2013\u2012"            # for a character class: the hyphen escaped
+# One number as people write it: optional sign or "(", an optional currency (symbol or code), the digits with
+# their separators, an optional multiplier word, an optional currency or %, an optional "/hr" or "per month" unit,
+# an optional trailing minus or ")". Anchored; each part is a single bounded step, so matching is linear.
+_CUR = r"(?:US\$|C\$|A\$|R\$|Rs\.?|[$€£¥₹₩₽₺]|[A-Za-z]{3}(?![A-Za-z]))"
+_ONE_NUMBER = re.compile(
+    rf"^(?P<open>\()?\s?(?P<sign>[+{_MINUS}])?\s?(?P<pre>{_CUR})?\s?(?P<sign2>[+{_MINUS}])?\s?"
+    r"(?P<num>\d[\d,.'\u00a0\u202f ]{0,40}\d|\d|\.\d{1,20})"
+    r"(?P<exp>[eE][+-]?\d{1,3})?"
+    r"\s?(?P<mult>thousand|million|billion|lakhs?|crores?|mil|mm|mn|bn|cr|[kKmMbB](?![A-Za-z]))?"
+    rf"\s?(?P<post>%|{_CUR})?"
+    r"\s?(?P<unit>(?:/|\bper\s|\ba\s|\ban\s)\s?[A-Za-z]{1,12}\.?)?"
+    rf"\s?(?P<sign3>[{_MINUS}])?\s?(?P<close>\))?$", re.I)
+_FIND_NUMBER = re.compile(rf"(?P<cur>{_CUR}\s?)?(?P<n>[{_MINUS}]?\d[\d,.]{{0,30}}(?:\s?(?:k|m|bn|million|billion)\b)?%?)",
+                          re.I)
+
+
+def _digits(raw: str) -> str | None:
+    """"1,234.50" -> "1234.50", "1.234,5" -> "1234.5", "1 234" -> "1234"; None when the separators do not read as one
+    number ("1,2,3")."""
+    if re.search(r"[\s'\u00a0\u202f]", raw):
+        if not re.fullmatch(r"\d{1,3}(?:[\s'\u00a0\u202f]\d{3})+(?:[.,]\d+)?", raw):
+            return None                                   # "12 13" is two numbers, "1 234" is one
+        raw = re.sub(r"[\s'\u00a0\u202f]", "", raw)
+    s = raw
+    if "," in s and "." in s:
+        dec = "," if s.rfind(",") > s.rfind(".") else "."
+        thou = "." if dec == "," else ","
+        whole, _, frac = s.rpartition(dec)
+        if not re.fullmatch(r"\d{1,3}(?:" + re.escape(thou) + r"\d{3})*", whole) or not frac.isdigit():
+            return None
+        return whole.replace(thou, "") + "." + frac
+    if "," in s:
+        if re.fullmatch(r"\d{1,3}(?:,\d{3})+", s) or re.fullmatch(r"\d{1,2}(?:,\d{2})*,\d{3}", s):   # 1,234 / 12,34,567
+            return s.replace(",", "")
+        if s.count(",") == 1:
+            return s.replace(",", ".")                    # 12,5: a decimal comma
+        return None
+    if s.count(".") > 1:
+        return s.replace(".", "") if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", s) else None
+    return s
+
+
+def _plain(v: float) -> int | float:
+    if math.isfinite(v) and v == int(v) and abs(v) < 2 ** 63:
+        return int(v)
+    return v
+
+
+def _number_parts(text: str) -> tuple[int | float, str | None, bool] | None:
+    """(value, currency or None, is_percent) of one written number, or None."""
+    s = " ".join(str(text).split())
+    if not s or len(s) > MAX_NUMBER_TEXT:
+        return None
+    m = _ONE_NUMBER.match(s)
+    if not m:
+        return None
+    g = m.groupdict()
+    if bool(g["open"]) != bool(g["close"]):
+        return None
+    cur = None
+    for part in (g["pre"], g["post"]):
+        if part and part != "%":
+            code = _SYMBOLS.get(part.upper()) or (part.upper() if part.upper() in _CODES else None)
+            if code is None:
+                return None                     # three letters that are not a currency: a word, not a number
+            cur = cur or code
+    digits = _digits(g["num"])
+    if digits is None:
+        return None
+    try:
+        value = float(digits + (g["exp"] or ""))
+    except ValueError:
+        return None
+    if not math.isfinite(value):
+        return None
+    if g["mult"]:
+        value *= _MULT[g["mult"].lower()]
+    negative = bool(g["open"]) or bool(g["sign"] and g["sign"] != "+") or \
+        bool(g["sign2"] and g["sign2"] != "+") or bool(g["sign3"])
+    if negative:
+        value = -value
+    # a whole number stays an int ("40.00" is 40); 12.5 stays a float
+    return _plain(value), cur, g["post"] == "%"
+
+
+def to_number(v) -> int | float | None:
+    """One number written in any common way (see the module notes); a number stays itself; None otherwise."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return v if not isinstance(v, float) or math.isfinite(v) else None
+    if isinstance(v, bytes):
+        return None
+    parts = _number_parts(str(v))
+    return parts[0] if parts else None
+
+
+def percent(v) -> float | None:
+    """"12%" or "12 %" -> 0.12; a plain number is a fraction already (0.12 -> 0.12)."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v) if math.isfinite(v) else None
+    parts = _number_parts(str(v)) if v is not None and not isinstance(v, bytes) else None
+    if parts is None:
+        return None
+    return parts[0] / 100 if parts[2] else float(parts[0])
+
+
+def currency(v) -> str | None:
+    """The currency a written amount names: "USD", "EUR", "INR" ... or "$" when only a dollar sign says it."""
+    if v is None or isinstance(v, (int, float, bytes)):
+        return None
+    s = " ".join(str(v).split())
+    if len(s) > MAX_NUMBER_TEXT:
+        return None
+    parts = _number_parts(s)
+    if parts is not None:
+        return parts[1]
+    for m in re.finditer(_CUR, s):
+        code = _SYMBOLS.get(m.group(0).upper()) or (m.group(0).upper() if m.group(0).upper() in _CODES else None)
+        if code:
+            return code
+    return None
+
+
+def find_number(v) -> int | float | None:
+    """The first number written anywhere in the text ("Total due: $4,200 by Friday" -> 4200)."""
+    if v is None or isinstance(v, bytes):
+        return None
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return to_number(v)
+    for m in _FIND_NUMBER.finditer(str(v)):            # the whole text: a number past any cut would be missed
+        for text in (m.group(0), m.group("n")):        # "due 4,200": the word is not a currency, the number is
+            n = to_number(text.strip().rstrip(".,"))
+            if n is not None:
+                return n
+    return None
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Dates
+
+_MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
+                                          "dec"), 1)}       # by the first three letters, which are unique
+_MON = r"(?P<mon>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|" \
+       r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?"
+_WEEKDAY = r"(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]{0,6}\.?,?\s)?"
+_TIME = r"(?:[ T,]{1,2}(?P<h>\d{1,2}):(?P<mi>\d{2})(?::(?P<s>\d{2})(?:\.\d{1,9})?)?\s?(?P<ap>[ap]\.?m\.?)?" \
+        r"(?:\s?(?:z|utc|gmt|[+-]\d{2}:?\d{2}|[a-z]{2,5}))?)?"
+_DATE_FORMS = [
+    re.compile(r"^(?P<y>\d{4})[-/.](?P<m>\d{1,2})[-/.](?P<d>\d{1,2})" + _TIME + r"$", re.I),
+    re.compile(r"^(?P<y>\d{4})(?P<m>\d{2})(?P<d>\d{2})$"),
+    re.compile(r"^" + _WEEKDAY + r"(?P<a>\d{1,2})(?P<sep>[-/.])(?P<b>\d{1,2})(?P=sep)(?P<y>\d{4}|\d{2})" + _TIME + r"$",
+               re.I),
+    re.compile(r"^" + _WEEKDAY + _MON + r"[\s-]?(?P<d>\d{1,2})(?:st|nd|rd|th)?(?:,\s?|[\s-])(?P<y>\d{4}|'?\d{2})" + _TIME + r"$",
+               re.I),
+    re.compile(r"^" + _WEEKDAY + r"(?P<d>\d{1,2})(?:st|nd|rd|th)?[\s-]?(?:of\s)?" + _MON + r",?[\s-]?(?P<y>\d{4}|'?\d{2})"
+               + _TIME + r"$", re.I),
+]
+_MONTH_FORMS = [
+    re.compile(r"^(?P<y>\d{4})[-/.](?P<m>\d{1,2})$"),
+    re.compile(r"^(?P<m>\d{1,2})[-/.](?P<y>\d{4})$"),
+    re.compile(r"^" + _MON + r",?[\s\-']{0,2}(?P<y>\d{4}|\d{2})$", re.I),
+]
+
+
+def _year(raw: str) -> int:
+    y = int(raw.lstrip("'"))
+    return y if y >= 100 else (2000 + y if y < 70 else 1900 + y)
+
+
+def _parse_day(s: str, order: str) -> tuple[date, tuple[int, int, int] | None] | None:
+    for i, rx in enumerate(_DATE_FORMS):
+        m = rx.match(s)
+        if not m:
+            continue
+        g = m.groupdict()
+        if i in (0, 1):
+            y, mo, d = int(g["y"]), int(g["m"]), int(g["d"])
+        elif i == 2:
+            a, b, y = int(g["a"]), int(g["b"]), _year(g["y"])
+            day_first = order == "dmy" or (order != "mdy" and (a > 12 or (g["sep"] == "." and b <= 12)))
+            if order != "dmy" and b > 12 and a <= 12:
+                day_first = False
+            mo, d = (b, a) if day_first else (a, b)
+        else:
+            y, mo, d = _year(g["y"]), _MONTHS[g["mon"].lower()[:3]], int(g["d"])
+        try:
+            day = date(y, mo, d)
+        except ValueError:
+            return None
+        hms = None
+        if g.get("h") is not None:
+            h, mi, sec = int(g["h"]), int(g["mi"]), int(g["s"] or 0)
+            ap = (g.get("ap") or "").lower().replace(".", "")
+            if ap == "pm" and h < 12:
+                h += 12
+            elif ap == "am" and h == 12:
+                h = 0
+            if h > 23 or mi > 59 or sec > 59:
+                return None
+            hms = (h, mi, sec)
+        return day, hms
+    return None
+
+
+def _text(v) -> str | None:
+    if v is None or isinstance(v, (bytes, bool)):
+        return None
+    s = " ".join(str(v).split()).strip(" ,;")
+    return s if s and len(s) <= MAX_DATE_TEXT else None
+
+
+def to_date(v, order: str = "") -> str | None:
+    """"YYYY-MM-DD" of a written day (module notes), or None. order: "" (month first unless it cannot be),
+    "mdy" or "dmy"."""
+    if isinstance(v, int) and not isinstance(v, bool) and 10_000_101 <= v <= 99_991_231:
+        v = str(v)                                    # 20240311
+    s = _text(v)
+    if s is None:
+        return None
+    got = _parse_day(s, (order or "").lower())
+    return got[0].isoformat() if got else None
+
+
+def to_datetime(v, order: str = "") -> str | None:
+    """"YYYY-MM-DDTHH:MM:SS" (the time as written, no zone conversion); a day without a time is at 00:00:00."""
+    s = _text(v)
+    if s is None:
+        return None
+    got = _parse_day(s, (order or "").lower())
+    if not got:
+        return None
+    day, hms = got
+    h, mi, sec = hms or (0, 0, 0)
+    return datetime(day.year, day.month, day.day, h, mi, sec).isoformat()
+
+
+def to_month(v, order: str = "") -> str | None:
+    """"YYYY-MM" of a written day or month ("March 2024", "2024-03", "03/2024", "3/11/2024")."""
+    day = to_date(v, order)
+    if day:
+        return day[:7]
+    s = _text(v)
+    if s is None:
+        return None
+    for rx in _MONTH_FORMS:
+        m = rx.match(s)
+        if m:
+            g = m.groupdict()
+            mo = int(g["m"]) if g.get("m") else _MONTHS[g["mon"].lower()[:3]]
+            y = _year(g["y"])
+            if 1 <= mo <= 12 and 1 <= y <= 9999:
+                return f"{y:04d}-{mo:02d}"
+    return None
+
+
+def to_year(v, order: str = "") -> int | None:
+    month = to_month(v, order)
+    if month:
+        return int(month[:4])
+    if isinstance(v, int) and not isinstance(v, bool) and 1000 <= v <= 9999:
+        return v
+    s = _text(v)
+    return int(s) if s and re.fullmatch(r"\d{4}", s) else None
+
+
+def excel_date(v) -> str | None:
+    """An Excel day serial (1900 system, 1 = 1900-01-01, the leap-year bug kept) as "YYYY-MM-DD"."""
+    n = to_number(v)
+    if n is None or not 1 <= n < 2_958_466:
+        return None
+    n = int(n)
+    return (date(1899, 12, 31) + timedelta(days=n - (1 if n > 59 else 0))).isoformat()
+
+
+def days_between(a, b) -> int | None:
+    """Days from a to b (both written days; b - a)."""
+    da, db = to_date(a), to_date(b)
+    if not da or not db:
+        return None
+    return (date.fromisoformat(db) - date.fromisoformat(da)).days
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Names, addresses, text
+
+def name_key(v) -> str | None:
+    """The same key for "Ravi Kumar", "KUMAR, RAVI" and "Ravi K. Kumar"; None when it is not a name."""
+    if v is None or isinstance(v, (bytes, int, float)):
+        return None
+    key = textutil.name_key(str(v)[:300])
+    return key or None
+
+
+def norm(v) -> str | None:
+    """Casefolded, accents removed, spaces collapsed, punctuation trimmed at the ends (for grouping and joins)."""
+    if v is None or isinstance(v, bytes):
+        return None
+    return textutil.norm(str(v))
+
+
+def loose(v) -> str | None:
+    """norm() without any character that is not a letter or digit ("Contoso, Inc." -> "contosoinc")."""
+    if v is None or isinstance(v, bytes):
+        return None
+    return textutil.loose(str(v))
+
+
+def email_of(v) -> str | None:
+    """The first email address in the text, lowercased."""
+    if v is None or isinstance(v, (bytes, int, float)):
+        return None
+    found = textutil.emails_in(str(v)[:100_000])
+    return found[0] if found else None
+
+
+def domain_of(v) -> str | None:
+    """The domain of the first email address in the text ("ravi@northwind.example" -> "northwind.example")."""
+    e = email_of(v)
+    return e.rsplit("@", 1)[1] if e else None
+
+
+def phone_key(v) -> str | None:
+    """A phone number as digits with its country code ("(214) 555-0142" -> "+12145550142")."""
+    if v is None or isinstance(v, bytes):
+        return None
+    return textutil.norm_phone(str(v)[:100])
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Regular expressions
+
+class PatternError(ValueError):
+    """A regular expression that is refused (too long, unsafe, or not valid)."""
+
+
+class RegexTimeout(Exception):
+    """A RegexClock's time ran out (or its owner asked to stop) while a regular expression was searching."""
+
+    def __init__(self, reason: str = "time"):
+        super().__init__("the time limit ran out while a regular expression was searching" if reason == "time"
+                         else "stopped while a regular expression was searching")
+        self.reason = reason            # "time" | "stop"
+
+
+try:                                   # the parser re itself uses (3.11+: re._parser; 3.10: sre_parse)
+    from re import _parser as _sre_parse          # type: ignore[attr-defined]
+    from re import _constants as _sre_c           # type: ignore[attr-defined]
+except ImportError:                                # pragma: no cover - Python 3.10
+    import sre_constants as _sre_c                 # type: ignore[no-redef]
+    import sre_parse as _sre_parse                 # type: ignore[no-redef]
+
+_REPEATS = {_sre_c.MAX_REPEAT, _sre_c.MIN_REPEAT}
+_POSSESSIVE = getattr(_sre_c, "POSSESSIVE_REPEAT", None)       # 3.11+
+_ATOMIC = getattr(_sre_c, "ATOMIC_GROUP", None)
+_UNBOUNDED = _sre_c.MAXREPEAT
+
+
+def _walk(items, inside_repeat: bool, counts: dict) -> None:
+    """Refuse a pattern that can backtrack exponentially: inside any repeat that can match more than once (whatever
+    its upper bound: "(\\w+\\s?){1,10}" is as bad as "(\\w+\\s?)*"), a part of variable length ("+", "*", "?",
+    "{1,3}") or a choice of alternatives; and backreferences. A fixed count inside a repeat is fine ("(\\d{3},)*").
+    Atomic groups and possessive repeats are walked with the same rules: they stop the pattern AROUND them from
+    backtracking into them ("(?>a+)+b" is fine), but what is inside still backtracks while it is matched
+    ("(?>(a+)+b)" is as exponential as "(a+)+b"). A possessive repeat is a greedy repeat inside an atomic group:
+    its iterations are not retried once it has its minimum, so only a minimum over one makes its inside a repeat
+    that can backtrack. This only refuses the worst patterns early, with a clear message: even a plain "\\w+@" is
+    quadratic on long text, which is what RegexClock's hard deadline is for."""
+    for op, av in items:
+        if op in _REPEATS or (op is not None and op == _POSSESSIVE):
+            lo, hi, sub = av
+            if hi == _UNBOUNDED:
+                counts["unbounded"] += 1
+            if lo != hi:
+                counts["variable"] += 1
+                if inside_repeat:
+                    raise PatternError("repeats inside repeats are not allowed (they can take for ever); "
+                                       "use a character class or a fixed count inside the repeat")
+            again = hi > 1 if op in _REPEATS else lo > 1
+            _walk(sub, inside_repeat or again, counts)
+        elif op is not None and op == _ATOMIC:
+            _walk(av, False, counts)            # a fresh start: the repeat around it cannot backtrack into it
+        elif op == _sre_c.BRANCH:
+            if inside_repeat:
+                raise PatternError("a choice of alternatives inside a repeat is not allowed (it can take for ever)")
+            for alt in av[1]:
+                _walk(alt, inside_repeat, counts)
+        elif op == _sre_c.SUBPATTERN:
+            _walk(av[-1], inside_repeat, counts)
+        elif op in (_sre_c.GROUPREF, _sre_c.GROUPREF_EXISTS):
+            raise PatternError("backreferences are not allowed")
+        elif op in (_sre_c.ASSERT, _sre_c.ASSERT_NOT):
+            _walk(av[1], inside_repeat, counts)
+
+
+def compile_pattern(pattern: str, flags: str = "") -> re.Pattern:
+    """A checked, compiled pattern (raises PatternError). flags: any of "i" (ignore case), "s" (dot matches new
+    lines), "m" (^ and $ at every line)."""
+    return _checked(pattern, flags)[0]
+
+
+@lru_cache(maxsize=256)
+def _checked(pattern: str, flags: str = "") -> tuple[re.Pattern, int]:
+    """(the compiled pattern, how many parts of variable length it has: what bounds its backtracking)."""
+    if not isinstance(pattern, str) or not pattern:
+        raise PatternError("the pattern is empty")
+    if len(pattern) > MAX_PATTERN:
+        raise PatternError(f"the pattern is longer than {MAX_PATTERN} characters")
+    f = 0
+    for ch in (flags or "").lower():
+        f |= {"i": re.I, "s": re.S, "m": re.M}.get(ch, 0)
+    try:
+        tree = _sre_parse.parse(pattern, f)
+    except (re.error, OverflowError, RecursionError) as exc:
+        raise PatternError(f"the pattern is not valid ({exc})") from None
+    counts = {"unbounded": 0, "variable": 0}
+    _walk(list(tree), False, counts)
+    if counts["unbounded"] > MAX_UNBOUNDED_REPEATS:
+        raise PatternError(f"the pattern has more than {MAX_UNBOUNDED_REPEATS} open-ended repeats")
+    if counts["variable"] > MAX_VARIABLE_REPEATS:
+        raise PatternError(f"the pattern has more than {MAX_VARIABLE_REPEATS} repeats or optional parts")
+    try:
+        return re.compile(pattern, f), counts["variable"]
+    except (re.error, OverflowError, RecursionError) as exc:
+        raise PatternError(f"the pattern is not valid ({exc})") from None
+
+
+INLINE_WORK = 20_000_000        # a search whose worst case is below this many steps runs without the helper
+
+
+def _quick(n_variable: int, length: int) -> bool:
+    """True when a checked pattern cannot take long on text this long: with no part repeated inside another, its
+    backtracking is at most about length ** (variable parts + 1) steps (a plain word: linear)."""
+    return n_variable == 0 or (length + 1) ** (n_variable + 1) <= INLINE_WORK
+
+
+def _subject(text) -> str | None:
+    """The text a search looks at: all of it (a search said to look "anywhere" never stops at a cut). The time a
+    search takes is bounded by the RegexClock, and in SQL a value is at most workspace.MAX_VALUE_BYTES long."""
+    if text is None or isinstance(text, bytes):
+        return None
+    return text if type(text) is str else str(text)
+
+
+def _apply(op: str, pat: re.Pattern, s: str, group):
+    """One search, as regexp / regex_find / regex_count define it (the part a RegexClock bounds in time)."""
+    if op == "count":
+        return sum(1 for _ in pat.finditer(s))
+    m = pat.search(s)
+    if op == "test":
+        return 1 if m else 0
+    if not m:
+        return None
+    try:
+        return m.group(int(group) if isinstance(group, (int, float)) or str(group).isdigit() else str(group))
+    except (IndexError, ValueError):
+        raise PatternError("the pattern has no such group") from None
+
+
+_clock_local = threading.local()
+
+
+def _search(op: str, pattern, text, group=0, flags: str = ""):
+    s = _subject(text)
+    if s is None:
+        return None
+    pat, n_var = _checked(str(pattern), flags)         # refused patterns fail here, fast, in every mode
+    clock: RegexClock | None = getattr(_clock_local, "clock", None)
+    if clock is None:
+        return _apply(op, pat, s, group)
+    return clock.run(op, pat, s, group, quick=_quick(n_var, len(s)))
+
+
+def regexp(pattern, text, flags: str = "") -> int | None:
+    """1 when the pattern is found anywhere in the text, 0 when not, None for no text."""
+    return _search("test", pattern, text, 0, flags)
+
+
+def regex_find(text, pattern, group=0, flags: str = "") -> str | None:
+    """The first match (or its numbered/named group), or None."""
+    return _search("find", pattern, text, group, flags)
+
+
+def regex_count(text, pattern, flags: str = "") -> int | None:
+    return _search("count", pattern, text, 0, flags)
+
+
+class RegexClock:
+    """A hard time limit for every regexp / regex_find / regex_count call made by this thread while it is active
+    (`with RegexClock(deadline, should_stop):`). A match running in CPython's re cannot be interrupted by the code
+    that started it, and even ordinary patterns are quadratic on long text, so the limit is enforced from outside:
+    - on the main thread (how an ask job runs its tools: the job's own process), by SIGALRM: a repeating timer
+      whose handler raises RegexTimeout only while a search is running (re checks for signals as it works), so
+      the rest of the program, and SQLite, never see it;
+    - on any other thread (signals reach only the main one), each search that could take long (_quick says which
+      cannot) runs in a helper process that is killed when the time is up: a round trip per such call, the price
+      of a real limit off the main thread. Where no helper can be started (a daemonic process), searches run
+      here without a hard limit, and that is logged once.
+    The deadline is time.monotonic() based. The clock raises RegexTimeout(reason "time" or "stop")."""
+
+    TICK = 0.25                         # seconds between checks of should_stop (and of the deadline)
+
+    def __init__(self, deadline: float, should_stop=None):
+        self.deadline = float(deadline)
+        self.should_stop = should_stop
+        self.mode = ""                  # "signal" | "process" | "inline" (no limit could be set; logged once)
+        self.reason = ""                # why it fired: "time" | "stop"
+        self._busy = False
+        self._armed = False
+        self._prev_clock = None
+        self._old_handler = None
+        self._old_timer = (0.0, 0.0)
+        self._armed_at = 0.0
+        self._worker = None
+        self._pipe = None
+
+    # ---------------------------------------------------------------- arming
+    def __enter__(self) -> "RegexClock":
+        # Nothing is armed yet: the timer (or the helper) starts at the first search, so a query without one
+        # never sees a signal.
+        self._prev_clock = getattr(_clock_local, "clock", None)
+        on_main = threading.current_thread() is threading.main_thread()
+        self.mode = "signal" if on_main and hasattr(signal, "setitimer") else "process"
+        self._armed = False
+        _clock_local.clock = self
+        return self
+
+    def __exit__(self, *exc) -> None:
+        _clock_local.clock = self._prev_clock
+        if self.mode == "signal" and self._armed:
+            self._disarm_signal()
+        self._stop_worker()
+
+    def _arm_signal(self) -> None:
+        try:
+            self._old_handler = signal.signal(signal.SIGALRM, self._on_alarm)
+        except (ValueError, OSError):           # not the main interpreter's main thread after all
+            self.mode = "process"
+            return
+        first = max(0.001, min(self.TICK, self.deadline - time.monotonic()))
+        self._old_timer = signal.setitimer(signal.ITIMER_REAL, first, self.TICK)
+        self._armed_at = time.monotonic()
+        self._armed = True
+
+    def _disarm_signal(self) -> None:
+        signal.setitimer(signal.ITIMER_REAL, 0, 0)
+        try:
+            signal.signal(signal.SIGALRM, self._old_handler if self._old_handler is not None else signal.SIG_DFL)
+        except (ValueError, OSError, TypeError):
+            pass
+        delay, interval = self._old_timer
+        if delay > 0:                           # someone else's timer was running: give it back what is left
+            left = delay - (time.monotonic() - self._armed_at)
+            signal.setitimer(signal.ITIMER_REAL, max(0.001, left), interval)
+
+    def _due(self) -> str:
+        if time.monotonic() >= self.deadline:
+            return "time"
+        if self.should_stop is not None:
+            try:
+                if self.should_stop():
+                    return "stop"
+            except Exception:                   # a broken stop check never takes the search down
+                return ""
+        return ""
+
+    def _on_alarm(self, signum, frame) -> None:
+        if self.reason:
+            return
+        why = self._due()
+        if why:
+            self.reason = why
+            if self._busy:
+                raise RegexTimeout(why)
+
+    # ---------------------------------------------------------------- searching
+    def run(self, op: str, pat: re.Pattern, s: str, group, quick: bool = False):
+        """One search under the limit. quick: it cannot take long (_quick), so off the main thread it runs here
+        rather than paying the helper's round trip."""
+        if self.mode == "signal" and not self._armed:
+            self._arm_signal()
+        if self.mode == "process":
+            if quick:
+                self._check()
+                return _apply(op, pat, s, group)
+            return self._run_in_worker(op, pat, s, group)
+        if self.mode != "signal":
+            return _apply(op, pat, s, group)
+        self._busy = True
+        try:
+            self._check()
+            return _apply(op, pat, s, group)
+        finally:
+            self._busy = False
+
+    def _check(self) -> None:
+        """Raise when the clock has fired or the deadline is past (cheap: should_stop is asked by the timer, and by
+        the caller's own checks, not once per search)."""
+        if not self.reason and time.monotonic() >= self.deadline:
+            self.reason = "time"
+        if self.reason:
+            raise RegexTimeout(self.reason)
+
+    def _start_worker(self) -> bool:
+        import multiprocessing
+        try:
+            ctx = multiprocessing.get_context("spawn")
+            parent, child = ctx.Pipe()
+            proc = ctx.Process(target=_regex_worker, args=(child,), name="regex-clock", daemon=True)
+            proc.start()
+            child.close()
+        except (AssertionError, OSError, RuntimeError, ValueError):
+            # a daemonic process cannot have children, or the platform refused: run inline (no hard limit)
+            _note_inline()
+            self.mode = "inline"
+            return False
+        self._worker, self._pipe = proc, parent
+        return True
+
+    def _stop_worker(self, kill: bool = False) -> None:
+        proc, pipe = self._worker, self._pipe
+        self._worker = self._pipe = None
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+        if proc is not None:
+            if kill or proc.is_alive():
+                proc.kill()
+            proc.join(5)
+
+    def _run_in_worker(self, op: str, pat: re.Pattern, s: str, group):
+        self._check()
+        if self._worker is None and not self._start_worker():
+            return _apply(op, pat, s, group)
+        try:
+            self._pipe.send((op, pat.pattern, pat.flags, s, group))
+            while not self._pipe.poll(self.TICK):
+                why = self._due()
+                if why:
+                    self.reason = why
+                    self._stop_worker(kill=True)            # the only way to stop a running match
+                    raise RegexTimeout(why)
+            kind, value = self._pipe.recv()
+        except (EOFError, OSError):                # the helper died (out of memory?): this search failed
+            self._stop_worker(kill=True)
+            raise PatternError("the search could not be run") from None
+        if kind == "ok":
+            return value
+        raise PatternError(value)
+
+
+_inline_noted = False
+
+
+def _note_inline() -> None:
+    global _inline_noted
+    if not _inline_noted:
+        _inline_noted = True
+        logging.getLogger("pstviewer.values").warning(
+            "regular expressions run without a hard time limit here (no helper process could be started)")
+
+
+def _regex_worker(conn) -> None:
+    """The helper process of a RegexClock off the main thread: runs one search per message until the pipe closes
+    (or it is killed at the deadline)."""
+    while True:
+        try:
+            op, pattern, flags, s, group = conn.recv()
+        except (EOFError, OSError):
+            return
+        try:
+            out = ("ok", _apply(op, re.compile(pattern, flags), s, group))
+        except PatternError as exc:
+            out = ("pattern", str(exc))
+        except Exception as exc:               # never leave the caller waiting for an answer
+            out = ("pattern", f"the search failed ({type(exc).__name__})")
+        try:
+            conn.send(out)
+        except OSError:
+            return
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Spreadsheet rows: a cell by its column's name
+
+MAX_CACHED_HEADER = 8_192       # characters of a header kept in the cache below (real headers are far shorter)
+HEADER_CACHE = 1_024            # headers kept: at most about HEADER_CACHE * MAX_CACHED_HEADER characters in all
+MAX_KEPT_ROW = 65_536           # characters of the last row cell() keeps parsed between calls
+
+
+def _header_map(header_json: str) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    """A header's column positions by exact, normalised and loose name. Cached only for short headers, so the
+    memory the cache holds stays small (a query can hand cell() any text as a header: a 32 MB one is mapped for
+    that call and not kept)."""
+    if len(header_json) <= MAX_CACHED_HEADER:
+        return _header_map_cached(header_json)
+    return _map_header(header_json)
+
+
+@lru_cache(maxsize=HEADER_CACHE)
+def _header_map_cached(header_json: str) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    return _map_header(header_json)
+
+
+def _map_header(header_json: str) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    try:
+        names = json.loads(header_json)
+    except ValueError:
+        names = []
+    exact: dict[str, int] = {}
+    normed: dict[str, int] = {}
+    loosed: dict[str, int] = {}
+    for i, name in enumerate(names if isinstance(names, list) else []):
+        text = str(name if name is not None else "")
+        exact.setdefault(text, i)
+        normed.setdefault(textutil.norm(text), i)
+        loosed.setdefault(textutil.loose(text), i)
+    return exact, normed, loosed
+
+
+def header_index(header_json: str, name: str) -> int | None:
+    """The position of a column in a header (JSON list): the exact name first, then the same name ignoring case,
+    accents and spacing, then ignoring every character that is not a letter or digit."""
+    if not header_json or name is None:
+        return None
+    exact, normed, loosed = _header_map(str(header_json))
+    name = str(name)
+    for table, key in ((exact, name), (normed, textutil.norm(name)), (loosed, textutil.loose(name))):
+        if key in table:
+            return table[key]
+    return None
+
+
+_last_cells: tuple[str, list] = ("", [])     # the row parsed last (cell() is called per column of one row)
+
+
+def cell(cells_json, header_json, name) -> str | None:
+    """The value of the named column in one spreadsheet row (cells and header are the JSON lists of the
+    sheet_rows view); None when the table has no such column or the row is shorter."""
+    if cells_json is None:
+        return None
+    i = header_index(str(header_json or ""), name)
+    if i is None:
+        return None
+    global _last_cells
+    text = str(cells_json)
+    last = _last_cells                              # one tuple: read and replaced whole, so threads never mix rows
+    if last[0] == text:
+        cells = last[1]
+    else:
+        try:
+            cells = json.loads(text)
+        except ValueError:
+            return None
+        cells = cells if isinstance(cells, list) else []
+        # kept for the next call (cell() is called once per column of the same row), only when small: a huge
+        # row would otherwise stay in memory after the query that read it
+        _last_cells = (text, cells) if len(text) <= MAX_KEPT_ROW else ("", [])
+    if i >= len(cells):
+        return None
+    v = cells[i]
+    return None if v is None else str(v)
+
+
+__all__ = ["to_number", "percent", "currency", "find_number", "to_date", "to_datetime", "to_month", "to_year",
+           "excel_date", "days_between", "name_key", "norm", "loose", "email_of", "domain_of", "phone_key",
+           "PatternError", "compile_pattern", "regexp", "regex_find", "regex_count", "header_index", "cell",
+           "MAX_PATTERN"]

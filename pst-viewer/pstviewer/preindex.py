@@ -1,5 +1,5 @@
-"""Builds index.db for "Ask": attachment text, skill tags, email types and event words, mass-mail flags,
-conversations, people, candidates and every mention of a candidate. No AI is used.
+"""Builds index.db for "Ask": attachment text, every row of every spreadsheet (sheets.py), skill tags, email types
+and event words, mass-mail flags, conversations, people, candidates and every mention of a candidate. No AI is used.
 
 Library code: build() never touches signals, the worker module or index/status.json. It writes
 index/index.db.part and renames it to index.db only when everything is done."""
@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
-from . import classify, cues, docworker, doctext, emlbuild, indexdb, search, skills
+from . import classify, cues, docworker, doctext, emlbuild, indexdb, ocr, search, sheets, skills
 from .textutil import (EMAIL_RE, address_fits, email_date, emails_in, loose, name_key, name_tokens, norm,
                        phones_in, signature_lines, split_quoted, strip_boilerplate, strip_subject_prefixes,
                        title_case_caps)
@@ -36,14 +36,18 @@ class PreindexOptions:
     pdf_reread_max_bytes: int = 2_000_000
     max_doc_chars: int = 200_000
     body_chars: int = 50_000
+    sheet_seconds: float = 120.0    # per spreadsheet, to read every row of every sheet (sheets.read)
+    ocr_seconds: float = 0.0        # > 0: pictures and scanned pages are OCR'd (when tesseract is installed),
+                                    # within this many seconds per file; 0: they are recorded as not read
 
 
 # Stage names passed to progress(stage, done, total), in the order they run.
-STAGES = ("owner", "people", "emails", "conversations", "attachments", "candidates", "mentions")
+STAGES = ("owner", "people", "emails", "conversations", "attachments", "sheets", "candidates", "mentions")
 # Plain words for the Ask panel: "Preparing this mailbox for questions: reading attachments (40 of 120)".
 STAGE_LABELS = {"owner": "finding whose mailbox this is", "people": "listing people", "emails": "reading emails",
                 "conversations": "grouping conversations", "attachments": "reading attachments",
-                "candidates": "finding candidates", "mentions": "linking candidates to emails"}
+                "sheets": "reading spreadsheet rows", "candidates": "finding candidates",
+                "mentions": "linking candidates to emails"}
 
 # Shared mailboxes (spec 4.1.8): left out of conversation participants and of the people directory.
 ROLE_LOCALS = frozenset({"jobs", "hr", "info", "noreply", "no-reply", "careers", "recruiting", "recruitment",
@@ -220,6 +224,9 @@ class _Builder:
         self.people: dict[str, _Person] = {}
         self.by_pid: dict[int, _Person] = {}
         self.blobs: dict[str, _Blob] = {}
+        self.sheet_unreadable: dict[str, str] = {}   # blob -> ext of spreadsheets no reader here can open (.numbers)
+        # OCR time per file: only when OCR is wanted and a tesseract program is there (ocr.py)
+        self.ocr_seconds = float(opts.ocr_seconds) if opts.ocr_seconds > 0 and ocr.binary() else 0.0
         self.cands: list[dict] = []             # final candidates; cid = position + 1
         self.cand_blobs: list[list[str]] = []   # resume blobs of each final candidate
         self.mentioned: set[int] = set()
@@ -548,10 +555,12 @@ class _Builder:
             f"""SELECT a.blob, a.ext, a.filename, a.size, a.item_id FROM m.attachments a JOIN m.items i ON i.id = a.item_id
                 WHERE a.blob IS NOT NULL AND a.inline = 0 AND {indexdb.eligible_sql('i')}
                 ORDER BY a.blob, a.item_id""").fetchall()
+        # every attachment file gets an att_text row: one no reader here can open is stored with its status
+        # (unsupported, image, ...) so it is counted and reported (readability.py), never left out quietly
         for r in rows:
             ext = (r["ext"] or "").lower().lstrip(".") or Path(r["filename"] or "").suffix.lower().lstrip(".")
-            if ext not in doctext.READABLE:
-                continue
+            if ext in sheets.UNREADABLE_EXTS:
+                self.sheet_unreadable[r["blob"]] = ext
             b = self.blobs.get(r["blob"])
             if b is None:
                 self.blobs[r["blob"]] = _Blob(r["blob"], ext, r["filename"] or "", r["size"] or 0, [r["item_id"]])
@@ -577,9 +586,17 @@ class _Builder:
                     if done % 50 == 0:
                         self.db.commit()
                     self.progress("attachments", done, total)
+                self._attachments_done(statuses, total)
+                self._sheets(pool)          # while the document readers are still there
             finally:
                 pool.close()
+        else:
+            self._attachments_done(statuses, total)
+            self._sheets(None)
         self.db.execute("INSERT INTO fts_att(fts_att) VALUES('rebuild')")
+        self.db.commit()
+
+    def _attachments_done(self, statuses: Counter, total: int) -> None:
         self.db.commit()
         self.stats["attachments"] = total
         self.stats["att_status"] = dict(statuses)
@@ -593,11 +610,21 @@ class _Builder:
         if path is None:
             return doctext.DocResult("failed", "", 0, False, "missing")
         o = self.opts
-        result = pool.extract(path, b.ext, limit=o.max_doc_chars, pdf_pages=o.pdf_pages)
-        if (b.ext == "pdf" and result.status == "truncated" and result.pages_read >= o.pdf_pages
-                and b.size <= o.pdf_reread_max_bytes and o.pdf_pages_max > o.pdf_pages
-                and _resume_signals(b.filename, b.ext, result) < 3):
-            again = pool.extract(path, b.ext, limit=o.max_doc_chars, pdf_pages=o.pdf_pages_max)
+        # OCR time is given only to a file that may need it (a picture, a PDF, a file that may hold pictures), so
+        # an ordinary file keeps the plain time limit. A PDF is first read without OCR; OCR runs in one read
+        # only: the second one, when the first found scanned pages (or the PDF is read again for more pages).
+        ocr_seconds = self.ocr_seconds if self.ocr_seconds and doctext.may_use_ocr(path, b.ext) else 0.0
+        pdf_first = b.ext == "pdf" and ocr_seconds > 0
+        result = pool.extract(path, b.ext, limit=o.max_doc_chars, pdf_pages=o.pdf_pages,
+                              ocr_seconds=0.0 if pdf_first else ocr_seconds)
+        deeper = (b.ext == "pdf" and result.status == "truncated" and result.pages_read >= o.pdf_pages
+                  and b.size <= o.pdf_reread_max_bytes and o.pdf_pages_max > o.pdf_pages
+                  and _resume_signals(b.filename, b.ext, result) < 3)
+        scans = pdf_first and (result.status == "scanned" or (result.note or "").startswith("scanned_pages:"))
+        if deeper or scans:
+            more = deeper or (result.pages_read >= o.pdf_pages and b.size <= o.pdf_reread_max_bytes)
+            again = pool.extract(path, b.ext, limit=o.max_doc_chars,
+                                 pdf_pages=o.pdf_pages_max if more else o.pdf_pages, ocr_seconds=ocr_seconds)
             if again.status in doctext.OK_STATUSES:
                 result = again
         return result
@@ -605,7 +632,7 @@ class _Builder:
     def _store_blob(self, b: _Blob, result: doctext.DocResult) -> None:
         text = result.text
         b.is_resume = bool(text) and _resume_signals(b.filename, b.ext, result) >= 3
-        is_tracker = b.ext in ("xlsx", "xlsm", "csv", "tsv") and bool(text) and _is_tracker(text)
+        is_tracker = b.ext in sheets.EXTS and bool(text) and _is_tracker(text)
         found = skills.scan_detail(text) if text else {}
         if b.is_resume:
             b.skill_hits = {f: h for f, (h, _first) in found.items()}
@@ -623,6 +650,107 @@ class _Builder:
         if text:
             self.db.executemany("INSERT INTO temp.blob_contacts VALUES(?,?)",
                                 ((b.blob, v) for v in {*emails_in(text), *phones_in(text)}))
+
+    # -------------------------------------------------------------------------------------- spreadsheet rows
+    def _sheets(self, pool: docworker.DocPool | None) -> None:
+        """Every row of every sheet of each distinct spreadsheet attachment into sheet_tabs/sheet_rows, one sheet
+        at a time (a document reader reads the file; see sheets.read). No character cap: the 200,000-character
+        att_text is for search and the AI's reading, these rows are for exhaustive lists. A file that could not
+        be read, fully or at all, gets a tab -1 row saying why, so it is never missing without a reason."""
+        todo = [b for b in self.blobs.values() if b.ext in sheets.EXTS]
+        total = len(todo) + len(self.sheet_unreadable)
+        started = time.monotonic()
+        self.progress("sheets", 0, total)
+        tabs = rows = 0
+        segments = [0, 0, 0, 0]        # segments, tables, tabs with more than one table, rows in text segments
+        statuses: Counter = Counter()
+        done = 0
+        for blob, ext in sorted(self.sheet_unreadable.items()):
+            self._store_sheet_file(blob, "unsupported", ext)
+            statuses["unsupported"] += 1
+            done += 1
+        for b in todo:
+            path = emlbuild.blob_path(self.blobs_dir, b.blob)
+            got: list[int] = [0, 0]
+
+            def on_tab(tab: sheets.Tab, blob: str = b.blob, got: list[int] = got) -> None:
+                if not self._store_tab(blob, tab):
+                    statuses["failed"] += 1
+                    got[0] += 1
+                    return
+                statuses[tab.status] += 1
+                got[0] += 1
+                got[1] += tab.n_rows
+                segments[0] += len(tab.segments)
+                segments[1] += tab.n_tables
+                segments[2] += tab.n_tables > 1
+                segments[3] += sum(s.n_rows for s in tab.segments if s.kind == "text")
+
+            if path is None:
+                book = sheets.Workbook("failed", note="missing")
+            elif pool is None:
+                book = sheets.read(path, b.ext, on_tab=on_tab)
+            else:
+                book = pool.sheets(path, b.ext, on_tab, seconds=self.opts.sheet_seconds)
+            tabs += got[0]
+            rows += got[1]
+            if book.status in sheets.FILE_FAILURES or not got[0]:
+                self._store_sheet_file(b.blob, book.status if book.status != "ok" else "empty", book.note)
+                statuses[book.status if book.status in sheets.FILE_FAILURES else "empty"] += 1
+            self.db.commit()
+            done += 1
+            self.progress("sheets", done, total)
+        self.db.commit()
+        self.stats["sheet_files"] = total
+        self.stats["sheet_tabs"] = tabs
+        self.stats["sheet_rows"] = rows
+        self.stats["sheet_segments"] = segments[0]
+        self.stats["sheet_tables"] = segments[1]
+        self.stats["sheet_multi_table_tabs"] = segments[2]
+        self.stats["sheet_text_rows"] = segments[3]
+        self.stats["sheet_status"] = dict(statuses)
+        self.stats["sheet_seconds"] = round(time.monotonic() - started, 1)
+        self.progress("sheets", total, total)
+
+    def _store_tab(self, blob: str, tab: sheets.Tab) -> bool:
+        """One sheet: its sheet_tabs row, a sheet_tables row per table or text block, and every non-empty row.
+        Plain INSERTs: a (seg, row_no) given twice must never overwrite one part of a row with another (cells lost
+        with no word). If it happens anyway the sheet's rows are taken back and its tab says failed/duplicate_rows
+        (False), so it is reported rather than stored with cells missing."""
+        self.db.execute("SAVEPOINT sheet_tab")
+        try:
+            self.db.execute(
+                "INSERT INTO sheet_tabs(blob, tab, name, hidden, header_row, header, title, n_rows, status, "
+                "note, repeated_headers, n_tables) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (blob, tab.index, tab.name, int(tab.hidden), tab.header_row, _json_list(tab.header),
+                 tab.title or None, tab.n_rows, tab.status, tab.note or None, tab.repeated_headers, tab.n_tables))
+            for s in tab.segments:
+                self.db.execute(
+                    "INSERT INTO sheet_tables(blob, tab, seg, kind, first_row, last_row, first_col, last_col, "
+                    "header_row, header, title, n_rows, repeated_headers) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (blob, tab.index, s.seg, s.kind, s.first_row, s.last_row, s.first_col, s.last_col, s.header_row,
+                     _json_list(s.header), s.title or None, s.n_rows, s.repeated_headers))
+                self.db.executemany(
+                    "INSERT INTO sheet_rows(blob, tab, seg, row_no, role, cells, row_hash) VALUES(?,?,?,?,?,?,?)",
+                    ((blob, tab.index, s.seg, row_no, role, _json_list(cells), sheets.row_hash(cells))
+                     for row_no, cells, role in s.rows))
+        except sqlite3.IntegrityError:
+            self.db.execute("ROLLBACK TO sheet_tab")
+            self.db.execute("RELEASE sheet_tab")
+            self.db.execute(
+                "INSERT OR REPLACE INTO sheet_tabs(blob, tab, name, hidden, header_row, header, title, n_rows, "
+                "status, note, repeated_headers, n_tables) VALUES(?,?,?,?,0,'[]',NULL,0,'failed','duplicate_rows',0,0)",
+                (blob, tab.index, tab.name, int(tab.hidden)))
+            return False
+        self.db.execute("RELEASE sheet_tab")
+        return True
+
+    def _store_sheet_file(self, blob: str, status: str, note: str) -> None:
+        """The tab -1 row of a spreadsheet that could not be read (status says why; note is a short code)."""
+        self.db.execute(
+            "INSERT OR REPLACE INTO sheet_tabs(blob, tab, name, hidden, header_row, header, title, n_rows, status, "
+            "note, repeated_headers, n_tables) VALUES(?,?,'',0,0,'[]',NULL,0,?,?,0,0)",
+            (blob, indexdb.SHEET_FILE_TAB, status, (note or "")[:40] or None))
 
     def _att_text(self, blob: str) -> str:
         row = self.db.execute("SELECT text FROM att_text WHERE blob=?", (blob,)).fetchone()
@@ -895,6 +1023,10 @@ class _Builder:
 
 # ---------------------------------------------------------------------------------------------- helpers
 
+def _json_list(values: list[str]) -> str:
+    return json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+
+
 def _ordered_map(fn: Callable, items: list, workers: int) -> Iterator:
     """fn over items on `workers` threads; results in input order, with only a few items in flight."""
     if not items:
@@ -984,13 +1116,35 @@ def _resume_signals(filename: str, ext: str, result: doctext.DocResult) -> int:
     return n
 
 
+_TRACKER_SCAN = 10        # lines of each sheet looked at for a tracker's header row
+
+
 def _is_tracker(text: str) -> bool:
-    """A spreadsheet whose first row has 2 or more tracker headings (name, client, rate, start ...)."""
-    first = _first_lines(text, 1)
-    if not first:
-        return False
-    cells = re.split(r"\s\|\s|\t|,|;", first[0].lower())
-    return len({w for c in cells for w in _WORDS.findall(c) if w in _TRACKER_WORDS}) >= 2
+    """A spreadsheet with a row of 2 or more tracker headings (name, client, rate, start ...) among the first
+    lines of any of its sheets: a title row above the header, or a summary first sheet, no longer hides one."""
+    for lines in _sheet_heads(text, _TRACKER_SCAN):
+        for line in lines:
+            cells = re.split(r"\s\|\s|\t|,|;", line.lower())
+            if len({w for c in cells for w in _WORDS.findall(c) if w in _TRACKER_WORDS}) >= 2:
+                return True
+    return False
+
+
+def _sheet_heads(text: str, n: int) -> list[list[str]]:
+    """The first n non-empty lines of each sheet of a spreadsheet's text (a sheet starts at doctext's
+    "[Sheet: name]" line; csv text is one sheet)."""
+    out: list[list[str]] = [[]]
+    for line in (text or "").split("\n"):
+        s = line.strip()
+        if not s:
+            continue
+        if _MARKER_LINE.match(s):
+            if out[-1]:
+                out.append([])
+            continue
+        if len(out[-1]) < n:
+            out[-1].append(s)
+    return [lines for lines in out if lines]
 
 
 def _resume_name(text: str, filename: str) -> str | None:

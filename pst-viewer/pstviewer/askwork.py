@@ -1,0 +1,973 @@
+"""The agent's workspace tools (stage 6): sql, python, collect, read_all, chart, make_file, recall, fetch, forget and
+unread, run with no AI of their own except read_all and collect (which send their batches through the job's call).
+
+What they keep, and where (docs/ask-architecture.md "Memory layers"):
+- L2 every table a tool makes is a result set of the chat's workspace (sql, python, collect); the answer's tables
+  are drawn from those, never from rows the AI typed.
+- L5 every sql and python run is logged with its code and the content hashes of its inputs; the same code over the
+  same inputs is not run again (find_calc).
+- L6 every tool call (lookups too) is kept with its FULL result in the chat's memory (the AI sees a preview).
+- L4 read_all's batch notes (askreadall).
+- Blocks (the answer's tables, charts and files) are kept in the ask's store as they are made, so a resumed ask
+  keeps them; file bytes live in the ask's folder (files/<id>.bin).
+
+Everything a tool shows the AI goes through the job's masker (ID numbers hidden): SQL and Python output, recall,
+fetch, the memory brief, collect's and read_all's text. Logs carry counts and ids only."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from . import agentadapters, askreadall, charts, chatmemory, config, indexdb, memory, readability, workspace
+
+log = logging.getLogger("pstviewer.askwork")
+
+TOOLS = ("sql", "python", "collect", "read_all", "chart", "make_file", "recall", "fetch", "forget", "unread")
+NOT_AVAILABLE = agentadapters.NOT_AVAILABLE
+NOT_RUN = "Not run yet:"            # an estimate: the step waits for the user's Continue (an APP NOTE)
+MARKER = re.compile(r"^[ \t]*\[\[(table|chart|file):([A-Za-z0-9_.-]{1,64})\]\][ \t]*$", re.M)
+BLOCK_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}")     # a block id a marker may name (docs/ask-answer-contract.md)
+SORT_IN_SQL_ROWS = 200_000          # make_file sorts and splits in memory: past this, the AI sorts in SQL (NOTES-artifacts)
+MAX_FILE_BYTES = 512 * 1024 * 1024
+BRIEF_TOKENS = 1500
+FETCH_CHARS = 6000
+BLOCKS_KEY = "agent_blocks"
+AUTO_SPENT_KEY = "agent_auto_tokens"     # the question's running total past which read_all and collect ask first
+PENDING_KEY = "agent_pending"
+SEQ_KEY = "agent_mem_seq"
+
+
+def empty_blocks() -> dict:
+    return {"tables": {}, "charts": {}, "files": {}}
+
+
+_FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+
+
+ANY_MARKER = re.compile(r"^[ \t]*\[\[([a-z]+):([A-Za-z0-9_.-]{1,64})\]\][ \t]*$")   # any kind: drawn as nothing
+
+
+def segments(text: str) -> list:
+    """A reply split at its marker lines, as the front end draws it: its words (str, every line as written) and
+    each marker as (kind, id), in order; a marker of another kind than table, chart or file as (kind, id) too
+    (drawn as nothing). A marker line inside a ``` or ~~~ code block is code: part of the words."""
+    out: list = []
+    words: list[str] = []
+    fence = ""                              # the open fence (its character and length), "" outside code
+    for line in (text or "").split("\n"):
+        f = _FENCE.match(line)
+        if fence:
+            if f and f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence) and not line[f.end():].strip():
+                fence = ""
+            words.append(line)
+            continue
+        if f and not (f.group(1)[0] == "`" and "`" in line[f.end():]):
+            fence = f.group(1)
+            words.append(line)
+            continue
+        m = ANY_MARKER.fullmatch(line.rstrip("\r"))
+        if m:
+            if words:
+                out.append("\n".join(words))
+                words = []
+            out.append((m.group(1), m.group(2)))
+            continue
+        words.append(line)
+    if words:
+        out.append("\n".join(words))
+    return out
+
+
+def markers(text: str) -> list[tuple[str, str]]:
+    """The block markers of a reply, in order: (kind, id). A marker line inside a ``` or ~~~ code block is code, as
+    the front end draws it (docs/ask-answer-contract.md): it names no block."""
+    return [x for x in segments(text) if isinstance(x, tuple) and MARKER.fullmatch(f"[[{x[0]}:{x[1]}]]")]
+
+
+def brief_text(session_dir: Path, chat: str, message: str, mask: Callable[[str], str],
+               budget_tokens: int = BRIEF_TOKENS) -> str:
+    """The memory brief for one request (memory.Memory.brief), masked; "" when there is nothing to say or memory
+    cannot be read right now (the ask goes on without it)."""
+    if budget_tokens < 120 or not workspace.valid_chat_id(chat):
+        return ""
+    try:
+        with memory.Memory(session_dir) as mem:
+            b = mem.brief(chat, message, budget_tokens)
+    except (memory.MemoryStoreError, memory.MemoryBusy, memory.MemoryFull, OSError) as e:
+        log.info("memory brief not made: %s", type(e).__name__)
+        return ""
+    except Exception as e:                  # noqa: BLE001 - the brief only helps; the ask goes on without it
+        log.warning("memory brief failed: %s", type(e).__name__)
+        return ""
+    return mask(b.text or "").strip()
+
+
+def unread_line(session_dir: Path) -> str:
+    """One line for every request: what the dataset holds that was not read (readability.py), so the AI states it
+    instead of leaving it out silently. Counts and file types only."""
+    try:
+        rep = readability.report(Path(session_dir), max_ids=0)
+    except Exception as e:                  # noqa: BLE001 - no index yet, or an old one: nothing to say
+        log.info("readability report not made: %s", type(e).__name__)
+        return ""
+    if not rep.get("unread_attachments"):
+        return ""
+    return readability.summary(rep)
+
+
+def _text_arg(args: dict, *names: str, limit: int = 20_000) -> str:
+    for n in names:
+        v = args.get(n)
+        if isinstance(v, str) and v.strip():
+            return v.strip()[:limit]
+    return ""
+
+
+def _names(v: Any) -> list[str]:
+    if isinstance(v, str):
+        v = [x for x in re.split(r"[,\s]+", v) if x]
+    return [str(x).strip() for x in v or [] if isinstance(x, (str, int)) and str(x).strip()][:50]
+
+
+def _spec(args: dict, keys: tuple[str, ...]) -> dict:
+    """The spec of a chart / make_file call: under "spec" (an object, or JSON text), or the call's own keys."""
+    spec = args.get("spec")
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except ValueError:
+            spec = None
+    if isinstance(spec, dict):
+        return dict(spec)
+    return {k: v for k, v in args.items() if k in keys and v is not None}
+
+
+class AgentWork:
+    """The tools of one ask, over the chat's workspace and the session's memory."""
+
+    def __init__(self, *, session_dir: Path, ask_dir: Path, ask: str, chat: str, conn, masker,
+                 call: Callable | None, cpt: float, tz_min: int, today, room_tokens: int, result_chars: int,
+                 get: Callable[[str, Any], Any], put: Callable[[str, Any], None],
+                 should_stop: Callable[[], bool] = lambda: False,
+                 progress: Callable[..., None] | None = None, tpm: int = 0, approved: dict | None = None,
+                 where: Callable[[str], tuple[str, list]] | None = None, debug: bool = False,
+                 call_parallel: Callable | None = None, parallel: int = 1, request_tokens: int = 0):
+        self.debug = bool(debug)            # the job's debug (local mode, PSTV_ASK_DEBUG): tracebacks in the log
+        self.session_dir = Path(session_dir)
+        self.ask_dir = Path(ask_dir)
+        self.ask = ask
+        self.chat = chat
+        self.conn = conn
+        self.masker = masker
+        self.call = call
+        # a thread-safe call and how many requests may be out at once (a paid plan): collect then reads several
+        # batches together (config.COLLECT_PARALLEL); otherwise one at a time
+        self.call_parallel = call_parallel
+        self.parallel = max(1, int(parallel or 1)) if call_parallel is not None else 1
+        self.cpt = cpt
+        self.tz_min = tz_min
+        self.today = today
+        self.room_tokens = max(2000, int(room_tokens))
+        self.result_chars = max(2000, int(result_chars))
+        self.get, self.put = get, put
+        self.should_stop = should_stop
+        self.progress = progress
+        self.tpm = int(tpm or 0)
+        self.request_tokens = max(0, int(request_tokens or 0))   # the per-request limit collect sizes to (0: none)
+        self.approved = approved            # the pending call the user pressed Continue for (run past the budget)
+        self.where = where
+        self.app: list[str] = []            # APP NOTE lines for the last step (what to do with its RESULT)
+        # the last step did not read everything: "stopped" (Stop or the session's turn came first; a resumed ask
+        # runs it again first) or "failed" (some batches could not be read); "" when it read all it was asked
+        self.partial = ""
+        self._ws: workspace.Workspace | None = None
+        self._cm: chatmemory.ChatMemory | None = None
+        b = get(BLOCKS_KEY, None)
+        self.blocks = b if isinstance(b, dict) else empty_blocks()
+        for k in ("tables", "charts", "files"):
+            self.blocks.setdefault(k, {})
+        self.estimate: dict | None = None
+        self.pending: dict | None = None
+
+    # ------------------------------------------------------------------------------------------ plumbing
+    def mask(self, text: str) -> str:
+        return self.masker.mask(text or "")
+
+    @property
+    def ws(self) -> workspace.Workspace:
+        if self._ws is None:
+            self._ws = workspace.Workspace.open(self.session_dir, self.chat, create=True)
+        return self._ws
+
+    def cm(self) -> chatmemory.ChatMemory | None:
+        if self._cm is None:
+            try:
+                self._cm = chatmemory.ChatMemory(self.session_dir, self.chat, create=True)
+            except (memory.MemoryStoreError, memory.MemoryBusy, memory.MemoryFull, OSError) as e:
+                log.info("chat memory not opened: %s", type(e).__name__)
+                return None
+        return self._cm
+
+    def schema_text(self) -> str:
+        """The SQL tool's views for this session (what its index allows), for the head of every request."""
+        try:
+            return self.ws.schema_text()
+        except (sqlite3.Error, OSError, workspace.WorkspaceError) as e:
+            log.info("sql views not listed: %s", type(e).__name__)
+            return ""
+
+    def close(self) -> None:
+        for x in (self._ws, self._cm):
+            if x is not None:
+                try:
+                    x.close()
+                except Exception:           # noqa: BLE001
+                    pass
+        self._ws = self._cm = None
+
+    def _save_blocks(self) -> None:
+        self.put(BLOCKS_KEY, self.blocks)
+
+    def _label(self, text: str, **counts) -> None:
+        if self.progress is not None:
+            self.progress(text, **counts)
+
+    def _next_seq(self) -> int:
+        n = int(self.get(SEQ_KEY, 0) or 0) + 1
+        self.put(SEQ_KEY, n)
+        return n
+
+    def remember_step(self, tool: str, args: dict, result: Any, preview: str = "", state: str = "done") -> None:
+        """L6: the tool call with its full result (masked text as the AI saw it, plus what it saved)."""
+        cm = self.cm()
+        if cm is None:
+            return
+        try:
+            cm.record_step(self.ask, self._next_seq(), tool, args or {}, result, preview=preview[:2000],
+                           state=state)
+        except (memory.MemoryStoreError, memory.MemoryBusy, memory.MemoryFull) as e:
+            log.info("step not kept in memory: %s", type(e).__name__)
+
+    def add_turn(self, role: str, text: str, refs: dict | None = None) -> None:
+        """L7: a turn kept verbatim."""
+        cm = self.cm()
+        if cm is None:
+            return
+        try:
+            cm.add_turn(self.ask, role, text or "", refs or {})
+        except (memory.MemoryStoreError, memory.MemoryBusy, memory.MemoryFull) as e:
+            log.info("turn not kept in memory: %s", type(e).__name__)
+
+    # ------------------------------------------------------------------------------------------ dispatch
+    def run(self, tool: str, args: dict | None) -> str:
+        args = dict(args or {})
+        self.app = []
+        self.partial = ""
+        try:
+            fn = getattr(self, f"t_{tool}", None)
+            if fn is None:
+                return "Unknown tool."
+            out = fn(args)
+        except workspace.WorkspaceError as e:
+            out = f"That call could not be run: {self.mask(str(e))}"
+        except (memory.MemoryStoreError, memory.MemoryBusy, memory.MemoryFull) as e:
+            out = f"That call could not be run: {self.mask(str(e))}"
+        except Exception as e:              # noqa: BLE001 - a tool fault is a RESULT the AI can act on, never a crash
+            # the exception type only: its message or traceback may quote dataset values (as askjob, a traceback only when debugging)
+            log.warning("tool %s failed: %s", tool if tool in TOOLS else "?", type(e).__name__,
+                        exc_info=self.debug)
+            out = "That call could not be run as written: check its arguments."
+        return out
+
+    def run_approved(self) -> tuple[dict, str] | None:
+        """The call the user pressed Continue for, run now past the automatic budget: (its call, its RESULT)."""
+        call = self.approved
+        if not isinstance(call, dict) or call.get("tool") not in ("read_all", "collect"):
+            return None
+        return call, self.run(str(call["tool"]), dict(call.get("args") or {}))
+
+    def _ask_first(self, what: str, est: dict, tool: str, args: dict) -> str:
+        """An expensive step: not run; its estimate goes with the answer and Continue runs it."""
+        self.estimate = {"what": what, "tokens": int(est.get("tokens") or 0),
+                         "cost_usd": round(float(est.get("cost_usd") or 0.0), 2),
+                         "seconds": int(est.get("seconds") or 0)}
+        self.pending = {"tool": tool, "args": args}
+        self.put(PENDING_KEY, {"call": self.pending, "estimate": self.estimate})
+        mins = max(1, round(self.estimate["seconds"] / 60))
+        return (f"{NOT_RUN} {what} needs about {self.estimate['tokens']:,} tokens (about "
+                f"${self.estimate['cost_usd']:.2f}, {mins} min). Tell the user this estimate and that Continue runs "
+                "it; answer now with what you have, and do not call it again.")
+
+    def _auto_spent(self) -> int:
+        """The tokens this question's read_all and collect steps spent without a Continue (one running total per
+        ask, kept across its resumes): the automatic budget is per question, never per call."""
+        try:
+            return max(0, int(self.get(AUTO_SPENT_KEY, 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _spend(self, tokens: int) -> None:
+        if tokens > 0:
+            self.put(AUTO_SPENT_KEY, self._auto_spent() + int(tokens))
+
+    def _approved_for(self, tool: str, args: dict) -> bool:
+        a = self.approved
+        if not isinstance(a, dict) or a.get("tool") != tool:
+            return False
+        return json.dumps(a.get("args") or {}, sort_keys=True) == json.dumps(args, sort_keys=True)
+
+    # ------------------------------------------------------------------------------------------ sql
+    def _inputs(self, text: str) -> list[dict | str]:
+        """The inputs of a query or code for the calculation log: the dataset's stamp and every saved result whose
+        name the text names (a query names what it reads)."""
+        words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text.lower()))
+        names = [i.name for i in self.ws.catalog() if i.name in words]
+        try:
+            stamp = memory.dataset_stamp(self.session_dir)
+        except Exception:                   # noqa: BLE001
+            stamp = "unknown"
+        return [{"name": "dataset", "hash": str(stamp or "unknown")}, *names]
+
+    def t_sql(self, args: dict) -> str:
+        query = _text_arg(args, "query", "sql")
+        if not query:
+            return "That call could not be run: sql needs a query (one SELECT or WITH statement)."
+        save_as = _text_arg(args, "name", "save_as", limit=48)
+        title = _text_arg(args, "title", limit=200)
+        cm = self.cm()
+        inputs = self._inputs(query)
+        params = {"name": save_as, "title": title}
+        if cm is not None:
+            try:
+                calc = cm.find_calc("sql", query, inputs, params)
+            except (memory.MemoryStoreError, memory.MemoryBusy):
+                calc = None
+            if calc is not None and calc.outputs:
+                name = str(calc.outputs[0].get("name") or "")
+                if self.ws.info(name) is not None:
+                    self._show_table_note(name)
+                    self.remember_step("sql", args, {"reused": calc.ref, "result": name}, preview=calc.stdout)
+                    return f"(The same query over the same data was run before: its result {name} is reused.)\n" \
+                           + calc.stdout
+        self._label("Running a query…")
+        started = time.monotonic()
+        res = workspace.run_sql(self.ws, query, save_as=save_as, title=title, mask=self.mask, ask=self.ask,
+                                tz_min=self.tz_min, should_stop=self.should_stop)
+        if not res.ok:
+            self.remember_step("sql", args, {"error": res.text}, preview=res.text, state="error")
+            return res.text
+        name = res.info.name if res.info is not None else ""
+        if cm is not None and name:
+            try:
+                cm.log_calc("sql", query, inputs, outputs=[name], stdout=res.text, params=params, ask=self.ask,
+                            seconds=round(time.monotonic() - started, 3))
+            except (memory.MemoryStoreError, memory.MemoryBusy, memory.MemoryFull) as e:
+                log.info("calculation not logged: %s", type(e).__name__)
+        if name:
+            self._show_table_note(name)
+            self._label("Running a query…", rows=int(res.info.n_rows))
+        self.remember_step("sql", args, {"text": res.text, "result": name}, preview=res.text)
+        return res.text
+
+    def _show_table_note(self, name: str) -> None:
+        self.app.append(f"Saved as {name}. To show it, put [[table:{name}]] on a line of its own in your reply: "
+                        "the app draws every row from the saved result; never retype its rows.")
+
+    # ------------------------------------------------------------------------------------------ python
+    def t_python(self, args: dict) -> str:
+        code = _text_arg(args, "code", limit=100_000)
+        if not code:
+            return "That call could not be run: python needs code."
+        inputs = _names(args.get("inputs"))
+        ok, why = agentadapters.python_available()
+        if not ok:
+            return why
+        cm = self.cm()
+        if cm is not None:
+            try:
+                calc = cm.find_calc("python", code, inputs)
+            except (memory.MemoryStoreError, memory.MemoryBusy):
+                calc = None
+            if calc is not None:
+                names = [str(o["name"]) for o in calc.outputs if o.get("name")]
+                for n in names:
+                    self._show_table_note(n)
+                # the charts it made are made again for this ask (their specs are kept with the calculation)
+                kept = (calc.value or {}).get("charts") if isinstance(calc.value, dict) else None
+                lines = ["(The same code over the same inputs was run before: its output is reused.)\n" + calc.stdout]
+                lines += self._charts_of([c for c in kept or [] if isinstance(c, dict)], names)
+                text = "\n".join(x for x in lines if x)
+                self.remember_step("python", args, {"reused": calc.ref, "results": names}, preview=text)
+                return text
+        self._label("Running Python…")
+        started = time.monotonic()
+        out = agentadapters.run_python(self.ws, code, inputs, mask=self.mask, ask=self.ask, tz_min=self.tz_min,
+                                       seconds=float(args.get("seconds") or 60), should_stop=self.should_stop)
+        lines = [self.mask(out.text)]          # masked whole again here, like every other tool's result
+        names = [getattr(i, "name", "") for i in out.results if getattr(i, "name", "")]
+        for n in names:
+            self._show_table_note(n)
+        specs = [dict(c) for c in out.charts if isinstance(c, dict)]
+        lines += self._charts_of(specs, names)
+        if not out.trusted:
+            log.warning("python run %s: status channel lost; output not saved", self.ask[:6])
+        if cm is not None and out.ok:
+            try:
+                cm.log_calc("python", code, inputs, outputs=names, stdout=out.text, ask=self.ask,
+                            value={"charts": specs} if specs else None, seconds=round(time.monotonic() - started, 3))
+            except (memory.MemoryStoreError, memory.MemoryBusy, memory.MemoryFull) as e:
+                log.info("calculation not logged: %s", type(e).__name__)
+        text = "\n".join(x for x in lines if x)
+        self.remember_step("python", args, {"text": text, "results": names}, preview=text,
+                           state="done" if out.ok else "error")
+        return text
+
+    def _charts_of(self, specs: list[dict], names: list[str]) -> list[str]:
+        """The charts a python run made, as blocks of this ask: a line each for the AI (made, or why not)."""
+        lines = []
+        for spec in specs:
+            try:
+                cid = self._add_chart(dict(spec), str(spec.get("source") or (names[-1] if names else "")))
+                lines.append(f"Chart {cid} made. Place it with [[chart:{cid}]] on a line of its own.")
+            except (charts.SpecError, workspace.WorkspaceError, KeyError) as e:
+                lines.append(f"A chart was not made: {self.mask(str(e))}")
+        return lines
+
+    # ------------------------------------------------------------------------------------------ collect
+    def t_collect(self, args: dict) -> str:
+        ok, why = agentadapters.collect_available()
+        if not ok:
+            return why
+        approved = self._approved_for("collect", args)
+        auto = int(getattr(config, "COLLECT_AUTO_TOKENS", config.AGENT_AUTO_TOKENS))
+        if approved:
+            est = (self.get(PENDING_KEY, None) or {}).get("estimate") or {}
+            budget = max(auto, int(est.get("tokens") or 0) * 2)
+        else:
+            # what is left of the question's automatic budget (read_all and earlier collects spent the rest)
+            budget = max(1, auto - self._auto_spent())
+        self._label("Collecting every matching record…")
+
+        def progress(label: str, **counts) -> None:
+            self._label(label, **_progress_counts(label, counts))
+
+        par = self.parallel if self.call_parallel is not None else 1
+        out = agentadapters.run_collect(args, session_dir=self.session_dir, chat=self.chat, ask=self.ask,
+                                        call=self.call_parallel if par > 1 else self.call, masker=self.masker,
+                                        cpt=self.cpt, today=self.today, tz_min=self.tz_min,
+                                        should_stop=self.should_stop, progress=progress, budget_tokens=budget,
+                                        parallel=par, call_thread_safe=par > 1,
+                                        request_tokens=self.request_tokens or None)
+        if out is None:
+            return NOT_AVAILABLE
+        name = str(getattr(out, "result", "") or "")
+        error = str(getattr(out, "error", "") or "")
+        if error and not name:
+            self.remember_step("collect", args, {"error": error}, state="error")
+            return f"That call could not be run: {self.mask(error)}"
+        cov = dict(getattr(out, "coverage", {}) or {})
+        if not approved:
+            used = cov.get("tokens") if isinstance(cov.get("tokens"), dict) else {}
+            self._spend(int(used.get("in") or 0) + int(used.get("out") or 0))
+        text = self.mask(str(getattr(out, "result_text", "") or ""))
+        # a Continue (or a call again) makes a new set that replaces this run's older ones: those are no longer
+        # shown, so no record appears twice in the answer or its downloads
+        for old in list(getattr(out, "superseded", None) or []):
+            blk = self.blocks["tables"].get(old)
+            if blk is not None and blk.get("auto"):
+                del self.blocks["tables"][old]
+        if self.blocks["tables"]:
+            self._save_blocks()
+        if name:
+            self._add_table(name, coverage=_coverage_label(cov), auto=True, note=_collect_note(out, cov, error))
+            if error:
+                # one of collect's own checks failed: the set is saved and shown, and the AI is told what failed
+                text += (f"\nWARNING: collect's own check failed ({self.mask(error)}): the {name} set is saved and "
+                         "shown, but say in the answer that its records did not pass every check.")
+            self.app.append(f"Every record is saved as {name} ({int(getattr(out, 'n_records', 0) or 0):,} rows) and is "
+                            f"shown in full under your reply (or where you put [[table:{name}]]). Do not retype "
+                            "the rows; write your explanation or summary; compute totals with sql over it.")
+        left = int(getattr(out, "left", 0) or 0)
+        if left and not approved:
+            tokens = int(((cov.get("emails") or {}).get("est_tokens_left")) or 0)
+            cost = (cov.get("emails") or {}).get("est_cost_left")      # collect's own figure: one price shown
+            est = {"tokens": tokens,
+                   "cost_usd": float(cost) if isinstance(cost, (int, float)) else config.ai_cost(tokens * 0.8, tokens * 0.2),
+                   "seconds": int(tokens / max(1, self.tpm) * 60) if self.tpm else int(tokens / 4000 * 20)}
+            text += "\n" + self._ask_first(f"Reading the {left:,} sources collect has not read yet", est,
+                                           "collect", {**args, "continue": True})
+        self.remember_step("collect", args, {"text": text, "result": name, "coverage": cov}, preview=text)
+        return text
+
+    # ------------------------------------------------------------------------------------------ read_all
+    def t_read_all(self, args: dict) -> str:
+        instruction = _text_arg(args, "instruction", "what", limit=4000)
+        if not instruction:
+            return "That call could not be run: read_all needs an instruction (what to note from each email)."
+        if self.where is None:
+            return NOT_AVAILABLE
+        query = str(args.get("query") or "")
+        try:
+            where, wargs = self.where(query)
+        except Exception as e:              # noqa: BLE001 - the search box's own message
+            return f"The search box could not read that query ({self.mask(str(e))}). Write it another way."
+        attachments = args.get("attachments") is not False
+        # packed the same way every time (no attachment left out because another read sent it): a resumed or
+        # repeated read finds each finished batch's saved note and sends only the rest
+        sc = askreadall.scope(self.conn, where, wargs, attachments=attachments, cpt=self.cpt,
+                              room_tokens=self.room_tokens, order="newest" if args.get("order") == "newest" else "oldest")
+        if not sc.units:
+            return "0 emails match that query: nothing to read. Change the query, or answer."
+        est = askreadall.estimate(sc, tpm=self.tpm)
+        if est["tokens"] > config.AGENT_AUTO_TOKENS:
+            # what is left to read: batches read before (a stopped read, the same instruction earlier) cost nothing
+            done = askreadall.saved_batches(sc, instruction=instruction, session_dir=self.session_dir,
+                                            room_tokens=self.room_tokens, cpt=self.cpt)
+            if done:
+                est = askreadall.estimate(sc, tpm=self.tpm, done=done)
+        approved = self._approved_for("read_all", args)
+        spent = self._auto_spent()
+        if est["tokens"] > config.AGENT_AUTO_TOKENS - spent and not approved:
+            before = f" (this question's earlier steps used {spent:,} tokens of its automatic budget)" if spent else ""
+            return self._ask_first(f"Reading all {est['emails']:,} emails and {est['files']:,} files in scope{before}",
+                                   est, "read_all", args)
+        if self.call is None:
+            return NOT_AVAILABLE
+        self._label("Reading everything in scope…", emails_done=0, emails_total=len(sc.units), step="Reading emails")
+        out = askreadall.run(self.conn, sc, instruction=instruction, call=self.call, mask=self.mask,
+                             session_dir=self.session_dir, chat=self.chat, ask=self.ask, cpt=self.cpt,
+                             room_tokens=self.room_tokens, result_chars=self.result_chars, progress=self._label,
+                             should_stop=self.should_stop)
+        if not approved:
+            self._spend(int(out.tokens_in or 0) + int(out.tokens_out or 0))
+        text = read_all_head(out, read_all_recall(self.conn, sc, query)) + "\n" + out.text
+        # a read that did not read everything is not a step done: calling it again (or Continue) reads the rest
+        self.partial = ("stopped" if out.stopped else "failed") if out.partial else ""
+        self.remember_step("read_all", args, {"text": text, "notes": out.note_ids}, preview=text,
+                           state="stopped" if out.stopped else "done")
+        return text
+
+    # ------------------------------------------------------------------------------------------ chart
+    def _source(self, name: str):
+        info = self.ws.info(name)
+        if info is None:
+            raise KeyError(name)
+        return self.ws.source(name)
+
+    def _add_chart(self, spec: dict, source: str) -> str:
+        spec.pop("source", None)
+        try:
+            src = self._source(source)
+        except KeyError:
+            raise charts.SpecError(f"There is no saved result named {source!r}: make it with sql first.") from None
+        chart = charts.build(spec, src)
+        cid = f"c{len(self.blocks['charts']) + 1}"
+        while cid in self.blocks["charts"]:
+            cid = f"c{int(cid[1:]) + 1}"
+        self.blocks["charts"][cid] = {**chart.as_dict(), "source": source}
+        self._save_blocks()
+        return cid
+
+    def t_chart(self, args: dict) -> str:
+        spec = _spec(args, ("type", "title", "x", "y", "series", "agg", "format", "y_format", "x_format", "sort",
+                            "stacked", "mode", "top", "data_table", "x_label", "y_label", "source"))
+        source = str(spec.get("source") or args.get("source") or "")
+        if not source:
+            return "That call could not be run: chart needs source, the name of a saved result."
+        try:
+            cid = self._add_chart(spec, source)
+        except charts.SpecError as e:
+            return f"That call could not be run: {self.mask(str(e))}"
+        c = self.blocks["charts"][cid]
+        text = (f"Chart {cid} made ({c.get('type')}, {len(c.get('labels') or [])} labels, "
+                f"{len(c.get('series') or [])} series, from {int(c.get('rows') or 0):,} rows of {source}).")
+        notes = [self.mask(str(n)) for n in c.get("notes") or []][:5]
+        if notes:
+            text += " Notes: " + " ".join(notes)
+        self.app.append(f"Place it with [[chart:{cid}]] on a line of its own in your reply.")
+        self.remember_step("chart", args, {"chart": cid, "ask": self.ask, "type": c.get("type"),
+                                           "title": c.get("title"), "source": source}, preview=text)
+        return text
+
+    # ------------------------------------------------------------------------------------------ make_file
+    def t_make_file(self, args: dict) -> str:
+        spec = _spec(args, ("format", "title", "file_name", "parts", "sheets"))
+        if not spec:
+            return "That call could not be run: make_file needs a spec (format, title, parts)."
+        sources = {i.name: self.ws.source(i.name) for i in self.ws.catalog()}
+        too_big = self._sorts_in_memory(spec, sources)
+        if too_big:
+            return too_big
+        self._label("Making the file…")
+        # imported here: artifacts -> askexport -> askagent reads askwork.TOOLS at import (no import cycle)
+        from . import artifacts
+        made = artifacts.make_file(spec, sources)
+        if not made.ok:
+            self.remember_step("make_file", args, {"error": made.error}, state="error")
+            return self.mask(made.error)
+        if len(made.data) > MAX_FILE_BYTES:
+            return "The file would be larger than 512 MB: split it (split_by, or several files), or use csv."
+        fid = f"f{len(self.blocks['files']) + 1}"
+        while fid in self.blocks["files"]:
+            fid = f"f{int(fid[1:]) + 1}"
+        folder = self.ask_dir / "files"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        (folder / f"{fid}.bin").write_bytes(made.data)
+        self.blocks["files"][fid] = {"name": made.name, "media_type": made.media_type, "size": len(made.data),
+                                     "summary": made.summary}
+        for ch in (made.details or {}).get("charts") or []:
+            if isinstance(ch, dict):
+                cid = f"c{len(self.blocks['charts']) + 1}"
+                while cid in self.blocks["charts"]:
+                    cid = f"c{int(cid[1:]) + 1}"
+                self.blocks["charts"][cid] = {**ch, "in_file": fid}
+        self._save_blocks()
+        self.app.append(f"Place the file with [[file:{fid}]] on a line of its own in your reply.")
+        text = self.mask(f"File {fid} made: {made.summary}")
+        self.remember_step("make_file", args, {"file": fid, "ask": self.ask, "name": made.name,
+                                               "summary": made.summary}, preview=text)
+        return text
+
+    def _sorts_in_memory(self, spec: dict, sources: dict) -> str:
+        parts = list(spec.get("parts") or [])
+        for sh in spec.get("sheets") or []:
+            if isinstance(sh, dict):
+                parts += list(sh.get("parts") or [])
+        for p in parts:
+            if not isinstance(p, dict) or not any(p.get(k) for k in ("sort", "split_by", "subtotal_by")):
+                continue
+            src = sources.get(str(p.get("source") or ""))
+            if src is not None and len(src) > SORT_IN_SQL_ROWS:
+                return (f"That call could not be run: {p.get('source')} has {len(src):,} rows, too many to sort or "
+                        "split while the file is made. Sort it in sql first (ORDER BY, the split column first), save "
+                        "that, and make the file from it without sort, split_by or subtotal_by.")
+        return ""
+
+    # ------------------------------------------------------------------------------------------ memory
+    def t_recall(self, args: dict) -> str:
+        query = _text_arg(args, "query", limit=500)
+        if not query:
+            return "That call could not be run: recall needs a query."
+        with memory.Memory(self.session_dir) as mem:
+            hits = mem.recall(query, chat=self.chat, limit=20)
+        if not hits:
+            return "Nothing in memory matches that."
+        lines = [f"{h.id}: {h.text}" for h in hits]
+        text = self.mask("\n".join(lines))[: self.result_chars]
+        self.remember_step("recall", args, {"ids": [h.id for h in hits]}, preview=text)
+        return text
+
+    def t_fetch(self, args: dict) -> str:
+        ids = _names(args.get("ids"))
+        if not ids:
+            return "That call could not be run: fetch needs ids from the memory brief or recall."
+        with memory.Memory(self.session_dir) as mem:
+            recs = mem.fetch(ids, chat=self.chat, include_forgotten=bool(args.get("include_forgotten")))
+        text = self.mask(json.dumps(recs, ensure_ascii=False, default=str))
+        if len(text) > min(self.result_chars, FETCH_CHARS * 4):
+            text = text[:min(self.result_chars, FETCH_CHARS * 4)] + " […]"
+        self.remember_step("fetch", args, {"ids": ids}, preview=text[:500])
+        return text
+
+    def t_forget(self, args: dict) -> str:
+        ids = _names(args.get("ids"))
+        if not ids:
+            return "That call could not be run: forget needs the ids to forget (recall finds them)."
+        with memory.Memory(self.session_dir) as mem:
+            got = mem.forget(ids, chat=self.chat)
+        text = (f"Forgotten: {len(got.get('forgotten') or [])}; already forgotten: {len(got.get('already') or [])}; "
+                f"unknown: {len(got.get('unknown') or [])}.")
+        self.remember_step("forget", args, got, preview=text)
+        return text
+
+    def t_unread(self, args: dict) -> str:
+        try:
+            rep = readability.report(self.session_dir, max_ids=20)
+        except Exception as e:              # noqa: BLE001
+            log.info("readability report not made: %s", type(e).__name__)
+            return "What could not be read is not known yet (the index is not ready)."
+        lines = [readability.summary(rep)]
+        for r in rep.get("reasons") or []:
+            ids = ", ".join(f"#{i}" for i in (r.get("item_ids") or [])[:20])
+            lines.append(f"- {r.get('label')}: {r.get('attachments', 0)} attachments in {r.get('emails', 0)} emails"
+                         + (f" (emails {ids})" if ids else ""))
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------------------------------ the answer's blocks
+    def _add_table(self, name: str, *, coverage: str = "", auto: bool = False, note: str = "") -> None:
+        info = self.ws.info(name)
+        if info is None:
+            return
+        flags = (info.stats or {}).get("flags") or {}
+        self.blocks["tables"][name] = {"title": info.title or info.name, "columns": list(info.columns),
+                                       "total": int(info.n_rows),
+                                       "flags": {k: int(flags.get(k) or 0) for k in ("by_name", "conflict",
+                                                                                     "unverified")},
+                                       "coverage": coverage or None, "auto": bool(auto)}
+        notes = [x for x in (info.note or "cut at the safety cap" if info.truncated else "", note) if x]
+        if notes:
+            self.blocks["tables"][name]["note"] = " ".join(notes)
+        self._save_blocks()
+
+    def answer_blocks(self, text: str) -> dict:
+        """The blocks the answer shows: tables its markers name (any saved result of the chat) and those collect made
+        in this ask; every chart and file made in this ask."""
+        for kind, bid in markers(text):
+            if kind == "table" and bid not in self.blocks["tables"]:
+                name = bid
+                m = re.fullmatch(r"rs_(\d+)", bid)
+                if m:
+                    found = [i for i in self.ws.catalog() if i.id == int(m.group(1))]
+                    name = found[0].name if found else bid
+                self._add_table(name)
+                if name != bid and name in self.blocks["tables"]:
+                    self.blocks["tables"][bid] = self.blocks["tables"].pop(name)
+                    self.blocks["tables"][bid]["name"] = name
+        missing = [(kind, bid) for kind, bid in markers(text)
+                   if kind in ("chart", "file") and bid not in self.blocks[kind + "s"]]
+        if missing:
+            self._carry_earlier(missing)
+        named = {bid for kind, bid in markers(text) if kind == "table"}
+        tables = {k: {x: y for x, y in v.items() if x != "auto"} for k, v in self.blocks["tables"].items()
+                  if k in named or v.get("auto")}
+        return {"tables": tables, "charts": dict(self.blocks["charts"]), "files": dict(self.blocks["files"])}
+
+
+    def _carry_earlier(self, missing: list[tuple[str, str]]) -> None:
+        """Charts and files a follow-up's markers name that an earlier ask of this chat made: drawn again in this
+        answer (a chart's spec and data as made; a file's bytes copied), so "show that chart again" or "[[file:f1]]"
+        in a follow-up shows them. A marker naming nothing anywhere stays nothing."""
+        from .askstore import AskStore
+        want = set(missing)
+        here, seen = self.ask_dir, set()
+        earlier = self.get("earlier_ask", None)
+        changed = False
+        for _ in range(50):
+            if not want or not isinstance(earlier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", earlier) \
+                    or earlier in seen:
+                break
+            seen.add(earlier)
+            d = here.parent / earlier
+            if not (d / "ask.db").exists():
+                break
+            try:
+                with AskStore(d) as st:
+                    answer = st.get("answer")
+                    stored = st.get(BLOCKS_KEY)
+                    earlier = st.get("earlier_ask")
+            except Exception as e:          # noqa: BLE001 - an earlier ask that cannot be read: nothing carried
+                log.info("earlier ask not read: %s", type(e).__name__)
+                break
+            have = {}
+            for src in (stored, (answer or {}).get("blocks") if isinstance(answer, dict) else None):
+                if isinstance(src, dict):
+                    for k in ("charts", "files"):
+                        have.setdefault(k, {}).update({b: v for b, v in (src.get(k) or {}).items()
+                                                       if isinstance(v, dict) and b not in have.get(k, {})})
+            for kind, bid in sorted(want):
+                entry = (have.get(kind + "s") or {}).get(bid)
+                if entry is None:
+                    continue
+                if kind == "file":
+                    path = d / "files" / f"{bid}.bin"
+                    if not re.fullmatch(r"f\d{1,6}", bid) or not path.is_file():
+                        continue
+                    folder = self.ask_dir / "files"
+                    folder.mkdir(mode=0o700, exist_ok=True)
+                    (folder / f"{bid}.bin").write_bytes(path.read_bytes())
+                self.blocks[kind + "s"][bid] = {**entry, "from_ask": d.name}
+                want.discard((kind, bid))
+                changed = True
+        if changed:
+            self._save_blocks()
+
+
+def _cut_files_line(out: askreadall.Outcome) -> str:
+    n = int(getattr(out, "files_cut", 0) or 0)
+    if not n:
+        return ""
+    return (f" {n:,} of the attachments read {'are' if n != 1 else 'is'} only in part: the index keeps the first "
+            "part of a very long file's text, and the rest was not read. Say so if the answer may need it.")
+
+
+def read_all_head(out: askreadall.Outcome, recall: str = "") -> str:
+    """The first lines of read_all's RESULT: what was read, and what was not (never "everything" when it was not);
+    recall: what the query's scope may have left out (read_all_recall)."""
+    reused = f" ({out.reused:,} from notes saved before)" if out.reused else ""
+    if not out.partial:
+        return (f"Read {out.emails:,} emails and {out.files:,} attachments in {out.batches:,} batches{reused}."
+                f"{_cut_files_line(out)}{recall} Notes ({out.notes:,}):")
+    if out.batches:
+        lines = [f"Read {out.emails:,} of {out.total_emails:,} emails and {out.files:,} of {out.total_files:,} "
+                 f"attachments in {out.batches:,} of {out.total_batches:,} batches{reused}."]
+    else:
+        lines = [f"Nothing was read: 0 of {out.total_batches:,} batches."]
+    partly = int(getattr(out, "partial_emails", 0) or 0)
+    if partly:
+        lines.append(f"{partly:,} more emails were read only in part (each is too big for one request and some of "
+                     "its parts were not read): they are counted as not read.")
+    if out.failed:
+        lines.append(f"{out.failed:,} batches ({out.failed_emails:,} emails, {out.failed_files:,} attachments) could "
+                     "not be read.")
+    not_reached = out.left_batches - out.failed
+    if out.stopped and not_reached > 0:
+        lines.append(f"Stopped before the other {not_reached:,} batches were read.")
+    lines.append(f"NOT READ: {out.left_emails:,} emails and {out.left_files:,} attachments. Say so in the answer. "
+                 "Calling read_all again with the same arguments reads only those (the batches read are kept).")
+    return " ".join(lines) + _cut_files_line(out) + recall + (f" Notes so far ({out.notes:,}):" if out.batches else "")
+
+
+def read_all_recall(conn, sc: askreadall.Scope, query: str) -> str:
+    """What read_all's scope may leave out, for its RESULT: the scope is what the query finds, and the emails of
+    the same conversations the query did not find are counted (a reply that never names the words searched), so
+    the AI can widen the query when the question needs them. "" when nothing is left out that way."""
+    ids = [u.item for u in sc.units if not u.part] or [u.item for u in sc.units]
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return ""
+    try:
+        row = conn.execute(
+            "WITH s(id) AS (SELECT value FROM json_each(?)) "
+            "SELECT COUNT(*), COUNT(DISTINCT i.thread_key) FROM items i WHERE i.item_type = 'mail' "
+            "AND i.thread_key IN (SELECT thread_key FROM items WHERE id IN (SELECT id FROM s) AND thread_key != '') "
+            "AND i.id NOT IN (SELECT id FROM s)", (json.dumps(ids),)).fetchone()
+    except sqlite3.Error:
+        return ""
+    scope_words = (f" Scope: the {len(ids):,} email{'s' if len(ids) != 1 else ''} the query"
+                   + (" finds" if query.strip() else " (every email)"))
+    if not row or not row[0]:
+        return scope_words + "; no other email of their conversations is left out."
+    return (scope_words + f"; {int(row[0]):,} more emails in {int(row[1]):,} of the same conversations are not in "
+            "it (the query does not find them). If the question needs the whole conversations, read again with a "
+            "wider query.")
+
+
+def _progress_counts(label: str, counts: dict) -> dict:
+    """collect's progress counts in the contract's keys (docs/ask-answer-contract.md, Progress): its email phase
+    says done/of, which the front end reads as emails_done/emails_total; the step is the label. Real numbers only."""
+    out = {k: v for k, v in counts.items() if v is not None}
+    if "done" in out and "of" in out:
+        done, of = out.pop("done"), out.pop("of")
+        if "email" in label.lower():
+            out["emails_done"], out["emails_total"] = int(done), int(of)
+        else:
+            out["done"], out["of"] = int(done), int(of)
+    out.setdefault("step", label.rstrip("…").rstrip("."))
+    return out
+
+
+def _collect_note(out, cov: dict, error: str) -> str:
+    """The line under a collect table besides its coverage: what recall checks were run (never "complete"), the
+    records held out for checking, and a failed check."""
+    bits = []
+    rec = getattr(out, "recall", None) or {}
+    ex = (rec.get("expansion") or {}) if isinstance(rec, dict) else {}
+    ae = (rec.get("audit_emails") or {}) if isinstance(rec, dict) else {}
+    if ex.get("rounds"):
+        bits.append(f"search widened {int(ex['rounds']):,} time{'s' if int(ex['rounds']) != 1 else ''}")
+    elif ex.get("not_run") == "not_needed":
+        bits.append("every email in scope was read")
+    elif ex.get("not_run"):
+        bits.append("the search was not widened yet")
+    if ae and "not_run" not in ae:
+        bits.append(f"{int(ae.get('signal', 0) or 0) + int(ae.get('sampled', 0) or 0):,} set-aside emails re-checked")
+    held = int(getattr(out, "unverified_records", 0) or 0)
+    if held:
+        where = getattr(out, "unverified_result", None)
+        bits.append(f"{held:,} record{'s' if held != 1 else ''} held out for checking"
+                    + (f" (in {where})" if where else ""))
+    if error:
+        bits.append("a record check failed: " + error.removeprefix("validation: "))
+    return ("Recall: " + "; ".join(bits) + ".") if bits else ""
+
+
+def _coverage_label(cov: dict) -> str:
+    """collect's coverage as one line ("Read 1,640 rows in 21 spreadsheet tables and 185 of 185 matching emails"):
+    its own label when it gives one; never "complete"."""
+    if isinstance(cov.get("label"), str) and cov["label"].strip():
+        return cov["label"].strip()
+    tabs, emails = cov.get("tabs") or cov.get("tables") or {}, cov.get("emails") or {}
+    parts = []
+    if tabs.get("rows_read") is not None:
+        parts.append(f"{int(tabs.get('rows_read') or 0):,} rows in {int(tabs.get('used') or 0):,} spreadsheet tables")
+    if emails.get("universe") is not None:
+        parts.append(f"{int(emails.get('processed') or 0):,} of {int(emails.get('universe') or 0):,} matching emails")
+    return ("Read " + " and ".join(parts)) if parts else ""
+
+
+# ------------------------------------------------------------------------------------------------ the routes' reads
+MAX_PAGE = 2000                     # rows one /results page may hold (docs/ask-answer-contract.md)
+
+
+def _cell(v: Any) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, float):
+        return str(int(v)) if v.is_integer() and abs(v) < 1e15 else repr(v)
+    if isinstance(v, (bytes, bytearray)):
+        return f"[{len(v):,} bytes]"
+    return str(v)
+
+
+def results_page(session_dir: Path, ask_dir: Path, answer: dict, rs: str, offset: int = 0, limit: int = 500) -> dict | None:
+    """One page of a table block's rows, as the contract gives them: cells (text), a flag per cell, the source
+    emails of each cell and the one email a row click opens (its newest source email). None when the answer has no
+    such table (or its chat's workspace is gone)."""
+    tables = ((answer or {}).get("blocks") or {}).get("tables") or {}
+    block = tables.get(rs)
+    if not isinstance(block, dict):
+        return None
+    name = str(block.get("name") or rs)
+    offset, limit = max(0, int(offset)), max(1, min(int(limit), MAX_PAGE))
+    ws = workspace.Workspace.for_ask(Path(ask_dir), create=False)
+    if ws is None:
+        return None
+    mail = indexdb.open_mail(Path(session_dir))
+    try:
+        if ws.info(name) is None:
+            return None
+        page = ws.rows(name, offset, limit)
+        rows = []
+        for r in page.rows:
+            cells = [_cell(v) for v in r.values]
+            flags, items, also, notes = [], [], [], []
+            for col, text in zip(page.columns, cells, strict=False):
+                entry = r.cells.get(col) if isinstance(r.cells, dict) else None
+                entry = entry if isinstance(entry, dict) else {}
+                flag = entry.get("flag")
+                flags.append(flag if flag in workspace.FLAGS else ("missing" if text == "" else "ok"))
+                refs = [x for x in (entry.get("src") or []) if isinstance(x, str)]
+                # the emails of the other values (a conflict) come after the shown value's own
+                refs += [x for x in (entry.get("also_src") or []) if isinstance(x, str) and x not in refs]
+                items.append(workspace.source_emails(mail, refs) if refs else [])
+                also.append([_cell(x) for x in entry.get("also") or []])
+                notes.append(str(entry.get("note") or ""))
+            own = workspace.source_emails(mail, r.src) if r.src else []
+            row = {"cells": cells, "flags": flags, "items": items, "item": own[0] if own else None}
+            if any(also):
+                row["also"] = also          # the other values of a conflict cell (docs/ask-answer-contract.md)
+            if any(notes):
+                row["notes"] = notes        # what a cell's evidence says about it (a copy, a total kept ...)
+            rows.append(row)
+        return {"columns": list(page.columns), "total": int(page.total), "offset": offset, "rows": rows}
+    finally:
+        mail.close()
+        ws.close()
+
+
+def file_of(ask_dir: Path, answer: dict, fid: str) -> tuple[Path, dict] | None:
+    """A file block's bytes on disk and its entry (name, media_type), or None."""
+    files = ((answer or {}).get("blocks") or {}).get("files") or {}
+    entry = files.get(fid)
+    if not isinstance(entry, dict) or not re.fullmatch(r"f\d{1,6}", fid):
+        return None
+    path = Path(ask_dir) / "files" / f"{fid}.bin"
+    return (path, entry) if path.is_file() else None

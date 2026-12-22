@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Protocol
 
-from . import askjob, askstore, config, indexdb, llm, preindex, ratelimit, textutil, worker, workfolder
+from . import (askjob, askstore, config, indexdb, llm, memory, preindex, ratelimit, textutil, worker, workfolder,
+               workspace)
 from .worker import DISK_FULL, export_main, ingest_main, read_json, write_json
 
 log = logging.getLogger("pstviewer.sessions")
@@ -227,7 +228,8 @@ def _preindex_opts() -> dict:
     """preindex.PreindexOptions fields, decided by the server."""
     return {"workers": config.PREINDEX_WORKERS or min(2, os.cpu_count() or 1),
             "doc_seconds": float(config.DOC_SECONDS), "doc_memory_gb": float(config.DOC_MEMORY_GB),
-            "pdf_pages": int(config.PREINDEX_PDF_PAGES)}
+            "pdf_pages": int(config.PREINDEX_PDF_PAGES),
+            "ocr_seconds": float(config.OCR_SECONDS) if config.OCR else 0.0}
 
 
 def _launch_ask(job: AskLaunch) -> ProcLike:
@@ -859,7 +861,7 @@ class Manager:
         if config.ask_enabled():
             with self.lock:
                 s.index_wanted = True
-        return indexdb.status(s.dir)
+        return indexdb.build_status(s.dir)
 
     def start_ask(self, sid: str, owner: str, request: str, kind: str = "question", *,
                   tz_min: int = 0, shown: str = "", depth: str = "moderate",
@@ -1044,7 +1046,10 @@ class Manager:
                 raise SessionError(BROKEN_LABELS[self.ai_broken], 503, "ai_broken")
             st = askstore.AskStore(ask_dir)
             try:
-                if not st.get("stopped"):
+                ans = st.get("answer")
+                # an answer whose next step waits under its estimate (askwork) continues like a stopped one
+                waits = isinstance(ans, dict) and bool(ans.get("estimate")) and bool(st.get("agent_pending"))
+                if not st.get("stopped") and not waits:
                     raise SessionError("Only a question you stopped can be continued.", 409, "not_stopped")
                 self._check_time_left(s, time.time())
                 self._check_share(s.owner, s.client, time.time())
@@ -1080,7 +1085,17 @@ class Manager:
                 if s.ask_running == aid:
                     s.ask_proc, s.ask_running, s.ask_started = None, None, 0.0
                     self._ai_running.pop(aid, None)
+        chat = workspace.chat_of(ask_dir)       # read before the ask goes: its chat's results go with its last ask
         shutil.rmtree(ask_dir, ignore_errors=True)
+        try:
+            workspace.remove_chat_if_unused(s.dir, chat)
+        except OSError:
+            log.info("ask %s: chat workspace not removed", _tag(aid))
+        try:
+            # the ask's turns and steps go; with the chat's last ask, what memory knows only from that chat
+            memory.ask_removed(s.dir, chat, aid)
+        except (OSError, sqlite3.Error, memory.MemoryStoreError):
+            log.info("ask %s: memory not cleaned", _tag(aid))
         log.info("ask %s deleted", _tag(aid))
 
     def ask_dir(self, sid: str, aid: str) -> Path:
@@ -1339,6 +1354,9 @@ class Manager:
                 st.save_plan(plan)
             if earlier and re.fullmatch(r"[A-Za-z0-9_-]{6,40}", earlier):
                 st.put("earlier_ask", earlier)
+            # the chat it belongs to (the first ask of its chain), kept so the chat's workspace of saved results
+            # stays the same one even when the asks before it are deleted (workspace.chat_of)
+            st.put("chat", workspace.chat_for_new(ask_dir.parent, ask_dir.name, earlier))
             if depth == "deep":
                 st.put("depth", "deep")
             if shown:
@@ -1523,7 +1541,8 @@ class Manager:
                 return
             if not s.index_wanted or s.state != "ready" or s.preindex is not None or self._index_ready(s):
                 continue
-            state = indexdb.status(s.dir).get("state")
+            # An index built by another version of the program reads "missing" here, so it is built again.
+            state = indexdb.build_status(s.dir).get("state")
             # Two tries at most, whatever the status says: a child that died before writing it leaves "missing".
             if state in ("missing", "failed") and s.index_attempts < 2:
                 if self._launch_preindex(s, now):

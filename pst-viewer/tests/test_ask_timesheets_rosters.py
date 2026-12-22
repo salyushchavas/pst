@@ -15,9 +15,12 @@ def test_a_wide_roster_row_keeps_its_email_and_phone():
     assert units.fit_row("Name: Ravi Kumar | Phone: 555-201-7788") == "Name: Ravi Kumar | Phone: 555-201-7788"
 
 
-def test_a_title_line_above_the_header_is_skipped():
+def test_a_title_line_above_the_header_is_kept_as_text_not_used_as_the_header():
+    # Changed on purpose (stage 1 spreadsheets): the title line used to be dropped; every non-empty row of a
+    # sheet is now kept, a row outside the table as its own text line (it often names the month or status).
     text = "Active consultants June 2024 |  | \nName | Client | Email\nRavi Kumar | Bluepeak | ravi@example.test"
-    assert units._tracker_lines(text) == ["Name: Ravi Kumar | Client: Bluepeak | Email: ravi@example.test"]
+    assert units._tracker_lines(text) == ["Active consultants June 2024",
+                                          "Name: Ravi Kumar | Client: Bluepeak | Email: ravi@example.test"]
     assert units._tracker_lines("Name\nRavi Kumar") == ["Name: Ravi Kumar"]     # a one-column sheet
 
 

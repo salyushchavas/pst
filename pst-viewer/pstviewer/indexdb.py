@@ -1,6 +1,6 @@
-"""index.db: the question index built next to mail.db (attachment text, skills, email types, conversations,
-people and candidates). Everything except the builder opens it read-only, attached to a mail.db connection
-as the schema "ix"."""
+"""index.db: the question index built next to mail.db (attachment text, every spreadsheet row and table, skills,
+email types, conversations, people and candidates). Everything except the builder opens it read-only, attached to
+a mail.db connection as the schema "ix"."""
 
 from __future__ import annotations
 
@@ -11,7 +11,12 @@ import threading
 import urllib.parse
 from pathlib import Path
 
-VERSION = 2
+VERSION = 4
+# Index versions the readers still understand: an older one lacks only newer tables (version 2 has no spreadsheet
+# tables), and code that needs those checks has_sheets(). The server still rebuilds an older index before it answers
+# questions (ready() is for this VERSION only). Version 3 (sheet rows without tables, never released) is not read:
+# its sheet_rows have another shape, so it is built again like a missing index.
+READABLE_VERSIONS = (2, 4)
 
 SCHEMA = """
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -54,7 +59,36 @@ CREATE TABLE candidate_mentions(cid INTEGER, item_id INTEGER, blob TEXT, how TEX
   part TEXT);
 CREATE INDEX cm_item ON candidate_mentions(item_id);
 CREATE INDEX cm_cid ON candidate_mentions(cid);
+CREATE TABLE sheet_tabs(blob TEXT, tab INTEGER, name TEXT, hidden INTEGER, header_row INTEGER,
+  header TEXT, title TEXT, n_rows INTEGER, status TEXT, note TEXT, repeated_headers INTEGER DEFAULT 0,
+  n_tables INTEGER DEFAULT 0,
+  PRIMARY KEY(blob, tab));
+CREATE TABLE sheet_tables(blob TEXT, tab INTEGER, seg INTEGER, kind TEXT, first_row INTEGER, last_row INTEGER,
+  first_col INTEGER, last_col INTEGER, header_row INTEGER, header TEXT, title TEXT, n_rows INTEGER,
+  repeated_headers INTEGER DEFAULT 0,
+  PRIMARY KEY(blob, tab, seg));
+CREATE TABLE sheet_rows(blob TEXT, tab INTEGER, seg INTEGER, row_no INTEGER, role TEXT, cells TEXT, row_hash TEXT,
+  PRIMARY KEY(blob, tab, seg, row_no));
+CREATE INDEX sheet_rows_hash ON sheet_rows(row_hash);
 """
+
+# The spreadsheet tables (sheets.py, filled by preindex), for every distinct spreadsheet attachment
+# (blob = attachments.blob):
+# - sheet_tabs: one row per sheet (tab = its position in the workbook from 0, hidden sheets included). header,
+#   header_row and title are its main table's (the one with the most rows), n_rows = its rows other than header
+#   rows, n_tables = how many tables it holds. A file that could not be read (or only partly) has one more row
+#   with tab = -1 and n_rows 0 whose status says why (locked, unsupported, too_large, too_slow, failed, empty),
+#   so no spreadsheet is ever missing from the tables without a reason.
+# - sheet_tables: the segments of each sheet (seg from 0, top to bottom then left to right): kind "table" (with
+#   its own header JSON list, header_row, title) or "text" (rows that belong to no table: titles, notes, blocks of
+#   "Label: value" lines). first_row..last_row are sheet row numbers; first_col..last_col sheet columns (A = 1).
+# - sheet_rows: EVERY non-empty row of every sheet, in the segment it belongs to (a row is in two segments only
+#   when two side-by-side tables share it). cells = JSON list starting at the segment's first_col, aligned to its
+#   header; role = header (the header row, and rows repeating it), data, summary (a total/average row: a flag,
+#   not a reason to drop it), note (a note line inside a table), text (a text segment's row); row_hash =
+#   sheets.row_hash. Every row of every table: sheet_rows JOIN sheet_tables USING(blob, tab, seg) WHERE
+#   kind = 'table' AND role IN ('data', 'summary').
+SHEET_FILE_TAB = -1
 
 # Items the index reads: messages only, never calendar items, contacts, tasks, notes or exact duplicate copies.
 ELIGIBLE_TYPES = ("mail", "post", "meeting", "report")
@@ -66,7 +100,7 @@ def eligible_sql(alias: str = "i") -> str:
     p = f"{alias}." if alias else ""
     return f"{p}item_type IN ('mail','post','meeting','report') AND {p}dup_of IS NULL"
 
-_version_cache: dict[tuple[str, int, int], bool] = {}
+_version_cache: dict[tuple[str, int, int], str] = {}
 _cache_lock = threading.Lock()
 
 
@@ -93,30 +127,35 @@ def ro_uri(path: Path) -> str:
     return "file:" + urllib.parse.quote(str(Path(path).resolve())) + "?mode=ro"
 
 
-def _version_ok(path: Path) -> bool:
+def _built_version(path: Path) -> str:
+    """meta.version of the index file ("" when there is none or it cannot be read), cached by file identity."""
     try:
         st = path.stat()
     except OSError:
-        return False
+        return ""
     key = (str(path), st.st_mtime_ns, st.st_size)
     with _cache_lock:
         if key in _version_cache:
             return _version_cache[key]
-    ok = False
+    version = ""
     try:
         conn = sqlite3.connect(ro_uri(path), uri=True, timeout=5)
         try:
             row = conn.execute("SELECT value FROM meta WHERE key='version'").fetchone()
-            ok = bool(row) and str(row[0]) == str(VERSION)
+            version = str(row[0]) if row and row[0] is not None else ""
         finally:
             conn.close()
     except sqlite3.Error:
-        ok = False
+        version = ""
     with _cache_lock:
         if len(_version_cache) > 256:
             _version_cache.clear()
-        _version_cache[key] = ok
-    return ok
+        _version_cache[key] = version
+    return version
+
+
+def _version_ok(path: Path) -> bool:
+    return _built_version(path) == str(VERSION)
 
 
 def ready(session_dir: Path) -> bool:
@@ -124,6 +163,23 @@ def ready(session_dir: Path) -> bool:
     if status(session_dir).get("state") != "ready":
         return False
     return _version_ok(db_path(session_dir))
+
+
+def readable(session_dir: Path) -> bool:
+    """True when the index was built completely by this version or by an older one the readers still understand
+    (READABLE_VERSIONS). Search and the Ask tools attach such an index; the server rebuilds it all the same."""
+    if status(session_dir).get("state") != "ready":
+        return False
+    return _built_version(db_path(session_dir)) in {str(v) for v in READABLE_VERSIONS}
+
+
+def build_status(session_dir: Path) -> dict:
+    """status() for deciding whether to build: an index made by another version of the program counts as
+    "missing", so it is built again (and the panel says the mailbox is being prepared, not "Ready.")."""
+    st = status(session_dir)
+    if st.get("state") == "ready" and not ready(session_dir):
+        return {"state": "missing"}
+    return st
 
 
 def has_index(conn: sqlite3.Connection) -> bool:
@@ -140,7 +196,7 @@ def attach(conn: sqlite3.Connection, session_dir: Path) -> bool:
     plain file name, which is detected here and refused."""
     if has_index(conn):
         return True
-    if not ready(session_dir):
+    if not readable(session_dir):
         return False
     path = db_path(session_dir).resolve()
     conn.execute("ATTACH DATABASE ? AS ix", (ro_uri(path),))
@@ -169,6 +225,15 @@ def open_mail(session_dir: Path) -> sqlite3.Connection:
     return conn
 
 
+def has_sheets(conn: sqlite3.Connection) -> bool:
+    """True when the attached index has the spreadsheet tables (an index of version 2 does not)."""
+    try:
+        return conn.execute("SELECT 1 FROM ix.sqlite_master WHERE type='table' AND name='sheet_tables'").fetchone() \
+            is not None
+    except sqlite3.Error:
+        return False
+
+
 def owner(conn: sqlite3.Connection) -> dict:
     """{"email", "domain", "names"} of the mailbox owner, from the attached index."""
     rows = {r[0]: r[1] for r in conn.execute(
@@ -181,5 +246,6 @@ def owner(conn: sqlite3.Connection) -> dict:
             "names": names if isinstance(names, list) else []}
 
 
-__all__ = ["SCHEMA", "VERSION", "ELIGIBLE_TYPES", "ELIGIBLE_SQL", "eligible_sql", "index_dir", "db_path", "ready", "status",
-           "ro_uri", "open_mail", "attach", "has_index", "owner"]
+__all__ = ["SCHEMA", "VERSION", "READABLE_VERSIONS", "SHEET_FILE_TAB", "ELIGIBLE_TYPES", "ELIGIBLE_SQL", "eligible_sql",
+           "index_dir", "db_path", "ready", "readable", "build_status", "status", "ro_uri", "open_mail", "attach",
+           "has_index", "has_sheets", "owner"]

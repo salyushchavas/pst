@@ -306,6 +306,7 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_READ_MINUTES_MIN` | 60 | reading a file (or preparing a download) is stopped after this long, or... |
 | `PSTV_READ_MINUTES_PER_GB` | 10 | ...this many minutes per GB of file, whichever is longer |
 | `PSTV_STALL_MINUTES` | 10 | reading is stopped if it makes no progress for this long (0 = never) |
+| `PSTV_SANDBOX_STRICT` | off | `1`: Ask runs the Python code its AI writes only when an operating-system sandbox that isolates files (macOS Seatbelt, or Linux Landlock with seccomp) can be applied on top of the in-process checks; without one, or on Linux with seccomp but no Landlock, the code is refused |
 | `PSTV_EXIT_WHEN_IDLE_MINUTES` | 10 | desktop app: stop this long after the last tab was closed (0 = never) |
 | `PSTV_IMPORT_DIR` | none | a folder IT can drop huge files into; they open on the site without an upload |
 | `PSTV_DOWNLOADS_DIR` | `dist/downloads` | desktop app downloads offered on the site |
@@ -335,6 +336,9 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_ASK_USER_SHARE` | 0.4 | office site: the largest share of the day's AI allowance one browser, or one network address, may use over 24 hours (1 = no limit) |
 | `PSTV_AI_SLICE_SECONDS` | 300 | when others are waiting, a question takes turns after this long |
 | `PSTV_AI_CONCURRENCY` | 3 | reading calls one question sends at once on a paid Groq plan (1 to 6); the free plan always sends one at a time |
+| `PSTV_COLLECT_AUTO_TOKENS` | 400000 | tokens (sent and written) one "every record of a kind" collection may use without asking; past it the best-ranked sources are read, the rest are counted with their cost, and "continue" reads them |
+| `PSTV_COLLECT_BATCH_TOKENS` | 6000 | email text per AI request of such a collection |
+| `PSTV_COLLECT_PARALLEL` | 4 | its requests out at once (1 to 8), when the question's AI calls can be sent together |
 | `PSTV_PREINDEX_PARALLEL` | 1 | mailboxes prepared for Ask at the same time (never ahead of a file being read) |
 | `PSTV_PREINDEX_WORKERS` | 0 | processes that read attachment text while preparing (0 = 2, or 1 on a one-CPU server) |
 | `PSTV_DOC_SECONDS` | 20 | time allowed to read one attachment |

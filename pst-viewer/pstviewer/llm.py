@@ -64,6 +64,12 @@ def _estimate_chars(chars: int, chars_per_token: float) -> int:
     return math.ceil(chars / max(0.5, chars_per_token)) + 8
 
 
+def block_tokens(text: str, chars_per_token: float = 3.2) -> int:
+    """The tokens of one piece of a request (a block among many): its characters only, without the 8 tokens
+    estimate_tokens adds once per request for its framing."""
+    return math.ceil(len(text) / max(0.5, chars_per_token))
+
+
 def parse_duration(value) -> float | None:
     """Seconds from "2m59.56s", "7.66s", "1h2m3s", "120ms" or a plain number; None when unreadable."""
     if value is None:

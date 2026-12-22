@@ -29,6 +29,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PSTV_WORK_DIR=/data/work \
     PSTV_DOWNLOADS_DIR=/opt/pst-viewer/downloads
 
+# tesseract reads the text of scanned pictures (attached images, scans) for Ask; PSTV_OCR=0 turns it off.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng \
+ && rm -rf /var/lib/apt/lists/* \
+ && tesseract --version
+
 # setpriv (util-linux, already in the base image) lets the entrypoint drop from root to this user.
 RUN groupadd --system --gid 10001 pstv \
  && useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin pstv \

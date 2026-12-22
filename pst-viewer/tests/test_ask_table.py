@@ -741,6 +741,24 @@ def _twenty_ops(cols, ids):
     return table.validate_ops(ops, cols)
 
 
+
+def _cold_cpu_seconds(fn, runs: int = 3):
+    """(fn's result, the CPU seconds of its cheapest of `runs` cold runs), materialize's cache emptied before
+    each run so every run does the whole work. CPU time, not wall time: these bounds are about the work
+    materialize does, and a machine busy with other programs must not fail them (a load average of 70 on 8
+    cores once made a 0.19 s run take 1.0 s of wall time, at HEAD as after it). The best of three takes out
+    a run slowed by a collection or a cache flush; the bounds themselves are unchanged."""
+    best, out = None, None
+    for _ in range(runs):
+        with table._CACHE_LOCK:
+            table._CACHE.clear()
+        t = time.process_time()
+        out = fn()
+        took = time.process_time() - t
+        best = took if best is None else min(best, took)
+    return out, best
+
+
 def test_two_thousand_rows_and_twenty_ops_under_300ms(ask):
     store, b = ask(date_from="2024-01-01", date_to="2024-12-31")
     _bulk(store, b, 2000)
@@ -749,9 +767,7 @@ def test_two_thousand_rows_and_twenty_ops_under_300ms(ask):
     assert first["total"] == 2000
     ids = [r["id"] for r in first["rows"]]
     v = table.apply_local(store, 1, _twenty_ops(first["columns"], ids))
-    t = time.perf_counter()
-    m = table.materialize(store, v, "answer", limit=100)
-    elapsed = time.perf_counter() - t
+    m, elapsed = _cold_cpu_seconds(lambda: table.materialize(store, v, "answer", limit=100))
     assert m["total"] == 2000 - 5 - 4
     assert elapsed < 0.3, elapsed
 
@@ -780,9 +796,7 @@ def test_twenty_thousand_directory_rows_under_1500ms(new_ask):
           [{"op": "hide_column", "column": keys_[k % len(keys_)]} for k in range(4)] + \
           [{"op": "show_column", "column": keys_[k % len(keys_)]} for k in range(4)]
     v = table.apply_local(store, 1, table.validate_ops(ops, cols))
-    t = time.perf_counter()
-    m = table.materialize(store, v, "answer", limit=100)
-    elapsed = time.perf_counter() - t
+    m, elapsed = _cold_cpu_seconds(lambda: table.materialize(store, v, "answer", limit=100))
     assert m["total"] < 20_000
     assert elapsed < 1.5, elapsed
     assert people.DIRECTORY_COLUMNS[0] == "company"
@@ -848,9 +862,8 @@ def test_row_ops_with_many_unknown_ids_stay_fast(ask):
     table.rebuild(store)
     bogus = list(range(10_000_000, 10_000_500))
     v = table.apply_local(store, 1, [{"op": "delete_rows", "rows": bogus}, {"op": "exclude_rows", "rows": bogus}])
-    t = time.perf_counter()
-    m = table.materialize(store, v, "answer", limit=100)
-    assert time.perf_counter() - t < 0.3
+    m, elapsed = _cold_cpu_seconds(lambda: table.materialize(store, v, "answer", limit=100))
+    assert elapsed < 0.3, elapsed
     assert m["total"] == 2000 and m.get("skipped") == 1000
 
 

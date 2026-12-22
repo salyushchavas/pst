@@ -6,11 +6,19 @@ is split over several. A table at the top of a sheet, or one asked to keep its h
 prints it on every page; a long such table under too many words for that gets a sheet of its own.
 
 Text is always written as an inline string and never as a formula, so nothing from a mailbox can run in Excel.
-Numbers, dates and true/false values are written as such, so columns sort and filter properly.
+Numbers, dates and true/false values are written as such, so columns sort and filter properly. The only formulas
+are Formula cells, which code builds from checked templates (formulas.py) and which refer to cells, never holding
+their words.
+
+No row is lost: a table longer than a sheet can hold goes on over as many more sheets as it needs ("Name (2)"),
+its header on each, a line at the foot of each full sheet saying where it goes on. A long table is written row by
+row as the file is zipped, so its rows are never all held as text at once. A sheet may also hold native charts
+(Sheet.chart): each drawn over rows kept free for it, its data in a table under it.
 """
 
 from __future__ import annotations
 
+import itertools
 import math
 import re
 import zipfile
@@ -58,6 +66,10 @@ SAFETY = 1.05                            # rather a line too many than one cut o
 
 INK, GREY, RULE, HEAD_FILL = "FF1C232E", "FF6B7582", "FFC5CDD6", "FFE7EDF4"
 CODE_FILL = "FFF4F6F8"                   # a code block's band
+TOTAL_FILL = "FFF1F4F8"                  # a total or subtotal row
+LAZY_ROWS = 2_000                        # a longer table is written row by row as the file is zipped
+CHART_W, CHART_H, CHART_ROW_H = 480.0, 288.0, 18.0     # a chart's size, points, over rows this tall
+EMU = 12_700                             # per point
 DATE_FMT, DATETIME_FMT = 164, 165
 _BUILTIN_FMTS = {"0": 1, "0.00": 2, "#,##0": 3, "#,##0.00": 4}
 
@@ -83,6 +95,22 @@ def _clean(s: str) -> str:
     return s
 
 
+class Formula:
+    """A formula cell: its text as pieces (str; None for the row it is on; ("first", k) for the k-th data row of
+    its table, as in a total's SUM(C2:C40)) and the value it computes, written as the cell's cached value. Only
+    code makes these, from checked templates; a value from the data is never written as a formula."""
+    __slots__ = ("pieces", "value", "ranged")
+
+    def __init__(self, pieces: list, value=None):
+        self.pieces = list(pieces)
+        self.value = value
+        self.ranged = any(isinstance(p, tuple) for p in self.pieces)     # it refers to rows of its table
+
+    def text(self, row: int, first: int = 0) -> str:
+        return "".join(p if isinstance(p, str) else str(row) if p is None else str(first + p[1])
+                       for p in self.pieces)
+
+
 def _sheet_name(name: str, used: set[str]) -> str:
     base = _BAD_SHEET.sub(" ", _SURROGATES.sub("", _BAD_XML.sub("", name or ""))).strip().strip("'")[:31].strip()
     base = base.strip("'") or "Sheet"
@@ -95,6 +123,11 @@ def _sheet_name(name: str, used: set[str]) -> str:
         i += 1
     used.add(out.casefold())
     return out
+
+
+def _shown(value):
+    """A cell's value as shown: a formula's computed value."""
+    return value.value if isinstance(value, Formula) else value
 
 
 def _serial(value: date) -> float:
@@ -179,13 +212,22 @@ class _Styles:
 @dataclass
 class _Table:
     columns: list[str]
-    rows: list[list]
+    rows: list[list]                     # or any re-iterable with a length (each pass from the first row)
     align: list[str]
     muted: set
     autofilter: bool
     formats: list = field(default_factory=list)
     keep_header: bool = False
     name: str = ""
+    foot: list = field(default_factory=list)        # total rows under the body (bold, outside the filter)
+    strong: set = field(default_factory=set)        # body rows in bold (subtotals)
+    fill: object = None                             # fill(row, values) -> {column: "FFRRGGBB"} or None
+    widths: list = field(default_factory=list)      # a width per column (None: as the content needs)
+    offset: int = 0                                 # the first row's index in the whole table (a continuation)
+    spans: bool = False                             # it goes on over several sheets: no formula over its rows
+    tally: list = field(default_factory=lambda: [0])        # body rows written (shared with its continuations)
+    first_row: int = 0                              # the sheet row of its first body row, once written
+    freeze: bool = True                             # its header may be kept in view
 
 
 @dataclass
@@ -195,6 +237,8 @@ class Sheet:
     name: str
     document: bool = False
     parts: list = field(default_factory=list)
+    moved: list = field(default_factory=list)       # set by workbook(): (chart title, the sheet it went on), for
+    #                                                 each chart that did not fit under this sheet's rows
 
     def title(self, text: str) -> None:
         self.parts.append(("title", text))
@@ -211,13 +255,61 @@ class Sheet:
 
     def table(self, columns: list[str], rows: list[list], align: list[str] | None = None, *,
               muted: set | None = None, autofilter: bool = False, formats: list | None = None,
-              keep_header: bool = False, name: str = "") -> None:
+              keep_header: bool = False, name: str = "", foot: list | None = None, strong: set | None = None,
+              fill=None, widths: list | None = None, freeze: bool = True) -> _Table:
         """A table: align "center" (S.No), "right" (numbers) or "left" per column; muted: (row, column) cells in
         grey italics (a value not read yet); formats: a number format per column ("#,##0", "0.00"; None: as
         written). keep_header: its header stays in view on screen and prints on every page, words above it or not
-        (when what is above is too tall to keep in view, a long table also gets a sheet of its own, named name)."""
-        self.parts.append(("table", _Table(list(columns), rows, list(align or []), set(muted or ()), autofilter,
-                                           list(formats or []), keep_header, name)))
+        (when what is above is too tall to keep in view, a long table also gets a sheet of its own, named name).
+        foot: total rows under it, in bold; strong: rows of it in bold (subtotals); fill(row, values): the fill
+        colours of a row's cells ({column: "FFRRGGBB"}) or None; widths: a width per column, in characters (None: as
+        its values need); freeze: False to never keep its header in view. rows may be any re-iterable with a
+        length, so a long table need not be held in memory."""
+        t = _Table(list(columns), rows, list(align or []), set(muted or ()), autofilter, list(formats or []),
+                   keep_header, name, list(foot or []), set(strong or ()), fill, list(widths or []))
+        t.freeze = freeze
+        self.parts.append(("table", t))
+        return t
+
+    def chart(self, chart) -> None:
+        """A native chart (a charts.Chart), drawn over rows kept free for it, with its data in a table under it
+        (the chart's source in the workbook)."""
+        cols, rows, fmts = chart.table()
+        align = ["right" if f not in (None, "text") else "left" for f in fmts]
+        codes = [f.excel(f.places([r[i] for r in rows])) if hasattr(f, "excel") else None
+                 for i, f in enumerate(fmts)]
+        self.parts.append(("chart", chart, _Table(list(cols), rows, align, set(), False, codes)))
+
+
+class _Lazy:
+    """A long table's body, written row by row as the sheet is zipped."""
+    __slots__ = ("t", "count", "first")
+
+    def __init__(self, t: _Table, count: int, first: int):
+        self.t, self.count, self.first = t, count, first
+
+
+class _Slice:
+    """Rows start to stop of a table's rows, read again from its first row on each pass (a continuation sheet)."""
+
+    def __init__(self, rows, start: int, stop: int):
+        self.rows, self.start, self.stop = rows, start, stop
+
+    def __len__(self) -> int:
+        return self.stop - self.start
+
+    def __iter__(self):
+        if isinstance(self.rows, list):
+            return iter(self.rows[self.start:self.stop])
+        return itertools.islice(iter(self.rows), self.start, self.stop)
+
+
+_ASCII_PX = [0.0] * 32 + [w * 11 * 96 / 72 / 1000 for w in _CALIBRI] + [0.0]
+
+
+def _ascii_px(text: str) -> float:
+    """How wide ASCII `text` is in Calibri 11, in pixels (quick: most cells fit their column on one line)."""
+    return sum(map(_ASCII_PX.__getitem__, text.encode("ascii")))
 
 
 def _px(text: str, size: float = 11, bold: bool = False) -> float:
@@ -321,8 +413,12 @@ class _Writer:
         self.freeze = 0                    # the header row kept in view
         self.titles = 0                    # the header row printed on every page
         self.unfrozen: list[_Table] = []   # tables whose header could not be kept in view
+        self.overflow: list[tuple[_Table, int]] = []    # tables that go on over another sheet: (table, rows here)
+        self.charts: list[tuple] = []      # (chart, anchor row (0-based), its data table)
+        self.moved: list[tuple] = []       # (chart, its data table): no room left under this sheet's rows
         self.filter = ""
-        tables = [p[1] for p in sheet.parts if p[0] == "table"]
+        self._built = False
+        tables = [p[1] if p[0] == "table" else p[2] for p in sheet.parts if p[0] in ("table", "chart")]
         self.widths = self._widths(tables)
         # the words are set across the widest table (at least TEXT_MIN characters wide: a narrower table leaves
         # the words a column of their own beside it)
@@ -339,13 +435,16 @@ class _Writer:
         tables share its columns, so each is as wide as the widest table needs it."""
         out: list[float] = []
         for t in tables:
+            sample = list(itertools.islice(t.rows, 5000))
             for i, head in enumerate(t.columns):
                 if t.align[i:i + 1] == ["center"] and i == 0:
-                    w = max(SNO_W, len(str(len(t.rows))) + 4, len(str(head)) + SLACK)
+                    w = max(SNO_W, len(str(len(t.rows) + t.offset)) + 4, len(str(head)) + SLACK)
                 else:
-                    longest = max([math.ceil(_text_len(head) * 1.08)] + [_text_len(r[i]) for r in t.rows[:5000]
-                                                                         if i < len(r) and r[i] is not None])
+                    longest = max([math.ceil(_text_len(head) * 1.08)] + [_text_len(_shown(r[i])) for r in sample
+                                                                         if i < len(r) and _shown(r[i]) is not None])
                     w = max(MIN_W, min(MAX_W, longest + SLACK))
+                if i < len(t.widths) and t.widths[i]:
+                    w = max(2.0, min(255.0, float(t.widths[i])))
                 if i < len(out):
                     out[i] = max(out[i], w)
                 else:
@@ -353,10 +452,30 @@ class _Writer:
         return out
 
     # ------------------------------------------------------------------ cells
-    def _cell(self, c: int, value, style: int) -> str:
-        ref = f"{_col(c)}{self.r}"
+    def _cell(self, c: int, value, style: int, row: int | None = None, first: int = 0, flat: bool = False) -> str:
+        """A cell; row: its row (the row being written when None); first: its table's first data row (for a
+        formula over the table's rows); flat: write a formula over the table's rows as its value."""
+        ref = f"{_col(c)}{self.r if row is None else row}"
+        if isinstance(value, Formula):
+            if flat and value.ranged:
+                value = value.value
+            else:
+                f = escape(value.text(self.r if row is None else row, first))
+                v = value.value
+                if v is None:
+                    return f'<c r="{ref}" s="{style}"><f>{f}</f></c>'
+                if getattr(v, "is_error", False):
+                    return f'<c r="{ref}" s="{style}" t="e"><f>{f}</f><v>{escape(str(v))}</v></c>'
+                if isinstance(v, bool):
+                    return f'<c r="{ref}" s="{style}" t="b"><f>{f}</f><v>{1 if v else 0}</v></c>'
+                if isinstance(v, (int, float)) and math.isfinite(v):
+                    return (f'<c r="{ref}" s="{style}"><f>{f}</f>'
+                            f'<v>{repr(v) if isinstance(v, float) else v}</v></c>')
+                return f'<c r="{ref}" s="{style}" t="str"><f>{f}</f><v>{escape(_clean(str(v)))}</v></c>'
         if value is None or value == "":
             return f'<c r="{ref}" s="{style}"/>'
+        if getattr(value, "is_error", False):
+            return f'<c r="{ref}" s="{style}" t="e"><v>{escape(str(value))}</v></c>'
         if isinstance(value, bool):
             return f'<c r="{ref}" s="{style}" t="b"><v>{1 if value else 0}</v></c>'
         if isinstance(value, (int, float)) and math.isfinite(value):
@@ -461,7 +580,7 @@ class _Writer:
             head_cells.append(self._cell(i, h, style))
             n = max(n, _lines(str(h), self.widths[i], 11, True, indent))
         self._row(head_cells, _height(n, pad=10, least=HEAD_H))
-        if self._first_block() is t or t.keep_header:
+        if (self._first_block() is t or t.keep_header) and t.freeze:
             # the header stays in view as the rows scroll, and prints at the top of every page; not when the words
             # above it would fill the window
             self.titles = self.titles or first
@@ -469,40 +588,143 @@ class _Writer:
                 self.freeze = first
             elif not self.freeze:
                 self.unfrozen.append(t)
-        styles = {}
-
-        def style_of(i: int, value, muted: bool) -> int:
-            align = t.align[i] if i < len(t.align) else "left"
-            kind = ("muted" if muted else "date" if isinstance(value, datetime) else "day" if isinstance(value, date)
-                    else "num" if isinstance(value, (int, float)) and not isinstance(value, bool) else "text")
-            fmt = t.formats[i] if i < len(t.formats) and kind == "num" else None
-            key = (i, align, kind) if fmt else (align, kind)
-            if key not in styles:
-                styles[key] = self.st.xf(
-                    border=True, h=align, italic=kind == "muted", color=GREY if kind == "muted" else INK,
-                    fmt=(DATE_FMT if kind == "day" else DATETIME_FMT if kind == "date"
-                         else self.st.number_format(fmt)),
-                    wrap=kind in ("text", "muted"), indent=0 if align == "center" else 1)
-            return styles[key]
-
-        room = MAX_ROWS - self.r
-        rows = t.rows if len(t.rows) <= room else t.rows[:max(0, room - 1)]
-        for r, row in enumerate(rows):
-            if not self._next():
-                break
-            cells, n = [], 1
-            for i in range(len(t.columns)):
-                value = row[i] if i < len(row) else None
-                cells.append(self._cell(i, value, style_of(i, value, (r, i) in t.muted)))
-                if isinstance(value, str) and value:
-                    align = t.align[i] if i < len(t.align) else "left"
-                    n = max(n, _lines(value, self.widths[i], indent=0 if align == "center" else 1))
-            self._row(cells, _height(n))
-        if len(rows) < len(t.rows) and self._next():
-            note = f"… {len(t.rows) - len(rows):,} more rows are not shown: a sheet holds at most {MAX_ROWS:,} rows."
-            self._row([self._cell(0, note, self.st.xf(italic=True, color=GREY, indent=1))], ROW_H)
+        total = len(t.rows)
+        room = MAX_ROWS - self.r - len(t.foot)
+        fit = total if total <= room else max(0, room - 1)          # one row left for the line saying where it goes on
+        t.spans = t.spans or fit < total
+        data_first = self.r + 1
+        t.first_row = data_first
+        if fit > LAZY_ROWS:
+            self.rows.append(_Lazy(t, fit, data_first))
+            self.r += fit
+            self.above += fit * ROW_H
+        else:
+            written = 0
+            for r, row in enumerate(itertools.islice(t.rows, fit)):
+                self.r += 1
+                xml, height = self._body_row(t, r, row, self.r, data_first)
+                self.above += height
+                self.rows.append(xml)
+                written += 1
+            t.tally[0] += written            # the rows really written (a source may give fewer than it said)
+        if fit < total:
+            self.overflow.append((t, fit))
+            if self._next():
+                note = (f"… continued on the next sheet: rows {t.offset + fit + 1:,} to {t.offset + total:,} of this "
+                        f"table (a sheet holds at most {MAX_ROWS:,} rows).")
+                self._row([self._cell(0, note, self.st.xf(italic=True, color=GREY, indent=1))], ROW_H)
+        else:
+            for row in t.foot:
+                self._next()
+                cells = [self._cell(i, value, self._style(t, i, value, False, None, True), first=data_first,
+                                    flat=t.spans)
+                         for i, value in enumerate(list(row)[:len(t.columns)])]
+                self._row(cells, ROW_H)
         if t.autofilter and not self.filter and t.columns:
-            self.filter = f"A{first}:{_col(len(t.columns) - 1)}{first + max(len(rows), 1)}"
+            self.filter = f"A{first}:{_col(len(t.columns) - 1)}{first + max(fit, 1)}"
+
+    def _style(self, t: _Table, i: int, value, muted: bool, fill: str | None, bold: bool) -> int:
+        """A body cell's format: aligned as its column, a number in its column's number format, a day as a day,
+        words wrapped; grey italics for a value not read yet; bold and shaded on a total row; its fill."""
+        cache = t.__dict__.setdefault("_styles", {})
+        if isinstance(value, Formula):
+            value = value.value
+        align = t.align[i] if i < len(t.align) else "left"
+        kind = ("muted" if muted else "date" if isinstance(value, datetime) else "day" if isinstance(value, date)
+                else "num" if isinstance(value, (int, float)) and not isinstance(value, bool) else "text")
+        fmt = t.formats[i] if i < len(t.formats) and kind == "num" else None
+        key = ((i, align, kind) if fmt else (align, kind)) + (fill, bold)
+        if key not in cache:
+            cache[key] = self.st.xf(
+                border=True, h=align, italic=kind == "muted", color=GREY if kind == "muted" else INK, bold=bold,
+                fill=fill or (TOTAL_FILL if bold else ""),
+                fmt=(DATE_FMT if kind == "day" else DATETIME_FMT if kind == "date"
+                     else self.st.number_format(fmt)),
+                wrap=kind in ("text", "muted"), indent=0 if align == "center" else 1)
+        return cache[key]
+
+    def _plan(self, t: _Table) -> list[tuple[str, str, float, int]]:
+        """Per column of a table: its letters, alignment, the pixels its words have, and its indent."""
+        plan = t.__dict__.get("_plan")
+        if plan is None:
+            plan = []
+            for i in range(len(t.columns)):
+                align = t.align[i] if i < len(t.align) else "left"
+                indent = 0 if align == "center" else 1
+                plan.append((_col(i), align, _room(self.widths[i], indent) / SAFETY, indent))
+            t.__dict__["_plan"] = plan
+        return plan
+
+    def _body_row(self, t: _Table, r: int, row, rownum: int, data_first: int) -> tuple[str, float]:
+        """Row r of a table's body (its index in this sheet's part of it) as XML on sheet row rownum, and its
+        height: as tall as its longest words. (Called once per row of the longest tables: kept quick.)"""
+        at = r + t.offset
+        bold = at in t.strong if t.strong else False
+        fill_of, muted = t.fill, t.muted
+        cache = t.__dict__.setdefault("_skeys", {})
+        cells, n = [], 1
+        rs = str(rownum)
+        width = len(row)
+        fills = fill_of(at, row) if fill_of is not None else None
+        for i, (letters, _align, room, indent) in enumerate(self._plan(t)):
+            value = row[i] if i < width else None
+            fill = fills.get(i) if fills else None
+            mute = (at, i) in muted if muted else False
+            tv = type(value)
+            key = (i, tv, mute, fill, bold) if tv is not Formula else (i, tv, type(value.value), mute, fill, bold)
+            style = cache.get(key)
+            if style is None:
+                style = cache[key] = self._style(t, i, value, mute, fill, bold)
+            if tv is str and value:
+                text = (value if value.isascii() and len(value) <= MAX_CELL_UNITS and value.isprintable()
+                        else _clean(value))
+                cells.append(f'<c r="{letters}{rs}" s="{style}" t="inlineStr"><is><t xml:space="preserve">'
+                             f'{escape(text)}</t></is></c>')
+                if "\n" in value or not value.isascii() or _ascii_px(value) > room:
+                    n = max(n, _lines(value, self.widths[i], indent=indent))
+            elif tv is int:
+                cells.append(f'<c r="{letters}{rs}" s="{style}"><v>{value}</v></c>')
+            elif tv is float and math.isfinite(value):
+                cells.append(f'<c r="{letters}{rs}" s="{style}"><v>{value!r}</v></c>')
+            else:
+                cells.append(self._cell(i, value, style, rownum, data_first, t.spans))
+                shown = value.value if tv is Formula else value
+                if isinstance(shown, str) and shown:
+                    n = max(n, _lines(shown, self.widths[i], indent=indent))
+        height = _height(n) if n > 1 else ROW_H
+        if height > MAX_ROW_H:
+            height = MAX_ROW_H
+        return f'<row r="{rs}" ht="{height:.1f}" customHeight="1">{"".join(cells)}</row>', height
+
+    def _lazy_rows(self, lz: _Lazy):
+        """A long table's body rows as XML, a batch at a time."""
+        t, rownum, buf = lz.t, lz.first, []
+        for r, row in enumerate(itertools.islice(t.rows, lz.count)):
+            buf.append(self._body_row(t, r, row, rownum, lz.first)[0])
+            rownum += 1
+            if len(buf) >= 1000:
+                yield "".join(buf)
+                buf = []
+        if buf:
+            yield "".join(buf)
+        written = rownum - lz.first
+        t.tally[0] += written
+        if written != lz.count:
+            raise ValueError(f"a table gave {written:,} rows where it said it had {lz.count:,}")
+
+    def chart(self, chart, data: _Table) -> None:
+        """A chart over rows kept free for it, its data table under it."""
+        need = math.ceil(CHART_H / CHART_ROW_H)
+        if self.r + need + 2 + len(data.rows) >= MAX_ROWS:
+            self.moved.append((chart, data))           # workbook() puts it on a sheet of its own
+            return
+        anchor = self.r                    # the next row, counted from 0
+        for _ in range(need):
+            self._next()
+            self._row([], CHART_ROW_H)
+        self.space()
+        self.table(data)
+        self.charts.append((chart, anchor, data))
 
     def _first_block(self):
         for p in self.s.parts:
@@ -513,6 +735,9 @@ class _Writer:
     def build(self) -> None:
         """The parts one under the other, one SPACE_H row between each two (none between the items of a list); a
         heading's own row has room above its words."""
+        if self._built:
+            return
+        self._built = True
         prev = None
         for part in self.s.parts:
             kind = part[0]
@@ -525,11 +750,17 @@ class _Writer:
                     self.heading(part[1], part[2])
                 elif kind == "text":
                     self.words(part[1], part[2], part[3], part[4])
+                elif kind == "chart":
+                    self.chart(part[1], part[2])
                 else:
                     self.table(part[1])
             prev = part[2] if kind == "text" else kind
 
     def xml(self) -> str:
+        return "".join(self.chunks())
+
+    def chunks(self):
+        """The sheet's XML in pieces: a long table's rows are made as they are written."""
         self.build()
         used = self.widths if self.s.document else self.widths[:max(1, max(
             (len(p[1].columns) for p in self.s.parts if p[0] == "table"), default=1))]
@@ -546,47 +777,131 @@ class _Writer:
         merges = (f'<mergeCells count="{len(self.merges)}">' + "".join(f'<mergeCell ref="{m}"/>' for m in self.merges)
                   + "</mergeCells>") if self.merges else ""
         filt = f'<autoFilter ref="{self.filter}"/>' if self.filter else ""
-        return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
-                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-                '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>'
-                f'<sheetViews>{view}</sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>{cols}</cols>'
-                f'<sheetData>{"".join(self.rows)}</sheetData>{filt}{merges}'
-                '<pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/>'
-                f'<pageSetup paperSize="1" orientation="{"landscape" if wide else "portrait"}" fitToWidth="1" '
-                'fitToHeight="0"/></worksheet>')
+        yield ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+               '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+               'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+               '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>'
+               f'<sheetViews>{view}</sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>{cols}</cols>'
+               '<sheetData>')
+        buf: list[str] = []
+        for item in self.rows:
+            if isinstance(item, str):
+                buf.append(item)
+                if len(buf) >= 1000:
+                    yield "".join(buf)
+                    buf = []
+                continue
+            if buf:
+                yield "".join(buf)
+                buf = []
+            yield from self._lazy_rows(item)
+        if buf:
+            yield "".join(buf)
+        yield (f'</sheetData>{filt}{merges}'
+               '<pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/>'
+               f'<pageSetup paperSize="1" orientation="{"landscape" if wide else "portrait"}" fitToWidth="1" '
+               'fitToHeight="0"/>' + ('<drawing r:id="rId1"/>' if self.charts else "") + '</worksheet>')
 
 
 def _ref(name: str) -> str:
     return "'" + name.replace("'", "''") + "'"
 
 
-def workbook(sheets: list, *, widths: dict | None = None, freeze_header: bool = True, **_ignored) -> bytes:
+def _continued(t: _Table, fit: int, widths: list[float]) -> _Table:
+    """The rows of a table past the `fit` that went on its sheet, as a table of their own for the next sheet: the
+    same header, formats, fills and totals, its S.No going on, its columns as wide as on the first sheet."""
+    return _Table(t.columns, _Slice(t.rows, fit, len(t.rows)), t.align, t.muted, True, t.formats, False, t.name,
+                  t.foot, t.strong, t.fill, list(widths[:len(t.columns)]), t.offset + fit, True, t.tally, 0,
+                  t.freeze)
+
+
+def _drawing_xml(charts: list[tuple], first_id: int) -> str:
+    """A sheet's drawing: each chart at its anchor row, CHART_W by CHART_H points."""
+    anchors = []
+    for k, (chart, row, _data) in enumerate(charts):
+        title = escape(_clean(str(getattr(chart, "title", "") or "Chart")), {chr(34): "&quot;"})
+        anchors.append(
+            f'<xdr:oneCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>{int(4 * EMU)}</xdr:colOff>'
+            f'<xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>'
+            f'<xdr:ext cx="{int(CHART_W * EMU)}" cy="{int(CHART_H * EMU)}"/>'
+            f'<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{first_id + k + 1}" '
+            f'name="Chart {first_id + k}" descr="{title}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>'
+            '<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic>'
+            '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+            '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+            f'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId{k + 1}"/>'
+            '</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:oneCellAnchor>')
+    return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' + "".join(anchors) + "</xdr:wsDr>")
+
+
+_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_RELS_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+def _rels(items: list[tuple[str, str, str]]) -> str:
+    """A relationships part: (id, type, target) each."""
+    return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Relationships xmlns="{_RELS_NS}">'
+            + "".join(f'<Relationship Id="{i}" Type="{_REL}/{k}" Target="{escape(tg)}"/>' for i, k, tg in items)
+            + "</Relationships>")
+
+
+def workbook(sheets: list, *, widths: dict | None = None, freeze_header: bool = True, recalc: bool = False,
+             **_ignored) -> bytes:
     """An .xlsx file of `sheets`: Sheet objects, or (name, rows) pairs whose first row is a table's header.
     (widths and freeze_header are for (name, rows) pairs: the widths follow the content and the header stays in
-    view.)"""
+    view.) recalc: the workbook holds formulas; Excel works them out again when it opens it."""
     styles = _Styles()
     used: set[str] = set()
-    made: list[tuple[str, str, _Writer]] = []
+    made: list[tuple[str, _Writer]] = []
+    given: list[tuple[Sheet, str]] = []
     for s in sheets:
         if not isinstance(s, Sheet):
             name, rows = s
             rows = rows or [[""]]
             s = Sheet(name)
             s.table([("" if h is None else h) for h in rows[0]], rows[1:], autofilter=len(rows) > 1)
+        given.append((s, _sheet_name(s.name, used)))
+    # the sheets asked for keep their names (all taken first); a continuation or a chart's own sheet takes a
+    # name none of them has
+    for s, sheet_name in given:
         w = _Writer(s, styles)
-        made.append((_sheet_name(s.name, used), w.xml(), w))
+        w.build()
+        made.append((sheet_name, w))
         # a long table under more words than leave room to keep its header in view: also on a sheet of its own,
         # where its header stays in view
         for t in w.unfrozen:
             if len(t.rows) > SPILL_ROWS:
                 own = Sheet(t.name or "Table")
-                own.table(t.columns, t.rows, t.align, muted=t.muted, autofilter=True, formats=t.formats)
+                own.parts.append(("table", _Table(t.columns, t.rows, t.align, t.muted, True, t.formats, False, t.name,
+                                                  t.foot, t.strong, t.fill, t.widths, t.offset, t.spans, [0])))
                 ow = _Writer(own, styles)
-                made.append((_sheet_name(own.name, used), ow.xml(), ow))
-    names = [n for n, _, _ in made]
+                ow.build()
+                made.append((_sheet_name(own.name, used), ow))
+        # a table longer than a sheet goes on over the next sheets, as many as it needs
+        pending = [(t, fit, w.widths) for t, fit in w.overflow]
+        while pending:
+            t, fit, wd = pending.pop(0)
+            own = Sheet(sheet_name)
+            own.parts.append(("table", _continued(t, fit, wd)))
+            ow = _Writer(own, styles)
+            ow.build()
+            made.append((_sheet_name(sheet_name, used), ow))
+            pending += [(t2, fit2, ow.widths) for t2, fit2 in ow.overflow]
+        # a chart with no room left under the sheet's rows: on a sheet of its own after them, never left out
+        for chart, data in w.moved:
+            own = Sheet(f"{sheet_name[:25].rstrip()} chart", True)
+            own.parts.append(("chart", chart, data))
+            ow = _Writer(own, styles)
+            ow.build()
+            name = _sheet_name(own.name, used)
+            made.append((name, ow))
+            s.moved.append((str(getattr(chart, "title", "") or "Chart"), name))
+    names = [n for n, _ in made]
     defined = []
-    for i, (name, _, w) in enumerate(made):
+    for i, (name, w) in enumerate(made):
         if w.filter:
             a, b = w.filter.split(":")
             ref = re.sub(r"([A-Z]+)(\d+)", r"$\1$\2", a) + ":" + re.sub(r"([A-Z]+)(\d+)", r"$\1$\2", b)
@@ -595,6 +910,13 @@ def workbook(sheets: list, *, widths: dict | None = None, freeze_header: bool = 
         if w.titles:
             defined.append(f'<definedName name="_xlnm.Print_Titles" localSheetId="{i}">'
                            f"{escape(_ref(name))}!${w.titles}:${w.titles}</definedName>")
+    # charts: one drawing per sheet that has any, one chart part per chart
+    drawings: list[tuple[int, int]] = []          # (sheet number, drawing number)
+    n_charts = 0
+    for i, (_, w) in enumerate(made, 1):
+        if w.charts:
+            drawings.append((i, len(drawings) + 1))
+            n_charts += len(w.charts)
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml",
@@ -606,6 +928,10 @@ def workbook(sheets: list, *, widths: dict | None = None, freeze_header: bool = 
                    '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
                    + "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
                              for i in range(1, len(made) + 1))
+                   + "".join(f'<Override PartName="/xl/drawings/drawing{d}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+                             for _, d in drawings)
+                   + "".join(f'<Override PartName="/xl/charts/chart{c}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>'
+                             for c in range(1, n_charts + 1))
                    + "</Types>")
         z.writestr("_rels/.rels",
                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -620,6 +946,7 @@ def workbook(sheets: list, *, widths: dict | None = None, freeze_header: bool = 
                    + "".join(f'<sheet name="{escape(n, {chr(34): "&quot;"})}" sheetId="{i}" r:id="rId{i}"/>'
                              for i, n in enumerate(names, 1))
                    + "</sheets>" + (f"<definedNames>{''.join(defined)}</definedNames>" if defined else "")
+                   + ('<calcPr calcId="191029" fullCalcOnLoad="1"/>' if recalc else "")
                    + "</workbook>")
         z.writestr("xl/_rels/workbook.xml.rels",
                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -628,7 +955,33 @@ def workbook(sheets: list, *, widths: dict | None = None, freeze_header: bool = 
                              for i in range(1, len(made) + 1))
                    + f'<Relationship Id="rId{len(made) + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
                    "</Relationships>")
-        for i, (_, xml, _) in enumerate(made, 1):
-            z.writestr(f"xl/worksheets/sheet{i}.xml", xml)
+        chart_no = 0
+        drawing_of = dict(drawings)
+        for i, (name, w) in enumerate(made, 1):
+            # a sheet's rows go into the zip as they are made: a long table is never held whole as text
+            big = sum(len(p[1].rows) * max(1, len(p[1].columns)) for p in w.s.parts if p[0] == "table") > 15_000_000
+            with z.open(f"xl/worksheets/sheet{i}.xml", "w", force_zip64=big) as out:
+                pending: list[str] = []
+                size = 0
+                for piece in w.chunks():
+                    pending.append(piece)
+                    size += len(piece)
+                    if size >= 1 << 20:
+                        out.write("".join(pending).encode("utf-8"))
+                        pending, size = [], 0
+                if pending:
+                    out.write("".join(pending).encode("utf-8"))
+            if i in drawing_of:
+                d = drawing_of[i]
+                z.writestr(f"xl/worksheets/_rels/sheet{i}.xml.rels",
+                           _rels([("rId1", "drawing", f"../drawings/drawing{d}.xml")]))
+                z.writestr(f"xl/drawings/drawing{d}.xml", _drawing_xml(w.charts, chart_no + 1))
+                z.writestr(f"xl/drawings/_rels/drawing{d}.xml.rels",
+                           _rels([(f"rId{k}", "chart", f"../charts/chart{chart_no + k}.xml")
+                                  for k in range(1, len(w.charts) + 1)]))
+                from .charts import chart_xml
+                for chart, _row, data in w.charts:
+                    chart_no += 1
+                    z.writestr(f"xl/charts/chart{chart_no}.xml", chart_xml(chart, name, data.first_row))
         z.writestr("xl/styles.xml", styles.xml())
     return buf.getvalue()

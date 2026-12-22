@@ -21,6 +21,7 @@ dependencies = [
     "lark>=1.1,<2",
     "RTFDE>=0.1.2,<0.2",
     "pypdf>=7.3,<8",
+    "xlrd>=2.0.1,<3",
 ]
 
 [project.optional-dependencies]
@@ -47,4 +48,6 @@ markers = [
     "check_repair: Check sends a reply back, drops and notes what it could not find (config.ASK_CHECK_REPAIR on)",
     "in_depth: the site fixture asks In depth and presses Start, the one mode still planned into lists and tables",
     "planned: the site fixture starts questions on the manager to be planned and read as Moderate reads (engines)",
+    "no_depth_choice: the site's routing: the API ignores a Moderate / In depth choice (config.ASK_DEPTH_CHOICE off)",
+    "slow: a long test (a workbook past Excel's row limit); part of the suite, skip with -m 'not slow' when in a hurry",
 ]

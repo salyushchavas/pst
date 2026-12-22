@@ -1,0 +1,725 @@
+# Ask: build progress
+
+This is the live log of the build. Every stage adds its entry here before the next stage starts. The
+requirements are in `ask-requirements.md` and the plan in `ask-architecture.md`.
+
+## Before the build (2026-12-21)
+
+- **The cause of the 2-person answer (read-only audit).** The agent's room allowed about 5 lookups. The big
+  workbook takes 4 read_file parts, and the AI had to re-type every row, with no completeness check.
+  Spreadsheet text has a leading-cell bug and skips hidden sheets. In depth re-sends the whole running answer
+  every round and sends each attachment once per conversation; its estimate of 24.9M tokens, $5.96 and 1 h 51
+  min comes from that.
+- **Done earlier, not yet committed:**
+  - A table row opens only its own email, in a new tab.
+  - The Sources list under answers is removed.
+  - The agent's lookup limit on a paid plan is raised from 8 to 16 steps.
+- **Baseline test suite:** 11 failing, 5,034 passing and 11 skipped.
+  - 8 of the failures encode the old 8-step limit or the old SYSTEM size.
+  - 3 are timing tests in tests/test_ask_table.py.
+
+## Stage 1: spreadsheets (done 2026-12-22)
+
+- **First pass:**
+  - Built `pstviewer/sheets.py`, the index tables sheet_tabs and sheet_rows (index VERSION 3; v2 indexes are
+    still read but rebuilt), a preindex "sheets" stage, `DocPool.sheets`, and `tests/test_sheets.py` with 32
+    tests.
+  - On the test mailbox: 132 xlsx files give 620 tabs and 9,674 rows (4,160 distinct) in about 4 s.
+  - 19 hidden tabs holding 1,062 rows were never visible to the AI before.
+  - 20 .xls files were still unreadable.
+- **Completion (owner's additional requirements 1, 5 and 7):**
+  - New formats: .xls/.xlt through xlrd 2.0.2 (new dependency, BSD). .xlsb with the standard library (pyxlsb was
+    rejected: it writes parts to temporary files, has no byte budget, and reads neither date styles nor hidden
+    sheets). .ods/.ots/.fods with the standard library, with repeated rows and cells capped. Also .xltx/.xltm.
+    - Dates read as dates. A file is read as what its bytes are, whatever its name. Locked, damaged and capped
+      files say so in a status.
+    - These formats now have text in att_text, and `_is_tracker` checks them too.
+  - Several tables in one worksheet are found with a generic method:
+    - Tables stacked with blank rows, a new header row, or titled sections between them.
+    - Tables side by side with blank columns between them.
+    - Two header rows.
+    - Titles, notes and "Label: value" blocks are kept as text segments.
+    - Totals are flagged "summary" and kept.
+    - New index table sheet_tables. sheet_rows gains a segment and a role, so every non-empty row is kept.
+    - Index VERSION 4, so existing indexes are rebuilt. A sheet that is one table reads as before.
+  - Audit fixes:
+    - Rows with empty first cells keep their columns (`doctext.split_row`).
+    - Tracker rows name their sheet.
+    - Each table uses its own header, and a title is never taken as the header.
+    - `_is_tracker` checks the first 10 lines of every sheet.
+  - Failing tests:
+    - Real regression: the system prompt had grown, so the free plan lost its third lookup. The tracker rule is
+      now sent to paid plans only (`askagent.system(size)`).
+    - Two step-count tests now take the count from the plan.
+    - Environmental: the 3 timing tests also failed at HEAD under outside machine load. They now take the best of
+      3 cold runs in CPU time, with the same bounds.
+- **Tests:**
+  - New: tests/test_sheet_formats.py (31), tests/test_sheet_segments.py (20), and byte-level writers in
+    tests/sheet_files.py. The writers were checked against LibreOffice and pyxlsb in a scratch folder.
+  - Changed tests carry their reason in the test.
+  - Full suite: **5,098 passed, 11 skipped, 0 failed**. After the verifier fixes: **5,107 passed, 11 skipped, 0
+    failed**.
+- **Measured on the test mailbox (read-only, the index was not rebuilt):**
+  - 20 distinct .xls files: all read, 0 failures, 40 tabs (14 empty), 1,087 rows. 14 of these tabs hold more
+    than one table.
+  - 132 .xlsx files: 801 tables in 586 tabs with rows.
+    - 156 tabs hold more than one table.
+    - 735 rows sit outside any table, kept as text.
+    - 577 total rows are flagged.
+    - 106 files are now flagged as trackers (51 before).
+  - Reading all 152 files takes 1.3 s of CPU time (largest file 0.11 s).
+- **Verifier fixes (S1 to S5):**
+  - Fixed S1: two tables stacked with a blank row between them are now split when the second starts with a row
+    of new column names. Before, the second header was read as a data row and its rows took the first table's
+    labels.
+    - The split needs one of two signs: the values under the new row are of other kinds, or the row puts words
+      where the table had numbers or dates and numbers or dates follow again.
+    - A row of words over more rows of words stays data, because a record read as a header would be lost from
+      the table's rows.
+    - Spreadsheet text now has an empty line where the sheet has blank rows, so the tracker text splits tables
+      at the same places as the index.
+  - Fixed S2: a one-column cover sheet (a title over "Label: value" lines) is now text, not a list named by its
+    title.
+  - Fixed S3: an OpenDocument cell whose text is only in its value attribute is no longer dropped.
+  - Fixed S4: the text and the index now read a misnamed file the same way. An .ods named .xlsx used to have no
+    text; comma-separated text named .xlsx, .ods or .xlsb used to fail.
+  - Fixed S5: a sheet with many blank columns now costs about as much as its cells. Two crafted sheets went
+    from 17 s to 3 s and from 13 s to 2 s of CPU time.
+  - Nothing was rejected. Tests were added for each fix. One test changed on purpose: the roster text now
+    has an empty line for its blank row.
+- **Measured after the fixes (read-only, aggregates only):**
+  - The verifier's count of likely missed splits went from 29 to 0.
+    - 44 tables are new (852 to 896), and 208 rows now carry their own table's header.
+    - The 44 new headers have 8 distinct signatures, and none of them appears as a data row anywhere in the
+      mailbox.
+  - Every non-empty row is still kept, with 12,165 rows before and after.
+  - .xls: 61 tables. .xlsx: 835 tables. 184 tabs hold more than one table. 829 rows are kept as text.
+  - Reading all 152 files takes 1.2 s of CPU time.
+- **Verifier fixes, round 2 (F1 to F4):** all four were confirmed with made-up sheets, and all four were fixed.
+  Nothing was rejected.
+  - Fixed F1 (blocker): the claim above that every row was kept was wrong for the index. A band cut at a spacer
+    column could continue the same table from both sides. The table then got each row twice as two half rows,
+    and INSERT OR REPLACE kept only one half.
+    - Such blocks are now joined back into one block.
+    - A table merges any second part of a row it already holds.
+    - sheet_rows is written with plain INSERTs. A repeated key would mark the tab failed/duplicate_rows, never
+      overwrite.
+  - Fixed F2 (major): a first record with a word where a date or number goes (TBD, Pending, N/A) is no longer
+    taken as the header with the real header made a title.
+    - The two-header-rows rule now needs group names (fewer cells, or a repeated name).
+    - It also needs a lower row with no number over numbers.
+  - Fixed F3 (major): OpenDocument repeats now share one budget for the whole file (1,000,000 made cells).
+    Before, the caps were per sheet.
+    - A crafted 1 KB file of 16 sheets used to add 849 MB to the index in 128 s. It now adds 21 MB in 6 s, and
+      every sheet says truncated/repeat.
+  - Fixed F4 (minor): the line-up rule compares a block cut from a wider table against that table's header over
+    the block's columns.
+    - A row is never a new header when it holds a number or date where the column holds those, or when it only
+      fills word columns the header already names.
+  - Tests: 15 new tests in test_sheet_segments, test_sheets (end to end through preindex) and
+    test_sheet_formats. Each fails on the code before the fixes.
+  - Full suite: **5,122 passed, 11 skipped, 0 failed**.
+- **Measured after round 2 (read-only, aggregates only):**
+  - Before: 1 tab had 31 duplicated keys, and 265 of 88,272 non-empty cells would have been dropped. After: 0
+    duplicated keys and all 88,272 cells stored.
+  - The verifier's suspect count (a header right under an equally wide header-like text row) went from 67 to 0.
+  - 58 rows became headers, and all of them are rows of column names only.
+  - 66 rows stopped being headers. 50 of these held a number or date (records).
+  - .xls: 60 tables. .xlsx: 815 tables. 171 tabs hold more than one table. 750 rows are kept as text.
+  - Reading all 152 files takes 0.96 s of CPU time.
+  - Seeded fuzz of 5,000 spacer-column sheets: duplicated keys went from 3 to 0, and records taken as headers
+    from 458 to 149.
+- **Open issues:**
+  - A full-width band under two side-by-side tables matches neither of them, so it starts a new table. Its first
+    record may then become a header. This was seen only in random fuzz.
+  - A band whose two sides fill different rows (less than 75% overlap) under one header row is still split
+    side by side.
+  - Not split: a new all-text header with no blank row above it, and a form-like row with only one row under
+    it before the next blank row. Both stay data rows, so nothing is lost.
+  - Tracker text shows two blank rows as one empty line.
+  - A one-cell row inside a table (a sub-heading) stays a data row.
+  - Totals in .xls are found only by their label or position, not by formula.
+  - .numbers files are reported as unsupported.
+
+## Memory requirement added (2026-12-21)
+
+- The owner approved a persistent session memory, kept out of the LLM. See ask-requirements.md section 8 and
+  ask-architecture.md "Memory layers".
+- Stage 2 built L2, the result sets. The other stores (L3 to L7) and their APIs are stage 2b, done before stage
+  4. Collect writes facts per batch in stage 4, and every turn is connected to memory in stage 6.
+- An evaluation of external frameworks (Supermemory, Mem0, Zep/Graphiti, Letta, local semantic options) is
+  running. Its result will go into docs/memory-frameworks.md.
+
+## Audit finished (2026-12-21)
+
+- **In depth's real cost.** Measured over all 3,106 conversations with no AI, today's In depth sends 14.87M tokens
+  in 984 rounds that run one after another. The start card's 24.9M came from sampling 24 conversations.
+  - Sending each attachment once per ask, using big rounds and never re-sending the running answer brings it to
+    about 9.05M tokens.
+  - Stage 6 builds read_all this way, and estimates will use exact indexed sizes instead of a sample.
+- **Prices.** Groq's model page now lists $0.33 per 1M input tokens, $0.17 per 1M cached input and $0.71 per 1M
+  output. The app's defaults are still $0.15 and $0.60, and stage 6 updates them.
+  - Groq caches repeated prompt beginnings automatically (half price), so fixed text goes first in every request.
+- **Patterns borrowed from the frameworks reviewed (DocETL, LOTUS, Docling and others), with no new
+  dependencies:**
+  - Line-numbered extraction, where the AI returns line ranges and code takes the exact text.
+  - A quote check for every value.
+  - A selective second pass asking "anything missed?".
+  - Exact-key de-duplication before any AI matching.
+  - Caching by (prompt hash, source hash).
+
+## Memory frameworks evaluated (2026-12-22)
+
+See docs/memory-frameworks.md.
+- **Verdict: no external framework is adopted.**
+  - Each candidate either sends data out (Supermemory's cloud, Zep, the Mem0 Platform, Memori) or ships closed
+    binaries or default telemetry.
+  - None has a measured advantage on mailbox retrieval or counting.
+  - Their extraction adds paid AI calls on every write.
+- **We keep our own SQLite memory and borrow these ideas:**
+  - Fact timestamps.
+  - Typed fact links (updates, extends, derives); a derived fact is never used as evidence.
+  - Facts and notes searchable through FTS5.
+  - Forgetting by exact id only.
+  - A two-part memory brief.
+- **A local semantic search layer is optional.** It ships only if a local measurement shows it finds more than
+  keyword search does.
+
+## Stage 5: charts and files (2026-12-22)
+- Built in a separate copy, checked twice and fixed twice, then copied into the main checkout. 396 tests pass there.
+- New modules:
+  - charts.py: chart specs, a fixed colour order, SVG drawing and native Excel/Word charts.
+  - formulas.py: same-row Excel formulas. Values are computed the way Excel computes them; a check in LibreOffice found 0 differences in 631 formulas. Errors become #NUM! instead of failing the file.
+  - artifacts.py: make_file builds xlsx, csv, pdf and docx with several sheets, totals, highlights and charts.
+- The 5,000-row caps on PDF and Word are gone. Very long tables carry on to a second sheet, and the row counts are checked after writing.
+- Open: PDF text is cp1252 only (needs an embedded font). Memory for 300k-row sorted or split files is about 240 MB. Stage 6 wires make_file into the agent.
+
+## Stage 2: chat workspace, result sets, dataset views and the SQL tool (2026-12-22)
+- **Where results live.** A chat is a chain of asks (each follow-up keeps the ask it was typed after). Its id is
+  the first ask's id, now stored in every new ask; older asks find it by walking the chain. Each chat has one
+  workspace file, `<session>/chats/<chat id>/workspace.db`. Follow-ups share it, other chats cannot see it, it is
+  removed with the session, and it is removed with the chat's last ask. Asks made before this keep working
+  without one.
+- **New modules:**
+  - workspace.py: result sets and the SQL tool.
+  - values.py: deterministic parsing of numbers, money, dates, names and regular expressions. SQL uses it now,
+    and the Python sandbox will use it in stage 3.
+- **Result sets.**
+  - Each one is an immutable named table with a catalog row: name, title, columns, row count, who made it and
+    from what, created, state, column summaries and a content hash.
+  - Every row keeps its sources (email ids, files, spreadsheet rows), and each cell can keep its own sources and
+    a flag (ok, missing, by_name, conflict, unverified).
+  - Rows are written as they stream and read page by page.
+  - The only caps are safety caps of 20,000,000 rows and 2 GB of data per result, so one query cannot fill the
+    disk. Reaching either is reported, never silent.
+- **Views for SQL.** Emails (with whole bodies and the user's own day), recipients, attachments, full-text search,
+  files, sheets, spreadsheet tables, rows and cells (by column name), people, contacts and people found in
+  documents. A short generated description tells the AI what is there.
+- **The SQL tool.**
+  - It runs one SELECT or WITH statement over the dataset and the chat's results. The databases are attached
+    read-only before any check is set.
+  - An authorizer allows only reads, functions and recursive queries. Writes, ATTACH, PRAGMA, transactions,
+    schema changes and extension loading are refused.
+  - Each query has a time limit, a small memory budget and helper functions for dates, money, names and patterns.
+    The time limit also stops a regular expression that is still searching (see the verifier fixes below).
+  - The whole output is saved as a new result. Its `_src` column carries the evidence through joins and grouping.
+  - The AI gets a masked preview with per-column counts, ranges and sums.
+- **Tests:**
+  - 180 new tests: values (88), result sets and chats (40) and SQL (52), plus 1 Manager test.
+  - Escape attempts are all refused, with the source files unchanged byte for byte: ATTACH, PRAGMA, writes
+    through CTEs, temp tables, several statements, load_extension, file functions, raw pages, huge values and
+    unsafe patterns.
+  - Recursive bombs and huge cross joins stop at the time limit and save nothing.
+  - A 1,000,000-row result is saved whole with bounded memory.
+  - Chats are isolated from each other.
+  - Full suite at the end of the stage: 5,472 passed, 11 skipped, 0 failed.
+- **Measured on the test mailbox (read-only, aggregates only; a fresh version 4 index was built in a scratch
+  folder; the machine was very heavily loaded, so CPU times are given):**
+  - Emails per month: 33 months and 6,256 emails, in 0.08 s of CPU time.
+  - Rows per spreadsheet table: 862 tables with 10,432 records. The median table has 6 rows and the largest
+    has 113.
+  - Every spreadsheet record joined to the emails that carry it: 13,508 rows from 188 emails, each with both
+    references, in 0.23 s of CPU time.
+  - 88,272 non-empty cells, the same count stage 1 stored.
+  - Saving the whole emails view with bodies takes 1.4 s of CPU time.
+  - A 1,000,000-row result costs about 5.5 s of CPU time.
+- **Open issues:**
+  - The memory stores beyond result sets (facts, notes, calculation log, working memory, turns, recall and the
+    memory brief) are a separate step. Their per-chat tables belong in the same workspace file.
+  - (Corrected by the verifier fixes below: the regular expression checks did not refuse every exponential
+    pattern, and an allowed pattern could run far past the time limit.)
+  - A query that reads a body longer than 32 MB fails with a clear message.
+
+## Stage 2 verifier fixes (2026-12-22)
+An independent verifier found 10 problems in stage 2. All 10 were confirmed and fixed.
+- **Regular expressions can no longer run past the time limit (major).**
+  - The checks missed exponential patterns nested under a small bound, such as `(\w+\s?){1,10}`. They now refuse
+    any part of variable length, and any choice of alternatives, inside a repeat, whatever its bound.
+  - Checks alone cannot bound the time: even `\w+@` is quadratic on long text. Every search now has a hard limit.
+    On the main thread, where ask jobs run their tools, a timer signal stops the search. On other threads, the
+    search runs in a helper process that is killed at the limit.
+  - A query given 1 s used to run for minutes; it now stops at about 1 s, on and off the main thread.
+- **No silent loss of evidence (major).**
+  - Sources that src_union() cannot keep, past 50,000 in one row, are counted and reported to the AI.
+  - Per-cell evidence and flags follow renamed columns (`amount AS "Amount (USD)"`). In a join of two results,
+    the second result's cells follow its renamed columns (`amount_2`).
+  - Evidence that no output column carries, such as a computed column, is counted with its flags and reported.
+- **Smaller fixes.**
+  - Names that would hide SQLite's table functions or raw tables (json_each, items, pragma_...) can no longer be
+    taken by a result. Before, a result named json_each broke the sheet_cells view for the rest of the chat.
+  - The record of how a result was made is always valid JSON, and it keeps the whole query.
+  - run_sql returns refusals (too many columns, another write in progress) instead of raising them.
+  - Column summaries count distinct values within one memory budget per result. A wide result's memory went
+    from 413 MB to 52 MB, and -1 and -2 now count as two values.
+  - For chats made before chat ids were stored, deleting the first ask no longer deletes the workspace that its
+    follow-ups still use.
+  - The schema text tells the AI to prefer JOIN or NOT IN over correlated subqueries.
+  - The architecture's stage table now lists the memory stores (L3 to L7) as stage 2b.
+- **Tests:** 38 new regression tests (values 11, workspace 15, SQL 12); 218 in the stage's files, all pass.
+  Full suite: 5,511 passed, 11 skipped, 0 failed.
+- **Measured on the real mailbox (read-only, aggregates only, machine heavily loaded):**
+  - The orphan-record check took 317 s as NOT EXISTS. It takes 0.16 s as NOT IN, the form the schema text now
+    suggests.
+  - A regular expression over every email body takes about 1.0 s with the limit in place, on and off the main
+    thread. A slow pattern given 2 s stopped at 2.08 s.
+- **Open issues:**
+  - Off the main thread, a search over long text costs one round trip to the helper process.
+  - Computed columns do not inherit their source column's cell flags. Their evidence is reported as not kept.
+
+## Stage 2 verifier fixes, round 2 (2026-12-22)
+A second independent check found 10 problems. All 10 were confirmed in the code and fixed.
+- **Memory and time are bounded by bytes, not rows (major).**
+  - The email-body helper inflated any blob a query built, with no limit: 200 MB inflated grew memory by 606 MB.
+    It now has a random name on each connection, so only the dataset views can call it, and it stops at the 32 MB
+    value limit.
+  - cell() cached up to 4,096 headers of any size: 40 headers of 5 MB held 784 MB. Only headers up to 8 KB are
+    cached now, and only short rows are kept between calls.
+  - Rows were fetched and buffered 2,000 at a time whatever their size, and the time limit was checked once per
+    batch. Batches now start at one row and grow to about 32 MB of data. The writer flushes by bytes, the time
+    limit is checked after every row, and wide rows are hashed without repr().
+    - 60 rows of 8 MB with a 2 s limit: from 21 s and 2,400 MB down to 2.0 s and 76 MB.
+    - 200 rows of 1,000,000 characters with a 1 s limit: from 4.3 s down to 1.0 s.
+  - SQLite's heap is capped at 1 GB for the process, so a single row of many 32 MB values fails with a clear
+    message instead of filling memory.
+- **Cell evidence follows values, not names (major).** Each cell's evidence now keeps a short fingerprint of the
+  value it is for. A query carries it only to an output column that still holds that value. Before, swapped
+  names, coalesce() from another table and literals kept evidence that described another value. Evidence a query
+  writes by hand is not kept. Everything not kept is counted and reported.
+- **Smaller fixes.**
+  - The content hash covers the column names.
+  - Values past a result's last column are counted and reported.
+  - Regular expressions search the whole text, not only its first 2,000,000 characters.
+  - Exponential patterns inside atomic groups and possessive repeats are refused.
+  - A query waits for another writer only within its own time limit, and says so clearly.
+  - A new items view holds every item of any kind: calendar items, tasks, contacts and notes, with start, end,
+    location and recurrence.
+  - Saved results have storage budgets: 8 GB per chat, 32 GB per upload, and never past the disk's reserve.
+  - The stale line above about stage 2 and the memory stores is corrected.
+- **Tests:**
+  - 25 new regression tests: values 7, workspace 6 and SQL 12.
+  - One old test was changed on purpose: the list of views now includes items. The made-up test mailbox gained
+    one calendar item.
+  - All 243 tests in the stage's files pass, and so do the 47 in test_ask_sessions.py.
+  - Full suite: 5,536 passed, 11 skipped, 0 failed (824 s).
+- **Measured on the real mailbox (read-only, aggregates only, machine load about 115; CPU times):**
+  - The counts are unchanged:
+    - 33 months and 6,256 emails, in 0.05 s;
+    - 862 tables and 10,432 records, in 0.06 s;
+    - 13,508 records joined to their emails, every one with its sources, in 0.20 s.
+  - The items view: 4 kinds and 6,259 items, 9 of them with a start time.
+  - Saving the whole emails view with bodies takes 1.1 s.
+  - 10,000 cells of evidence pass through a rename, with none lost.
+  - Peak memory of the whole measurement was 115 MB, down from 202 MB.
+  - A 1,000,000-row result still takes 5.5 s.
+- **Open issues:**
+  - The SQLite heap cap applies to the whole process and can only be lowered. Nothing else in the app comes close
+    to it.
+  - Evidence does not follow a value that a query changes, even trivially (upper(), CAST). It is reported as not
+    kept.
+  - Storage budgets compare approximate data sizes with the files on disk.
+
+## Stage 8 started (2026-12-22)
+- Runs in a separate copy, alongside round 1 (stage 2 is in progress). The copy starts from a snapshot of the current main code, so the merge applies only stage 8's own changes.
+- Plan:
+  - Measure which attachments are still unreadable, using counts only.
+  - Add small readers for those formats.
+  - Add an optional OCR hook, used when tesseract is present.
+  - Report what can't be read, by count.
+  - Re-measure on a copy of the index.
+
+## Stage 8: formats (2026-12-22)
+- Checked twice and fixed twice (14 findings, all fixed with tests), then merged into the main checkout. 498 related tests pass.
+- Measured on the real index (counts only). Before this stage:
+  - 419 attachment files (979 rows) were skipped silently: pictures, 26 old .doc files, .eml and others.
+  - 6 ".txt" files were really pictures and were indexed as garbage text.
+- Now every attachment file gets an index row, so 0 are skipped silently.
+- New readers:
+  - old Word .doc (cfb.py, worddoc.py)
+  - .eml and .msg, with their attachments (mailfile.py)
+  - zip archives, with bomb and traversal limits
+  - ODT and ODP
+  - file type detected from the first bytes
+- OCR is optional (ocr.py): it runs only if tesseract is installed and is off with PSTV_OCR=0. It is untested with a real tesseract.
+- readability.py reports what was not read, by reason. Stage 6 wires it into the agent.
+- Still unread (counted): 395 picture files, 190 scanned PDF/docx (both need OCR), and 45 attached Outlook items with no data from pypff. Also emz, mso, .ppt, winmail.dat and 7z/rar.
+- Suggested for the Dockerfile, not applied: `apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng`.
+
+## Stage 2 done; stage 2b (memory) started (2026-12-22)
+- Stage 2 added the chat workspace, result sets, read-only dataset views and the read-only SQL tool.
+  - Two rounds of checks found 20 problems, all fixed. They included runaway regular expressions and helpers with no memory limit.
+  - Full suite: 5,536 passed, 0 failed.
+- Stage 2b is building the memory stores in a separate copy while stage 3 (the Python sandbox) runs in the main checkout:
+  - facts with evidence, kept session-wide
+  - notes reused by hash
+  - per chat: a calculation log, working memory and the conversation word for word
+  - search over all of these with FTS5
+  - memory_brief, and forget by exact id
+
+## Stage 3: sandboxed Python engine (2026-12-22)
+- Built, with no AI involved:
+  - `sandbox.py`: the parent side. `run(code, inputs, limits)` returns a Result. `save_results` stores the run's tables and charts in the chat.
+  - `sandboxrun.py`: the child runner.
+  - `sandboxos.py`: the OS layer.
+- Each run gets a separate Python process in isolated mode:
+  - a cleared environment;
+  - a fresh folder that holds only its inputs, as JSON lines;
+  - the job sent over stdin.
+- Layers:
+  - Resource limits: wall time, CPU, memory, file size, open files, files, folder size, threads, output size and no core dumps. Memory is watched by the parent because RLIMIT_AS does not work on macOS.
+  - Dangerous modules and os functions are removed before the user's code starts.
+  - An audit hook, installed before the user's code, blocks network, subprocesses, ctypes and file access outside the folder. Read-only access to the Python installation is allowed. Paths are checked after resolving symlinks.
+  - A stand-in sqlite3 module refuses ATTACH, extensions and unsafe PRAGMAs.
+  - An OS layer, in force before the child's Python starts (changed by the verifier fixes below):
+    - macOS: a Seatbelt profile, applied by starting the child under `sandbox-exec`.
+    - Linux: no_new_privs, seccomp-BPF and Landlock, applied by a launcher that then execs the runner.
+- Every run records its OS layer, the limits it hit, and every blocked attempt, even when the code catches the error.
+- `PSTV_SANDBOX_STRICT=1` refuses to run without an OS layer that isolates files (seccomp alone is not enough).
+- Inside the sandbox:
+  - `table`/`rows` return rows with `_src`; there are also `columns`, `save_table` (keeps `_src`), `chart`, `db`/`sql` and the values.py parsers.
+  - Most of the standard library is available.
+- `charts.py` now has its own `escape()`. The one it imported pulled the network stack into the sandbox.
+- Tests: 54 new tests, all passing. The full suite: 5,685 passed, 11 skipped, 0 failed (948 s).
+  - test_sandbox.py (24): group and sum, median, percentage growth, a regression forecast, 10,000 rows, unicode, workspace round trip, errors and output caps.
+  - test_sandbox_escape.py (20): about 55 escape attempts, all blocked and reported.
+    - Attempts include a local listener (it received nothing), urllib, /etc/passwd, a mail.db by absolute path, planted symlinks, a fake secret in the environment, subprocess/os.system/posix_spawn, ctypes three ways, _posixsubprocess and writing outside the folder.
+    - Also tested: an infinite loop, memory bombs, a fork bomb, a huge print, deep recursion and many threads.
+    - On macOS, a further test runs the same attempts against Seatbelt alone, with the hook off.
+  - test_sandbox_os.py (10): runs the seccomp program in a small BPF interpreter, and checks the Landlock rules and the Seatbelt profile.
+- Measured while the machine's load average was 60 to 110:
+  - Startup takes about 0.27 to 0.40 s.
+  - A 10,000-row group and sum takes 0.57 s.
+  - On a copy of the real index (aggregates only), about 9,800 spreadsheet records from 862 tables took 2.0 s (0.35 s CPU), with a peak of 38 MB.
+- Open issues:
+  - The Linux layers have not been run on a real kernel; only their builders are tested. The syscall tables are written by hand. Whether Docker and Railway allow seccomp and Landlock is unknown. Check the recorded layer on the first deploy before turning on strict mode.
+  - Windows has no OS layer, and its launch and memory watch are untested.
+  - On Linux, os.stat can still read metadata outside the folder; on macOS, Seatbelt limits it.
+  - Memory can overshoot the limit by up to about 70 MB before the kill.
+  - The thread cap counts thread starts, not live threads.
+  - Not wired into the agent yet; that is stage 6.
+
+## Stage 3 verifier fixes (2026-12-22)
+The verifier found 9 problems (4 major, 5 minor). All 9 are fixed, and so are 3 more holes of the same kind found
+while fixing them. Each has a regression test.
+- **The OS layer now holds before Python starts, and ctypes is never loaded where the code runs (F2, major).**
+  - Before, ctypes in the child left its C types reachable, which allowed raw memory reads and writes with no
+    audited call.
+  - macOS: the child is started under `sandbox-exec` with the run's profile. The profile now allows listing "/"
+    (needed at start) and running the interpreter, and nothing else.
+  - Linux: a launcher applies no_new_privs, Landlock and seccomp, then execs the interpreter.
+    - Seccomp therefore allows execve.
+    - Landlock lets only the interpreter and its loader run, and the library folders are readable.
+- **The sqlite stand-in no longer leaks real connections (F1, major).**
+  - Reading row_factory gives back the code's own function.
+  - iterdump uses the dump function kept at start, so a planted `sqlite3.dump` module is never called.
+  - Found while fixing:
+    - Every broker name must be exactly a string. A str subclass had reached a real cursor's `.connection`.
+    - connect() options must be plain values. The code's objects had run while a connection was being made.
+    - Module specs are copied from values read once. A spec that changed its name loaded `_ctypes`.
+    - Error formatting no longer runs the code's `__str__` while frames are open.
+- **Status comes over a pipe, not a file (F3, major).**
+  - The layer is taken only from lines written before the code starts.
+  - Each line starts on a fresh line, so partial junk cannot swallow a real line.
+  - The last line carries a nonce the code never sees. A run without it is reported as "StatusLost" and not
+    trusted.
+- **Strict mode needs an OS layer that isolates files (F4).** Seccomp alone is refused, and the AI's text says when
+  files are guarded by the Python layer only.
+- **Priority calls (F5).** setpriority and the CPU affinity and scheduling calls are removed for the code. On Linux,
+  seccomp allows these and prlimit64 only for the process itself.
+- **Values (F6).**
+  - Rows with number keys keep their values.
+  - Big integers and long decimals are kept exactly as text, and each case is counted.
+  - Every conversion count is shown to the AI and stored in the result set's note and stats.
+- **Per-cell evidence travels (F7).** It reaches the code as `row["_cells"]` and is saved back for cells whose value
+  the code did not change. Cells whose value changed are counted.
+- **Sources pass through whole (F8).** The workspace caps them and counts what it cuts.
+- **Limits (F9).** The thread and file caps now show in limits_hit.
+- When the OS layer cannot start Python at all, a run that is not strict is retried once without it and says so.
+- **Tests:**
+  - 25 new: test_sandbox.py +3, test_sandbox_escape.py +14, test_sandbox_os.py +8. Most new escape tests run with
+    the OS layer off, so the Python layer is shown to hold by itself.
+  - All 9 verifier probes now fail.
+  - Full suite: **5,710 passed, 11 skipped, 0 failed** (984 s, load average about 76).
+- **Measured:**
+  - Startup is best 0.148 s (was 0.27 s). A 10,000-row run takes 0.72 s.
+  - On the real-index copy (aggregates only): 9,839 records from 862 tables, 1.87 s, peak 35 MB, 0 blocked.
+- **Open issues:**
+  - The Linux launcher, its exec under Landlock, the new seccomp argument rules and Linux start-up have still not
+    run on a Linux kernel; only the builders and the exec chain (through the launcher on macOS) are tested. If
+    Landlock stops the exec'd Python from starting, a non-strict run falls back to no OS layer, with a note. Check
+    res.os_layer and res.notes on the first deploy.
+  - At the OS level the code could re-exec the interpreter, after first beating the Python layers. It would get a
+    Python with no hook, still under every OS layer.
+  - The race between the hook's path check and the open is left to the OS layer.
+
+## Stage 2b: memory (2026-12-22)
+- Merged into the main checkout; 320 related tests pass.
+- Two rounds of checks found 12 problems, all fixed with tests. The second fix round was not re-checked; the final review covers it.
+- New files:
+  - memory.py: session-wide facts and entities, with evidence, four timestamps, updates/extends/derives links, contradictions kept, and exact-key dedup. Also notes keyed by prompt hash + source hash.
+  - chatmemory.py: per-chat calculation log, full tool results per ask, and verbatim turns.
+- Search:
+  - recall uses FTS5. User text is always quoted.
+  - memory_brief stays within its token budget and every line has an id.
+  - fetch and forget work by exact id only.
+- Writes:
+  - Batches are atomic and idempotent.
+  - The ingest queue survives a crash. A writer killed partway through 8,000 facts resumes with exact counts.
+- Stage 6 wires it in: the brief in each request, recall/fetch/forget tools, and saving turns, steps, calculations and notes. The masker runs before anything goes to the AI.
+
+## Stage 4 started: collect (2026-12-22)
+- Runs in a separate copy, from a snapshot that includes stages 1, 2, 2b, 5 and 8.
+- Records go to a workspace result set, and memory facts are written per batch.
+- It includes:
+  - adaptive search expansion and an audit of rejected sources;
+  - an exhaustive fallback when the budget allows;
+  - recall reported separately from coverage;
+  - identity and value checks (line-numbered spans, a quote check, exact-key merge);
+  - estimates from exact sizes, with continue to resume.
+- Up to 3 rounds of checks against made-up ground truth, using a deliberately imperfect scripted AI.
+
+## Stages 6 and 7 started in parallel (2026-12-22)
+- The owner asked for speed, so the build no longer waits for stages 3 and 4.
+- docs/ask-answer-contract.md fixes the answer shape both stages build against:
+  - marker lines with blocks;
+  - paged /results and /files routes;
+  - progress counts;
+  - an estimate card with Continue.
+- Stage 6 wires python and collect through small adapters. They point at the real modules when stages 3 and 4 merge.
+- Stage 7 is tested against a fake backend with Playwright.
+
+## Stage 3 verifier fixes, round 2 (2026-12-22)
+The second verifier found 6 problems: 1 blocker, 2 major and 3 minor. All 6 are fixed. Four more holes of the same
+kind were found while fixing them and are fixed too. Each fix has a regression test, and each new test fails on the
+code from before the fix.
+- **The code could get the hook's own frames (B1, blocker).**
+  - Frames are not audited once held: their locals and the frames above them can be read freely.
+  - Through `gc.garbage` with DEBUG_SAVEALL, the code got the hook's frames. From them it reached the real
+    SQLite connections (it switched the authorizer off and read a database outside the folder) and the original
+    module creator (`_ctypes`, raw memory writes). It could also silence block reports.
+  - Every route to a frame is now shut:
+    - DEBUG_SAVEALL is refused, and `gc.garbage` is an empty list.
+    - Signal handlers may only be the defaults. A handler is called with whatever frame is running, the hook's
+      included (found while fixing).
+    - A module that was loaded before the code started cannot be created or set up again. A fresh `posix` brought
+      back the removed os functions (found while fixing).
+    - The garbage collector is off while the hook reads the code's traceback. The code's finalizers had run in that
+      window and reached the runner's main frame and its nonce (found while fixing).
+  - The hook's frames now hold nothing worth having. The checking happens in frames that are gone before the
+    exception is raised. The one frame an exception carries holds only the event and the exception.
+  - Stand-ins the code sees (gc switches, signal.signal, the module runners) reach the originals only through the
+    hook.
+- **Hiding blocked attempts (M1, major).**
+  - Before: the code made the status pipe non-blocking and kept it full, so the hook's reports failed silently.
+  - Now: the hook makes the pipe blocking again and retries. The parent never parses long lines. The end line
+    carries the hook's own count, and that count is the one reported.
+  - A run whose reports did not all arrive is marked not trusted. So is a run where the code replaced the pipe with
+    one of its own; the hook writes nothing to such a pipe (found while fixing).
+- **Windows (M2, major).** Python is switched off on Windows. `available()` says so, and a run is refused with a
+  clear message. The child there would have no status channel and no CPU, file or open-file limits, and none of it
+  has been run.
+- **Minor fixes:**
+  - m1: lines the code writes to the status pipe can no longer crash the parent's reader thread.
+  - m2: chmod, utime, chown, truncate and xattr calls made through a descriptor are judged by where the descriptor
+    points.
+  - m3:
+    - Row counts told to the AI are counted by the parent from the saved file.
+    - `save_table` refuses an input's name, and column names that are repeated or longer than 200 characters.
+    - Input columns named `_src`, `_cells` or `_row` are renamed, and the AI is told. The AI's text now includes
+      the run's notes.
+- **Tests:**
+  - 15 new: test_sandbox_escape.py +11 (42) and test_sandbox.py +4 (31).
+  - The 79 earlier sandbox tests still pass, and every verifier probe now fails.
+  - Full suite: **5,866 passed, 11 skipped, 0 failed** (873 s).
+- **Measured** with the machine's load average at 66 to 79:
+  - Startup is best 0.116 s.
+  - A 10,000-row group and sum takes 0.41 s.
+  - The parent's own row count takes 0.016 s for 10,000 rows and 2.3 s for 200,000 rows.
+  - On the real-index copy (aggregates only): 9,839 records from 862 tables in 1.96 s, peak 39 MB, 0 blocked.
+- **Open issues:**
+  - The Linux layers still have not run on a Linux kernel. Neither has the new descriptor lookup through
+    /proc/self/fd; if the lookup fails, the change is blocked.
+  - Windows stays off until it has a status channel, a Job Object for its limits, and a machine to test on.
+  - The Python layer depends on CPython auditing the ways to a frame. Each new Python version must be checked for
+    new routes. The escape tests cover the known ones.
+
+## Stage 3: Python sandbox (2026-12-22)
+- Done in the main checkout. The full suite passes: 5,866 passed, 11 skipped, 0 failed.
+- New files:
+  - sandbox.py: the parent side. run(code, inputs, limits) returns a Result with text, tables carrying provenance, charts, limits hit, blocked attempts and the OS layer in force.
+  - sandboxrun.py: the child. It runs a separate interpreter with a cleared environment and a fresh folder, under an audit hook.
+  - sandboxos.py: the OS layer. sandbox-exec on macOS; no_new_privs plus seccomp plus Landlock on Linux.
+- Two rounds of checks found 15 problems (1 blocker, 5 major), all fixed, plus 7 more of the same kind. The blocker was frame access to the hook. The last round has not been re-checked; it goes into the final security review.
+- Open:
+  - The Linux layers have never run on a real kernel. Whether Railway allows seccomp/Landlock is unknown; check the recorded os_layer on the first deploy.
+  - Windows Python is off (available() False).
+
+## Stage 7: front end (2026-12-22)
+- Passed independent verification in the first round, with 3 minor notes. Merged into the main checkout.
+- Answer v2 is drawn:
+  - The AI's words, with blocks at their marker lines.
+  - Tables show every row inline, loaded 500 at a time as they scroll into view, or with "Show all". A 10,000-row table draws only the rows near the view.
+  - Row click opens the row's email in a new tab.
+  - Cell flags appear as a dotted underline with a tooltip, plus a coverage line under the table.
+  - SVG charts have a Table switch. File cards have a Download button. The estimate card has Continue.
+  - Progress shows real counts.
+- The depth toggle is removed. Old answers draw exactly as before.
+- XSS probe: every field rendered as text.
+- To settle when stage 6 merges: where `counts` lives (both places are accepted), a short page from /results, and stage 6's own edits to the contract file.
+
+## Stage 6: agent integration (2026-12-22)
+- Merged into the main checkout. Two rounds of checks found 5 major problems, all fixed:
+  - read_all claimed everything was read when it stopped partway;
+  - the shared sent set hid attachments from a second read;
+  - downloads left out the v2 blocks;
+  - an oversized email went out as one request;
+  - backend marker ids were narrower than the contract.
+- What is built:
+  - The AI's tools: sql, python, collect, read_all, chart, make_file, recall, fetch, forget, unread (askwork.py).
+  - python and collect reach their engines through agentadapters.py.
+  - read_all is a map-reduce with notes reused by hash (askreadall.py).
+  - A SYSTEM_FULL prompt for paid plans; the memory brief goes after the static prefix.
+  - Answer v2 with the /results and /files routes. Downloads hold every row of every table.
+  - The depth toggle is ignored (PSTV_ASK_DEPTH_CHOICE is off). Estimates past AGENT_AUTO_TOKENS (400,000) wait for Continue.
+  - Prices: $0.33 input, $0.17 cached, $0.71 output per 1M tokens; the 8 phantom tokens are removed.
+  - Memory L4–L7 is saved.
+- New test test_ask_python_real.py: the python tool runs in the real sandbox. Code reading a saved result makes a new table block, and a network attempt is blocked (macos-seatbelt).
+- The free plan keeps its original 7 lookups; the work tools need a 16K request.
+- Full suite after merging stages 3, 6 and 7 (2026-12-22): 5,911 passed, 11 skipped, 0 failed.
+
+## Stage 4: collect (2026-12-22)
+- Merged into the main checkout. Three rounds of checks found 20 problems (1 blocker, 9 major), all fixed with tests. The last fix round was not re-checked; it goes to the final review.
+- What it does:
+  - Stage 1 table segments are the unit: each data row becomes exactly one record.
+  - Email text is numbered line by line, and each value is checked by code against the lines the AI cites. A value not found there is flagged unverified.
+  - Records merge only on exact keys. Dates keep their times; numbers are parsed exactly with Decimal; currency, % and rates are part of the key.
+  - Contact fill uses exact full names.
+  - Search expansion runs until a round adds nothing new.
+  - Rejected sources are audited.
+  - Everything is read when the budget allows (estimated from exact sizes).
+  - "continue" resumes; batches are saved immediately, with memory facts.
+  - Coverage and recall are reported separately, and "complete" is never claimed.
+- Measured on the real session (no AI, counts only):
+  - 875 tables in 152 files and 158 signatures.
+  - 9,839 sheet rows give 9,838 records in 23.6 s; validation passes.
+  - Reading every email would cost about 24M tokens (each file counted once).
+- New test test_ask_collect_real.py: the agent calls the real collect, which finds 172 records in a made-up workbook. All 172 are served exactly across /results pages, and each row opens its email.
+- Full suite with every stage merged (2026-12-22): 5,993 passed, 11 skipped, 0 failed (17 min). Final reviews and the offline benchmark are running.
+
+## Final review fixes (2026-12-22)
+- Every verified finding of the final reviews (data loss, security, requirements, integration) was fixed with a
+  regression test, or set aside with a reason. Tests: test_final_review_fixes.py, test_ask_export_final_fixes.py,
+  test_mask_columns.py, test_sandbox_private_hook.py, and updates to the sheet, collect, workspace and export tests.
+- Data kept as written:
+  - Sheets past a safety cap are counted and said (tab note, collect coverage and a WARNING). The caps can be set
+    lower with PSTV_SHEET_MAX_ROWS / PSTV_SHEET_MAX_CELLS_PER_ROW.
+  - Number formats are applied (zero-padded ids, %, currency, decimals) and never round. Cell spaces and line breaks
+    are kept.
+  - Identical rows of one table stay two records, with a note.
+  - Downloads: ambiguous slash days stay as written; numbers keep their digits; a signed number is no CSV formula;
+    the CSV names the tables it leaves out; the PDF/Word note names Excel only; marked cells (flags, other values,
+    notes) are listed under each table and on their own Excel sheet; v2 tables download up to 500,000 rows
+    (PSTV_V2_DOWNLOAD_ROWS) instead of 413 past 50,000.
+  - Charts read every common way of writing a number and count the values they could not place.
+  - read_all counts attachments indexed only in part.
+- Security:
+  - The sandbox's audit hook runs on private copies of its functions, modules and builtins, so code in the sandbox
+    cannot change what the hook reads. SandboxBlocked is built without calling patchable code. The status pipe's
+    JSON comes from the runner's own encoder.
+  - Limit lines count only before a valid end line, and are marked "not confirmed".
+  - A run's whole text is masked again at the end. Table, column and chart names hide long digit runs.
+  - The server never falls back to running without the OS layer.
+  - ID values are masked by column name in SQL previews and summaries, python output, collect samples and sheet
+    text (tabular text and label|value pairs too).
+  - SQLite's heap limit is one budget for the process: queries take turns in PSTV_SQL_SLOTS (4) slots of 512 MB.
+- Requirements and integration:
+  - `sheet_rows` has file_name and row_hash. The new `sheet_records` view holds each row once across files sent
+    again. A count over `sheet_rows` with repeated rows gets a WARNING, and the system prompt says to use
+    `sheet_records`.
+  - read_all states its scope and counts emails of the same conversations that the query left out.
+  - The automatic budget is one running total per question.
+  - Follow-up markers draw earlier charts and files. Memory keeps each chart's type, title and source, and each
+    file's name.
+  - v2 answers carry a quiet prose-number check (`checks`).
+  - collect: `also`/`notes` reach /results and the chat's tooltips. The block note shows recall and a failed
+    check. A failed check keeps the saved set. A Continue no longer shows replaced sets. Progress uses
+    emails_done/emails_total. COLLECT_PARALLEL is used. The schema has `continue` and `scope`.
+  - python's message about dataset views now says to save them with sql first.
+- Full suite after these fixes (2026-12-22): 6,050 passed, 11 skipped, 0 failed (17 min).
+- Set aside, with reasons: highlight rules in chat tables (req-F11: a new feature, not in the contract); the PDF's
+  cp1252 font (req-F6: the owner must choose a font; the AI already offers docx/xlsx); the first ask on a fresh
+  paid deploy (int-F8: sized as free until Groq states its limits once, after which the ledger keeps them; setting
+  PSTV_GROQ_TOKENS_PER_MINUTE / PSTV_GROQ_REQUESTS_PER_DAY sizes it as paid from the first ask).
+
+## Offline benchmark and the free plan's request limit (2026-12-22)
+
+- Offline benchmark (no AI; scripted column mapping; a copy of the real index; aggregates only):
+  - The reference list has 173 entries (138 distinct names), not 172. All come from workbooks attached to 3 emails.
+  - Spreadsheets path: all 173 found, by name and by name and client; start date and rate agree for all 173.
+  - It also returns 371 extra records (179 names not in the reference) and 49 with a blank name. 116 reference
+    names are split over more than one record. Tightening this is open.
+- Problem found: on the free plan every mapping request (8.4k–12.2k input plus 4,000 allowed output) was over the
+  8,000-token per-request limit and was refused. collect then mapped by column names only and found 33 of 173,
+  and its result did not say anything had failed.
+- Fixed:
+  - collect takes `request_tokens` (the plan's per-request limit; the job passes min(request size, tokens per
+    minute)). Mapping packs fewer table kinds per request, then fewer sample rows, so each request fits.
+    Extraction sizes its data and answer room to fit, and shortens the KNOWN hint, never the data. Matching packs
+    fewer blocks per request.
+  - A table kind too big for any request is not sent. It is mapped by column names and the result says so.
+  - The result now WARNs when columns could not be checked with the AI, for failed or too-big requests.
+  - The Continue offer shows collect's own price, so one price is shown, not two.
+  - Tests: tests/test_collect_request_cap.py (4).
+- Re-run with the 6,500-token cap: 26 mapping requests, 0 refused, 173 of 173 found. With emails in scope: 99
+  extraction requests, 0 refused.
+- Cost of a real run of the placements question on a paid plan: about $0.05–$0.07 for spreadsheets only. Reading
+  every email: about 34M tokens, about $14.
+- Full suite with the request cap (2026-12-22): 6,054 passed, 11 skipped, 0 failed (16 min).
+
+## The real Groq test (2026-12-22)
+
+- Three runs of one question ("Which candidates were placed with a client? List each one with the client, start
+  date and bill rate.") on a copy of the real session. Masking on. A script stopped each run before its cost cap.
+  - Total: 29 requests, about 263k input and 3.3k output tokens, $0.089 (approved budget $0.10). No further real
+    calls.
+  - Run 1 ($0.005): the key had never been used on this machine, so the job sized it as the free plan and gave a
+    lookup-only answer. Groq then reported 250,000 tokens a minute, which is a paid key. The answer said no email
+    held the details.
+  - Run 2 ($0.027): full tools, but the AI only searched and read emails. It did not know about the spreadsheets.
+    It gave a one-person answer.
+  - Run 3 ($0.056, with the dataset line below): the AI queried the spreadsheet tables. Its first two queries
+    guessed column names ('Candidate', 'Bill Rate') and got 0 rows. It then found the real ones and got 349 rows
+    from 13 placement workbooks (126 distinct people). It hit the run's cost cap before writing its answer.
+- Fixed from what the runs showed:
+  - The opening context gives counts of attachments, spreadsheet files, tables and rows (counts only), and says
+    that lists usually live in those tables (askagent.head, Mailbox._data_counts).
+  - A one-time plan probe (askjob.learn_plan) runs when Groq has not yet reported its limits and the owner set
+    none. It is one tiny request, so a paid key gets the full tools on its first question. The ledger keeps the
+    limits. Tests: tests/test_ask_plan_probe.py.
+  - SQL hint: when cell(cells, header, 'X') names a column no table has, the result says so and lists the closest
+    real names and the 30 most common column names (workspace._column_hint). Test in test_workspace_sql.py.
+- Open:
+  - Per-step input is about 11k tokens, because every step resends the system prompt, functions and views. Groq's
+    prefix cache halves the cost of the repeated part.
+  - A list over sheet_rows repeats rows sent again in later monthly files. The WARNING fires only for counts and
+    sums.
+- Full suite with every change of 2026-12-22: 6057 passed, 11 skipped in 907.43s (0:15:07).

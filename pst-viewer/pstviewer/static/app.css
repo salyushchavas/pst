@@ -876,29 +876,6 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 
 /* tappable suggestions: questions to start with, next steps, examples */
 
-/* the emails an answer used */
-.chat-sources > .small { margin: 6px 0 0; }
-.chat-src-list { list-style: none; padding: 0; margin: 6px 0 0; display: flex; flex-direction: column; gap: 2px; max-width: 68ch; }
-.chat-src-list a {
-  display: grid; grid-template-columns: 7.5em minmax(0, 11em) minmax(0, 1fr); gap: 10px; padding: 5px 8px; border-radius: var(--radius-s);
-  color: var(--text); text-decoration: none;
-}
-.chat-src-list a:hover { background: var(--hover); }
-.chat-src-list span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-src-date { color: var(--text-3); font-variant-numeric: tabular-nums; }
-/* the emails one table row came from: each opens in a new tab */
-.chat-src-list.chat-row-srcs { margin: 0; }
-.chat-src-list.chat-row-srcs a { grid-template-columns: 7.5em minmax(0, 11em) minmax(0, 1fr) 18px; align-items: center; }
-.chat-src-list.chat-row-srcs .chat-row-src-go { display: inline-flex; color: var(--accent); overflow: visible; }
-.chat-src-list.chat-row-srcs .chat-row-src-go svg { width: 16px; height: 16px; }
-.chat-src-from { color: var(--text-2); }
-/* an answer the AI looked up: its sources numbered as its [1] [2] are */
-.chat-src-numbered a { grid-template-columns: 2em 7.5em minmax(0, 11em) minmax(0, 1fr); }
-.chat-src-n {
-  justify-self: start; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--surface-2);
-  border: 1px solid var(--line); font-size: 11px; font-weight: 600; line-height: 16px; text-align: center;
-  color: var(--text-2); font-variant-numeric: tabular-nums;
-}
 
 /* "What can I change?" */
 .chat-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -949,7 +926,7 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-usage-box.warn .chat-usage-track i { background: oklch(0.72 0.15 70); }
 .chat-usage-why { display: none; margin-top: 2px; color: var(--text-2); }
 .chat-usage-box:hover .chat-usage-why, .chat-usage-box.open .chat-usage-why { display: block; }
-.chat-usage:focus-visible, .chat-link:focus-visible, .chat-src-list a:focus-visible {
+.chat-usage:focus-visible, .chat-link:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 2px;
 }
 .chat-composer {
@@ -974,7 +951,6 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-tools .chat-new { font-size: 13px; flex: none; }
 @media (max-width: 600px) {
   .chat-tools { flex-wrap: wrap; gap: 6px; }
-  .chat-tools .chat-depth { order: 1; }
   .chat-tools .chat-new { order: 2; margin-left: auto; }
   .chat-tools .chat-format { flex: 1; max-width: none; font-size: 16px; }
   .chat-columns { font-size: 16px; }
@@ -991,15 +967,6 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-send:not(:disabled):active { transform: scale(.94); }
 .chat-send:disabled { background: var(--track); color: var(--text-3); cursor: default; }
 .chat-dock-in > .chat-error { margin: 6px 0 0; }
-.chat-depth-note { min-width: 0; font-size: 12.5px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-depth { display: inline-flex; gap: 2px; padding: 2px; border-radius: 999px; background: var(--track); }
-.chat-depth-opt {
-  border: 0; border-radius: 999px; padding: 3px 12px; font: inherit; font-size: 12.5px; color: var(--text-2);
-  background: transparent; cursor: pointer; transition: background-color .12s var(--ease), color .12s var(--ease);
-}
-.chat-depth-opt:hover { color: var(--text); }
-.chat-depth-opt[aria-pressed="true"] { background: var(--surface); color: var(--ask-ink); font-weight: 650; box-shadow: 0 1px 2px rgb(0 0 0 / .12); }
-.chat-depth-opt:focus-visible { outline: 2px solid var(--ask-fill); outline-offset: 1px; }
 :is(.chat-scroll, .chat-cite):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 :is(.chat-send, .chat-table-wrap):focus-visible { outline: 2px solid var(--ask-fill); outline-offset: 2px; }
 
@@ -1008,7 +975,6 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
   .chat-thread { padding: 18px 14px 24px; gap: 22px; }
   .chat-dock { padding: 8px 10px 10px; }
   .chat-dock-in { padding-left: 0; }
-  .chat-depth-note { display: none; }
   .chat-table-wrap { max-height: 60vh; }
   .chat-table-wrap.chat-table-all { max-height: none; }
   .chat-table td { max-width: 28ch; }
@@ -1017,15 +983,6 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
   .chat-back span { display: none; }
   .chat-file { max-width: 30ch; }
   .chat-usage-track { width: 56px; }
-  .chat-src-list { gap: 4px; }
-  /* the date whole ("May 14, 2024"), the sender beside it, the subject under both */
-  .chat-src-list a { grid-template-columns: minmax(7.5em, max-content) minmax(0, 1fr); gap: 0 10px; }
-  .chat-src-subj { grid-column: 1 / -1; }
-  .chat-src-numbered a { grid-template-columns: 2em minmax(7.5em, max-content) minmax(0, 1fr); }
-  .chat-src-numbered .chat-src-subj { grid-column: 2 / -1; }
-  .chat-src-list.chat-row-srcs a { grid-template-columns: minmax(7.5em, max-content) minmax(0, 1fr) 18px; }
-  .chat-src-list.chat-row-srcs .chat-src-subj { grid-column: 1 / -2; }
-  .chat-src-list.chat-row-srcs .chat-row-src-go { grid-column: -2; grid-row: 1 / span 2; }
 }
 
 /* an answer's whole table, in its own tab */
@@ -1291,3 +1248,76 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
   .topbar .btn.ghost { padding-inline: 8px; }
   .brand { font-size: 15px; gap: 8px; }
 }
+
+/* an answer of version 2: tables, charts and files placed in the AI's words (docs/ask-answer-contract.md) */
+.v2-title { font-weight: 650; font-size: 14px; color: var(--text); overflow-wrap: anywhere; }
+.msg-body > .v2-grid, .msg-body > .v2-chart, .msg-body > .v2-file { margin-top: 14px; }
+.msg-body > .v2-grid + *, .msg-body > .v2-chart + *, .msg-body > .v2-file + * { margin-top: 14px; }
+.v2-grid > * { margin: 0; }
+.v2-cover { max-width: 80ch; }
+/* a big table scrolls inside its box, its header and S.No in view; only the rows near the view are drawn */
+.v2-wrap { max-height: min(70vh, 640px); overflow-anchor: none; }
+.chat-table.v2-fixed { table-layout: fixed; }
+.chat-table.v2-fixed :is(th, td) { max-width: none; min-width: 0; }
+.chat-table tr.v2-pad td { padding: 0; border: 0; background: none; }
+.chat-table tbody tr.v2-pad:hover td { background: none; }
+.chat-table tr.v2-wait td { color: var(--text-3); }
+/* a value filled by name, one the sources disagree on, or one not found word for word: a quiet dotted line under
+   it, its reason on hover and to a screen reader; the line under the table says what the lines mean */
+.v2-flagged { text-decoration: underline dotted var(--text-3); text-decoration-thickness: 1.5px; text-underline-offset: 3px; }
+.v2-conflict .v2-flagged { text-decoration-color: var(--flag); }
+.v2-flag { cursor: help; }
+.chat-table td.v2-num { text-align: right; font-variant-numeric: tabular-nums; }
+@media (max-width: 600px) {
+  /* a phone: only S.No stays put, so the row's other cells have room */
+  .v2-table:has(.chat-sno) :is(th, td):nth-child(2) { position: static; box-shadow: none; }
+}
+
+.v2-chart { margin: 0; padding: 12px 14px 10px; border: 1px solid var(--line); border-radius: var(--radius-l); background: var(--surface); min-width: 0; }
+.v2-chart > * { margin: 0; }
+.v2-chart > * + * { margin-top: 8px; }
+.v2c-head { display: flex; align-items: baseline; gap: 6px 14px; flex-wrap: wrap; }
+.v2c-flip { margin-left: auto; font-size: 13px; }
+.v2c-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 0; list-style: none; font-size: 12.5px; color: var(--text); }
+.v2c-legend li { display: inline-flex; align-items: center; gap: 6px; }
+.v2c-key { width: 10px; height: 10px; border-radius: 2px; background: var(--c); flex: none; }
+.v2c-box { position: relative; }
+.v2c-plot { display: block; width: 100%; outline: none; border-radius: var(--radius-s); }
+.v2c-plot:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.v2c-svg { display: block; overflow: visible; }
+.v2c-tip { line-height: 1.4; white-space: nowrap; }
+.v2c-tick { fill: var(--text-3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.v2c-label { fill: var(--text-2); font-size: 12px; }
+.v2c-grid { stroke: var(--line); stroke-width: 1; shape-rendering: crispEdges; }
+.v2c-base { stroke: var(--line-strong); stroke-width: 1; shape-rendering: crispEdges; }
+.v2c-fill { fill: var(--c); }
+.v2c-line { fill: none; stroke: var(--c); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.v2c-area { fill-opacity: .16; }
+.v2c-area.v2c-gap { fill-opacity: .85; stroke: var(--surface); stroke-width: 1; }
+.v2c-gap, .v2c-slice { stroke: var(--surface); stroke-width: 1; }
+.v2c-slice { stroke-width: 1.5; }
+.v2c-dot { stroke: var(--surface); stroke-width: 1.5; }
+.v2c-dot-quiet { opacity: 0; }
+.v2c-hit { fill: transparent; }
+.v2c-fill.on { stroke: var(--text); stroke-width: 1.5; }
+.v2c-dot.on { opacity: 1; r: 5px; }
+@media (prefers-color-scheme: dark) {
+  .v2c-fill { fill: var(--cd); }
+  .v2c-line { stroke: var(--cd); }
+  .v2c-key { background: var(--cd); }
+}
+.v2c-table { max-height: 420px; }
+
+.v2-file { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 12px; max-width: 560px; padding: 12px 14px; border: 1px solid var(--line-strong);
+  border-radius: var(--radius-l); background: var(--surface); }
+.v2-file > * { margin: 0; }
+.v2-file-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: var(--radius);
+  background: var(--ask-soft); color: var(--ask-ink); }
+.v2-file-icon svg { width: 18px; height: 18px; }
+/* the words take the room; on a narrow screen the button goes under them */
+.v2-file-text { flex: 1 1 200px; min-width: 0; }
+.v2-file-text > * { margin: 0; }
+.v2-file-name { font-weight: 650; font-size: 14px; overflow-wrap: anywhere; }
+.v2-file-meta { font-size: 12.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.v2-file-sum { margin-top: 4px; font-size: 13.5px; color: var(--text); overflow-wrap: anywhere; }
+.v2-file-get { flex: none; align-self: center; }

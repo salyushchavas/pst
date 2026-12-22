@@ -2,23 +2,31 @@
 index builder.
 
 Each worker is `python -I -c BOOT <package folder> <memory GB>`. It reads one JSON request per line on stdin
-({"path","ext","limit","pdf_pages"}) and answers with one JSON line of DocResult fields. A worker that takes
-longer than the deadline is killed together with its process group and replaced."""
+({"path","ext","limit","pdf_pages","ocr_seconds"}) and answers with one JSON line of DocResult fields. A request
+{"op": "sheets", "path", "ext"} (every row of a spreadsheet, sheets.read) is answered with one {"tab": ...} line
+per sheet as it is read, then one {"end": {"status", "note"}} line, so the index builder holds one sheet at a
+time. A worker that takes longer than the deadline is killed together with its process group and replaced.
+
+A file inside another that a reader can only open by name (a spreadsheet in a zip) is written for a moment to the
+worker's own private temporary folder (PSTV_DOC_TMP), which is removed when the worker is killed or replaced, so a
+worker killed in the middle leaves nothing behind."""
 
 from __future__ import annotations
 
 import json
 import os
 import queue
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Callable
 
-from . import doctext
+from . import doctext, sheets
 
 BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from pstviewer.docworker import main; main()"
 _SECRET_ENV = ("GROQ_API_KEY", "PSTV_ASK_CODE", "PSTV_ACCESS_CODE")
@@ -36,8 +44,28 @@ def _limit_memory(memory_gb: float) -> None:
             pass
 
 
+def _send(stdout, obj: dict) -> None:
+    stdout.write(json.dumps(obj, ensure_ascii=True).encode("ascii") + b"\n")
+    stdout.flush()
+
+
+def _answer_sheets(req: dict, stdout) -> bool:
+    """Every sheet of a spreadsheet, one line per tab, then the end line. True: exit afterwards (out of memory)."""
+    try:
+        book = sheets.read(Path(req["path"]), str(req["ext"]),
+                           on_tab=lambda tab: _send(stdout, {"tab": sheets.tab_to_json(tab)}))
+        end, exit_after = {"status": book.status, "note": book.note}, False
+    except MemoryError:
+        end, exit_after = {"status": "too_large", "note": "memory"}, True
+    except Exception:
+        end, exit_after = {"status": "failed", "note": "worker"}, False
+    _send(stdout, {"end": end})
+    return exit_after
+
+
 def main() -> None:
-    """Worker loop: one request line in, one result line out, until stdin closes."""
+    """Worker loop: one request line in, one result line out (several for a spreadsheet's sheets), until stdin
+    closes."""
     try:
         memory_gb = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
     except ValueError:
@@ -51,8 +79,13 @@ def main() -> None:
         exit_after = False
         try:
             req = json.loads(line)
+            if isinstance(req, dict) and req.get("op") == "sheets":
+                if _answer_sheets(req, stdout):
+                    return
+                continue
             limit = max(1, int(req["limit"]))
-            result = doctext.extract(Path(req["path"]), str(req["ext"]), limit=limit, pdf_pages=int(req["pdf_pages"]))
+            result = doctext.extract(Path(req["path"]), str(req["ext"]), limit=limit, pdf_pages=int(req["pdf_pages"]),
+                                     ocr_seconds=float(req.get("ocr_seconds") or 0))
             out = {k: getattr(result, k) for k in _FIELDS}
             out["text"] = out["text"][:limit]
         except MemoryError:
@@ -66,8 +99,11 @@ def main() -> None:
             return
 
 
-def _worker_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
+def _worker_env(tmp: str = "") -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV}
+    if tmp:
+        env["PSTV_DOC_TMP"] = tmp
+    return env
 
 
 class _Worker:
@@ -75,10 +111,15 @@ class _Worker:
 
     def __init__(self, memory_gb: float):
         pkg_parent = Path(doctext.__file__).resolve().parent.parent
-        self.proc = subprocess.Popen(
-            [sys.executable, "-I", "-c", BOOT, str(pkg_parent), str(memory_gb)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=_worker_env(), start_new_session=True)
+        self.tmp = tempfile.mkdtemp(prefix="pstv-docs-")       # 0700; see the module docstring
+        try:
+            self.proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", BOOT, str(pkg_parent), str(memory_gb)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=_worker_env(self.tmp), start_new_session=True)
+        except BaseException:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            raise
         self.answers: queue.Queue[bytes | None] = queue.Queue()
         threading.Thread(target=self._read, name="pstv-docworker-read", daemon=True).start()
 
@@ -118,6 +159,7 @@ class _Worker:
             self.proc.wait(timeout=5)
         except (subprocess.TimeoutExpired, OSError):
             pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
 
 class DocPool:
@@ -204,9 +246,11 @@ class DocPool:
                 return None
         return None
 
-    def extract(self, path: Path, ext: str, *, limit: int, pdf_pages: int) -> doctext.DocResult:
-        """The file's text, read by a worker within the deadline. A worker that runs out of time is killed
-        and replaced, and the result is status too_slow."""
+    def extract(self, path: Path, ext: str, *, limit: int, pdf_pages: int,
+                ocr_seconds: float = 0.0) -> doctext.DocResult:
+        """The file's text, read by a worker within the deadline (plus ocr_seconds, the time pictures and scanned
+        pages may take with OCR). A worker that runs out of time is killed and replaced, and the result is
+        status too_slow."""
         if self._closed:
             return doctext.DocResult("failed", "", 0, False, "closed")
         w = self._borrow()
@@ -216,12 +260,14 @@ class DocPool:
             w = self._replace(w)
         if w is None:
             return doctext.DocResult("failed", "", 0, False, "closed" if self._closed else "no worker")
-        request = json.dumps({"path": str(path), "ext": ext, "limit": int(limit), "pdf_pages": int(pdf_pages)})
+        ocr_seconds = max(0.0, float(ocr_seconds))
+        request = json.dumps({"path": str(path), "ext": ext, "limit": int(limit), "pdf_pages": int(pdf_pages),
+                              "ocr_seconds": ocr_seconds})
         answer: bytes | None
         try:
             w.proc.stdin.write(request.encode("utf-8") + b"\n")
             w.proc.stdin.flush()
-            answer = w.answers.get(timeout=self.seconds)
+            answer = w.answers.get(timeout=self.seconds + ocr_seconds)
         except queue.Empty:
             replacement = self._replace(w)
             if replacement is not None:
@@ -236,6 +282,66 @@ class DocPool:
             return doctext.DocResult("failed", "", 0, False, "worker")
         self._idle.put(w)
         return _result(answer, limit)
+
+    def sheets(self, path: Path, ext: str, on_tab: Callable[["sheets.Tab"], None], *,
+               seconds: float) -> "sheets.Workbook":
+        """Every sheet of a spreadsheet, read by a worker: each tab is passed to on_tab (on this thread) as it
+        arrives. The whole file must be read within `seconds`; a worker that runs out of time is killed and
+        replaced, and the result is status too_slow (the tabs already passed on stay). The Workbook returned
+        has no tabs, only the file's status and counts."""
+        if self._closed:
+            return sheets.Workbook("failed", note="closed")
+        w = self._borrow()
+        if self._closed:
+            return sheets.Workbook("failed", note="closed")
+        if w is not None and not w.alive():
+            w = self._replace(w)
+        if w is None:
+            return sheets.Workbook("failed", note="closed" if self._closed else "no worker")
+        book = sheets.Workbook("ok")
+        deadline = time.monotonic() + max(1.0, float(seconds))
+        done = False
+        try:
+            try:
+                w.proc.stdin.write(json.dumps({"op": "sheets", "path": str(path), "ext": ext}).encode("utf-8") + b"\n")
+                w.proc.stdin.flush()
+            except (OSError, ValueError):
+                book.status, book.note = "failed", "worker"
+                return book
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    book.status, book.note = "too_slow", "deadline"
+                    return book
+                try:
+                    answer = w.answers.get(timeout=left)
+                except queue.Empty:
+                    book.status, book.note = "too_slow", "deadline"
+                    return book
+                if answer is None:          # the worker died (memory limit, crash)
+                    book.status, book.note = "failed", "worker"
+                    return book
+                try:
+                    data = json.loads(answer)
+                    if "end" in data:
+                        end = data["end"]
+                        book.status, book.note = str(end["status"])[:20], str(end.get("note") or "")[:40]
+                        done = True
+                        return book
+                    tab = sheets.tab_from_json(data["tab"])
+                except (ValueError, KeyError, TypeError, IndexError):
+                    book.status, book.note = "failed", "answer"
+                    return book
+                book.n_tabs += 1
+                book.n_rows += tab.n_rows
+                on_tab(tab)         # the caller's errors are its own: raised (the worker is replaced below)
+        finally:
+            if done:
+                self._idle.put(w)
+            else:       # lines may still be on their way: this worker is not given another file
+                replacement = self._replace(w)
+                if replacement is not None:
+                    self._idle.put(replacement)
 
     def close(self) -> None:
         """Kill every worker's process group. Safe to call more than once, and from a signal handler."""

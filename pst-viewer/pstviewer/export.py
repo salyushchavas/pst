@@ -33,6 +33,8 @@ _MIME_ALIASES = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg", "image/
 _IMAGE_BY_EXT = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "jpe": "image/jpeg",
                  "gif": "image/gif", "bmp": "image/bmp", "webp": "image/webp"}
 _CSV_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+# a signed number and nothing else: never run as a formula (csv_cell)
+_PLAIN_NUMBER = re.compile(r"[+-](?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 INLINE_IMAGE_MAX = 3 * 1024 * 1024
 INLINE_TOTAL_MAX = 15 * 1024 * 1024
@@ -145,9 +147,14 @@ def inline_images(db: sqlite3.Connection, blobs: Path, item_id: int, body: str, 
 
 def csv_cell(value) -> str:
     """A spreadsheet cell that is never run as a formula (CSV injection): text starting with
-    = + - @ tab or carriage return gets a leading apostrophe."""
+    = + - @ tab or carriage return gets a leading apostrophe. A plain signed number ("-5", "+1,250.50", "-0.75",
+    "-1.2E+3") is no formula and stays as written, so a spreadsheet still reads it as a number."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
     s = "" if value is None else str(value)
-    return "'" + s if s.startswith(_CSV_FORMULA_START) else s
+    if s.startswith(_CSV_FORMULA_START) and not _PLAIN_NUMBER.fullmatch(s):
+        return "'" + s
+    return s
 
 
 def _item_ids(db: sqlite3.Connection, params: dict, *, has_index: bool = False) -> list[int]:

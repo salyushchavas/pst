@@ -460,7 +460,9 @@ def test_csv_and_excel_of_a_table_with_words_keep_the_words_and_sources(two_tabl
         v = st.current_v()
         n_rows = len(table.materialize(st, v, "answer", limit=50)["rows"])
         rows = _csv(askexport.build_csv(st, v))
-        assert rows[0] == [askexport.SNO, "From", "Subject"] and len(rows) == n_rows + 1   # the main table, as data
+        assert rows[0] == [askexport.SNO, "From", "Subject"] and len(rows) == n_rows + 3   # the main table, as data
+        # ... and the other table named under it (final review F10)
+        assert rows[n_rows + 1] == [] and rows[n_rows + 2][0].startswith("Not in this file: 1 more table")
         data = askexport.build_xlsx(st, v)
         assert sheet_names(data) == ["Answer", "The newest emails", "And one more", "Sources"]
         answer = read_sheet(data, 1)

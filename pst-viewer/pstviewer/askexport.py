@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from html import escape
 
-from . import askagent, askjob, config, docxdoc, pdfdoc, table, textutil, xlsx
+from . import askagent, askjob, askwork, config, docxdoc, pdfdoc, table, textutil, workspace, xlsx
 from .askstore import STATIC_KINDS, AskStore, is_static
 from .export import csv_cell
 from .pdfdoc import Grid, Para
@@ -46,7 +46,9 @@ AI_UNCHANGED_NOTE = ("Built from email headers and attachments. The AI was sent 
 ALL = 10 ** 9
 MAX_TZ_MIN = 14 * 60
 SNO = "S.No"                  # the row number every table in every file starts with, as the chat's do
-MAX_DOC_ROWS = 5_000          # rows of the answer's table a PDF or Word file holds; the other files hold them all
+# rows of the answer's table a PDF or Word file holds: None, every row (pages are written as they fill, so memory
+# stays small); a number cuts the table there with a line saying the Excel and CSV files have every row
+MAX_DOC_ROWS: int | None = None
 MAX_DOC_SOURCES = 2_000       # source emails listed at the end of a PDF or Word file
 SOURCE_COLUMNS = [SNO, "Date", "From", "To", "Subject"]
 NO_EMAIL = "(this email is no longer in the mailbox)"
@@ -584,6 +586,7 @@ class Table:
     title: str = ""
     main: bool = False
     total: int = 0
+    aside: bool = False      # a table about another (its cells to check): never the CSV's table, a sheet of its own
 
     def align(self) -> list[str]:
         return ["center" if k == "sno" else "right" if k == "number" else "left" for k in self.kinds]
@@ -616,7 +619,7 @@ class Doc:
     def primary(self) -> Table | None:
         """The table a CSV holds and Excel filters: the answer's own, else the first the AI wrote (the largest when
         the first is a small one of two rows or fewer)."""
-        tables = self.tables
+        tables = [t for t in self.tables if not t.aside]
         own = [t for t in tables if t.main]
         if own:
             return own[0]
@@ -681,7 +684,13 @@ def as_number(text) -> int | float | None:
     whole = t.lstrip("-").split(".")[0].replace(",", "")
     if (len(whole) > 1 and whole.startswith("0")) or len(whole) > 15:
         return None
-    return float(t.replace(",", "")) if "." in t else int(t.replace(",", ""))
+    if "." not in t:
+        return int(t.replace(",", ""))
+    # a decimal is a number only when Excel keeps every digit of it (15 significant digits): "0.1234567890123456789"
+    # stays text, never rounded
+    if len(t.lstrip("-").replace(",", "").replace(".", "").lstrip("0")) > 15:
+        return None
+    return float(t.replace(",", ""))
 
 
 MOSTLY = 0.8        # a column is of dates (or numbers) when at least this share of its filled cells are
@@ -697,13 +706,27 @@ def _kind(values: list, dates: bool = True) -> str:
     vals = [v for v in values if v and not isinstance(v, Muted)]
     if not vals:
         return "text"
-    if dates and sum(1 for v in vals if as_date(v)) >= MOSTLY * len(vals):
+    if dates and sum(1 for v in vals if as_date(v)) >= MOSTLY * len(vals) and _month_first(vals):
         return "date"
     plain = sum(1 for v in vals if as_number(v) is not None)
     noted = sum(1 for v in vals if _NOTED_NUMBER.fullmatch(str(v).strip()))
     if plain and plain + noted >= MOSTLY * len(vals):
         return "number"
     return "text"
+
+
+_SLASH_DAY = re.compile(r"\s*(\d{1,2})/(\d{1,2})/(\d{4})\s*")
+
+
+def _month_first(values: list) -> bool:
+    """May a column's slash days ("6/30/2024") be read month first? Only when one of them shows it (a second part
+    past 12) and none shows the other order (a first part past 12: "30/06/2024" is day first). A column whose slash
+    days could be either ("05/03/2024": May 3 or 5 March) is no column of dates: its days stay as written, never
+    turned around. A column with no slash day: yes."""
+    parts = [(int(m[1]), int(m[2])) for v in values if (m := _SLASH_DAY.fullmatch(str(v)))]
+    if not parts:
+        return True
+    return any(b > 12 for _, b in parts) and not any(a > 12 for a, _ in parts)
 
 
 def _number_format(values: list) -> str | None:
@@ -926,6 +949,173 @@ def _points(answer: dict) -> list[dict]:
     return out
 
 
+# --- an answer of version 2 (docs/ask-answer-contract.md): its words with marker lines, and the blocks they place
+
+def is_v2(answer: dict) -> bool:
+    return isinstance(answer, dict) and answer.get("v") == 2 and isinstance(answer.get("blocks"), dict)
+
+
+def v2_rows(store: AskStore) -> int:
+    """The rows of every table block of a version 2 answer (what a download of it holds)."""
+    answer = _answer(store)
+    if not is_v2(answer):
+        return 0
+    tables = answer["blocks"].get("tables") or {}
+    return sum(int(b.get("total") or 0) for b in tables.values() if isinstance(b, dict))
+
+
+PAGE_ROWS = askwork.MAX_PAGE      # rows read from a saved result at a time
+
+
+def _result_blocks(store: AskStore, bid: str, block: dict, limit: int | None) -> list:
+    """A table block as the files show it: every row of its saved result (read page by page from the chat's
+    workspace, as the chat's /results pages are), its coverage under it; limit: the most rows (a line says how many
+    more the Excel and CSV files hold)."""
+    name = str(block.get("name") or bid)
+    title = str(block.get("title") or name)
+    ws = workspace.Workspace.for_ask(store.dir, create=False)
+    info = ws.info(name) if ws is not None else None
+    if info is None:
+        if ws is not None:
+            ws.close()
+        gone = f"The table {title} is no longer in this chat's saved results."
+        return [Block(gone, "note", md=_md_plain(gone))]
+    columns = list(info.columns)
+    checks: list[list[str]] = []          # the cells the chat marks: S.No of the row, column, value, why
+    counts: dict[str, int] = {}
+    try:
+        rows: list[list[str]] = []
+        last = 0
+        want = info.n_rows if limit is None else min(info.n_rows, limit)
+        while len(rows) < want:
+            page = ws.rows(name, last, min(PAGE_ROWS, want - len(rows)))
+            if not page.rows:
+                break
+            for r in page.rows:
+                cells = [askwork._cell(x) for x in r.values]
+                rows.append(cells)
+                for col, text in zip(page.columns, cells, strict=False):
+                    entry = r.cells.get(col) if isinstance(r.cells, dict) else None
+                    if isinstance(entry, dict):
+                        _cell_check(checks, counts, len(rows), col, text, entry)
+            last = page.rows[-1].n
+    finally:
+        ws.close()
+    t = _make_table(columns, rows, title=title, total=info.n_rows, own=False)
+    out: list = [t]
+    if t.total > len(t.rows):
+        out.append(Block(f"The first {len(t.rows):,} of {t.total:,} rows are shown here; the Excel file has "
+                         "every row.", "note"))
+    for line in (block.get("coverage"), block.get("note")):
+        if isinstance(line, str) and line.strip():
+            out.append(Block(line.strip(), "note", md=_md_plain(line.strip())))
+    if checks or counts:
+        out += _check_blocks(title, checks, counts)
+    return out
+
+
+# the chat's marks on a cell, as a file says them (docs/ask-answer-contract.md: flag, also, note)
+FLAG_WORDS = {"by_name": "matched by name only", "conflict": "the emails disagree",
+              "unverified": "not confirmed in its email"}
+MAX_CHECK_ROWS = 5000       # the marked cells listed under one table (a line says how many more there are)
+
+
+def _cell_check(checks: list, counts: dict, row: int, col: str, text: str, entry: dict) -> None:
+    """One cell's marks (its flag, the other values of a conflict, a note) added to the table's list of cells to
+    check; counts: the flagged cells by flag."""
+    flag = entry.get("flag")
+    flag = flag if flag in FLAG_WORDS else ""
+    also = [askwork._cell(x) for x in entry.get("also") or [] if askwork._cell(x)]
+    note = " ".join(str(entry.get("note") or "").split())
+    if not (flag or also or note):
+        return
+    if flag:
+        counts[flag] = counts.get(flag, 0) + 1
+    counts["_cells"] = counts.get("_cells", 0) + 1
+    if len(checks) < MAX_CHECK_ROWS:
+        checks.append([str(row), str(col), text, FLAG_WORDS.get(flag, ""), "; ".join(also), note])
+
+
+def _check_blocks(title: str, checks: list, counts: dict) -> list:
+    """Under a table: how many of its cells the chat marks (by flag), and the table of them (row, column, value,
+    the mark, the other values a conflict found, the note), as the chat shows them in each cell's tip."""
+    flagged = [f"{counts[f]:,} {FLAG_WORDS[f]}" for f in FLAG_WORDS if counts.get(f)]
+    total = counts.get("_cells", len(checks))
+    words = (f"{total:,} cell{'s' if total != 1 else ''} of this table carry a mark"
+             + (f" ({', '.join(flagged)})" if flagged else "") + "; they are listed below.")
+    if total > len(checks):
+        words += f" The first {len(checks):,} are listed."
+    out: list = [Block(words, "note", md=_md_plain(words))]
+    t = _make_table(["Row", "Column", "Value", "Mark", "Other values", "Note"], checks,
+                    kinds=["number"] + ["text"] * 5, title=f"Cells to check: {title}"[:120], own=False, total=total)
+    t.aside = True
+    out.append(t)
+    return out
+
+
+def _chart_blocks(cid: str, chart: dict) -> list:
+    """A chart block as the files show it: its data table (the chat's "Table" view of it), under its title."""
+    labels = list(chart.get("labels") or [])
+    series = [s for s in chart.get("series") or [] if isinstance(s, dict)]
+    x = (chart.get("x") or {}).get("label") if isinstance(chart.get("x"), dict) else ""
+    y = (chart.get("y") or {}).get("label") if isinstance(chart.get("y"), dict) else ""
+    title = str(chart.get("title") or "Chart")
+    if chart.get("type") == "scatter":
+        many = len(series) > 1
+        columns = (["Series"] if many else []) + [x or "X", y or "Y"]
+        rows = [([str(s.get("name") or "")] if many else []) + [askwork._cell(a), askwork._cell(b)]
+                for s in series for a, b in (s.get("points") or [])]
+    else:
+        columns = [x or "Category"] + [str(s.get("name") or y or "Value") for s in series]
+        rows = [[askwork._cell(lab)] + [askwork._cell((s.get("values") or [])[i])
+                                         if i < len(s.get("values") or []) else "" for s in series]
+                for i, lab in enumerate(labels)]
+    if not rows:
+        return []
+    return [_make_table(columns, rows, title=title, own=False)]
+
+
+def _file_blocks(fid: str, entry: dict) -> list:
+    """A file block as the files show it: its name, size and what it holds (the file itself downloads from the
+    chat, under the answer)."""
+    name = str(entry.get("name") or fid)
+    size = int(entry.get("size") or 0)
+    shown = f"{size / 1024 / 1024:,.1f} MB" if size >= 1024 * 1024 else f"{max(1, round(size / 1024)):,} KB"
+    summary = " ".join(str(entry.get("summary") or "").split())
+    words = f"File: {name} ({shown})" + (f". {summary}" if summary else "") + " It downloads from the chat."
+    return [Block(words, "p", md=_md_plain(words))]
+
+
+def _v2_blocks(store: AskStore, answer: dict, limit: int | None) -> list:
+    """A version 2 answer as the files show it, as the chat draws it: its words, each marker line replaced by the
+    block it names (once, at its first marker; a marker naming no block is nothing), then every block no marker
+    placed, in this order: tables, charts, files."""
+    have = answer.get("blocks") or {}
+    kinds = {"table": "tables", "chart": "charts", "file": "files"}
+    placed: set[tuple[str, str]] = set()
+    out: list = []
+
+    def block(kind: str, bid: str) -> list:
+        entry = (have.get(kinds[kind]) or {}).get(bid)
+        if not isinstance(entry, dict) or (kind, bid) in placed:
+            return []
+        placed.add((kind, bid))
+        if kind == "table":
+            return _result_blocks(store, bid, entry, limit)
+        return _chart_blocks(bid, entry) if kind == "chart" else _file_blocks(bid, entry)
+
+    for seg in askwork.segments(str(answer.get("text") or "")):
+        if isinstance(seg, tuple):
+            if seg[0] in kinds:
+                out += block(*seg)
+        elif seg.strip():
+            out += _words(seg)
+    for kind, key in kinds.items():
+        for bid in list((have.get(key) or {})):
+            out += block(kind, bid)
+    return out
+
+
 def document(store: AskStore, v: int, *, limit: int | None = None) -> Doc:
     """What every file of version v holds, in the chat's order and only that. limit: the most rows of the
     answer's own table (a PDF or Word file); a line under it says how many more the other files hold."""
@@ -952,7 +1142,10 @@ def document(store: AskStore, v: int, *, limit: int | None = None) -> Doc:
     sources, number = _sources(store, {**answer, "parts": points}, page["rows"], with_rows)
     blocks: list = []
     placed = False
-    if text and agent:
+    if agent and is_v2(answer):
+        # its words and every block it places: each table's every row from the chat's saved result
+        blocks = _v2_blocks(store, answer, limit)
+    elif text and agent:
         if _own_words(store):          # never the "12 rows." line the program leads a table alone with
             split = askjob.split_at_table(answer) if main is not None else None
             if split:
@@ -1038,19 +1231,21 @@ def build_xlsx(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     primary = doc.primary
     # an answer with one table keeps its header in view (and prints it on every page) under the words above it;
     # an answer with more has each on a sheet of its own for that
-    alone = len(doc.tables) == 1
+    alone = len([t for t in doc.tables if not t.aside]) == 1
     for b in doc.blocks:
         if isinstance(b, Table):
-            _sheet_table(answer, b, autofilter=b is primary, keep_header=alone)
+            _sheet_table(answer, b, autofilter=b is primary, keep_header=alone and not b.aside)
         elif b.kind == "h":
             answer.heading(str(b), b.level)
         else:
             answer.text(_runs(b), b.kind, depth=b.depth, marker=b.marker)
     sheets = [answer]
-    tables = doc.tables
+    tables = [t for t in doc.tables if not t.aside]
     reserved = {"answer", "sources", "needs a look", "outside the dates"}
-    if len(tables) >= 2:
-        for k, t in enumerate(tables, 1):
+    # the cells to check of a table: a sheet of their own, filtered, always
+    tables_on_sheets = (tables if len(tables) >= 2 else []) + [t for t in doc.tables if t.aside]
+    if tables_on_sheets:
+        for k, t in enumerate(tables_on_sheets, 1):
             name = _sheet_title(t.title) or f"Table {k}"
             sheet = xlsx.Sheet(f"{name} (table)" if name.casefold() in reserved else name)
             _sheet_table(sheet, t, autofilter=True)
@@ -1086,8 +1281,12 @@ def _uncite(text, sources: int):
 
 
 def _csv_value(value, kind: str, sources: int = 0):
+    """A cell as a CSV holds it: a day as YYYY-MM-DD, a number with its digits as written and no thousands commas
+    ("4.50" keeps its zero, "1,250" is 1250), other words as written."""
     if isinstance(value, Muted):
         return _plain_muted(value)
+    if kind == "number" and as_number(value) is not None:
+        return str(value).strip().replace(",", "")
     x = typed(value, kind)
     if isinstance(x, date):
         return x.isoformat()
@@ -1125,6 +1324,14 @@ def build_csv(store: AskStore, v: int, tab: str = "answer") -> bytes:
         w.writerow([csv_cell(x) for x in t.columns])
         for r in t.rows:
             w.writerow([csv_cell(_csv_value(c, k, cites)) for c, k in zip(r, t.kinds, strict=False)])
+    if tab == "answer" and t is not None:
+        # a CSV holds one table: the answer's others are named under it, never left out without a word
+        others = [o for o in doc.tables if o is not t and not o.aside]
+        if others:
+            names = "; ".join(f"{o.title or 'Table'} ({o.total:,} row{'' if o.total == 1 else 's'})" for o in others)
+            w.writerow([])
+            w.writerow([csv_cell(f"Not in this file: {len(others)} more table{'s' if len(others) > 1 else ''} of "
+                                 f"this answer: {names}. The Excel file has every table.")])
     return ("﻿" + buf.getvalue()).encode("utf-8")
 
 
@@ -1527,9 +1734,13 @@ def build_txt(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
 # ------------------------------------------------------------------------------------------------ JSON
 
 def _json_value(value, kind: str):
+    """A cell as JSON holds it: a whole number as a number, a decimal as a number when its text comes back the
+    same ("4.5"); one whose written digits a JSON number would lose ("4.50", "0.10") as its words."""
     if isinstance(value, Muted):
         return _plain_muted(value) if str(value) else ""
     x = typed(value, kind)
+    if isinstance(x, float) and repr(x) != str(value).strip().replace(",", "").lstrip("+"):
+        return str(value).strip()
     if isinstance(x, date):
         return x.isoformat()
     return "" if x is None else x

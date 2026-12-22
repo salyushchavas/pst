@@ -344,14 +344,17 @@ def test_csv_is_the_main_table_as_data(made):
     assert rows[0] == ["S.No", "Date", "Vendor", "Contact", "Subject", "Candidate", "Role", "Rate"]
     # the AI's days as it wrote them, as the chat and every other file show them (qspace-files-rewrite-ai-dates)
     assert rows[1][:3] == ["1", "2024-06-03", "Bluepeak Systems"] and rows[2][1] == "Jun 2, 2024"
-    assert len(rows) == 4 and not any("Sources" in r or "Row ID" in r for r in rows)
+    assert not any("Sources" in r or "Row ID" in r for r in rows)
+    # the answer's other table is named under the data, never left out without a word (final review F10)
+    assert len(rows) == 6 and rows[4] == [] and rows[5][0].startswith("Not in this file: 1 more table")
 
 
 def test_csv_takes_the_largest_table_when_the_first_is_tiny(made):
     md = ("| Total |\n|---|\n| 3 |\n\nBy vendor:\n\n| Vendor | Emails |\n|---|---|\n| Bluepeak | 1,250 |\n"
           "| Quillon | 2 |\n| Larkspur | 9 |")
     rows = list(csv.reader(io.StringIO(made(_doc(md))["csv"].decode("utf-8-sig"))))
-    assert rows[0] == ["S.No", "Vendor", "Emails"] and rows[1] == ["1", "Bluepeak", "1250"] and len(rows) == 4
+    assert rows[0] == ["S.No", "Vendor", "Emails"] and rows[1] == ["1", "Bluepeak", "1250"] and len(rows) == 6
+    assert rows[5][0].startswith("Not in this file: 1 more table of this answer: Table (1 row).")
 
 
 def test_csv_of_words_is_one_line_per_paragraph_or_item(made):

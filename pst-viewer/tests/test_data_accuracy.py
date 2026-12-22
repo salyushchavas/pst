@@ -243,8 +243,10 @@ def test_imcea_addresses(raw, want):
 
 # ---------------------------------------------------------------------- 10, 11: exports
 def test_csv_cells_are_never_formulas():
-    assert [export.csv_cell(x) for x in ("=1+1", "+1", "-1", "@SUM(A1)", "\tx", "\rx", "ok", None)] == \
-        ["'=1+1", "'+1", "'-1", "'@SUM(A1)", "'\tx", "'\rx", "ok", ""]
+    assert [export.csv_cell(x) for x in ("=1+1", "+A1", "-A1", "-1+2", "@SUM(A1)", "\tx", "\rx", "ok", None)] == \
+        ["'=1+1", "'+A1", "'-A1", "'-1+2", "'@SUM(A1)", "'\tx", "'\rx", "ok", ""]
+    # a plain signed number is no formula: it stays a number (final review F5)
+    assert [export.csv_cell(x) for x in ("+1", "-1", "-0.75", "-1,250.50")] == ["+1", "-1", "-0.75", "-1,250.50"]
 
 
 def _blob(blobs, data: bytes) -> str:

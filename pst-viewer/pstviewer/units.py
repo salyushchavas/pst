@@ -9,7 +9,6 @@ is masked (mask.Masker) and stored exactly as it is sent. E and A numbers are gl
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import json
 import re
@@ -19,11 +18,11 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 
-from . import cues, htmlsafe, skills
+from . import cues, doctext, htmlsafe, skills
 from .askstore import Block, ItemMeta, Plan, Ranked, Unit
 from .emlbuild import full_text
 from .funnel import event_targets
-from .llm import estimate_tokens
+from .llm import block_tokens
 from .mask import Masker
 from .textutil import (clean_text, emails_in, loose, name_tokens, pack_lines, phones_in, signature_lines,
                        split_quoted, strip_boilerplate, strip_subject_prefixes)
@@ -46,7 +45,8 @@ MAX_WINDOWS = 5
 MAX_TRACKER_ROWS = 1000      # matching rows of one tracker sent (long ones are split over units); the rest are counted
 TRACKER_CHARS = 120_000      # and at most this much of its rows' text (a roster of a few hundred consultants)
 DEEP_ATT_CHARS = 60_000      # In depth: an attachment's text sent whole, up to this much (about 15,000 tokens)
-UNREADABLE = ("too_large", "scanned", "locked", "aes_unreadable", "failed")   # files that could not be read
+UNREADABLE = ("too_large", "scanned", "locked", "aes_unreadable", "failed",   # files that could not be read
+              "image", "unsupported", "too_slow")
 SCAN_CHARS = 60_000          # attachment text scanned for words and cues
 HTML_LIMIT = 500_000
 ROW_MARK = ""          # marks a table-row line while an HTML body is converted (private-use character)
@@ -407,7 +407,9 @@ class _Builder:
 
     def tokens(self, kind: str, text: str, block_id: str = _ID_PLACEHOLDER) -> int:
         doc = json.dumps({"id": block_id, "kind": kind, "text": text}, ensure_ascii=False, separators=(",", ":"))
-        return estimate_tokens(doc, self.cpt)
+        # the block's own characters only: estimate_tokens adds 8 for a request's own framing, which counted once
+        # per block over a whole ask was 0.62M phantom tokens on a real mailbox (audit, 2026-12-21)
+        return block_tokens(doc, self.cpt)
 
     def has_terms(self, text: str) -> bool:
         """The text holds one of the plan's skills or words (what S1 searched for)."""
@@ -548,7 +550,8 @@ class _Builder:
 
     def attachments(self, item_id: int, own: str, unreadable: list[str] | None = None) -> list[_AttInfo]:
         """The attachments of this email worth reading. unreadable: gets the blobs of those that could not be
-        read (too large, scanned, locked, damaged), which the ask counts and tells."""
+        read (too large, scanned, locked, damaged, a picture with no OCR, a kind no reader opens, too slow), which
+        the ask counts and tells."""
         out: list[_AttInfo] = []
         rows = self.conn.execute(
             """SELECT filename, blob FROM attachments WHERE item_id = ? AND inline = 0 AND blob IS NOT NULL
@@ -703,35 +706,51 @@ def _list(v) -> list:
         return []
 
 
-_SHEET_LINE = re.compile(r"^\s*\[Sheet: .*\]\s*$")
+_SHEET_LINE = re.compile(r"^\s*\[Sheet: (.*)\]\s*$")
 
 
 def _tracker_lines(text: str) -> list[str]:
-    """Tracker (xlsx or csv) text -> data rows as "Header: value | Header: value". Each sheet's first line of two
-    or more cells is its header (a one-cell title line above it is skipped); a sheet starts after a "[Sheet: name]"
-    line (doctext's marker) or a blank line. Empty cells are left out."""
+    """Tracker (spreadsheet) text -> one line per row: a table's rows as "Header: value | Header: value" under
+    the header of their own table, a text row (a title, a note) as its cells. A sheet starts after a "[Sheet:
+    name]" line (doctext's marker); on a named sheet every line starts with "Sheet: name | ", so a row keeps the
+    month or status its tab is named for. Tables are found as for the index (sheets' generic reading: title rows
+    above a header, several tables in a sheet, a header that changes part-way down); a blank line is a blank
+    row. Header rows, and rows repeating them, are not lines. Empty cells are left out."""
+    from . import sheets
     out: list[str] = []
-    header: list[str] | None = None
-    title: list[str] | None = None      # a one-cell line above the header ("Active consultants, June")
-    for raw in text.split("\n"):
-        if not raw.strip() or _SHEET_LINE.match(raw):
-            header = title = None
-            continue
-        cells = [c.strip() for c in raw.split(" | ")] if " | " in raw else \
-            [c.strip() for c in next(csv.reader([raw], delimiter="\t" if "\t" in raw else ","), [])]
-        if header is None:
-            if sum(1 for c in cells if c) >= 2:
-                header, title = cells, None
-                continue
-            if title is None:
-                title = cells
-                continue
-            header, title = title, None     # two one-cell lines: a one-column sheet, its first line the header
-        pairs = [f"{header[i] if i < len(header) and header[i] else f'Column {i + 1}'}: {v}"
-                 for i, v in enumerate(cells) if v]
-        if pairs:
-            out.append(" | ".join(pairs))
+    for name, rows in _text_sheets(text):
+        lead = f"Sheet: {name} | " if name else ""
+        for seg in sheets._segments(rows):
+            for _, cells, role in seg.rows:
+                if role == "header":
+                    continue
+                if seg.kind == "table":
+                    head = seg.header
+                    line = " | ".join(f"{head[i] if i < len(head) else f'Column {i + 1}'}: {v}"
+                                      for i, v in enumerate(cells) if v)
+                else:
+                    line = sheets.text_line(cells)
+                if line:
+                    out.append(lead + line)
     return out
+
+
+def _text_sheets(text: str) -> list[tuple[str, list[tuple[int, list[str]]]]]:
+    """(sheet name, rows as (line number, cells)) of each sheet of a spreadsheet's text; cells as doctext wrote
+    them (doctext.split_row: a leading "| " is an empty first cell)."""
+    out: list[tuple[str, list[tuple[int, list[str]]]]] = [("", [])]
+    n = 0
+    for raw in text.split("\n"):
+        n += 1
+        m = _SHEET_LINE.match(raw)
+        if m:
+            out.append((m.group(1).strip(), []))
+            n = 0
+            continue
+        cells = doctext.split_row(raw)
+        if any(cells):
+            out[-1][1].append((n, cells))
+    return [(name, rows) for name, rows in out if rows]
 
 
 def _names_candidate(line: str, cands: list[dict]) -> bool:

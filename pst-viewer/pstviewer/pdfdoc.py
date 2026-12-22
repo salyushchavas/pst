@@ -8,14 +8,25 @@ fit. Every page prints on the Letter paper an office printer holds: a table too 
 text (never below 6.5 pt), never larger paper.
 
 The text uses PDF's built-in Helvetica in the Windows-1252 character set, which every PDF reader has, so nothing is
-embedded. Characters outside that set (for example names in Devanagari) are shown as "?"; the Excel and CSV
-downloads keep every character."""
+embedded. A character outside that set is drawn as its nearest look-alike (a no-break hyphen as "-", "₹" as "Rs.");
+one with none (Greek, Cyrillic, CJK, Indic scripts, emoji) is shown as "?" (unshown() counts them, so a caller can
+say so); the Excel, Word and CSV downloads keep every character.
+
+Every row is drawn, however long the table: each page is compressed as soon as it is full, a table's rows are
+measured one at a time as they are drawn, and a table given as LazyRows is made a row at a time too, so memory
+stays a page's worth plus the file. A row taller than a page goes on over the next
+page (its header repeated), never cut. A Figure (a chart) is drawn as vector paths and text."""
 from __future__ import annotations
 
+import bisect
+import itertools
+import math
 import re
 import time
 import zlib
+from array import array
 from dataclasses import dataclass, field
+from typing import Callable
 
 # ------------------------------------------------------------------------------------------------ what a file holds
 
@@ -37,16 +48,97 @@ class Para:
         return "".join(t for t, _ in self.runs)
 
 
+class LazyRows:
+    """A long table's rows of cell texts, made as they are drawn rather than held: make() is a fresh pass of (row,
+    extra) pairs (extra: the row's fills, {column: (r, g, b)}, or None), count how many it gives.
+
+    Reading rows[r] moves forward through one pass, keeping the last WINDOW rows (a step further back starts a new
+    pass); its first HEAD rows are kept once read (the layout is measured on them), so memory stays a page's worth
+    however long the table. A pass that gives fewer rows than counted leaves the missing rows blank and sets made
+    (the rows that pass gave), so the writer's count can say the file came out short."""
+    WINDOW = 2_048
+    HEAD = 400
+
+    def __init__(self, make: Callable, count: int):
+        self._make, self._count = make, count
+        self._it = None
+        self._pos = 0
+        self._kept: dict[int, tuple] = {}
+        self._head: list | None = None
+        self.made: int | None = None            # set when a pass gave other than `count` rows
+
+    def __len__(self) -> int:
+        return self._count
+
+    def pairs(self):
+        """A fresh pass of (row, extra), exactly `count` of them (a short pass padded with blank rows)."""
+        n = 0
+        for item in self._make():
+            if n == self._count:
+                if self.made is None:
+                    self.made = n + 1                     # more than counted
+                return
+            yield item
+            n += 1
+        if n < self._count:
+            self.made = n if self.made is None else min(self.made, n)
+            for _ in range(self._count - n):
+                yield [], None
+
+    def __iter__(self):
+        return (row for row, _ in self.pairs())
+
+    def _item(self, r: int) -> tuple:
+        if r < 0:
+            r += self._count
+        if not 0 <= r < self._count:
+            raise IndexError(r)
+        hit = self._kept.get(r)
+        if hit is not None:
+            return hit
+        if self._it is None or r < self._pos:
+            self._it, self._pos = self.pairs(), 0
+            self._kept.clear()
+        while self._pos <= r:
+            self._kept[self._pos] = next(self._it)
+            self._kept.pop(self._pos - self.WINDOW, None)
+            self._pos += 1
+        return self._kept[r]
+
+    def __getitem__(self, k):
+        if isinstance(k, slice):
+            start, stop, step = k.indices(self._count)
+            if start == 0 and step == 1 and stop <= self.HEAD:
+                if self._head is None:
+                    self._head = [row for row, _ in itertools.islice(self.pairs(), self.HEAD)]
+                return self._head[:stop]
+            return list(itertools.islice(iter(self), start, stop, step))
+        return self._item(k)[0]
+
+    def extra(self, r: int):
+        return self._item(r)[1]
+
+    def shade(self, r: int, c: int):
+        """A cell's fill, from its row's extra: a Grid's shade."""
+        fills = self._item(r)[1]
+        return fills.get(c) if fills else None
+
+
 @dataclass
 class Grid:
-    """A table: its column headings and rows of cell texts. align: "center" (S.No), "right" (numbers) or "left" per
-    column; muted: the (row, column) cells shown in grey (a value not read yet)."""
+    """A table: its column headings and rows of cell texts (a list, or LazyRows made as they are drawn). align:
+    "center" (S.No), "right" (numbers) or "left" per column; muted: the (row, column) cells shown in grey (a value
+    not read yet)."""
     columns: list[str]
-    rows: list[list[str]]
+    rows: list[list[str]] | LazyRows
     align: list[str] = field(default_factory=list)
     muted: set = field(default_factory=set)
     title: str = ""
-    groups: list[int] = field(default_factory=list)   # a table as records: the first row of each record
+    groups: list[int] | array = field(default_factory=list)   # a table as records: each record's first row
+    shade: Callable | None = None                     # shade(row, column) -> (r, g, b) fill of a cell, or None
+    strong: set = field(default_factory=set)          # rows in bold on a light band (totals, subtotals)
+    tally: list = field(default_factory=lambda: [0])  # rows of the table drawn whole (a records layout counts
+    #                                                   each record once)
 
     def alignment(self, i: int) -> str:
         return self.align[i] if i < len(self.align) else "left"
@@ -55,8 +147,23 @@ class Grid:
         """Which record row r belongs to (each row is one when the table is not records)."""
         if not self.groups:
             return r
-        import bisect
         return bisect.bisect_right(self.groups, r) - 1
+
+    def is_start(self, r: int) -> bool:
+        """Is row r the first of its record (every row is, when the table is not records)?"""
+        if not self.groups:
+            return True
+        k = bisect.bisect_left(self.groups, r)
+        return k < len(self.groups) and self.groups[k] == r
+
+    def is_end(self, r: int) -> bool:
+        """Is row r the last of its record (every row is, when the table is not records)?"""
+        return r == len(self.rows) - 1 or self.is_start(r + 1)
+
+    def record_end(self, r: int) -> int:
+        """The row after the record that row r is in."""
+        k = bisect.bisect_right(self.groups, r)
+        return self.groups[k] if k < len(self.groups) else len(self.rows)
 
 
 RECORD_COLUMNS = ["Field", "Value"]
@@ -67,23 +174,88 @@ def records(g: Grid) -> Grid:
     each column's name and its value (a blank value left out), so nothing is set in tiny type or cut."""
     sno = bool(g.columns) and g.alignment(0) == "center"
     first = 1 if sno else 0
+    if isinstance(g.rows, LazyRows):
+        return _lazy_records(g, sno, first)
     rows: list[list[str]] = []
     muted: set = set()
     groups: list[int] = []
+    origin: list[tuple[int, int]] = []          # each record row: the table's (row, column) it shows
+    strong: set = set()
     for r, row in enumerate(g.rows):
         groups.append(len(rows))
-        number = str(row[0]) if sno and row else str(r + 1)
-        for i in range(first, len(g.columns)):
-            value = row[i] if i < len(row) else ""
-            if value is None or not str(value).strip():
-                continue
-            rows.append([number if len(rows) == groups[-1] else "", g.columns[i], str(value)])
+        for rec, i in _record_rows(g, sno, first, r, row):
+            rows.append(rec)
+            origin.append((r, i))
             if (r, i) in g.muted:
                 muted.add((len(rows) - 1, 2))
-        if len(rows) == groups[-1]:
-            rows.append([number, "", ""])         # every value blank: its number still shows
+        if r in g.strong:
+            strong.update(range(groups[-1], len(rows)))
+    shade = None
+    if g.shade is not None:
+        base = g.shade
+
+        def shade(rr: int, c: int):
+            orow, ocol = origin[rr]
+            return base(orow, ocol) if c == 2 and ocol >= 0 else None
     return Grid([g.columns[0] if sno else "S.No"] + RECORD_COLUMNS, rows, ["center", "left", "left"], muted,
-                g.title, groups)
+                g.title, groups, shade, strong, g.tally)
+
+
+def _record_rows(g: Grid, sno: bool, first: int, r: int, row: list):
+    """Row r of a table as its record's rows: (S.No or "", column name, value, the table's column shown)."""
+    number = str(row[0]) if sno and row else str(r + 1)
+    out = 0
+    for i in range(first, len(g.columns)):
+        value = row[i] if i < len(row) else ""
+        if value is None or not str(value).strip():
+            continue
+        yield [number if not out else "", g.columns[i], str(value)], i
+        out += 1
+    if not out:
+        yield [number, "", ""], -1              # every value blank: its number still shows
+
+
+def _lazy_records(g: Grid, sno: bool, first: int) -> Grid:
+    """records() of a table whose rows are made as they are drawn: one pass finds where each record starts (an
+    array of numbers, not the rows), then the record rows are made as they are drawn too."""
+    src: LazyRows = g.rows
+    groups = array("q")
+    muted: set = set()
+    strong: set = set()
+    n = 0
+    for r, row in enumerate(src):
+        groups.append(n)
+        for _rec, i in _record_rows(g, sno, first, r, row):
+            if (r, i) in g.muted:
+                muted.add((n, 2))
+            n += 1
+        if r in g.strong:
+            strong.update(range(groups[-1], n))
+    own_shade = g.shade is not None and getattr(g.shade, "__self__", None) is src
+
+    def make():
+        for r, (row, fills) in enumerate(src.pairs()):
+            for rec, i in _record_rows(g, sno, first, r, row):
+                if i < 0 or g.shade is None:
+                    fill = None
+                else:
+                    fill = (fills or {}).get(i) if own_shade else g.shade(r, i)
+                yield rec, ({2: fill} if fill else None)
+
+    rows = LazyRows(make, n)
+    return Grid([g.columns[0] if sno else "S.No"] + RECORD_COLUMNS, rows, ["center", "left", "left"], muted,
+                g.title, groups, rows.shade if g.shade is not None else None, strong, g.tally)
+
+
+@dataclass
+class Figure:
+    """A drawing (a chart): primitives laid out in a box `width` by `height` points, origin at its top left
+    (charts.scene). chart: the chart it draws (Word draws it natively)."""
+    width: float
+    height: float
+    prims: list
+    title: str = ""
+    chart: object = None
 
 
 # ------------------------------------------------------------------------------------------------ measures
@@ -133,7 +305,7 @@ TABLE_GAP = 12.0                         # before and after a table
 INDENT = 18.0                            # a list item under another
 MARK_W = 16.0                            # a list item's marker, before its words
 BULLET_SCALE = 1.5                       # a bullet drawn this much larger than the words beside it
-MAX_PAGES = 2000                         # a document longer than this is cut, and its last page says so
+MAX_PAGES = 0                            # when above 0: a document longer than this is cut, its last page says so
 
 # colours (r, g, b)
 INK = (0.11, 0.14, 0.18)
@@ -172,7 +344,11 @@ _FOLD = str.maketrans({"\u00a0": " ", "\t": " ", "\r": " ",
                        "\u2032": "'", "\u2033": '"', "\u2035": "'", "\u201b": "'", "\u201f": '"',
                        "\u2024": ".", "\u2027": "-", "\u2044": "/", "\u2215": "/", "\u2217": "*",
                        "\u2264": "<=", "\u2265": ">=", "\u2260": "!=", "\u2192": "->", "\u2190": "<-",
-                       "\u21d2": "=>", "\u2248": "~", "\u2713": "v", "\u2714": "v", "\u2717": "x", "\u2718": "x"})
+                       "\u21d2": "=>", "\u2248": "~", "\u2713": "v", "\u2714": "v", "\u2717": "x", "\u2718": "x",
+                       # currency signs the built-in fonts lack, as their usual letters
+                       "\u20b9": "Rs.", "\u20a8": "Rs", "\u20a9": "KRW ", "\u20bd": "RUB ", "\u20ba": "TRY ",
+                       "\u20b1": "PHP ", "\u20aa": "ILS ", "\u20ab": "VND ", "\u20b4": "UAH ", "\u20a6": "NGN ",
+                       "\u0e3f": "THB ", "\u20b8": "KZT ", "\u20bf": "BTC "})
 _CP1252_OK: dict[str, bool] = {}
 
 
@@ -201,6 +377,15 @@ def _fold(text: str) -> str:
         plain = "".join(c for c in plain if not unicodedata.combining(c))
         out.append(plain if plain and all(_has_cp1252(c) for c in plain) else ch)
     return "".join(out)
+
+
+def unshown(text) -> int:
+    """How many characters of `text` the built-in fonts cannot draw, not even as a look-alike: each is shown as "?"
+    (Greek, Cyrillic, CJK, Indic scripts, emoji)."""
+    s = str(text)
+    if s.isascii():
+        return 0
+    return sum(1 for ch in _fold(s) if ord(ch) >= 128 and ch != NBSP and not _has_cp1252(ch) and ch.isprintable())
 
 
 def _char_width(font: str, ch: str) -> int:
@@ -261,15 +446,28 @@ def _split_word(w: str, width: float, font: str, size: float, room: float) -> li
         if cur:
             out.append(cur)
             cur, limit = "", width
-        while text_width(piece, font, size) > limit and len(piece) > 1:
-            cut = len(piece)
-            while cut > 1 and text_width(piece[:cut], font, size) > limit:
-                cut -= 1
-            out.append(piece[:cut])
-            piece, limit = piece[cut:], width
+        if len(piece) > 1 and text_width(piece, font, size) > limit:
+            parts = _cut_letters(piece, font, size, limit, width)
+            out += parts[:-1]
+            piece, limit = parts[-1], width
         cur = piece
     if cur:
         out.append(cur)
+    return out
+
+
+def _cut_letters(piece: str, font: str, size: float, first: float, width: float) -> list[str]:
+    """A piece too wide for a line, cut between letters in one pass (a 40,000-letter value takes no longer than
+    its length): the first part fits `first`, each other `width`, each at least one letter."""
+    scale = size / 1000.0
+    out, start, used, limit = [], 0, 0.0, first
+    for i, ch in enumerate(piece):
+        w = _char_width(font, ch) * scale
+        if used + w > limit and i > start:
+            out.append(piece[start:i])
+            start, used, limit = i, 0.0, width
+        used += w
+    out.append(piece[start:])
     return out
 
 
@@ -660,6 +858,13 @@ def _fit(columns: list[str], rows: list[list[str]]) -> tuple[float, float, float
 @dataclass
 class _Page:
     ops: list[str] = field(default_factory=list)
+    stream: bytes | None = None             # its drawing, compressed once the page is full
+
+    def seal(self) -> None:
+        """The page is full: compress what is drawn on it and let the text of its operators go."""
+        if self.stream is None:
+            self.stream = zlib.compress(self.data())
+            self.ops = []
 
     def text(self, x: float, y: float, s: str, font: str = "F1", size: float = TEXT_SIZE,
              color: tuple = INK) -> None:
@@ -680,6 +885,31 @@ class _Page:
     def data(self) -> bytes:
         return "".join(self.ops).encode("latin-1")
 
+    # -------------------------------------------------------------------------- figures
+    def path(self, pts: list[tuple[float, float]], closed: bool) -> None:
+        self.ops.append(f"{pts[0][0]:.2f} {pts[0][1]:.2f} m " + " ".join(f"{x:.2f} {y:.2f} l" for x, y in pts[1:])
+                        + (" h" if closed else "") + "\n")
+
+    def curve(self, x1: float, y1: float, x2: float, y2: float, x3: float, y3: float) -> None:
+        self.ops.append(f"{x1:.2f} {y1:.2f} {x2:.2f} {y2:.2f} {x3:.2f} {y3:.2f} c\n")
+
+    def fill_color(self, color: tuple) -> None:
+        self.ops.append(f"{color[0]:.3f} {color[1]:.3f} {color[2]:.3f} rg\n")
+
+    def stroke_color(self, color: tuple, width: float) -> None:
+        self.ops.append(f"{color[0]:.3f} {color[1]:.3f} {color[2]:.3f} RG {width:.2f} w 1 J 1 j\n")
+
+    def text_at(self, x: float, y: float, s: str, font: str, size: float, color: tuple, angle: float = 0) -> None:
+        """Text at (x, y), turned `angle` degrees (counter-clockwise)."""
+        if not s:
+            return
+        a = math.radians(angle)
+        c, n = math.cos(a), math.sin(a)
+        self.ops.append(f"BT /{font} {size:.2f} Tf {color[0]:.3f} {color[1]:.3f} {color[2]:.3f} rg "
+                        f"{c:.4f} {n:.4f} {-n:.4f} {c:.4f} {x:.2f} {y:.2f} Tm (")
+        self.ops.append(_encode(s).decode("latin-1"))
+        self.ops.append(") Tj ET\n")
+
 
 def _fonts(bold: bool, italic: bool = False) -> str:
     return ("F4" if bold else "F3") if italic else ("F2" if bold else "F1")
@@ -695,9 +925,11 @@ class _Writer:
         self.new_page()
 
     def new_page(self) -> bool:
-        if len(self.pages) >= MAX_PAGES:
+        if MAX_PAGES and len(self.pages) >= MAX_PAGES:
             self.cut = True
             return False
+        if self.pages:
+            self.pages[-1].seal()
         self.page = _Page()
         self.pages.append(self.page)
         self.y = self.ph - MARGIN
@@ -823,26 +1055,39 @@ class _Writer:
 
     # -------------------------------------------------------------------------- tables
     def _measure(self, g: Grid) -> dict:
+        """A table's layout: its text size, column widths and header; its rows are measured as they are drawn."""
         size, widths = grid_layout(g, self.width)
         lead = size * CELL_LEADING
         head = [wrap(c, w - 2 * CELL_PAD, "F2", size) for c, w in zip(g.columns, widths, strict=True)]
         head_h = max(len(x) for x in head) * lead + 2 * CELL_PAD_Y + 2
-        # a row never taller than a page: past that its cells end in "..."
-        max_lines = max(1, int((self.ph - 2 * MARGIN - FOOT - head_h - 2 * CELL_PAD_Y) / lead) - 1)
-        cells = [[wrap(row[i] if i < len(row) else "", w - 2 * CELL_PAD, "F1", size, max_lines)
-                  for i, w in enumerate(widths)] for row in g.rows]
-        heights = [max(len(c) for c in r) * lead + 2 * CELL_PAD_Y for r in cells]
-        return {"size": size, "widths": widths, "lead": lead, "head": head, "head_h": head_h, "cells": cells,
-                "heights": heights}
+        return {"size": size, "widths": widths, "lead": lead, "head": head, "head_h": head_h}
+
+    @staticmethod
+    def _cells(g: Grid, m: dict, r: int) -> tuple[list[list[str]], float]:
+        """Row r's cells as wrapped lines (every line: a long value goes on over the page, never cut), and its
+        height. A total row is measured in bold."""
+        row = g.rows[r]
+        font = "F2" if r in g.strong else "F1"
+        cells = [wrap(row[i] if i < len(row) else "", w - 2 * CELL_PAD, font, m["size"])
+                 for i, w in enumerate(m["widths"])]
+        return cells, max(len(c) for c in cells) * m["lead"] + 2 * CELL_PAD_Y
 
     def keep(self, g: Grid) -> float:
         """What of a table must stay with the heading above it: all of it when it fits on a page, else its header
         and first three rows."""
+        if not g.columns:
+            return 0.0
         m = self._measure(g)
-        whole = m["head_h"] + sum(m["heights"]) + TABLE_GAP
-        if whole <= (self.ph - 2 * MARGIN - FOOT) * 0.8:
-            return whole
-        return m["head_h"] + sum(m["heights"][:3]) + TABLE_GAP
+        limit = (self.ph - 2 * MARGIN - FOOT) * 0.8
+        whole = m["head_h"] + TABLE_GAP
+        first3 = whole
+        for r in range(len(g.rows)):
+            whole += self._cells(g, m, r)[1]
+            if r < 3:
+                first3 = whole
+            if whole > limit and r >= 2:
+                return first3
+        return whole
 
     def grid(self, g: Grid) -> None:
         if not g.columns:
@@ -870,48 +1115,150 @@ class _Writer:
             self._rules(top, self.y, widths, dark=True)
 
         draw_head()
-        starts = set(g.groups)
-        ends = {b - 1 for b in g.groups[1:]} | {len(g.rows) - 1}
         page_room = self.ph - 2 * MARGIN - FOOT - head_h
-        for r, (cells, h) in enumerate(zip(m["cells"], m["heights"], strict=True)):
-            if r in starts and r:
+        measured: dict[int, tuple] = {}            # rows measured ahead (a record kept whole, the next row)
+
+        def cells_of(r: int) -> tuple:
+            if r not in measured:
+                measured[r] = self._cells(g, m, r)
+            return measured[r]
+
+        for r in range(len(g.rows)):
+            cells, h = cells_of(r)
+            if g.groups and r and g.is_start(r):
                 # a short record stays on one page (a long one goes on over the page, never leaving it half empty)
-                end = next((b for b in g.groups if b > r), len(g.rows))
-                need = sum(m["heights"][r:end])
+                end = g.record_end(r)
+                need = sum(cells_of(k)[1] for k in range(r, end)) if end - r <= 40 else page_room
                 if self.y - need < self.bottom and need <= page_room * 0.4:
                     if not self.new_page():
                         return
                     draw_head()
-            broke = False
-            if self.y - h < self.bottom:
-                if not self.new_page():
-                    return
-                draw_head()
-                broke = True
-            top = self.y
-            if g.group_of(r) % 2 == 1:
-                self.page.rect(MARGIN, top - h, total_w, h, ZEBRA)
-            if broke and g.groups and r not in starts and widths:
-                # a record that goes on over the page: its number again, in grey, at the top of the new page
-                number = g.rows[g.groups[g.group_of(r)]][0]
-                base = top - pad_y - lead + (lead - size) / 2 + size * 0.22
-                self._cell_text(str(number), MARGIN, widths[0], base, "F1", size, GREY, g.alignment(0))
-            x = MARGIN
-            for i, (lines, w) in enumerate(zip(cells, widths, strict=True)):
-                muted = (r, i) in g.muted
-                font, color = ("F3", GREY) if muted else ("F1", INK)
-                for k, ln in enumerate(lines):
-                    base = top - pad_y - (k + 1) * lead + (lead - size) / 2 + size * 0.22
-                    self._cell_text(ln, x, w, base, font, size, color, g.alignment(i))
-                x += w
-            self.y = top - h
-            # a record's rows are one block: no line between them, only under its last
-            last_here = r + 1 < len(m["heights"]) and self.y - m["heights"][r + 1] < self.bottom
-            self._rules(top, self.y, widths, under=not g.groups or r in ends or last_here)
+            lines_total = max(len(c) for c in cells)
+            lo = 0
+            while lo < lines_total:
+                broke = False
+                room_lines = int((self.y - self.bottom - 2 * pad_y + 1e-6) // lead)
+                if lo == 0 and h > self.y - self.bottom and h <= page_room:
+                    room_lines = 0                    # a row that fits on a page is never split
+                if room_lines < 1 or (lo == 0 and room_lines < min(3, lines_total) and self.y < self.ph - MARGIN
+                                      - head_h - 1):
+                    if not self.new_page():
+                        return
+                    draw_head()
+                    broke = True
+                    room_lines = int((self.y - self.bottom - 2 * pad_y + 1e-6) // lead)
+                hi = min(lines_total, lo + max(1, room_lines))
+                part_h = (hi - lo) * lead + 2 * pad_y
+                top = self.y
+                strong = r in g.strong
+                if strong:
+                    self.page.rect(MARGIN, top - part_h, total_w, part_h, TOTAL_FILL)
+                elif g.group_of(r) % 2 == 1:
+                    self.page.rect(MARGIN, top - part_h, total_w, part_h, ZEBRA)
+                if g.shade is not None:
+                    x = MARGIN
+                    for i, w in enumerate(widths):
+                        fill = g.shade(r, i)
+                        if fill:
+                            self.page.rect(x, top - part_h, w, part_h, fill)
+                        x += w
+                if (broke or lo) and g.groups and not g.is_start(r) and widths:
+                    # a record that goes on over the page: its number again, in grey, at the top of the new page
+                    number = g.rows[g.groups[g.group_of(r)]][0]
+                    base = top - pad_y - lead + (lead - size) / 2 + size * 0.22
+                    self._cell_text(str(number), MARGIN, widths[0], base, "F1", size, GREY, g.alignment(0))
+                x = MARGIN
+                for i, (lines, w) in enumerate(zip(cells, widths, strict=True)):
+                    muted = (r, i) in g.muted
+                    font, color = ("F3", GREY) if muted else ("F2" if strong else "F1", INK)
+                    for k, ln in enumerate(lines[lo:hi]):
+                        base = top - pad_y - (k + 1) * lead + (lead - size) / 2 + size * 0.22
+                        self._cell_text(ln, x, w, base, font, size, color, g.alignment(i))
+                    x += w
+                self.y = top - part_h
+                lo = hi
+                if lo < lines_total:
+                    self._rules(top, self.y, widths, under=True)
+                    if not self.new_page():
+                        return
+                    draw_head()
+                    continue
+                # a record's rows are one block: no line between them, only under its last
+                nxt_h = cells_of(r + 1)[1] if r + 1 < len(g.rows) else 0.0
+                last_here = r + 1 < len(g.rows) and self.y - nxt_h < self.bottom
+                self._rules(top, self.y, widths, under=not g.groups or g.is_end(r) or last_here)
+            measured.pop(r, None)
+            if not g.groups or g.is_end(r):
+                g.tally[0] += 1
         if not g.rows:
             self.y -= TEXT_SIZE * LEADING
             self.page.text(MARGIN + CELL_PAD, self.y + 3, "No rows.", "F3", BODY_SIZE, GREY)
         self.y -= TABLE_GAP
+
+    # -------------------------------------------------------------------------- figures
+    def figure(self, f: Figure) -> None:
+        """A chart, its paths and words drawn as vectors; scaled down to the page when wider or taller."""
+        scale = min(1.0, self.width / f.width if f.width else 1.0,
+                    (self.ph - 2 * MARGIN - FOOT) / f.height if f.height else 1.0)
+        h = f.height * scale
+        self.space(TABLE_GAP)
+        if not self.room(h):
+            return
+        top, left = self.y, MARGIN
+        p = self.page
+
+        def pt(x: float, y: float) -> tuple[float, float]:
+            return left + x * scale, top - y * scale
+
+        for prim in f.prims:
+            kind = prim[0]
+            if kind == "rect":
+                _, x, y, w, hh, fill, end = prim
+                p.fill_color(_rgb(fill))
+                p.path([pt(a, b) for a, b in _bar_outline(x, y, w, hh, end)], True)
+                p.ops.append("f\n")
+            elif kind == "line":
+                _, x1, y1, x2, y2, color, width = prim
+                p.stroke_color(_rgb(color), width * scale)
+                p.path([pt(x1, y1), pt(x2, y2)], False)
+                p.ops.append("S\n")
+            elif kind == "poly":
+                _, pts, fill, stroke, width, closed = prim
+                if len(pts) < 2:
+                    continue
+                if fill:
+                    p.fill_color(_rgb(fill))
+                    p.path([pt(a, b) for a, b in pts], True)
+                    p.ops.append("f\n")
+                if stroke:
+                    p.stroke_color(_rgb(stroke), width * scale)
+                    p.path([pt(a, b) for a, b in pts], closed)
+                    p.ops.append("S\n")
+            elif kind == "circle":
+                _, cx, cy, r, fill, ring, ring_w = prim
+                p.fill_color(_rgb(fill))
+                p.stroke_color(_rgb(ring), ring_w * scale)
+                _circle(p, *pt(cx, cy), r * scale)
+                p.ops.append("B\n")
+            elif kind == "wedge":
+                _, cx, cy, r, a0, a1, fill = prim
+                p.fill_color(_rgb(fill))
+                _wedge(p, *pt(cx, cy), r * scale, a0, a1)
+                p.ops.append("f\n")
+            elif kind == "text":
+                _, x, y, text, size, color, anchor, bold, angle = prim
+                font = "F2" if bold else "F1"
+                size *= scale
+                w = text_width(_clean(text), font, size)
+                shift = w / 2 if anchor == "middle" else w if anchor == "end" else 0.0
+                a = math.radians(angle)
+                bx, by = pt(x, y)
+                # angle is clockwise in the drawing (y down): counter-clockwise on the page
+                p.text_at(bx - shift * math.cos(a), by + shift * math.sin(a), _clean(text), font, size,
+                          _rgb(color), -angle)
+        self.y = top - h
+        self.fresh = False
+        self.y -= 6.0
 
     def _cell_text(self, s: str, x: float, w: float, base: float, font: str, size: float, color: tuple,
                    align: str) -> None:
@@ -939,6 +1286,8 @@ class _Writer:
 
     def finish(self, title: str) -> bytes:
         total = len(self.pages)
+        if self.pages:
+            self.pages[-1].seal()
         for n, p in enumerate(self.pages, 1):
             foot = f"Page {n} of {total}"
             if self.cut and n == total:
@@ -960,9 +1309,12 @@ def render(title: str, blocks: list) -> bytes:
             break
         if isinstance(b, Grid):
             w.grid(b)
+        elif isinstance(b, Figure):
+            w.figure(b)
         else:
             nxt = blocks[k + 1] if k + 1 < len(blocks) else None
-            keep = w.keep(nxt) if b.kind == "h" and isinstance(nxt, Grid) else 0.0
+            keep = (w.keep(nxt) if isinstance(nxt, Grid) else nxt.height + TABLE_GAP if isinstance(nxt, Figure)
+                    else 0.0) if b.kind == "h" else 0.0
             w.para(b, kinds[k - 1] if k else None, kinds[k + 1] if k + 1 < len(kinds) else None, keep)
     return w.finish(title or "Answer")
 
@@ -993,37 +1345,115 @@ def _para_of(p) -> Para:
                 depth=int(getattr(p, "depth", 0) or 0), marker=str(getattr(p, "marker", "") or ""))
 
 
+TOTAL_FILL = (0.945, 0.957, 0.973)
+
+
+def _rgb(color) -> tuple:
+    if isinstance(color, tuple):
+        return color
+    h = str(color).lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+_K = 0.5523                              # a quarter circle as a cubic curve
+
+
+def _bar_outline(x: float, y: float, w: float, h: float, end: str | None) -> list[tuple[float, float]]:
+    """A bar's outline as points (y down), its data end's corners rounded (a few points per corner)."""
+    r = min(2.5, w / 2, h / 2) if end else 0.0
+    if r <= 0.3:
+        return [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+
+    def arc(cx: float, cy: float, a0: float) -> list[tuple[float, float]]:
+        return [(cx + r * math.cos(math.radians(a0 + d)), cy + r * math.sin(math.radians(a0 + d)))
+                for d in (0, 30, 60, 90)]
+    if end == "top":
+        return [(x, y + h)] + arc(x + r, y + r, 180) + arc(x + w - r, y + r, 270) + [(x + w, y + h)]
+    if end == "bottom":
+        return [(x, y)] + [(x + w, y)] + arc(x + w - r, y + h - r, 0) + arc(x + r, y + h - r, 90)
+    if end == "right":
+        return [(x, y)] + arc(x + w - r, y + r, 270) + arc(x + w - r, y + h - r, 0) + [(x, y + h)]
+    return [(x + w, y)] + [(x + w, y + h)] + arc(x + r, y + h - r, 90) + arc(x + r, y + r, 180)
+
+
+def _circle(p: _Page, cx: float, cy: float, r: float) -> None:
+    k = _K * r
+    p.ops.append(f"{cx + r:.2f} {cy:.2f} m\n")
+    p.curve(cx + r, cy + k, cx + k, cy + r, cx, cy + r)
+    p.curve(cx - k, cy + r, cx - r, cy + k, cx - r, cy)
+    p.curve(cx - r, cy - k, cx - k, cy - r, cx, cy - r)
+    p.curve(cx + k, cy - r, cx + r, cy - k, cx + r, cy)
+    p.ops.append("h\n")
+
+
+def _wedge(p: _Page, cx: float, cy: float, r: float, a0: float, a1: float) -> None:
+    """A pie part from angle a0 to a1 (degrees clockwise from 12 o'clock) on the page (y up)."""
+    def at(a: float) -> tuple[float, float]:
+        return cx + r * math.sin(math.radians(a)), cy + r * math.cos(math.radians(a))
+    if a1 - a0 >= 359.99:
+        _circle(p, cx, cy, r)
+        return
+    p.ops.append(f"{cx:.2f} {cy:.2f} m {at(a0)[0]:.2f} {at(a0)[1]:.2f} l\n")
+    steps = max(1, math.ceil((a1 - a0) / 90))
+    d = (a1 - a0) / steps
+    for k in range(steps):
+        s, e = a0 + k * d, a0 + (k + 1) * d
+        alpha = 4 / 3 * math.tan(math.radians(e - s) / 4)
+        (x0, y0), (x3, y3) = at(s), at(e)
+        # tangents (clockwise on the page)
+        t0 = (math.cos(math.radians(s)), -math.sin(math.radians(s)))
+        t3 = (math.cos(math.radians(e)), -math.sin(math.radians(e)))
+        p.curve(x0 + alpha * r * t0[0], y0 + alpha * r * t0[1], x3 - alpha * r * t3[0], y3 - alpha * r * t3[1],
+                x3, y3)
+    p.ops.append("h\n")
+
+
 def _assemble(pages: list[_Page], title: str, page_w: float, page_h: float) -> bytes:
-    objs: list[bytes] = []
+    """The file: each object written straight into it as it is made, a page's compressed drawing let go once it is
+    in, so a long table's PDF is held about twice over (the file, and its final copy), not once per step."""
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: dict[int, int] = {}
+    count = [0]
 
-    def add(body: bytes) -> int:
-        objs.append(body)
-        return len(objs)
+    def number() -> int:
+        count[0] += 1
+        return count[0]
 
-    catalog = add(b"")                         # filled in below, once the page tree's number is known
-    tree = add(b"")
-    fonts = {name: add(f"<< /Type /Font /Subtype /Type1 /BaseFont /{base} /Encoding /WinAnsiEncoding >>".encode())
+    def put(k: int, *body: bytes) -> int:
+        offsets[k] = len(out)
+        out.extend(b"%d 0 obj\n" % k)
+        for b in body:
+            out.extend(b)
+        out.extend(b"\nendobj\n")
+        return k
+
+    catalog, tree = number(), number()          # written last, once the pages are known
+    fonts = {name: put(number(), f"<< /Type /Font /Subtype /Type1 /BaseFont /{base} /Encoding /WinAnsiEncoding >>"
+                       .encode())
              for name, base in (("F1", "Helvetica"), ("F2", "Helvetica-Bold"), ("F3", "Helvetica-Oblique"),
                                 ("F4", "Helvetica-BoldOblique"), ("F5", "Courier"))}
     res = " ".join(f"/{k} {v} 0 R" for k, v in fonts.items())
     kids = []
     for p in pages:
-        stream = zlib.compress(p.data())
-        content = add(b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(stream) + stream + b"\nendstream")
-        kids.append(add((f"<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 {page_w:.0f} {page_h:.0f}] "
-                         f"/Resources << /Font << {res} >> >> /Contents {content} 0 R >>").encode()))
-    objs[catalog - 1] = f"<< /Type /Catalog /Pages {tree} 0 R >>".encode()
-    objs[tree - 1] = f"<< /Type /Pages /Kids [{' '.join(f'{k} 0 R' for k in kids)}] /Count {len(kids)} >>".encode()
+        # a page compressed when it was full has its footer (added after) in a second stream
+        streams = ([p.stream] if p.stream is not None else []) + ([zlib.compress(p.data())] if p.ops else [])
+        p.stream, p.ops = b"", []
+        contents = []
+        for stream in streams or [zlib.compress(b"")]:
+            contents.append(put(number(), b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(stream), stream,
+                                b"\nendstream"))
+        del streams
+        ref = (f"{contents[0]} 0 R" if len(contents) == 1 else "[" + " ".join(f"{c} 0 R" for c in contents) + "]")
+        kids.append(put(number(), (f"<< /Type /Page /Parent {tree} 0 R /MediaBox [0 0 {page_w:.0f} {page_h:.0f}] "
+                                   f"/Resources << /Font << {res} >> >> /Contents {ref} >>").encode()))
+    put(catalog, f"<< /Type /Catalog /Pages {tree} 0 R >>".encode())
+    put(tree, f"<< /Type /Pages /Kids [{' '.join(f'{k} 0 R' for k in kids)}] /Count {len(kids)} >>".encode())
     stamp = time.strftime("D:%Y%m%d%H%M%SZ", time.gmtime())
-    info = add(b"<< /Title (" + _encode(_clean(title)[:200]) + b") /Producer (PST Viewer) /CreationDate (" +
-               stamp.encode() + b") >>")
-    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
-    offsets = []
-    for i, body in enumerate(objs, 1):
-        offsets.append(len(out))
-        out += f"{i} 0 obj\n".encode() + body + b"\nendobj\n"
+    info = put(number(), b"<< /Title (" + _encode(_clean(title)[:200]) + b") /Producer (PST Viewer) /CreationDate ("
+               + stamp.encode() + b") >>")
     xref = len(out)
-    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
-    out += b"".join(f"{o:010d} 00000 n \n".encode() for o in offsets)
-    out += f"trailer\n<< /Size {len(objs) + 1} /Root {catalog} 0 R /Info {info} 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    out += f"xref\n0 {count[0] + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(b"%010d 00000 n \n" % offsets[k] for k in range(1, count[0] + 1))
+    out += (f"trailer\n<< /Size {count[0] + 1} /Root {catalog} 0 R /Info {info} 0 R >>\nstartxref\n{xref}\n"
+            "%%EOF\n").encode()
     return bytes(out)

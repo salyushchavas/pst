@@ -40,7 +40,9 @@ def _token(min_len: int, max_len: int, digits: int) -> str:
 # Dashes as Word and Outlook write them (en, em, minus) and non-breaking spaces count like "-" and " ".
 _DASHES = "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"
 _SEP = rf"[\s\u00a0\u202f.\-{_DASHES}]"
-_GAP = rf"(?:[\s\u00a0\u202f:#=.\-(){_DASHES}]|\b(?:no|num|number|is|details?)\b|\([^)\n\d]{{0,20}}\)){{0,8}}"
+# Quotes count too, so a label and its value in Python or JSON output ({'ssn': '512487730'}) are still one pair.
+_GAP = (rf"(?:[\s\u00a0\u202f:#=.\-(){_DASHES}'\"`\u2018\u2019\u201c\u201d]|\b(?:no|num|number|is|details?)\b"
+        r"|\([^)\n\d]{0,20}\)){0,8}")
 
 
 def _labelled(label: str, value: str) -> re.Pattern:
@@ -101,6 +103,152 @@ def _card(m: re.Match) -> str:
     return "[CARD]" if 13 <= len(digits) <= 19 and _luhn(digits) else m.group(0)
 
 
+# Column names that say every value under them is an ID number ("SSN", "Date of birth", "Passport No",
+# "Account number"...). Tables put the label in a header and the values on later lines, far from it, so the labelled
+# rules above never see them together: a column with such a name has every value masked instead (column_token).
+_COLUMN_RULES: tuple[tuple[str, re.Pattern], ...] = tuple((t, re.compile(p, re.IGNORECASE)) for t, p in (
+    ("DOB", r"\b(?:dob|d\.o\.b\.?|date\s+of\s+birth|birth\s*date|birthday)\b"),
+    ("ITIN", r"\bitin\b"),
+    ("SSN", r"\b(?:ssns?|ss\s?#|ss\s?no|social\s+security(?:\s+(?:number|no|#))?)(?![a-z])"),
+    ("PASSPORT", r"\bpassport(?![a-z])"),
+    ("DL", r"\b(?:driver'?s?\s+licen[cs]e|driving\s+licen[cs]e|dl\s*(?:#|no\b|num\b|number))"),
+    ("A_NUMBER", r"\b(?:a-?#|a-number|a\s+number|alien\s+(?:registration\s+)?(?:#|no\b|number)"
+                 r"|uscis\s*(?:#|no\b|number))"),
+    ("I94", r"\bi[\s\-]?94\b"),
+    ("VISA_NO", r"\b(?:visa\s*(?:#|no\b|num\b|number|foil|control)|ead\s*(?:card\s*)?(?:#|no\b|num\b|number)"
+                r"|receipt\s*(?:#|no\b|num\b|number)|case\s*(?:#|no\b|num\b|number))"),
+    ("BANK", r"\b(?:routing|aba\b|iban\b|acct\b|a/c\b|(?:bank|checking|savings)\s+account"
+             r"|account\s*(?:#|no\b|num\b|number))"),
+))
+# A column about the ID but not the ID itself ("Passport expiry", "Visa type", "Account holder") keeps its values.
+_COLUMN_NOT_ID = re.compile(r"expir|issue|country|valid|status|type|holder|name|\bcount\b|total|amount|class|categor"
+                            r"|place|city|state|age\b|year|month|verified|on\s+file|provided|received|missing",
+                            re.IGNORECASE)
+_ANY_COLUMN_LABEL = re.compile("|".join(f"(?:{p.pattern})" for _t, p in _COLUMN_RULES), re.IGNORECASE)
+MAX_COLUMN_LABEL = 60
+
+
+def column_token(name) -> str | None:
+    """The token ("SSN", "DOB" ...) when a column's name says it holds ID numbers, else None."""
+    if not isinstance(name, str) or not name or len(name) > MAX_COLUMN_LABEL:
+        return None
+    for token, pattern in _COLUMN_RULES:
+        if pattern.search(name):
+            if token != "DOB" and _COLUMN_NOT_ID.search(name):
+                return None
+            return token
+    return None
+
+
+_I94 = re.compile(r"i[\s\-]?94", re.IGNORECASE)
+
+
+def cell_token(cell) -> str | None:
+    """column_token for a cell of a table written as text: the cell must look like a column name itself (short,
+    no digits but I-94's, no "label: value" inside), so "DOB: n/a" or a sentence that names a passport is none."""
+    if not isinstance(cell, str):
+        return None
+    c = cell.strip().strip("\"'`").strip().rstrip(":#").strip()
+    if not c or len(c) > 40 or ":" in c or any(ch.isdigit() for ch in _I94.sub("", c)):
+        return None
+    return column_token(c)
+
+
+def mask_value(token: str | None, value):
+    """A value of an ID column: its token when it holds a digit (an empty or wordy cell stays)."""
+    if token and isinstance(value, str) and any(c.isdigit() for c in value):
+        return f"[{token}]"
+    return value
+
+
+# Delimiters of a table written as text, tried in this order: doctext's " | ", tabs, ";", "|", "," (outside quotes)
+# and runs of two or more spaces (a printed data frame).
+_DELIMS = (re.compile(r" \| "), re.compile(r"\t"), re.compile(r";"), re.compile(r"\|"),
+           re.compile(r",(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)"), re.compile(r"(?<=\S) {2,}(?=\S)"))
+
+
+def _split(line: str, delim: re.Pattern) -> list[str]:
+    return delim.split(line)
+
+
+def _header_of(line: str) -> tuple[re.Pattern, dict[int, str], int] | None:
+    """A header line: fields of a delimiter, mostly without digits, at least one naming an ID column."""
+    for d in _DELIMS:
+        fields = _split(line, d)
+        if len(fields) < 2:
+            continue
+        toks = {i: t for i, f in enumerate(fields) if (t := cell_token(f))}
+        if toks and sum(1 for f in fields if not any(c.isdigit() for c in f)) * 2 >= len(fields):
+            return d, toks, len(fields)
+        return None
+    return None
+
+
+def _mask_pairs(line: str, delim: re.Pattern | None) -> str:
+    """A "label | value" row (a spreadsheet's "SSN | 512487730", cells side by side): a cell naming an ID column
+    masks the cell right after it when that one holds a digit and is no label itself."""
+    for d in ([delim] if delim is not None and delim is not _DELIMS[4] else _DELIMS[:4]):
+        parts = re.split(f"({d.pattern})", line)
+        fields = parts[0::2]
+        if len(fields) < 2:
+            continue
+        for i in range(len(fields) - 1):
+            tok = cell_token(fields[i])
+            nxt = fields[i + 1]
+            if tok and not cell_token(nxt):
+                masked = mask_value(tok, nxt)
+                if masked is not nxt:
+                    lead = nxt[:len(nxt) - len(nxt.lstrip())]
+                    fields[i + 1] = f"{lead}{masked}"
+        parts[0::2] = fields
+        return "".join(parts)
+    return line
+
+
+def _mask_tabular(text: str) -> str:
+    """Values under an ID column's header in text tables (a csv, doctext's " | " rows, a printed table)."""
+    if not _ANY_COLUMN_LABEL.search(text):
+        return text
+    lines = text.split("\n")
+    active: tuple[re.Pattern, dict[int, str], int] | None = None
+    changed = False
+    for n, line in enumerate(lines):
+        head = _header_of(line) if _ANY_COLUMN_LABEL.search(line) else None
+        if head is not None:
+            active = head
+            masked = _mask_pairs(line, head[0])
+            if masked != line:
+                lines[n], changed = masked, True
+            continue
+        if active is None:
+            if _ANY_COLUMN_LABEL.search(line):
+                masked = _mask_pairs(line, None)
+                if masked != line:
+                    lines[n], changed = masked, True
+            continue
+        delim, toks, width = active
+        parts = re.split(f"({delim.pattern})", line)
+        fields = parts[0::2]
+        if len(fields) < 2:
+            if line.strip():
+                active = None
+            continue
+        # a printed table may lead each row with an index the header has no name for: aligned from the right
+        shift = len(fields) - width if delim is _DELIMS[-1] and len(fields) > width else 0
+        for i, tok in ((i + shift, t) for i, t in toks.items()):
+            if i < len(fields):
+                masked = mask_value(tok, fields[i])
+                if masked is not fields[i]:
+                    lead = fields[i][:len(fields[i]) - len(fields[i].lstrip())]
+                    trail = fields[i][len(fields[i].rstrip()):]
+                    q = fields[i].strip()[:1] if fields[i].strip()[:1] in "\"'" else ""
+                    fields[i] = f"{lead}{q}{masked}{q}{trail}"
+                    changed = True
+        parts[0::2] = fields
+        lines[n] = "".join(parts)
+    return "\n".join(lines) if changed else text
+
+
 class Masker:
     """mask(text) replaces ID numbers with "[SSN]", "[DOB]" and so on. Irreversible; keeps no token map.
     Masking already-masked text changes nothing."""
@@ -111,4 +259,70 @@ class Masker:
         out = _CARD.sub(_card, text)
         for token, pattern in _RULES:
             out = pattern.sub(f"\\g<label>\\g<gap>[{token}]", out)
-        return _SSN_DASHED.sub("[SSN]", out)
+        out = _SSN_DASHED.sub("[SSN]", out)
+        return _mask_tabular(out)
+
+    def mask_lines(self, lines: list[str]) -> list[str]:
+        """Lines masked together (a header line's ID columns mask the values on the lines under it), one out per
+        line in. Should masking join two lines (a list of SSNs across a line break), each is masked alone."""
+        lines = [str(x or "") for x in lines]
+        if not lines:
+            return []
+        if any("\n" in x for x in lines):
+            return [self.mask(x) for x in lines]
+        out = self.mask("\n".join(lines)).split("\n")
+        return out if len(out) == len(lines) else [self.mask(x) for x in lines]
+
+    def mask_row(self, columns, values) -> list:
+        """One row of a table for the AI: each value masked, every value of an ID column (by its name) replaced by
+        its token, and the same for JSON lists of cells next to a JSON list header (sheet_rows' cells and header),
+        and for a value column beside a column naming an ID column (sheet_cells' column_name and value)."""
+        return mask_row(columns, values, self.mask)
+
+
+def _json_list(v) -> list | None:
+    if isinstance(v, str) and v[:1] == "[" and v[-1:] == "]":
+        try:
+            import json
+            got = json.loads(v)
+        except ValueError:
+            return None
+        return got if isinstance(got, list) else None
+    return None
+
+
+_LABEL_COLUMN = re.compile(r"(?:^|_|\b)(?:column(?:_name)?|name|field|label|key|header|attribute)$", re.IGNORECASE)
+_VALUE_COLUMN = re.compile(r"^(?:value|val|cell|cell_value|text)$", re.IGNORECASE)
+
+
+def mask_row(columns, values, mask) -> list:
+    cols = [str(c) for c in columns]
+    out = list(values)
+    toks = [column_token(c) for c in cols]
+    for i, v in enumerate(out):
+        if i < len(toks) and toks[i]:
+            out[i] = mask_value(toks[i], v if isinstance(v, str) else ("" if v is None else str(v)))
+    # JSON lists of cells beside a JSON list header that names ID columns
+    lists = {i: _json_list(v) for i, v in enumerate(out) if isinstance(v, str) and v[:1] == "["}
+    heads = {i: {k: t for k, h in enumerate(lst) if (t := column_token(h))}
+             for i, lst in lists.items() if lst is not None}
+    heads = {i: t for i, t in heads.items() if t}
+    if heads:
+        import json
+        idx = next(iter(heads.values()))
+        for i, lst in lists.items():
+            if lst is None or i in heads:
+                continue
+            new = [mask_value(idx.get(k), x) if isinstance(x, str) else x for k, x in enumerate(lst)]
+            if new != lst:
+                out[i] = json.dumps(new, ensure_ascii=False)
+    # a value column beside a column that names an ID column
+    label_cols = [i for i, c in enumerate(cols) if _LABEL_COLUMN.search(c)]
+    value_cols = [i for i, c in enumerate(cols) if _VALUE_COLUMN.match(c)]
+    if label_cols and value_cols:
+        tok = next((t for i in label_cols if i < len(out) and (t := column_token(out[i]))), None)
+        if tok:
+            for i in value_cols:
+                if i < len(out):
+                    out[i] = mask_value(tok, out[i] if isinstance(out[i], str) else str(out[i]))
+    return [mask(v) if isinstance(v, str) else v for v in out]

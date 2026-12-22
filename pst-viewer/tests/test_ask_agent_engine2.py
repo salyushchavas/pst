@@ -255,15 +255,19 @@ def test_a_call_that_could_not_run_does_not_use_up_a_step(indexed_small):
     """r2-ai-pov-10: a refused call (a bad group_by) counted as a lookup, so a week of daily counts lost a day."""
     prov = _scripted({"step": "count", "query": "", "group_by": "hour"}, {"step": "count", "query": ""},
                      {"content": "Done."})
-    _run(_box(indexed_small, paid=True, result_tokens=2000), prov)          # steps, not room, say what is left
+    box = _box(indexed_small, paid=True, result_tokens=2000)
+    # a paid plan's lookups as sizes() gives them (8, then 16 since the owner's 2026-12-21 directive): the test is
+    # about which calls use one up, not about how many there are
+    n = box.size.steps
+    _run(box, prov)          # steps, not room, say what is left
     tails = [r.user.rsplit("\n", 1)[-1] for r in prov.requests]
-    assert tails[0].startswith("Steps left: 8") and tails[1].startswith("Steps left: 8"), tails
-    assert tails[2].startswith("Steps left: 7"), tails
+    assert tails[0].startswith(f"Steps left: {n}.") and tails[1].startswith(f"Steps left: {n}."), tails
+    assert tails[2].startswith(f"Steps left: {n - 1}."), tails
     # never without end: two refusals at most are free
     bad = {"step": "count", "query": "", "group_by": "hour"}
-    prov = _scripted(*([bad] * 10), {"content": "Done."})
+    prov = _scripted(*([bad] * (n + 2)), {"content": "Done."})
     final, steps = _run(_box(indexed_small, paid=True, result_tokens=2000), prov)
-    assert len(steps) == 10 and prov.requests[10].user.rsplit("\n", 1)[-1].startswith("Answer now")
+    assert len(steps) == n + 2 and prov.requests[n + 2].user.rsplit("\n", 1)[-1].startswith("Answer now")
     assert final.text == "Done."
 
 
@@ -284,6 +288,35 @@ def test_system_and_the_functions_are_small_and_said_once():
                  "each row's [#id] inside its last cell"):
         assert rule in s, rule
 
+
+
+def test_a_paid_plan_is_told_to_read_trackers_whole_and_the_free_plan_keeps_its_room():
+    """Stage 1 (2026-12-21): the rule to read the newest tracker files whole went into SYSTEM with the paid plan's
+    16 lookups and took one of the free plan's three. It is said on a paid plan only (the free plan's four small
+    lookups cannot read a long sheet whole); "never ask whether to look up" is said on both. Neither names a
+    business.
+
+    Stage 6 (2026-12-22) changed the paid plan deliberately: a paid request (48,000 tokens) gets the general-purpose
+    SYSTEM_FULL with every workspace tool, where every record of a kind is collect's (SPEC NEW 3: collect replaces the
+    tracker rule). The tracker rule stays for a paid key capped below full_tools' room; the free plan is unchanged."""
+    free, paid = askagent.sizes(False, 6500, 1800), askagent.sizes(True, 6500, 1800)
+    capped = askagent.sizes(True, 6500, 1800, tpm=12_000)          # 10,800-token requests: lookups only
+    fns = json.dumps(list(askagent.functions()), separators=(",", ":"))
+    assert askagent.system(free) == askagent.SYSTEM and askagent.functions(free) == askagent.functions()
+    assert llm.estimate_tokens(askagent.system(free) + fns) <= 1800
+    assert not askagent.full_tools(capped) and askagent.functions(capped) == askagent.functions()
+    p = " ".join(askagent.system(capped).split())
+    assert "All of a kind: read the newest tracker files whole, every part" in p
+    assert "All of a kind" not in askagent.SYSTEM and askagent.system(capped).count("All of a kind") == 1
+    for s in (askagent.system(free), askagent.system(capped)):
+        assert "never ask whether to look up" in " ".join(s.split())
+    full = " ".join(askagent.system(paid).split())
+    assert askagent.system(paid) == askagent.SYSTEM_FULL and "Never ask whether to look something up" in full
+    assert "Every record of a kind, in full" in full and "collect, once" in full
+    for rule in (askagent._PAID_LOOKING_UP.lower(), askagent.SYSTEM_FULL.lower()):
+        assert not any(w in rule for w in ("candidate", "placement", "placed", "consultant", "vendor", "staff"))
+    # a paid key capped at the free plan's size or below gets the free plan's sizes, and so its SYSTEM
+    assert askagent.system(askagent.sizes(True, 6500, 1800, tpm=7000)) == askagent.SYSTEM
 
 def test_the_free_plan_starts_with_room_for_three_lookups(indexed_small):
     """r2-ai-pov-11: only 2 lookups fit a free-plan request at the start (search, read, read never did)."""

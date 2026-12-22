@@ -137,8 +137,6 @@
     if (!b || b - a <= 86400000) return f(startIso);
     return `${f(startIso)} – ${f(new Date(b.getTime() - 86400000).toISOString())}`;
   }
-  const ASK_DEPTH_NOTE = { moderate: "Reads the emails your question matches.",
-    deep: "Checks more mail. Shows the estimated cost first." };
 
   /** 1,234,567 tokens as "1.2M", 45,600 as "46K". */
   function fmtTokens(n) {
@@ -2851,25 +2849,17 @@
     return [...seen.values()];
   }
 
-  /** A row of a table the AI made from emails opens the email it came from, in the mailbox, in a new tab: a click
-   *  anywhere on it (not on a link in it, not when text was selected to copy) or Enter. A row from several emails
-   *  lists them first. A row no email is named for is left as it is. */
+  /** A row of a table the AI made from emails opens the one email it came from (its first), in the mailbox, in a
+   *  new tab: a click anywhere on it (not on a link in it, not when text was selected to copy) or Enter. Never a
+   *  list of several (owner, 2026-12-21: "it should only show that one email"). A row no email is named for is left
+   *  as it is. */
   function askRowOpen(srcs, base) {
-    const list = (srcs || []).filter((x) => x && x.item_id !== null && x.item_id !== undefined);
-    if (!list.length) return {};
-    const one = list.length === 1;
-    const go = () => {
-      if (one) { window.open(askMailHref(base, list[0].item_id), "_blank", "noopener"); return; }
-      openDialog({ title: `This row comes from ${list.length} emails`, body: h("ul", { class: "chat-src-list chat-row-srcs" }, list.map((x) => h("li", null,
-        h("a", { href: askMailHref(base, x.item_id), target: "_blank", rel: "noopener", title: "Open this email in a new tab", onclick: () => dlg.close() },
-          h("span", { class: "chat-src-date" }, fmtDate(x.date) || ""),
-          h("span", { class: "chat-src-from" }, askNameOnly(x.sender) || "Unknown sender"),
-          h("span", { class: "chat-src-subj" }, x.subject || "(no subject)"),
-          h("span", { class: "chat-row-src-go", "aria-hidden": "true" }, icon("open")))))) });
-    };
+    const x = (srcs || []).find((s) => s && s.item_id !== null && s.item_id !== undefined);
+    if (!x) return {};
+    const go = () => { window.open(askMailHref(base, x.item_id), "_blank", "noopener"); };
     return {
       class: "chat-row-open", tabindex: "0",
-      title: one ? "Open the email this row comes from" : `See the ${list.length} emails this row comes from`,
+      title: [`Open the email this row comes from`, fmtDate(x.date), x.subject].filter(Boolean).join(" · "),
       onclick: (e) => {
         if (e.target.closest("a, button, input, select, textarea, summary")) return;
         if (String((window.getSelection && window.getSelection()) || "").trim()) return;
@@ -3021,7 +3011,9 @@
   /** The emails a row of a table in the AI's words cites ([2] in any cell, as askInline links it), each once. */
   function askRowCites(cells, ans) {
     const src = (ans && ans.sources) || [], out = [];
-    for (const c of cells) for (const m of String(c || "").matchAll(/\[(\d{1,4})\]/g)) {
+    // the row's own email first: the AI puts it in the row's last cell ("| a | b [#id] |")
+    const last = [...cells].reverse().find((c) => /\[\d{1,4}\]/.test(String(c || "")));
+    for (const c of [last, ...cells]) for (const m of String(c || "").matchAll(/\[(\d{1,4})\]/g)) {
       const x = src[Number(m[1]) - 1];
       if (x && x.item_id !== null && x.item_id !== undefined && !out.includes(x)) out.push(x);
     }
@@ -3143,6 +3135,657 @@
     // a code block the answer left open: its lines all the same
     if (code) out.push(h("pre", { class: "chat-pre", tabindex: "0" }, h("code", null, code.lines.join("\n"))));
     return out;
+  }
+
+  // ---------------------------------------------------------------- answer v2: the AI's words with blocks in them
+  // docs/ask-answer-contract.md. The AI's markdown is drawn as askAgentNodes draws it; a line of its own such as
+  // "[[table:rs_3]]" is where that block goes. A marker naming no block draws nothing; a block no marker names comes
+  // after the words (tables, then charts, then files). Every value is set as text, never as HTML.
+  const ASK_V2_MARK = /^\s*\[\[([a-z]{1,20}):([A-Za-z0-9_.-]{1,120})\]\]\s*$/;
+  const ASK_V2_KINDS = { table: "tables", chart: "charts", file: "files" };
+  const ASK_V2_PAGE = 500;           // rows asked for at a time as a table scrolls (the server gives at most 2,000)
+  const ASK_V2_ALL = 2000;           // rows asked for at a time by "Show all"
+  const ASK_V2_ROW_H = 37;           // a row's height before it is measured (one line of text)
+  const ASK_V2_OVER = 700;           // pixels of rows drawn above and below the part of a table in view
+  const ASK_V2_FLAGS = {
+    by_name: "Filled from the mailbox's contacts by name",
+    conflict: "Sources disagree on this value",
+    unverified: "Not found word for word in its email",
+  };
+  // the chart colours of charts.py (PALETTE, PALETTE_DARK), used only when a chart names none
+  const ASK_V2_PALETTE = ["#257DE0", "#F47230", "#00B894", "#F2A600", "#EE7FAC", "#008A17", "#6A4CE2", "#EC4647"];
+  const ASK_V2_PALETTE_DARK = ["#338CED", "#E76624", "#00A888", "#D28E05", "#E24D8B", "#0AAC23", "#9887EF", "#EB6263"];
+  const ASK_V2_OTHER = ["#8C8C8C", "#7A7A7A"];
+  /** Custom properties and sizes set through the style object: the site's content security policy refuses style
+   *  attributes, never the CSSOM. */
+  function askStyle(node, props) {
+    for (const [k, v] of Object.entries(props)) node.style.setProperty(k, String(v));
+    return node;
+  }
+  const askHex = (c, k, dark) => (/^#[0-9a-fA-F]{3,8}$/.test(String(c || "")) ? c : (dark ? ASK_V2_PALETTE_DARK : ASK_V2_PALETTE)[k % 8]);
+
+  /** The answer's text as pieces in order: {text} (the AI's words) and {type, id} (a marker). A marker line inside a
+   *  ``` or ~~~ code block is code, as written. */
+  function askV2Parts(text) {
+    const out = [];
+    let words = [], fence = null;
+    for (const line of String(text || "").split("\n")) {
+      const l = line.trim(), f = /^(`{3,}|~{3,})/.exec(l);
+      if (fence) {
+        if (f && f[1][0] === fence[0] && f[1].length >= fence.length && !l.slice(f[1].length).trim()) fence = null;
+      } else if (f && !(f[1][0] === "`" && l.slice(f[1].length).includes("`"))) fence = f[1];
+      const m = !fence && !f ? ASK_V2_MARK.exec(line) : null;
+      if (m) {
+        if (words.length) out.push({ text: words.join("\n") });
+        words = [];
+        out.push({ type: m[1], id: m[2] });
+      } else words.push(line);
+    }
+    if (words.length) out.push({ text: words.join("\n") });
+    return out;
+  }
+
+  /** "12 KB · Excel workbook" for a file card. */
+  function askV2FileKind(name, media) {
+    const ext = (/\.([A-Za-z0-9]{1,6})$/.exec(String(name || "")) || [])[1];
+    const words = { xlsx: "Excel workbook", xls: "Excel workbook", csv: "CSV file", pdf: "PDF", docx: "Word document",
+      doc: "Word document", json: "JSON file", txt: "Text file", md: "Markdown file", html: "Web page", zip: "Zip file",
+      png: "Picture", svg: "Picture", pptx: "PowerPoint" };
+    return words[String(ext || "").toLowerCase()] || (/^image\//.test(media || "") ? "Picture" : "");
+  }
+
+  // ---------------------------------------------------------------- a table block: every row, drawn as it scrolls
+  /** A table of a result set, in the chat: S.No first, every row (pages of /results loaded as the table comes into
+   *  view and as it scrolls, or all at once with "Show all"), a row click opening that row's email in a new tab.
+   *  Only the rows near the part in view are in the page at a time, so 10,000 rows scroll as smoothly as 10; the
+   *  rows' real heights are measured as they are drawn, and the place being read is kept when they differ.
+   *  opts: { url, block, base, key, root (the chat's scrolling box) }. Returns { node, restore }. */
+  function askV2Table(opts) {
+    const block = opts.block || {};
+    let cols = Array.isArray(block.columns) ? block.columns.map(String) : [];
+    let total = Math.max(0, Number(block.total) || 0);
+    let rows = [], heights = [], cum = null, loaded = 0, err = "", all = false, seen = false, top = 0, left = 0;
+    const busy = new Set();          // pages being loaded
+    let range = null, frame = 0, widths = null;
+    const head = h("thead"), body = h("tbody");
+    const colgroup = h("colgroup");
+    const table = h("table", { class: "chat-table v2-table" }, colgroup, head, body);
+    const label = `${block.title || "Table"}, ${plural(total, "row")}`;
+    const wrap = h("div", { class: "chat-table-wrap v2-wrap", tabindex: "0", role: "region", "aria-label": label,
+      onscroll: () => { top = wrap.scrollTop; left = wrap.scrollLeft; schedule(); } }, table);
+    const count = h("span", { class: "chat-grid-count" });
+    const showAll = h("button", { class: "chat-link", type: "button", dataset: { key: `v2all-${opts.key || ""}` }, onclick: () => loadAll() }, "Show all");
+    const side = h("span", { class: "chat-grid-side", hidden: true });
+    const error = h("span", { class: "chat-error", role: "alert" });
+    const again = h("button", { class: "chat-link", type: "button", hidden: true, onclick: () => { err = ""; draw(); } }, "Try again");
+    const foot = h("div", { class: "chat-grid-foot" }, count, showAll, side, error, again);
+    const flags = block.flags || {};
+    const said = [["by_name", "filled from contacts by name"], ["conflict", "where sources disagree"],
+      ["unverified", "not found word for word in their email"]].filter(([k]) => Number(flags[k]) > 0)
+      .map(([k, w]) => `${num(flags[k])} ${w}`);
+    const cover = [block.coverage ? String(block.coverage) : "", block.note ? String(block.note) : "",
+      said.length ? `Dotted underline: ${said.join(", ")}` : ""].filter(Boolean);
+    const title = block.title ? h("p", { class: "v2-title", role: "heading", "aria-level": "3" }, String(block.title)) : null;
+    const node = h("div", { class: "chat-grid v2-grid" }, title, wrap, foot,
+      cover.length ? h("p", { class: "chat-stats v2-cover" }, cover.join(" · ")) : null);
+
+    const sno = () => `${Math.max(58, String(num(total)).length * 8 + 30)}px`;
+    function header() {
+      table.style.setProperty("--sno-w", sno());
+      table.setAttribute("aria-rowcount", String(total + 1));
+      head.replaceChildren(h("tr", { "aria-rowindex": "1" }, h("th", { scope: "col", class: "chat-sno" }, "S.No"),
+        cols.map((c) => h("th", { scope: "col" }, c))));
+    }
+    /** Column widths from the header and the first rows loaded, set once, so they never jump as other rows are
+     *  drawn: as wide as the longer of the heading's longest word and most of the cells, 6 to 40 characters. */
+    function setWidths() {
+      if (widths || !loaded) return;
+      const sample = rows.filter(Boolean).slice(0, ASK_V2_PAGE);
+      widths = cols.map((c, k) => {
+        // of the cells that hold something: a column mostly blank is as wide as the values it does hold
+        const lens = sample.map((r) => Math.min(60, String(((r.cells || [])[k]) ?? "").split("\n").reduce((a, x) => Math.max(a, x.length), 0)))
+          .filter((n) => n > 0).sort((a, b) => a - b);
+        const p90 = lens.length ? lens[Math.min(lens.length - 1, Math.floor(lens.length * 0.9))] : 0;
+        const word = String(c).split(/\s+/).reduce((a, x) => Math.max(a, x.length), 0);
+        return Math.max(6, Math.min(40, Math.max(word + 1, p90 + 1, Math.min(String(c).length, 18))));
+      });
+      colgroup.replaceChildren(askStyle(h("col"), { width: sno() }), ...widths.map((w) => askStyle(h("col"), { width: `calc(${w}ch + 28px)` })));
+      table.classList.add("v2-fixed");
+      table.style.width = `calc(${widths.reduce((a, w) => a + w, 0)}ch + ${widths.length * 28}px + ${sno()})`;
+    }
+    function sums() {
+      if (cum) return cum;
+      cum = new Float64Array(total + 1);
+      for (let i = 0; i < total; i++) cum[i + 1] = cum[i] + (heights[i] || ASK_V2_ROW_H);
+      return cum;
+    }
+    /** The row at a height from the top of the rows (binary search over the running heights). */
+    function rowAt(y) {
+      const c = sums();
+      let lo = 0, hi = total;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (c[mid + 1] <= y) lo = mid + 1; else hi = mid; }
+      return Math.min(lo, Math.max(0, total - 1));
+    }
+    function cell(r, k) {
+      const v = (r.cells || [])[k];
+      const text = v === null || v === undefined ? "" : String(v);
+      const flag = String((r.flags || [])[k] || "ok");
+      const words = ASK_V2_FLAGS[flag];
+      const also = Array.isArray(r.also) && Array.isArray(r.also[k]) ? r.also[k].filter((x) => x !== null && x !== "").map(String) : [];
+      const note = Array.isArray(r.notes) && typeof r.notes[k] === "string" ? r.notes[k] : "";
+      const tip = words ? words + (also.length ? `. Also found: ${also.join(", ")}` : "") + (note ? `. ${note}` : "") : (note || null);
+      const lines = text.split("\n").flatMap((x, j) => (j ? [h("br"), x] : [x]));
+      if (!words) return h("td", { class: flag === "missing" || !text ? "dim" : null, title: tip }, lines);
+      return h("td", { class: `v2-flag v2-${flag}`, title: tip }, h("span", { class: "v2-flagged" }, lines), askSr(` (${tip})`));
+    }
+    function rowNode(i) {
+      const r = rows[i];
+      if (!r) {
+        return h("tr", { class: "v2-wait", "aria-rowindex": String(i + 2) }, h("td", { class: "chat-sno" }, num(i + 1)),
+          cols.map((_, k) => h("td", { class: "dim" }, k ? "" : "Loading…")));
+      }
+      const item = r.item ?? ((r.items || []).find((x) => Array.isArray(x) && x.length) || [])[0];
+      const open = item !== null && item !== undefined ? askRowOpen([{ item_id: item }], opts.base) : {};
+      return h("tr", Object.assign({ "aria-rowindex": String(i + 2) }, open), h("td", { class: "chat-sno" }, num(i + 1)),
+        cols.map((_, k) => cell(r, k)));
+    }
+    const pad = (px) => h("tr", { class: "v2-pad", "aria-hidden": "true" }, askStyle(h("td", { colspan: String(cols.length + 1) }), { height: `${px}px` }));
+    function schedule() { if (!frame) frame = requestAnimationFrame(() => { frame = 0; draw(); }); }
+
+    async function load(offset, limit) {
+      const pages = [];
+      for (let p = Math.floor(offset / ASK_V2_PAGE); p * ASK_V2_PAGE < offset + limit; p++) pages.push(p);
+      pages.forEach((p) => busy.add(p));
+      try {
+        const r = await api(`${opts.url}?offset=${offset}&limit=${limit}`);
+        if (Array.isArray(r.columns) && r.columns.length && !cols.length) cols = r.columns.map(String);
+        const t = Math.max(0, Number(r.total) || 0);
+        if (t !== total) {
+          total = t;
+          rows.length = Math.min(rows.length, total);
+          heights.length = Math.min(heights.length, total);
+          loaded = rows.filter(Boolean).length;
+          range = null;
+          header();
+        }
+        (r.rows || []).forEach((row, j) => {
+          const i = (Number.isInteger(r.offset) ? r.offset : offset) + j;
+          if (i >= total) return;
+          if (!rows[i]) loaded++;
+          rows[i] = row;
+        });
+        cum = null;
+        err = "";
+        for (let i = offset; i < Math.min(total, offset + limit); i++) if (!rows[i]) { err = "Some rows did not load."; break; }
+      } catch (e) {
+        err = "Some rows did not load.";
+      } finally {
+        pages.forEach((p) => busy.delete(p));
+      }
+      setWidths();
+      range = null;
+      draw();
+    }
+    /** Every row not loaded yet, in turn ("Show all"). */
+    async function loadAll() {
+      if (all) return;
+      all = true;
+      err = "";
+      seen = true;
+      draw();
+      let at = 0;
+      while (at < total && !err) {
+        while (at < total && rows[at]) at++;
+        if (at >= total) break;
+        const lo = Math.floor(at / ASK_V2_PAGE) * ASK_V2_PAGE;
+        if (busy.has(lo / ASK_V2_PAGE)) { await sleep(120); continue; }
+        await load(lo, ASK_V2_ALL);
+        if (!rows[at]) { err = err || "Some rows did not load."; break; }
+      }
+      all = false;
+      draw();
+    }
+    function need(a, b) {
+      if (err) return;
+      for (let p = Math.floor(a / ASK_V2_PAGE); p <= Math.floor(Math.max(a, b - 1) / ASK_V2_PAGE); p++) {
+        const lo = p * ASK_V2_PAGE, hi = Math.min(total, lo + ASK_V2_PAGE);
+        if (lo >= total || busy.has(p) || busy.size >= 2) continue;
+        let gap = false;
+        for (let i = lo; i < hi; i++) if (!rows[i]) { gap = true; break; }
+        if (gap) load(lo, ASK_V2_PAGE);
+      }
+    }
+    /** Draws the rows near the part in view, keeping the row at the top of the view where it was. */
+    function draw() {
+      if (!seen) {
+        // not in view yet: the room its first rows take, so the chat does not jump when they come
+        if (!body.firstChild && total) body.replaceChildren(pad(Math.min(total, 12) * ASK_V2_ROW_H));
+        countText();
+        return;
+      }
+      const view = wrap.clientHeight || 560;
+      const y = wrap.scrollTop;
+      const a = total ? rowAt(Math.max(0, y - ASK_V2_OVER)) : 0;
+      const b = total ? rowAt(y + view + ASK_V2_OVER) + 1 : 0;
+      need(a, b);
+      const key = [a, b, loaded, total, cols.length].join(",");
+      if (range !== key) {
+        range = key;
+        const c = sums();
+        const anchor = total ? rowAt(y) : 0, offset = total ? y - c[anchor] : 0;
+        const kids = [];
+        if (c[a] > 0) kids.push(pad(c[a]));
+        for (let i = a; i < b; i++) kids.push(rowNode(i));
+        if (c[total] - c[b] > 0) kids.push(pad(c[total] - c[b]));
+        body.replaceChildren(...kids);
+        // the real heights of the rows drawn, and the row at the top of the view kept in its place
+        const first = c[a] > 0 ? 1 : 0;
+        let changed = false;
+        for (let i = a; i < b; i++) {
+          const tr = body.children[first + i - a];
+          const ht = tr ? tr.getBoundingClientRect().height : 0;
+          if (ht > 0 && Math.abs((heights[i] || ASK_V2_ROW_H) - ht) > 0.5) { heights[i] = ht; changed = true; }
+        }
+        if (changed) {
+          cum = null;
+          const c2 = sums();
+          const padTop = body.firstChild && body.firstChild.classList.contains("v2-pad") ? body.firstChild.firstChild : null;
+          if (padTop) padTop.style.height = `${c2[a]}px`;
+          const padEnd = body.lastChild && body.lastChild.classList.contains("v2-pad") && body.lastChild !== body.firstChild ? body.lastChild.firstChild : null;
+          if (padEnd) padEnd.style.height = `${c2[total] - c2[b]}px`;
+          const want = c2[anchor] + offset;
+          if (total && Math.abs(want - y) > 1 && y > 0) { wrap.scrollTop = want; top = want; }
+        }
+      }
+      countText();
+      side.hidden = wrap.scrollWidth <= wrap.clientWidth + 4;
+      side.textContent = `Scroll sideways for all ${plural(cols.length, "column")}`;
+    }
+    function countText() {
+      const every = total > 0 && loaded >= total;
+      count.textContent = !total ? "No rows" : every ? `All ${plural(total, "row")}` : `${num(loaded)} of ${plural(total, "row")} loaded`;
+      showAll.hidden = every || !total;
+      showAll.disabled = all;
+      showAll.textContent = all ? "Loading every row…" : "Show all";
+      error.textContent = err;
+      again.hidden = !err;
+    }
+    header();
+    // the first rows are asked for when the table comes into view (or at once, where the browser cannot tell)
+    const start = () => { if (!seen) { seen = true; range = null; draw(); } };
+    if ("IntersectionObserver" in window) {
+      const io = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { io.disconnect(); start(); } },
+        { root: opts.root || null, rootMargin: "600px 0px" });
+      io.observe(wrap);
+    } else setTimeout(start, 0);
+    if ("ResizeObserver" in window) new ResizeObserver(() => { if (seen) { range = null; schedule(); } }).observe(wrap);
+    draw();
+    return {
+      node,
+      /** Put back where it was read after the chat drew its answer again (a node put back scrolls to its top). */
+      restore() {
+        if (wrap.scrollTop !== top) wrap.scrollTop = top;
+        if (wrap.scrollLeft !== left) wrap.scrollLeft = left;
+        if (seen) { range = null; draw(); }
+      },
+      rows: () => rows,
+    };
+  }
+
+  // ---------------------------------------------------------------- a chart block, drawn as SVG
+  /** A value as its format writes it: "1,250", "$1,250.00", "25.0%". f: {type, decimals, symbol}. */
+  function askV2Value(v, f) {
+    if (v === null || v === undefined || v === "") return "";
+    if (typeof v !== "number" || !isFinite(v)) return String(v);
+    f = f || {};
+    const kind = f.type || "number";
+    let p = Number.isInteger(f.decimals) ? f.decimals : kind === "percent" ? 1 : kind === "currency" ? 2 : Number.isInteger(v) ? 0 : 2;
+    p = Math.max(0, Math.min(6, p));
+    const fmt = (x) => x.toLocaleString(undefined, { minimumFractionDigits: p, maximumFractionDigits: p });
+    if (kind === "percent") return `${fmt(v * 100)}%`;
+    const s = fmt(Math.abs(v));
+    return (v < 0 ? "-" : "") + (kind === "currency" ? String(f.symbol || "$") : "") + s;
+  }
+  /** An axis tick, one style per axis: in full under 10,000, else 10K, 1.2M, 3B (as charts.NumberFormat.compact). */
+  function askV2Tick(v, f, step, topV) {
+    f = f || {};
+    const dec = (s) => { if (!(s > 0) || s >= 1) return 0; return Math.min(4, Math.ceil(-Math.log10(s) - 1e-9)); };
+    const fmt = (x, d) => x.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+    if (f.type === "percent") return `${fmt(v * 100, dec(step * 100))}%`;
+    const sym = f.type === "currency" ? String(f.symbol || "$") : "", sign = v < 0 ? "-" : "";
+    if (v === 0) return `${sym}0`;
+    const t = Math.max(Math.abs(topV), Math.abs(v));
+    for (const [div, unit] of [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]]) {
+      if (t >= 10000 && t >= div) return `${sign}${sym}${fmt(Math.abs(v) / div, dec(step / div))}${unit}`;
+    }
+    return `${sign}${sym}${fmt(Math.abs(v), dec(step))}`;
+  }
+  /** Round ticks covering lo to hi (and zero), about `n` of them. */
+  function askV2Ticks(lo, hi, n = 5) {
+    lo = Math.min(0, lo); hi = Math.max(0, hi);
+    if (hi === lo) hi = lo + 1;
+    const raw = (hi - lo) / Math.max(1, n - 1), p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p;
+    const step = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
+    const a = Math.floor(lo / step + 1e-9) * step, b = Math.ceil(hi / step - 1e-9) * step;
+    const ticks = [];
+    for (let v = a; v <= b + step / 2; v += step) ticks.push(Math.abs(v) < step / 1e6 ? 0 : v);
+    return { ticks, step, lo: a, hi: b };
+  }
+  const askV2Len = (s) => String(s).length * 6.6;     // the width of a 12px label, near enough to lay out by
+
+  /** The chart's data as a table (charts.Chart.table): the category, then one column per series ("Other" last);
+   *  scatter: the series (when several), x and y. */
+  function askV2ChartTable(c) {
+    const series = (c.series || []).slice().sort((x, y) => (x.other ? 1 : 0) - (y.other ? 1 : 0));
+    const yf = (c.y || {}).format;
+    if (c.type === "scatter") {
+      const many = series.length > 1, xf = (c.x || {}).format;
+      const headCols = (many ? ["Series"] : []).concat([(c.x || {}).label || "X", (c.y || {}).label || "Y"]);
+      const body = [];
+      for (const s of series) for (const [x, y] of s.points || []) body.push((many ? [s.name] : []).concat([xf ? askV2Value(x, xf) : String(x), askV2Value(y, yf)]));
+      return [headCols, body];
+    }
+    const headCols = [(c.x || {}).label || "Category"].concat(series.map((s) => String(s.name || "")));
+    return [headCols, (c.labels || []).map((lab, i) => [String(lab)].concat(series.map((s) => askV2Value((s.values || [])[i], yf))))];
+  }
+
+  /** A chart block: an accessible SVG (one value axis, the chart's own colours in order, thin marks, a legend for
+   *  two or more series, the values on hover, focus and the arrow keys) and a switch to its data as a table.
+   *  Redrawn at the width it has. Returns { node, restore }. */
+  function askV2Chart(c, key) {
+    c = c || {};
+    const type = ["bar", "column", "line", "area", "scatter", "pie"].includes(c.type) ? c.type : "column";
+    const series = (c.series || []).map((s, k) => ({ name: String(s.name || ""), other: !!s.other,
+      values: (s.values || []).map((v) => (typeof v === "number" && isFinite(v) ? v : null)),
+      points: (s.points || []).filter((p) => Array.isArray(p) && isFinite(p[0]) && isFinite(p[1])),
+      c: s.other ? ASK_V2_OTHER[0] : askHex(s.color, k, false), cd: s.other ? ASK_V2_OTHER[1] : askHex(s.color_dark, k, true) }));
+    const labels = (c.labels || []).map(String);
+    const yf = (c.y || {}).format || {}, xf = (c.x || {}).format || null;
+    const title = String(c.title || "Chart");
+    const stack = !!c.stacked && series.length > 1 && type !== "scatter" && type !== "pie";
+    const plot = h("div", { class: "v2c-plot", tabindex: "0", role: "img" });
+    const tip = h("div", { class: "chart-tip v2c-tip", hidden: true, role: "status" });
+    const box = h("div", { class: "v2c-box" }, plot, tip);
+    const pieColors = (c.colors || []).map((x, k) => askHex(x, k, false)), pieDark = (c.colors_dark || []).map((x, k) => askHex(x, k, true));
+    const legendItems = type === "pie"
+      ? labels.map((l, k) => [l, pieColors[k] || askHex(null, k, false), pieDark[k] || askHex(null, k, true)])
+      : series.length > 1 ? series.map((s) => [s.name, s.c, s.cd]) : [];
+    const legend = legendItems.length ? h("ul", { class: "v2c-legend", "aria-label": "Legend" }, legendItems.map(([n, l, d]) =>
+      h("li", null, askStyle(h("span", { class: "v2c-key", "aria-hidden": "true" }), { "--c": l, "--cd": d }), n))) : null;
+    const [tHead, tBody] = askV2ChartTable(Object.assign({}, c, { series: c.series || [] }));
+    const tableBox = h("div", { class: "chat-table-wrap v2c-table", hidden: true, tabindex: "0", role: "region", "aria-label": `${title}, the data` },
+      h("table", { class: "chat-table" }, h("thead", null, h("tr", null, tHead.map((x) => h("th", { scope: "col" }, x)))),
+        h("tbody", null, tBody.map((r) => h("tr", null, r.map((x, i) => h("td", { class: i ? "v2-num" : null }, x)))))));
+    let asTable = false;
+    const flip = h("button", { class: "chat-link v2c-flip", type: "button", "aria-pressed": "false", dataset: { key: `v2flip-${key || ""}` },
+      onclick: () => { asTable = !asTable; show(); } }, "Table");
+    const notes = (c.notes || []).filter(Boolean).map((n) => h("p", { class: "chat-stats" }, String(n)));
+    const node = h("figure", { class: "v2-chart" },
+      h("figcaption", { class: "v2c-head" }, h("span", { class: "v2-title" }, title), flip), legend, box, tableBox, ...notes);
+    function show() {
+      box.hidden = asTable;
+      if (legend) legend.hidden = asTable;
+      tableBox.hidden = !asTable;
+      flip.textContent = asTable ? "Chart" : "Table";
+      flip.setAttribute("aria-pressed", String(asTable));
+      flip.setAttribute("aria-label", asTable ? "Show the chart" : "Show the chart's data as a table");
+    }
+    show();
+
+    // what each point of the chart says, for the tooltip and the arrow keys
+    let spots = [], cur = -1, width = 0;
+    const say = (i) => spots[i] && spots[i].text;
+    function mark(i) {
+      for (const n of plot.querySelectorAll(".on")) n.classList.remove("on");
+      cur = i;
+      if (i < 0 || !spots[i]) { tip.hidden = true; return; }
+      for (const n of spots[i].nodes || []) n.classList.add("on");
+      tip.replaceChildren(...spots[i].text.split("\n").flatMap((x, j) => (j ? [h("br"), x] : [x])));
+      tip.hidden = false;
+      const half = tip.offsetWidth / 2, sp = spots[i];
+      // beside the end of a bar laid sideways (over it, it would hide the next row's name); else above the mark
+      const x = sp.side ? sp.x + half + 6 : sp.x, y = sp.side ? sp.y + tip.offsetHeight / 2 : sp.y;
+      tip.style.left = `${Math.max(half + 2, Math.min(box.clientWidth - half - 2, x))}px`;
+      tip.style.top = `${Math.max(tip.offsetHeight + 4, y)}px`;
+    }
+    plot.addEventListener("keydown", (e) => {
+      const next = { ArrowRight: cur + 1, ArrowDown: cur + 1, ArrowLeft: cur - 1, ArrowUp: cur - 1, Home: 0, End: spots.length - 1 }[e.key];
+      if (e.key === "Escape") { mark(-1); return; }
+      if (next === undefined || !spots.length) return;
+      e.preventDefault();
+      mark(Math.max(0, Math.min(spots.length - 1, cur < 0 ? 0 : next)));
+    });
+    plot.addEventListener("blur", () => mark(-1));
+    plot.addEventListener("mouseleave", () => mark(-1));
+
+    // a mark in its series' colour: the light one, or the dark one in dark mode (app.css)
+    const S = (tag, attrs, ...kids) => {
+      const { paint, ...rest } = attrs || {};
+      const n = svgNode(tag, rest, ...kids);
+      if (paint) askStyle(n, { "--c": paint[0], "--cd": paint[1] });
+      return n;
+    };
+    const fillOf = (l, d) => ({ class: "v2c-fill", paint: [l, d] });
+    const txt = (x, y, s, anchor, cls) => S("text", { x, y, "text-anchor": anchor || "start", class: cls || "v2c-tick" }, s);
+    /** A bar from v0 to v1 along its value axis, its data end a little rounded. */
+    function bar(horizontal, at, thick, p0, p1) {
+      const r = Math.min(2, thick / 2, Math.abs(p1 - p0) / 2);
+      if (horizontal) {
+        const [a, b] = [Math.min(p0, p1), Math.max(p0, p1)], end = p1 >= p0;
+        return end
+          ? `M${a} ${at}H${b - r}Q${b} ${at} ${b} ${at + r}V${at + thick - r}Q${b} ${at + thick} ${b - r} ${at + thick}H${a}Z`
+          : `M${b} ${at}H${a + r}Q${a} ${at} ${a} ${at + r}V${at + thick - r}Q${a} ${at + thick} ${a + r} ${at + thick}H${b}Z`;
+      }
+      const [a, b] = [Math.min(p0, p1), Math.max(p0, p1)], up = p1 <= p0;     // y grows down
+      return up
+        ? `M${at} ${b}V${a + r}Q${at} ${a} ${at + r} ${a}H${at + thick - r}Q${at + thick} ${a} ${at + thick} ${a + r}V${b}Z`
+        : `M${at} ${a}V${b - r}Q${at} ${b} ${at + r} ${b}H${at + thick - r}Q${at + thick} ${b} ${at + thick} ${b - r}V${a}Z`;
+    }
+    function draw() {
+      const W = Math.max(260, Math.floor(plot.clientWidth || box.clientWidth || 600));
+      if (Math.abs(W - width) < 2 && plot.firstChild) return;
+      width = W;
+      spots = [];
+      cur = -1;
+      tip.hidden = true;
+      const svg = S("svg", { class: "v2c-svg", width: W, "aria-hidden": "true", focusable: "false",
+        "font-family": "Segoe UI, -apple-system, Helvetica Neue, Roboto, Arial, sans-serif" });
+      let H = 0;
+      const n = labels.length;
+      const lineFor = (i) => [labels[i]].concat(series.map((s) => `${s.name || (c.y || {}).label || "Value"}: ${askV2Value(s.values[i], yf) || "no value"}`)).join("\n");
+      if (type === "pie") {
+        const vals = ((series[0] || {}).values || []).map((v) => Math.max(0, v || 0));
+        const sum = vals.reduce((a, b) => a + b, 0) || 1;
+        const R = Math.min(W, 320) / 2 - 8, cx = W / 2, cy = R + 8;
+        H = cy * 2;
+        let a0 = -Math.PI / 2;
+        vals.forEach((v, i) => {
+          if (!(v > 0)) return;
+          const a1 = a0 + (v / sum) * Math.PI * 2, big = a1 - a0 > Math.PI ? 1 : 0;
+          const p = (a) => `${cx + R * Math.cos(a)} ${cy + R * Math.sin(a)}`;
+          const d = vals.filter((x) => x > 0).length === 1 ? `M${cx - R} ${cy}a${R} ${R} 0 1 0 ${2 * R} 0a${R} ${R} 0 1 0 ${-2 * R} 0Z`
+            : `M${cx} ${cy}L${p(a0)}A${R} ${R} 0 ${big} 1 ${p(a1)}Z`;
+          const slice = S("path", Object.assign({ d }, fillOf(pieColors[i] || askHex(null, i), pieDark[i] || askHex(null, i, true)), { class: "v2c-fill v2c-slice" }));
+          svg.append(slice);
+          const mid = (a0 + a1) / 2;
+          spots.push({ nodes: [slice], x: cx + R * 0.6 * Math.cos(mid), y: cy + R * 0.6 * Math.sin(mid),
+            text: `${labels[i]}\n${askV2Value(v, yf)} (${(100 * v / sum).toLocaleString(undefined, { maximumFractionDigits: 1 })}%)` });
+          slice.addEventListener("mouseenter", () => mark(spots.findIndex((s) => s.nodes[0] === slice)));
+          a0 = a1;
+        });
+      } else if (type === "bar") {
+        // categories down the side, values along: room for long names
+        const thick = Math.min(24, Math.max(4, stack ? 18 : 18 / Math.max(1, series.length) * 1.2));
+        const rowH = Math.max(28, (stack ? thick : thick * series.length) + 10);
+        const lab = Math.min(W * 0.38, Math.max(40, ...labels.map(askV2Len)) + 8);
+        const left = lab + 6, right = 16, topY = 24, plotW = W - left - right;
+        H = topY + n * rowH + 8;
+        const vals = stackVals();
+        const ax = askV2Ticks(vals.lo, vals.hi, Math.max(2, Math.min(6, Math.floor(plotW / 80))));
+        const X = (v) => left + ((v - ax.lo) / (ax.hi - ax.lo)) * plotW;
+        for (const t of ax.ticks) {
+          svg.append(S("line", { class: t === 0 ? "v2c-base" : "v2c-grid", x1: X(t), x2: X(t), y1: topY - 4, y2: H - 8 }));
+          svg.append(txt(X(t), 14, askV2Tick(t, yf, ax.step, Math.max(Math.abs(ax.lo), Math.abs(ax.hi))), "middle"));
+        }
+        labels.forEach((l, i) => {
+          const y0 = topY + i * rowH;
+          const short = askV2Len(l) > lab - 8 ? l.slice(0, Math.max(3, Math.floor((lab - 14) / 6.6))) + "…" : l;
+          svg.append(S("text", { x: lab, y: y0 + rowH / 2 + 4, "text-anchor": "end", class: "v2c-label" }, short));
+          const nodes = [];
+          let pos = 0, neg = 0;
+          series.forEach((s, k) => {
+            const v = s.values[i];
+            if (v === null) return;
+            let a, b, at;
+            if (stack) { const base = v >= 0 ? pos : neg; a = X(base); b = X(base + v); if (v >= 0) pos += v; else neg += v; at = y0 + (rowH - thick) / 2; }
+            else { a = X(0); b = X(v); at = y0 + (rowH - thick * series.length) / 2 + k * thick; }
+            const p = S("path", Object.assign({ d: bar(true, at, stack ? thick : Math.max(1, thick - 1), a, b) }, fillOf(s.c, s.cd)));
+            if (stack) p.classList.add("v2c-gap");
+            nodes.push(p);
+            svg.append(p);
+          });
+          const hit = S("rect", { class: "v2c-hit", x: 0, y: y0, width: W, height: rowH });
+          svg.append(hit);
+          const k = spots.length;
+          const end = stack ? pos : Math.max(0, ...series.map((s) => s.values[i] || 0));
+          spots.push({ nodes, side: true, x: X(end), y: y0 + rowH / 2, text: lineFor(i) });
+          hit.addEventListener("mouseenter", () => mark(k));
+        });
+      } else if (type === "scatter") {
+        const pts = series.flatMap((s) => s.points);
+        const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+        const H0 = 260, topY = 12, bottom = 30;
+        const ay = askV2Ticks(Math.min(...ys, 0), Math.max(...ys, 0));
+        const lo = Math.min(...xs), hi = Math.max(...xs);
+        const axx = askV2Ticks(lo === hi ? lo - 1 : lo, lo === hi ? hi + 1 : hi, Math.max(2, Math.min(6, Math.floor(W / 90))));
+        const left = Math.max(...ay.ticks.map((t) => askV2Len(askV2Tick(t, yf, ay.step, ay.hi)))) + 12, right = 16;
+        const plotW = W - left - right, plotH = H0 - topY - bottom;
+        H = H0;
+        const X = (v) => left + ((v - axx.lo) / (axx.hi - axx.lo)) * plotW, Y = (v) => topY + plotH - ((v - ay.lo) / (ay.hi - ay.lo)) * plotH;
+        for (const t of ay.ticks) {
+          svg.append(S("line", { class: t === 0 ? "v2c-base" : "v2c-grid", x1: left, x2: W - right, y1: Y(t), y2: Y(t) }));
+          svg.append(txt(left - 6, Y(t) + 4, askV2Tick(t, yf, ay.step, Math.max(Math.abs(ay.lo), Math.abs(ay.hi))), "end"));
+        }
+        for (const t of axx.ticks) svg.append(txt(X(t), H - 10, xf ? askV2Tick(t, xf, axx.step, Math.max(Math.abs(axx.lo), Math.abs(axx.hi))) : String(t), "middle"));
+        series.forEach((s) => s.points.forEach(([x, y]) => {
+          const dot = S("circle", Object.assign({ cx: X(x), cy: Y(y), r: 4 }, fillOf(s.c, s.cd), { class: "v2c-fill v2c-dot" }));
+          svg.append(dot);
+          const k = spots.length;
+          spots.push({ nodes: [dot], x: X(x), y: Y(y) - 6,
+            text: `${series.length > 1 ? s.name + "\n" : ""}${(c.x || {}).label || "X"}: ${xf ? askV2Value(x, xf) : x}\n${(c.y || {}).label || "Y"}: ${askV2Value(y, yf)}` });
+          dot.addEventListener("mouseenter", () => mark(k));
+        }));
+      } else {
+        // column, line, area: categories along, one value axis up the side
+        const H0 = W < 480 ? 220 : 260, topY = 12, bottom = 30;
+        const vals = stackVals();
+        const ay = askV2Ticks(vals.lo, vals.hi);
+        const tickText = (t) => askV2Tick(t, yf, ay.step, Math.max(Math.abs(ay.lo), Math.abs(ay.hi)));
+        const left = Math.max(...ay.ticks.map((t) => askV2Len(tickText(t)))) + 12, right = 12;
+        const plotW = W - left - right, plotH = H0 - topY - bottom;
+        H = H0;
+        const band = plotW / Math.max(1, n);
+        const Y = (v) => topY + plotH - ((v - ay.lo) / (ay.hi - ay.lo)) * plotH;
+        const cx = (i) => left + band * i + band / 2;
+        for (const t of ay.ticks) {
+          svg.append(S("line", { class: t === 0 ? "v2c-base" : "v2c-grid", x1: left, x2: W - right, y1: Y(t), y2: Y(t) }));
+          svg.append(txt(left - 6, Y(t) + 4, tickText(t), "end"));
+        }
+        // x labels: as many as fit without touching
+        const widest = Math.max(1, ...labels.map(askV2Len)) + 10;
+        const every = Math.max(1, Math.ceil(widest / band));
+        labels.forEach((l, i) => {
+          if (i % every) return;
+          const room = band * every - 6;
+          const short = askV2Len(l) > room ? l.slice(0, Math.max(2, Math.floor(room / 6.6) - 1)) + "…" : l;
+          svg.append(txt(cx(i), H - 10, short, "middle", "v2c-label"));
+        });
+        const marks = labels.map(() => []);
+        if (type === "column") {
+          const thick = Math.max(1, Math.min(24, stack ? band * 0.7 : (band * 0.75) / Math.max(1, series.length)));
+          labels.forEach((_, i) => {
+            let pos = 0, neg = 0;
+            series.forEach((s, k) => {
+              const v = s.values[i];
+              if (v === null) return;
+              let a, b, at;
+              if (stack) { const base = v >= 0 ? pos : neg; a = Y(base); b = Y(base + v); if (v >= 0) pos += v; else neg += v; at = cx(i) - thick / 2; }
+              else { a = Y(0); b = Y(v); at = cx(i) - (thick * series.length) / 2 + k * thick; }
+              const p = S("path", Object.assign({ d: bar(false, at, stack || series.length === 1 ? thick : Math.max(1, thick - 1), a, b) }, fillOf(s.c, s.cd)));
+              if (stack) p.classList.add("v2c-gap");
+              marks[i].push(p);
+              svg.append(p);
+            });
+          });
+        } else {
+          // lines (and areas under them), broken where a value is missing; a stacked area sits on the one before
+          const base = labels.map(() => 0);
+          series.forEach((s) => {
+            const tops = s.values.map((v, i) => (v === null ? null : (stack ? base[i] : 0) + v));
+            const runs = [];
+            let run = [];
+            tops.forEach((v, i) => { if (v === null) { if (run.length) runs.push(run); run = []; } else run.push(i); });
+            if (run.length) runs.push(run);
+            for (const r of runs) {
+              if (type === "area") {
+                const d = `M${r.map((i) => `${cx(i)} ${Y(tops[i])}`).join("L")}L${r.slice().reverse().map((i) => `${cx(i)} ${Y(stack ? base[i] : 0)}`).join("L")}Z`;
+                svg.append(S("path", Object.assign({ d }, fillOf(s.c, s.cd), { class: `v2c-fill v2c-area${stack ? " v2c-gap" : ""}` })));
+              }
+              if (r.length > 1) svg.append(S("path", { d: `M${r.map((i) => `${cx(i)} ${Y(tops[i])}`).join("L")}`, class: "v2c-line", paint: [s.c, s.cd] }));
+            }
+            tops.forEach((v, i) => {
+              if (v === null) return;
+              const dot = S("circle", Object.assign({ cx: cx(i), cy: Y(v), r: n <= 40 ? 3.5 : 2.5 }, fillOf(s.c, s.cd), { class: `v2c-fill v2c-dot${n > 40 ? " v2c-dot-quiet" : ""}` }));
+              marks[i].push(dot);
+              svg.append(dot);
+            });
+            if (stack) s.values.forEach((v, i) => { if (v !== null) base[i] += v; });
+          });
+        }
+        labels.forEach((_, i) => {
+          const hit = S("rect", { class: "v2c-hit", x: left + band * i, y: topY, width: band, height: plotH });
+          svg.append(hit);
+          const hiV = Math.max(0, ...series.map((s) => s.values[i] || 0));
+          spots.push({ nodes: marks[i], x: cx(i), y: Y(stack ? series.reduce((a, s) => a + Math.max(0, s.values[i] || 0), 0) : hiV) - 6, text: lineFor(i) });
+          hit.addEventListener("mouseenter", () => mark(i));
+        });
+      }
+      svg.setAttribute("height", String(Math.ceil(H)));
+      svg.setAttribute("viewBox", `0 0 ${W} ${Math.ceil(H)}`);
+      plot.replaceChildren(svg);
+      const what = { bar: "Bar chart", column: "Column chart", line: "Line chart", area: "Area chart", scatter: "Scatter chart", pie: "Pie chart" }[type];
+      const names = series.filter((s) => s.name).map((s) => s.name);
+      plot.setAttribute("aria-label", `${what}: ${title}. ${type === "scatter" ? plural(spots.length, "point") : plural(labels.length, (c.x || {}).label ? String(c.x.label).toLowerCase() : "category", null)}` +
+        `${names.length > 1 ? `, ${names.length} series: ${names.join(", ")}` : ""}. Use the arrow keys to read each value, or press Table for all of them.`);
+    }
+    function stackVals() {
+      let lo = 0, hi = 0;
+      labels.forEach((_, i) => {
+        let pos = 0, neg = 0;
+        for (const s of series) {
+          const v = s.values[i];
+          if (v === null) continue;
+          if (stack) { if (v >= 0) pos += v; else neg += v; } else { pos = Math.max(pos, v); neg = Math.min(neg, v); }
+        }
+        hi = Math.max(hi, pos); lo = Math.min(lo, neg);
+      });
+      return { lo, hi };
+    }
+    if ("ResizeObserver" in window) new ResizeObserver(() => { if (!box.hidden && box.isConnected) draw(); }).observe(box);
+    else setTimeout(draw, 0);
+    return { node, restore() { if (box.isConnected && !box.hidden) draw(); } };
+  }
+
+  /** A file block: its name, size, what it holds and a Download button. */
+  function askV2File(f, href) {
+    f = f || {};
+    const name = String(f.name || "file");
+    const meta = [Number(f.size) > 0 ? size(Number(f.size)) : "", askV2FileKind(name, f.media_type)].filter(Boolean).join(" · ");
+    return h("div", { class: "v2-file" },
+      h("span", { class: "v2-file-icon", "aria-hidden": "true" }, icon("file")),
+      h("div", { class: "v2-file-text" }, h("p", { class: "v2-file-name" }, name), meta ? h("p", { class: "v2-file-meta" }, meta) : null,
+        f.summary ? h("p", { class: "v2-file-sum" }, String(f.summary)) : null),
+      h("a", { class: "btn small primary v2-file-get", href, download: name, "aria-label": `Download ${name}` }, icon("download"), "Download"));
   }
 
   const Chat = {
@@ -3508,6 +4151,8 @@
       info.previewAt = Date.now();
       const d = info.d;
       if (!d || !d.route || d.route === "unsupported") { info.preview = null; return; }
+      // an answer of version 2 loads each of its tables from /results as that table is drawn (askV2Table)
+      if (d.answer && d.answer.v === 2) { info.preview = null; info.previewSig = ""; return; }
       // a refresh reads as many rows as are shown (up to the server's 200); rows loaded past that stay
       const old = info.preview, have = old && old.rows ? old.rows.length : 0;
       const r = await api(`${this.askUrl(info.aid)}/table?tab=answer&offset=0&limit=${Math.min(ASK_GRID_STEP, Math.max(ASK_PREVIEW, have))}`);
@@ -3680,21 +4325,12 @@
       this.sendWith(f.text, () => this.follow(info, f.sent || f.text, f.text));
     },
 
-    /** "moderate" (the emails the search finds) or "deep" (every conversation). Moderate each time the chat
-     *  opens: In depth waits for Start, and a choice kept from another day left questions looking "not started". */
-    depth() { return this._depth || "moderate"; },
-    setDepth(value) {
-      this._depth = value === "deep" ? "deep" : "moderate";
-      try { localStorage.removeItem("pstv-depth"); } catch (e) { /* storage blocked */ }
-      for (const b of this.el.depth.querySelectorAll("[data-depth]")) b.setAttribute("aria-pressed", String(b.dataset.depth === this._depth));
-      this.el.depthNote.textContent = ASK_DEPTH_NOTE[this._depth];
-    },
-
     /** A new question. shown: what the person typed, when the question asked is that message written out whole;
      *  from: the message it came from ({ask, n}), so it is asked once only. */
     async ask(text, { shown = "", from = null } = {}) {
       // The time zone lets email dates show the day the user's calendar shows (an evening email is not tomorrow).
-      const body = { request: text, kind: "question", tz: -new Date().getTimezoneOffset(), depth: this.depth() };
+      // There is no depth choice: the AI decides how much to read, and a big step shows its cost first.
+      const body = { request: text, kind: "question", tz: -new Date().getTimezoneOffset() };
       if (shown && shown !== text) body.shown = shown;
       if (from) body.from = from;
       const r = await api(`${this.base()}/asks`, { method: "POST", body });
@@ -3917,15 +4553,6 @@
       el.usageBox = h("div", { class: "chat-usage-box small", hidden: true }, el.usage, el.usageWhy);
       el.newNote = h("p", { class: "chat-new-note small", hidden: true }, "This will be asked as a new question. ",
         h("button", { class: "chat-link", type: "button", onclick: () => { this.forceNew = false; this.onInput(); this.el.input.focus(); } }, "Send it as a reply instead"));
-      // how much a new question reads: the conversations the search finds, or every conversation of the mailbox
-      const depthBtn = (value, label, why) => h("button", { type: "button", class: "chat-depth-opt", "data-depth": value,
-        "aria-pressed": String(this.depth() === value), title: why,
-        onclick: () => { this.setDepth(value); this.el.input.focus(); } }, label);
-      el.depth = h("div", { class: "chat-depth", role: "group", "aria-label": "How much to read" },
-        depthBtn("moderate", "Moderate", "Reads the emails that match your question. Quick, uses less of the AI allowance."),
-        depthBtn("deep", "In depth", "Checks more conversations and readable attachments for questions that require it. Some content may be unavailable."));
-      // what the chosen depth does, in words (a title tooltip is never seen on a phone)
-      el.depthNote = h("span", { class: "chat-depth-note", "aria-live": "polite" }, ASK_DEPTH_NOTE[this.depth()]);
       const views = [["", "Auto"], ["Answer briefly.", "Brief"], ["Explain in detail.", "Detailed"],
         ["Use a numbered list.", "Numbered list"], ["Use a table.", "Table"], [ASK_MENU_EXCEL, "Excel"]];
       el.columns = h("input", { class: "chat-columns", hidden: true, type: "text", maxlength: "500",
@@ -3939,7 +4566,7 @@
         onclick: () => { this.forceNew = true; el.newNote.hidden = false; el.newQuestion.hidden = true; el.input.focus(); } },
         "New question");
       el.form = h("form", { class: "chat-composer", hidden: true, onsubmit: (e) => { e.preventDefault(); this.send(); } },
-        el.input, el.columns, h("div", { class: "chat-tools" }, el.depth, el.format, el.depthNote, el.newQuestion, el.send));
+        el.input, el.columns, h("div", { class: "chat-tools" }, el.format, el.newQuestion, el.send));
       el.hint = h("p", { class: "sr-only", id: "chat-hint" }, "Enter sends, Shift + Enter starts a new line, slash goes to this box.");
       const dock = h("div", { class: "chat-dock" },
         h("div", { class: "chat-dock-in" }, el.keep, el.usageBox, el.newNote, el.form, el.error, el.hint));
@@ -4052,7 +4679,6 @@
         this.followList(info).some((f) => f.state === "done"),
         info.previewSig, info.gridTab, info.gridSig, info.gridBusy, info.gridErr,
         info.stopping, info.pending > 0, info.error, info.loaded, this.rateText(info), [...info.downloaded],
-        info.srcFull && [info.srcFull.v, info.srcFull.total],
         d && [d.understood, d.ai_changed, d.ai_change, d.ai_changed_at, d.facts, d.usage],
         this.status && this.status.allowance && this.status.allowance.tokens_per_day,
         info.st && info.st.state === "paused" ? Math.floor(Date.now() / 30000) : 0]);
@@ -4093,7 +4719,9 @@
     workingNodes(info, state, starting) {
       const st = info.st || {}, d = info.d || {}, p = info.preview;
       const out = [this.readAsNode(info)];
-      if (state === "reading" && st.total > 0) {
+      const counts = st.counts && typeof st.counts === "object" ? st.counts : null;
+      if (counts && (counts.step || Number(counts.emails_total) > 0 || Number(counts.rows) > 0)) out.push(...this.countNodes(info, counts, state));
+      else if (state === "reading" && st.total > 0) {
         const done = Math.min(st.done || 0, st.total);
         out.push(h("p", { class: "chat-status" }, "Reading conversations: ",
           h("strong", null, num(done)), ` of ${num(st.total)}`));
@@ -4144,45 +4772,6 @@
         plainDates(parts.join(" · ")), ".");
     },
 
-    /** The emails an answer used (its points' sources, or those of the rows shown), collapsed; each opens. */
-    sourcesNode(info) {
-      const d = info.d || {}, p = info.preview, seen = new Map();
-      if (d.answer && d.answer.agent) {
-        // the emails its words cite ([1] [2]), then those its table's rows cite, numbered on as the rows show them
-        const rows = d.answer.table ? this.rowSources(info) : [];
-        if (!(d.answer.sources || []).some((x) => x && x.item_id) && !rows.length) return null;
-        return this.numberedSources(info, d.answer.sources || [], rows);
-      }
-      // the emails an In depth answer's points cite, numbered as their badges are (and as every file lists them)
-      if (d.answer && (d.answer.cited || []).length) return this.numberedSources(info, d.answer.cited);
-      const add = (x) => { if (x && x.item_id !== null && x.item_id !== undefined && !seen.has(x.item_id)) seen.set(x.item_id, x); };
-      for (const pt of (d.answer && d.answer.parts) || []) (pt.src || []).forEach(add);
-      for (const line of d.summary || []) (line.src || []).forEach(add);
-      const fromRows = !seen.size && p && p.rows;
-      const full = fromRows && info.srcFull && info.srcFull.v === d.current_v ? info.srcFull : null;
-      if (full) full.sources.forEach(add);
-      else if (fromRows) {
-        for (const r of p.rows.slice(0, ASK_PREVIEW)) {
-          (r.src || []).forEach(add);
-          for (const c of Object.values(r.cells || {})) ((c && c.src) || []).forEach(add);
-        }
-      }
-      if (!seen.size) return null;
-      const list = [...seen.values()].sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
-      const det = h("details", { class: "ask-details chat-sources", dataset: { key: `src-${info.aid}` },
-        ontoggle: () => { info.srcOpen = det.open; if (det.open && fromRows && !full) this.loadSources(info); } },
-      h("summary", null, `Sources (${plural(full ? full.total : list.length, "email")}${fromRows && !full ? " in the first rows" : ""})`),
-      fromRows && !full ? h("p", { class: "small muted" }, "Loading…") : null,
-      h("ul", { class: "chat-src-list" }, list.map((x) => h("li", null,
-        h("a", { href: askMailHref(this.base(), x.item_id), target: "_blank", rel: "noopener",
-          title: "Open this email in a new tab" },
-        h("span", { class: "chat-src-date" }, fmtDate(x.date) || ""),
-        h("span", { class: "chat-src-from" }, askNameOnly(x.sender) || "Unknown sender"),
-        h("span", { class: "chat-src-subj" }, x.subject || "(no subject)"))))));
-      det.open = !!info.srcOpen;
-      return det;
-    },
-
     /** The emails of the rows shown (each once), for a table the AI wrote. */
     rowSources(info) {
       const p = info.preview, seen = new Map();
@@ -4194,44 +4783,6 @@
       return [...seen.values()];
     },
 
-    /** The emails an answer the AI looked up cites, numbered as its [1] [2] are, each opening in a new tab; then
-     *  (rows) the emails of its table's rows that its text does not number. */
-    numberedSources(info, list, rows = []) {
-      const link = (x, n) => h("a", { href: askMailHref(this.base(), x.item_id), target: "_blank", rel: "noopener",
-        title: "Open this email in a new tab" },
-      n ? h("span", { class: "chat-src-n" }, `${n}`) : null,
-      h("span", { class: "chat-src-date" }, fmtDate(x.date) || ""),
-      h("span", { class: "chat-src-from" }, askNameOnly(x.sender) || "Unknown sender"),
-      h("span", { class: "chat-src-subj" }, x.subject || "(no subject)"));
-      const have = new Set(list.filter((x) => x && x.item_id).map((x) => x.item_id));
-      const more = rows.filter((x) => x && x.item_id && !have.has(x.item_id));
-      const n = have.size + more.length;
-      const det = h("details", { class: "ask-details chat-sources", dataset: { key: `src-${info.aid}` },
-        ontoggle: () => { info.srcOpen = det.open; } },
-      h("summary", null, `Sources (${plural(n, "email")})`),
-      h("ol", { class: "chat-src-list chat-src-numbered" }, list.map((x, i) => h("li", { value: String(i + 1) },
-        x && x.item_id ? link(x, i + 1) : h("span", { class: "muted" }, "An email no longer here"))),
-      // the emails its table's rows cite, numbered on (each row shows its own numbers)
-      more.map((x, k) => h("li", { value: String(list.length + k + 1) }, link(x, list.length + k + 1)))));
-      det.open = !!info.srcOpen;
-      return det;
-    },
-
-    /** Every email behind the answer's rows (not only the preview's), fetched once the Sources list is opened. */
-    async loadSources(info) {
-      const v = (info.d || {}).current_v;
-      if (info.srcLoading === v) return;
-      info.srcLoading = v;
-      try {
-        const r = await api(`${this.askUrl(info.aid)}/sources${v ? `?v=${v}` : ""}`);
-        info.srcFull = { v, sources: r.sources || [], total: r.total || 0, rows: r.rows || 0, all_rows: r.all_rows || 0 };
-        this.renderInfo(info);
-      } catch (e) {
-        info.srcLoading = null;
-      }
-    },
-
-
     /** The one-line answer: what was found, and how many rows still need a person's check. */
     headline(info) {
       const st = info.st || {}, d = info.d || {}, p = info.preview;
@@ -4240,7 +4791,7 @@
       const rows = d.found !== null && d.found !== undefined ? d.found : c.answer !== undefined ? c.answer : (st.rows || 0);
       const review = c.review !== undefined ? c.review : (st.review || 0);
       if (d.answer && d.answer.text) {
-        const first = d.answer.text.split("\n").find((l) => l.trim()) || "";
+        const first = d.answer.text.split("\n").find((l) => l.trim() && !ASK_V2_MARK.test(l)) || "";
         return { rows, review: 0, text: plainDates(first.replace(/\*\*/g, "").replace(/\s*\[\d{1,3}\]/g, "").replace(/^#{1,4}\s+/, "").replace(ASK_BULLET, "")) };
       }
       if (d.kind === "directory" || d.route === "directory") {
@@ -4288,6 +4839,7 @@
     },
 
     finalNodes(info, state) {
+      if (info.d && info.d.answer && info.d.answer.v === 2) return this.v2Nodes(info, state);
       const waits = state === "partial" && (info.d || {}).stopped && (info.d || {}).confirm;
       if (waits && !info.d.confirm.widen) return this.confirmNodes(info);
       const st = info.st || {}, d = info.d || {}, p = info.preview;
@@ -4361,7 +4913,6 @@
         out.push(...this.previewNodes(info));
       }
       out.push(...this.factNodes(info, ans));
-      out.push(this.sourcesNode(info));
       // a change typed below found more to read, enough to show its cost first: the answer as it is, then that
       if (waits) out.push(this.confirmNodes(info)[1]);
       else out.push(this.actions(info, true));
@@ -4385,8 +4936,94 @@
         if (why) out.push(h("p", { class: "chat-stats" }, plainDates(why)));
       }
       out.push(...this.factNodes(info, ans));
-      out.push(this.sourcesNode(info));
       out.push(this.actions(info, true));
+      return out;
+    },
+
+    /** An answer of version 2 (docs/ask-answer-contract.md): the AI's words as it wrote them, each table, chart
+     *  and file where its marker line stands (those no marker names after the words), what a next step would
+     *  cost with a Continue button, the AI allowance used, then the downloads of the whole answer. */
+    v2Nodes(info, state) {
+      const st = info.st || {}, d = info.d || {}, ans = d.answer || {};
+      const blocks = ans.blocks && typeof ans.blocks === "object" ? ans.blocks : {};
+      const used = new Set(), out = [];
+      const views = info.v2 || (info.v2 = new Map());
+      const kept = new Set();
+      const block = (type, id) => {
+        const group = blocks[ASK_V2_KINDS[type]];
+        if (!group || typeof group !== "object" || !Object.prototype.hasOwnProperty.call(group, id) || used.has(`${type}:${id}`)) return null;
+        used.add(`${type}:${id}`);
+        const spec = group[id] || {};
+        // the same block keeps its drawing (rows loaded, where it was scrolled to, chart or table) across redraws
+        const key = `${type}:${id}:${JSON.stringify(spec)}`;
+        kept.add(key);
+        let view = views.get(key);
+        if (!view) {
+          const base = this.askUrl(info.aid);
+          if (type === "table") view = askV2Table({ url: `${base}/results/${encodeURIComponent(id)}`, block: spec, base: this.base(), key: `${info.aid}-${id}`, root: this.el && this.el.scroll });
+          else if (type === "chart") view = askV2Chart(spec, `${info.aid}-${id}`);
+          else view = { node: askV2File(spec, `${base}/files/${encodeURIComponent(id)}`) };
+          views.set(key, view);
+        }
+        if (view.restore) requestAnimationFrame(() => view.restore());
+        return view.node;
+      };
+      for (const part of askV2Parts(ans.text)) {
+        if (part.text === undefined) out.push(ASK_V2_KINDS[part.type] ? block(part.type, part.id) : null);
+        else if (part.text.trim()) out.push(...askAgentNodes(Object.assign({}, ans, { text: part.text, sources: ans.sources || [] }), this.base()));
+      }
+      for (const type of ["table", "chart", "file"]) {
+        const group = blocks[ASK_V2_KINDS[type]];
+        if (group && typeof group === "object") for (const id of Object.keys(group)) out.push(block(type, id));
+      }
+      for (const k of [...views.keys()]) if (!kept.has(k)) views.delete(k);
+      if (ans.estimate && typeof ans.estimate === "object" && ASK_FINAL.has(state)) out.push(this.estimateNode(info, ans.estimate));
+      if (state === "partial" && !ans.estimate) {
+        const why = askFillTime(st.label || "", st);
+        if (why) out.push(h("p", { class: "chat-stats" }, plainDates(why)));
+      }
+      out.push(...this.factNodes(info, ans));
+      const k = (x) => ({ key: `${x}-${info.aid}` });
+      const kids = [];
+      if (!ans.failed) kids.push(...this.fileButtons(info, askWantFor(info), "a", false, state !== "done").childNodes);
+      if (state === "partial" && d.stopped && !ans.estimate) {
+        kids.push(h("button", { class: "btn small", type: "button", dataset: k("cont"), onclick: () => this.resume(info) }, "Continue"));
+      }
+      kids.push(h("button", { class: "btn small ghost icon-only chat-del", type: "button", dataset: k("del"), title: "Delete this question",
+        "aria-label": `Delete the question: ${info.a.shown || info.a.request}`, onclick: () => this.remove(info) }, icon("trash")));
+      out.push(h("div", { class: "chat-actions" }, kids));
+      return out;
+    },
+
+    /** A next step that costs more than is spent without asking: what it is, its tokens, cost and time, and
+     *  Continue (POST /continue). Nothing more is sent until it is pressed. */
+    estimateNode(info, e) {
+      const cost = Number(e.cost_usd || 0), facts = [];
+      if (Number(e.tokens) > 0) facts.push(["AI tokens", `about ${fmtTokens(e.tokens)}`]);
+      if (e.cost_usd !== undefined && e.cost_usd !== null) facts.push(["Cost", cost < 0.01 ? "under $0.01" : `about $${cost.toFixed(2)}`]);
+      if (Number(e.seconds) > 0) facts.push(["Time", `about ${fmtDuration(Number(e.seconds))}`]);
+      return h("section", { class: "chat-confirm v2-estimate", "aria-label": "Check before going on" },
+        h("p", { class: "chat-confirm-title" }, e.what ? String(e.what) : "The next step is a big one"),
+        facts.length ? h("dl", { class: "chat-confirm-facts" }, ...facts.map(([a, b]) => h("div", null, h("dt", null, a), h("dd", null, b)))) : null,
+        h("p", { class: "chat-stats" }, "Nothing more is sent to the AI until you press Continue."),
+        h("div", { class: "chat-actions" },
+          h("button", { class: "btn small primary", type: "button", dataset: { key: `v2cont-${info.aid}` }, onclick: () => this.resume(info) }, "Continue")));
+    },
+
+    /** While working: the step and the real numbers the job counted ("Emails read: 120 of 185"), never a guess. */
+    countNodes(info, c, state) {
+      const st = info.st || {}, out = [];
+      const step = String(c.step || askFillTime(askSaid(st, info.d || {}) || ASK_STATE_WORDS[state] || "", st));
+      out.push(h("p", { class: "chat-status" }, state === "paused" ? null : crocDots(), plainDates(step)));
+      const done = Math.max(0, Number(c.emails_done) || 0), all = Math.max(0, Number(c.emails_total) || 0);
+      if (all > 0) {
+        out.push(h("p", { class: "chat-stats" }, "Emails read: ", h("strong", null, num(Math.min(done, all))), ` of ${num(all)}`));
+        const bar = h("div");
+        bar.style.width = `${Math.min(100, (Math.min(done, all) / all) * 100).toFixed(1)}%`;
+        out.push(h("div", { class: "progress chat-bar", role: "progressbar", "aria-label": "Emails read",
+          "aria-valuemin": "0", "aria-valuemax": String(all), "aria-valuenow": String(Math.min(done, all)) }, bar));
+      }
+      if (Number(c.rows) > 0) out.push(h("p", { class: "chat-stats" }, `Rows read so far: ${num(Number(c.rows))}`));
       return out;
     },
 

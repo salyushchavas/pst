@@ -64,6 +64,10 @@ def _no_real_groq(request, monkeypatch):
     # The chat shows the lookup AI's reply as written (config.ASK_CHECK_REPAIR off, as on the site); tests marked
     # check_repair check the old path, where Check sent a reply back, dropped what it could not find and noted it
     monkeypatch.setattr(config, "ASK_CHECK_REPAIR", "check_repair" in request.keywords, raising=False)
+    # The site has no Moderate / In depth choice (config.ASK_DEPTH_CHOICE off): the API ignores "depth". The tests of
+    # the In depth path (which old stored asks keep) still start it through the API; tests marked no_depth_choice
+    # check the site's behaviour
+    monkeypatch.setattr(config, "ASK_DEPTH_CHOICE", "no_depth_choice" not in request.keywords, raising=False)
     yield
 
 

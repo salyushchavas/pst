@@ -481,14 +481,13 @@ def test_no_file_is_kept_for_a_question_about_a_pdf(indexed_small, ask_runner):
         assert st.get("answer")["file"] == "none" and st.get("want_format") is None
 
 
-def test_the_page_shows_cites_in_bold_and_every_source():
+def test_the_page_shows_cites_in_bold():
     js = APP_JS.read_text(encoding="utf-8")
     i = js.index("function askInline(")
     body = js[i:js.index("\n  }\n", i)]
     assert 'h("strong", null, cites(' in body                     # a cite inside bold is still a link
     assert "|| s;" in body                                       # an [n] with no email stays as written
-    i = js.index("numberedSources(info, list, rows = [])")
-    assert "slice(0, 60)" not in js[i:i + 2500]
+    assert "numberedSources" not in js       # no Sources list under an answer (owner, 2026-12-21): rows open their email
     assert 'd.agent ? "Continue" : "Continue reading"' in js
     # a lookup stopped before its answer: never "Nothing in the emails matched."
     assert 'if (!rows && d.agent && st.state === "partial") return { rows, review, text: "Not answered yet." };' in js

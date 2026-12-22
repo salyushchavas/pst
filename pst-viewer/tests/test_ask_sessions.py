@@ -214,6 +214,22 @@ def test_index_ready_releases_waiting_asks(env, indexed_small):
     assert env.launched and env.launched[-1][0].ask_dir.name == aid     # released and started on the same tick
 
 
+def test_an_index_built_by_an_older_version_is_built_again(env):
+    """Index version 3 added the spreadsheet tables. An index whose status says "ready" but was built by version 2
+    is not ready for questions: it is pre-indexed again (before, nothing rebuilt it and its questions waited)."""
+    m = env.manager
+    s = env.session(indexed=True)
+    con = sqlite3.connect(indexdb.db_path(s.dir))
+    con.execute("UPDATE meta SET value='2' WHERE key='version'")
+    con.commit()
+    con.close()
+    assert m.want_index(s.id)["state"] == "missing"
+    aid, state = m.start_ask(s.id, s.owner, "Java placements in 2024")
+    assert state == "queued_index"
+    m._tick()
+    assert [d for d, _ in env.indexes] == [s.dir]
+
+
 def test_preindex_exit_without_an_index_counts_as_a_failure(env):
     """A pre-index child that dies before it creates index/ (for example at start-up) is tried twice, never
     more: the attempts count must stop it even though index/status.json could not be written."""
@@ -550,6 +566,60 @@ def test_delete_ask_stops_its_child(env):
     assert not (s.dir / "asks" / aid).exists()
     with pytest.raises(SessionError):
         m.ask_state(s.id, aid)
+
+
+def test_a_follow_up_joins_its_chat_and_the_chat_workspace_goes_with_its_last_ask(env):
+    """Stage 2: every ask keeps the chat it belongs to (the first ask of its chain); the chat's workspace of saved
+    results stays while any of its asks does, and goes with the last one."""
+    from pstviewer import workspace
+    m = env.manager
+    s, first = _running(env, "Totals by month")
+    child_ends(env, 0, state="done", label="Done.")
+    second, _ = m.start_ask(s.id, s.owner, "and by client?", earlier=first)
+    m._tick()
+    child_ends(env, 0, state="done", label="Done.")
+    alone, _ = m.start_ask(s.id, s.owner, "Something else")
+    asks = s.dir / "asks"
+    assert [workspace.chat_of(asks / a) for a in (first, second, alone)] == [first, first, alone]
+    with workspace.Workspace.open(s.dir, first) as ws:
+        with ws.create("totals", ["month", "n"]) as w:
+            w.add(["2024-01", 2], src="e:1")
+    m.delete_ask(s.id, first)
+    assert (s.dir / "chats" / first).exists() and workspace.chat_of(asks / second) == first
+    m.delete_ask(s.id, second)
+    assert not (s.dir / "chats" / first).exists()
+
+
+def test_deleting_asks_cleans_the_chat_memory(env):
+    """Stage 2b: deleting an ask removes its turns and steps from its chat's memory; deleting the chat's last ask
+    also removes what the session memory knew only from that chat (facts resting on its result sets)."""
+    from pstviewer import memory
+    m = env.manager
+    s, first = _running(env, "Totals by month")
+    child_ends(env, 0, state="done", label="Done.")
+    second, _ = m.start_ask(s.id, s.owner, "and by client?", earlier=first)
+    m._tick()
+    child_ends(env, 0, state="done", label="Done.")
+    with memory.Memory(s.dir) as mem:
+        cm = mem.chat(first, create=True)
+        cm.add_turn(first, "user", "Totals by month")
+        cm.add_turn(second, "user", "and by client?")
+        b = memory.Batch("t:1", chat=first)
+        b.fact(("company", "Northwind"), "total", 10, evidence=[{"result": "totals", "row": 1}])
+        b.fact(("company", "Northwind"), "city", "Seattle", evidence=["e:1"])
+        mem.submit(b)
+    m.delete_ask(s.id, first)
+    with memory.Memory(s.dir) as mem:
+        assert [t.ask for t in mem.chat(first).turns()] == [second]
+        assert mem.store.counts()["facts"] == 2
+    m.delete_ask(s.id, second)
+    assert not (s.dir / "chats" / first).exists()
+    with memory.Memory(s.dir) as mem:
+        assert mem.chat(first) is None
+        assert [f.attribute for f in mem.store.facts()] == ["city"]
+    assert (s.dir / "memory" / "memory.db").exists()
+    m.delete(s)                                   # the session goes: its memory with it
+    assert not (s.dir / "memory").exists()
 
 
 # ---------------------------------------------------------------------------------------------- kill and expiry

@@ -24,8 +24,8 @@ from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from . import (askagent, askchat, askplan, askread, config, files, funnel, indexdb, llm, mails, people, prompts,
-               refine, search, skills, table, textutil, units, verify)
+from . import (askagent, askchat, askplan, askread, askwork, config, files, funnel, indexdb, llm, mails, people,
+               prompts, refine, search, skills, table, textutil, units, verify, workspace)
 from .aitypes import (AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated, ProviderUnavailable,
                       QuotaExhausted, Refused, RequestTooLarge, Stopped, TlsFailed)
 from .askstore import AskStore, JobLimits, Plan, Row, Task, Unit
@@ -388,6 +388,28 @@ class _Job:
         return result
 
     _busy_cleared = False
+    _shared_limiter = None
+
+    def call_parallel(self, req: ChatRequest) -> ChatResult:
+        """call() for requests that are out several at once (collect on a paid plan): the limiter behind a lock,
+        no waiting note written (the ask's state belongs to the main thread), usage counted in the store (which
+        locks itself)."""
+        if self.provider is None:
+            raise _Fail("ai_off", LABEL_AI_OFF)
+        if self._shared_limiter is None:
+            self._shared_limiter = _Locked(self.limiter)
+        model = getattr(self.provider, "model", "") or ""
+        started = time.monotonic()
+        try:
+            result = llm.call(self.provider, self._shared_limiter, req, should_stop=self.should_stop,
+                              on_wait=_quiet_wait)
+        except (BadOutput, OutputTruncated, Refused, RequestTooLarge) as e:
+            self.store.add_usage(req.purpose, model, getattr(e, "usage", None),
+                                 int((time.monotonic() - started) * 1000), e.code, self.round)
+            raise
+        self.store.add_usage(req.purpose, result.model or model, result.usage, result.ms, "ok", self.round)
+        self.answered = True
+        return result
 
     def busy_pause(self) -> float:
         """When a busy service is tried again: BUSY_PAUSES, the next one each time it is still busy."""
@@ -718,9 +740,19 @@ class _Job:
         if not plan.columns:
             plan.columns = mails.mail_columns()
             self.store.save_plan(plan)
+        approved = None
+        pending = self.store.get(askwork.PENDING_KEY)
+        answer = self.store.get("answer")
+        if isinstance(answer, dict) and answer.get("estimate") and isinstance(pending, dict) and \
+                self.store.get("confirmed"):
+            # Continue under an estimate (docs/ask-answer-contract.md): the step it held back runs now, past the
+            # automatic budget, and the AI answers again with its result
+            approved = pending.get("call")
+            self.store.put("confirmed", False)
+            self.store.put("answer", None)
         if self.store.get("answer") is None:
             self.set_state("reading", askagent.LABELS["think"])
-            final = self.agent_answer()
+            final = self.agent_answer(approved=approved)
             self.store_agent_answer(final)
             # no checkpoint here: the answer is whole, and a Stop pressed while it was written (or the session's
             # end) never turns it into a partial one. Typed changes below still see both (list_stop); the
@@ -728,8 +760,31 @@ class _Job:
         self.list_changes()
         raise _Exit(EXIT_DONE)
 
-    def agent_answer(self) -> askagent.Final:
+    def learn_plan(self) -> None:
+        """A fresh server has not heard Groq state its limits yet, so a paid key would be sized as the free plan for
+        its whole first question (a lookup-only answer). One tiny request first learns them; the ledger keeps them,
+        so this runs about once per server. An owner's own limit settings or limits already known skip it, and a
+        failed probe changes nothing (the question is sized as before)."""
+        lim = getattr(self, "limiter", None)
+        if self.provider is None or lim is None or lim.paid or lim._stated is not None or lim.owner_set:
+            return
+        system, user = "Reply with ok.", "ok"
+        schema = {"type": "object", "additionalProperties": False, "required": ["ok"],
+                  "properties": {"ok": {"type": "boolean"}}}
+        req = ChatRequest(purpose="smoke", system=system, user=user, schema_name="probe", schema=schema,
+                          max_output_tokens=200, effort="low",
+                          est_input_tokens=llm.estimate_tokens(system + user + json.dumps(schema)))
+        try:
+            self.call(req)
+        except (_Fail, _Exit):
+            raise
+        except Exception as e:                  # noqa: BLE001 - only the plan is learned; the question goes on
+            log.info("ask %s plan probe failed (%s)", self.tag, type(e).__name__)
+        self._paid_limits = None                # sized again from what Groq stated
+
+    def agent_answer(self, approved: dict | None = None) -> askagent.Final:
         request = str(self.store.get("request", "") or "")
+        self.learn_plan()
         base = getattr(self, "_base_limits", None) or self.limits
         room = askread.max_output(base, getattr(self.provider, "output_cap", None))
         # an owner's per-minute cap on a paid key stays in force (the limiter's tpm): a lookup never sizes past it
@@ -745,15 +800,55 @@ class _Job:
             box.ids |= {r[0] for r in self.conn.execute(
                 "SELECT id FROM items WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(seen),))}
         stats = box.stats()
-        earlier = askagent.fit_earlier(earlier, request, self.today, owner, stats, size, box.cpt, hint)
-        head = askagent.head(request, self.today, owner, stats, earlier, hint)
+        extra = {}
+        # the chat's memory keeps every turn (L7) on any plan; the workspace tools need a plan whose requests hold
+        # them (askagent.full_tools): only then is the answer one with blocks (version 2)
+        work = self.agent_work(box, size, approved)
+        self._work = work
+        if work is not None and not askagent.full_tools(size):
+            work.add_turn("user", request)
+        elif work is not None:
+            box.work = work
+            # what this chat and session already know, and what could not be read: in every request after the
+            # static SYSTEM and functions (the prefix Groq caches), masked as everything sent
+            brief_room = min(askwork.BRIEF_TOKENS, max(0, size.request_tokens // 16))
+            extra = {"views": work.schema_text(), "unread": askwork.unread_line(self.session_dir),
+                     "brief": askwork.brief_text(self.session_dir, work.chat, request, self.masker.mask, brief_room)}
+            work.add_turn("user", request)          # L7: the message, verbatim
+        earlier = askagent.fit_earlier(earlier, request, self.today, owner, stats, size, box.cpt, hint, **extra)
+        head = askagent.head(request, self.today, owner, stats, earlier, hint, **extra)
         stored = self.store.get("agent_steps")
         steps = list(stored) if isinstance(stored, list) else []
 
         def label(text: str) -> None:
-            self.set_state("reading", text, **self.progress())
+            self.set_state("reading", text, counts=None, **self.progress())
 
         try:
+            if box.work is not None and approved:
+                ran = work.run_approved()
+                if ran is not None:
+                    call, result = ran
+                    steps.append({"action": {"tool": call.get("tool"), **{k: None for k in askagent.ARGS},
+                                             "args": call.get("args") or {}},
+                                  "result": result, "shown": [], "atts": [], "opened": [], "texts": [],
+                                  "app": "The user pressed Continue under the estimate: this step ran in full.",
+                                  **({"partial": work.partial} if work.partial else {})})
+                    self.store.put("agent_steps", steps[-askagent.MAX_STORED_STEPS:])
+                self.store.put(askwork.PENDING_KEY, None)
+            elif box.work is not None and steps and steps[-1].get("partial") == "stopped":
+                # the ask stopped inside a read: it reads the rest first (finished batches reuse their saved notes)
+                last = steps[-1]
+                act = dict(last.get("action") or {})
+                ids0 = set(box.ids)
+                result = box.run({"tool": act.get("tool"), "args": dict(act.get("args") or {})})
+                done = {k: v for k, v in last.items() if k not in ("partial", "app")}
+                done.update(result=result, shown=sorted(set(last.get("shown") or []) | (box.ids - ids0)))
+                if box.app:
+                    done["app"] = " ".join(box.app)
+                if box.partial:
+                    done["partial"] = box.partial
+                steps[-1] = done
+                self.store.put("agent_steps", steps[-askagent.MAX_STORED_STEPS:])
             try:
                 return askagent.run(self.call, box, question=request, head_text=head, steps=steps,
                                     save=lambda st: self.store.put("agent_steps", st), label=label,
@@ -762,7 +857,33 @@ class _Job:
                 self.limiter.release_probe()
         except askagent.Stop as e:
             log.info("ask %s lookup stopped: %s", self.tag, e)
-            return askagent.Final(failed=True, steps=len(steps))
+            final = askagent.Final(failed=True, steps=len(steps))
+            if box.work is not None:
+                final.v, final.blocks, final.estimate = 2, work.answer_blocks(""), work.estimate
+            return final
+
+    def agent_work(self, box: askagent.Mailbox, size: askagent.Sizes, approved: dict | None) -> askwork.AgentWork | None:
+        """The workspace tools of this ask (askwork), over its chat's workspace and the session's memory."""
+        chat = workspace.chat_of(self.dir)
+        if not workspace.valid_chat_id(chat):
+            return None
+
+        def progress(text: str, **counts) -> None:
+            self.set_state("reading", text, counts={k: v for k, v in counts.items() if v is not None} or None,
+                           **self.progress())
+
+        tpm = int(getattr(getattr(self, "limiter", None), "tpm", 0) or 0)
+        par = min(int(config.COLLECT_PARALLEL), self.parallel()) if self.provider is not None else 1
+        return askwork.AgentWork(
+            call_parallel=self.call_parallel if par > 1 else None, parallel=par,
+            session_dir=self.session_dir, ask_dir=self.dir, ask=self.dir.name, chat=chat, conn=self.conn,
+            masker=self.masker, call=self.call, cpt=box.cpt, tz_min=box.tz_min, today=self.today,
+            room_tokens=max(2000, size.request_tokens - 2000 - size.answer_tokens // 2),
+            result_chars=int(size.result_tokens * box.cpt), get=self.store.get, put=self.store.put,
+            should_stop=self.should_stop, progress=progress, tpm=int(MINUTE_SHARE * tpm) if tpm else 0,
+            # collect builds every request to fit this (input plus allowed output): the plan refuses one past it
+            request_tokens=min(size.request_tokens, tpm) if tpm else size.request_tokens,
+            approved=approved, where=lambda q: box._where(q)[:2], debug=self.debug)
 
     def reworks_earlier(self, request: str) -> bool:
         """A question typed after an answer the AI looked up that only asks for that answer in another shape ("put
@@ -870,7 +991,8 @@ class _Job:
         # the AI's words as it wrote them (the old path moved a cite out of **bold**; the chat draws it inside)
         own_text, table_at = table_place((_cites_out_of_bold(final.text) if old else final.text).strip(),
                                          bool(final.columns))
-        if not own_text and not final.rows and not final.emails_query:
+        has_blocks = final.v == 2 and any((final.blocks or {}).values())
+        if not own_text and not final.rows and not final.emails_query and not has_blocks:
             final.failed = True         # only the place of a table whose every row was left out
         # the AI did answer, and the check left every value of it out (none was in an email it was shown): never
         # "the AI service could not answer", which sends people to ask again for the same answer
@@ -954,6 +1076,28 @@ class _Job:
             answer["listed"] = len(listed)          # its rows are the emails it lists (or counts), not its cites
         if unconfirmed:
             answer["unconfirmed"] = True
+        if final.v == 2:
+            # docs/ask-answer-contract.md: the AI's words with marker lines, and the blocks they place (tables drawn
+            # page by page from the chat's saved results, charts, files); an estimate waits for Continue
+            blocks = final.blocks or askwork.empty_blocks()
+            answer.update(v=2, blocks=blocks, estimate=final.estimate)
+            checks = getattr(final, "checks", None)
+            if checks:
+                answer["checks"] = checks       # the quiet prose check (askagent.prose_numbers): for review only
+            if not final.failed:
+                answer["failed"] = False
+            if not final.estimate:
+                self.store.put(askwork.PENDING_KEY, None)
+        work = getattr(self, "_work", None)
+        if work is not None:
+            # L7: the answer verbatim, with what it placed
+            blocks = answer.get("blocks") or {}
+            work.add_turn("assistant", text, {"results": sorted(blocks.get("tables") or {}),
+                                              "charts": sorted(blocks.get("charts") or {}),
+                                              "files": sorted(blocks.get("files") or {})})
+            work.close()
+            self._work = None
+        AskStore.write_state(self.dir, counts=None)         # the step counts end with the work
         used_ids = set(sources) | set(row_items)
         matched = 0 if final.failed else _matched_of(self.store.get("agent_steps"), used_ids)
         if matched:
@@ -963,8 +1107,9 @@ class _Job:
         self.store.put("searched", {"agent": True})
         n = len(rows)
         used = len(used_ids)
+        est = final.estimate if final.v == 2 else None
         label = (LABEL_NO_ANSWER_LOOKED if looked else "Not answered: the AI service gave no answer." if final.failed
-                 else LABEL_NOT_CONFIRMED if unconfirmed else
+                 else estimate_label(est) if est else LABEL_NOT_CONFIRMED if unconfirmed else
                  f"Answered from {used:,} of the {_count(matched, 'email')} that match." if matched else
                  f"Answered from {_count(used, 'email')}." if used else "Answered.")
         self.store.put("list_label", label)
@@ -1176,7 +1321,7 @@ class _Job:
             calls = math.ceil(len(sent) * scale)
             prompt = sum(p for p, _ in sent) * scale
             output = sum(spent - p for p, spent in sent) * scale
-        cost = prompt / 1e6 * config.AI_PRICE_INPUT + output / 1e6 * config.AI_PRICE_OUTPUT
+        cost = config.ai_cost(prompt, output)
         rate = max(1000, self.limits.tpm)
         if self._paid():        # calls at once read faster, up to the plan's per-minute limit
             rate = min(PAID_TOKENS_PER_MINUTE * self.parallel(), MINUTE_SHARE * self.limiter.tpm)
@@ -2487,6 +2632,13 @@ def _build_directory(store: AskStore, ask_dir: Path, conn, set_state: Callable[.
         store.event("state", state=state, label=shown)
     if not narrowing:
         store.event("done", label=label)
+
+
+def estimate_label(est: dict) -> str:
+    """The state line of an answer whose next step waits for Continue (counts only)."""
+    mins = max(1, round(int(est.get("seconds") or 0) / 60))
+    return (f"Waiting for Continue: the next step needs about {int(est.get('tokens') or 0):,} tokens (about "
+            f"${float(est.get('cost_usd') or 0):.2f}, {mins} min).")
 
 
 def table_place(text: str, has_table: bool) -> tuple[str, int | None]:
