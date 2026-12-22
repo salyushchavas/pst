@@ -227,3 +227,26 @@ def test_cell_keeps_no_big_header_or_row_in_memory():
     assert v.cell('["' + "z" * 200_000 + '", "5"]', '["Name", "Amount"]', "Amount") == "5"
     assert v._last_cells == ("", [])                                    # a huge row is not kept between calls
     assert v._header_map_cached.cache_info().maxsize * v.MAX_CACHED_HEADER <= 16 * 1024 ** 2
+
+
+# ---------------------------------------------------------------------------------------------- per()
+@pytest.mark.parametrize("text, period", [
+    ("$90/hr", "hour"), ("85 per hr", "hour"), ("$85 hourly", "hour"), ("$70 an hour", "hour"),
+    ("12 per day", "day"), ("$2,000/wk", "week"), ("Rs 50,000 per month", "month"), ("USD 4,000 monthly", "month"),
+    ("100/m", "month"), ("$120,000/yr", "year"), ("$110K/PA", "year"), ("$95K per annum", "year"),
+    ("5000", None), ("", None), (None, None), (90, None), ("Rate: TBD", None),
+])
+def test_per_reads_the_period_a_rate_is_written_per(text, period):
+    assert v.per(text) == period
+
+
+def test_a_trailing_period_word_does_not_hide_the_number():
+    assert v.to_number("$85 hourly") == 85 and v.to_number("USD 4,000 monthly") == 4000
+    assert v.to_number("$90/hr") == 90 and v.to_number("$120,000/yr") == 120000
+
+
+def test_rates_of_two_periods_are_told_apart_before_they_are_compared():
+    rates = {"Lena Moreau": "$90/hr", "Ravi Kumar": "$120,000/yr", "Rhea Castellan": "$85 hourly",
+             "Dana Whitfield": "$75/hr"}
+    above = sorted(n for n, r in rates.items() if v.per(r) == "hour" and v.to_number(r) > 80)
+    assert above == ["Lena Moreau", "Rhea Castellan"]             # the salary is not "above $80"

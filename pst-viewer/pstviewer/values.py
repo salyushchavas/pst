@@ -144,6 +144,8 @@ def to_number(v) -> int | float | None:
     if isinstance(v, bytes):
         return None
     parts = _number_parts(str(v))
+    if not parts and _TRAILING_PERIOD.search(str(v)):          # "$85 hourly", "4,000 monthly": the rate's word after it
+        parts = _number_parts(_TRAILING_PERIOD.sub("", str(v)))
     return parts[0] if parts else None
 
 
@@ -172,6 +174,36 @@ def currency(v) -> str | None:
         if code:
             return code
     return None
+
+
+_PERIODS = {"hour": ("h", "hr", "hrs", "hour", "hours", "hourly"), "day": ("d", "day", "days", "daily"),
+            "week": ("w", "wk", "wks", "week", "weeks", "weekly"), "fortnight": ("fortnight", "fortnightly"),
+            "month": ("m", "mo", "mos", "mth", "month", "months", "monthly"),
+            "year": ("y", "yr", "yrs", "year", "years", "yearly", "annual", "annually", "annum", "a", "pa")}
+_PERIOD_OF = {w: p for p, ws in _PERIODS.items() for w in ws}
+_PER_RE = re.compile(r"(?i)(?:/\s*|\bper\s+|\ban?\s+|\bp\.?\s?)(" + "|".join(
+    sorted({w for ws in _PERIODS.values() for w in ws if len(w) > 1 or w in "hdwmya"}, key=len, reverse=True))
+    + r")\b\.?|\b(hourly|daily|weekly|fortnightly|monthly|yearly|annually|per\s+annum)\b")
+_TRAILING_PERIOD = re.compile(r"(?i)\s*(?:hourly|daily|weekly|fortnightly|monthly|yearly|annually|per\s+annum)\s*$")
+
+
+def per(v) -> str | None:
+    """The period a written rate is per: "hour", "day", "week", "fortnight", "month" or "year" ("$90/hr" -> "hour",
+    "$110K/PA" -> "year", "Rs 50,000 per month" -> "month", "$85 hourly" -> "hour"); None when the text names
+    none. Rates are compared or summed only within one per() (and one currency()): $90 an hour and $120,000 a
+    year are no two amounts of one kind."""
+    if v is None or isinstance(v, (int, float, bytes)):
+        return None
+    s = " ".join(str(v).split())
+    if not s or len(s) > MAX_NUMBER_TEXT:
+        return None
+    m = _PER_RE.search(s)
+    if not m:
+        return None
+    word = (m.group(1) or m.group(2) or "").casefold().rstrip(".")
+    if word.startswith("per") and "annum" in word:
+        return "year"
+    return _PERIOD_OF.get(word)
 
 
 def find_number(v) -> int | float | None:

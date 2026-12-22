@@ -1168,7 +1168,7 @@
         if (e.key === "Escape") { el.search.value = ""; doSearch(); }
       });
       el.title = h("div", { class: "title" }, h("h1", { class: "file-name", title: this.s.filename }, this.s.filename),
-        h("span", { title: `Temporary: deleted automatically ${App.cfg.idle_minutes} minutes after you close this page` }, this.subtitle()));
+        h("span", null, this.subtitle()));
       // The name stays on the button even when its words are hidden, so screen readers always have it.
       const act = (ic, label, onclick, cls, hint, short) => h("button", { class: "btn" + (cls ? " " + cls : ""), type: "button", onclick, title: hint || label, "aria-label": label },
         icon(ic), h("span", { class: "lbl" }, label), h("span", { class: "lbl-short", "aria-hidden": "true" }, short || label));
@@ -2917,7 +2917,26 @@
 
   // a link the AI wrote: "[words](https://…)", or an address on its own ("https://…", "mailto:…")
   const ASK_LINK = /\[([^\]\n]{1,200})\]\(\s*((?:https?:\/\/|mailto:)[^\s()<>]{1,500})\s*\)|((?:https?:\/\/|mailto:)[^\s<>()\[\]"']{2,500}[^\s<>()\[\]"'.,;:!?])/gi;
-  function askLink(words, href) {
+  // a web link the answer writes that is in nothing Ask read for it (askagent.links_not_in_results): shown as its
+  // words with this note, never as a link to open (it may be made up). The AI's words stay as written.
+  const ASK_LINK_UNSEEN = "not found in the emails Ask read: check this link before you use it";
+  const askLinkKey = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
+  /** Numbers the answer's words write that are in nothing Ask read for it (askagent.prose_numbers): said under the
+   *  answer, its words left as written. The AI may have worked them out (a total, a share) or got them wrong. */
+  function askNumbersNote(ans) {
+    const c = ans && ans.checks, n = c ? Number(c.numbers_not_in_results) || 0 : 0;
+    if (n <= 0) return null;
+    const ex = (Array.isArray(c.examples) ? c.examples : []).slice(0, 3).map(String);
+    return h("p", { class: "chat-stats chat-check" },
+      `Check before you use it: ${n === 1 ? "1 number" : `${num(n)} numbers`} in this answer ${ex.length ? `(${ex.join(", ")}${n > ex.length ? ", …" : ""}) ` : ""}`
+      + `${n === 1 ? "is" : "are"} not in what Ask read. The AI may have worked ${n === 1 ? "it" : "them"} out, or got ${n === 1 ? "it" : "them"} wrong.`);
+  }
+  function askLink(words, href, ans) {
+    const unseen = ans && ans.checks && Array.isArray(ans.checks.links_not_in_results) ? ans.checks.links_not_in_results : [];
+    if (/^https?:/i.test(href) && unseen.some((u) => askLinkKey(u) === askLinkKey(href))) {
+      const shown = String(words) === String(href) ? [words] : [words, ` (${href})`];
+      return h("span", { class: "chat-link-unseen" }, ...shown, h("span", { class: "chat-link-note" }, ` (${ASK_LINK_UNSEEN})`));
+    }
     return h("a", { class: "chat-link-out", href, target: "_blank", rel: "noopener noreferrer" }, words);
   }
 
@@ -2962,7 +2981,7 @@
       let last = 0, m;
       while ((m = re.exec(str))) {
         if (m.index > last) out.push(...citesOnly(str.slice(last, m.index)));
-        out.push(m[1] ? askLink(askLetGo(m[1]), askLetGo(m[2])) : askLink(askLetGo(m[3]).replace(/^mailto:/i, ""), askLetGo(m[3])));
+        out.push(m[1] ? askLink(askLetGo(m[1]), askLetGo(m[2]), ans) : askLink(askLetGo(m[3]).replace(/^mailto:/i, ""), askLetGo(m[3]), ans));
         last = re.lastIndex;
       }
       if (last < str.length) out.push(...citesOnly(str.slice(last)));
@@ -4977,6 +4996,13 @@
         if (group && typeof group === "object") for (const id of Object.keys(group)) out.push(block(type, id));
       }
       for (const k of [...views.keys()]) if (!kept.has(k)) views.delete(k);
+      const unproved = askNumbersNote(ans);
+      if (unproved && ASK_FINAL.has(state)) out.push(unproved);
+      // the AI answered because it had used every lookup this question allows (askagent: out_of_steps)
+      if (ans.checks && ans.checks.out_of_steps && ASK_FINAL.has(state)) {
+        out.push(h("p", { class: "chat-stats chat-check" }, "Ask used every lookup it has for one question, so this answer may leave something out. "
+          + "To see the rest, ask about one part at a time."));
+      }
       if (ans.estimate && typeof ans.estimate === "object" && ASK_FINAL.has(state)) out.push(this.estimateNode(info, ans.estimate));
       if (state === "partial" && !ans.estimate) {
         const why = askFillTime(st.label || "", st);

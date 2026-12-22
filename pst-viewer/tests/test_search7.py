@@ -569,3 +569,26 @@ def test_a_name_only_written_in_an_email_is_not_a_correspondent(indexed_small, s
     text = json.dumps(_cells(rows))
     assert len(rows) == len(before)
     assert "Lorcan" not in text and "jordan.pike" not in text
+
+
+# ================================================================================================ negated filters
+def test_a_minus_leaves_out_what_a_year_date_type_or_category_filter_finds(tmp_path):
+    """The owner's problem list #8: "-year:2025" gave the same rows as "year:2025". A minus now leaves them out, for
+    year, before/after, type and category alike; type:email reads as type:mail (the Help names emails)."""
+    rows = [{"id": 1, "subject": "alpha", "date": "2024-05-01T10:00:00Z"},
+            {"id": 2, "subject": "alpha", "date": "2025-05-01T10:00:00Z"},
+            {"id": 3, "subject": "alpha", "date": "2025-08-01T10:00:00Z", "item_type": "appointment"},
+            {"id": 4, "subject": "alpha", "date": "2026-01-02T10:00:00Z", "categories": '["Red"]'}]
+    conn = store.connect(_mail_db(tmp_path / "neg", rows), readonly=True)
+    try:
+        ids = lambda q: sorted(_ids(search.list_items(conn, {"q": q}, limit=50)))  # noqa: E731
+        assert ids("alpha year:2025") == [2, 3]
+        assert ids("alpha -year:2025") == [1, 4]
+        assert ids("alpha -after:2025-01-01") == [1]
+        assert ids("alpha -before:2025-01-01") == [2, 3, 4]
+        assert ids("alpha -type:calendar") == [1, 2, 4]
+        assert ids("alpha type:email") == ids("alpha type:mail") == [1, 2, 4]
+        assert ids("alpha -category:red") == [1, 2, 3]
+        assert ids("alpha year:2025 -type:calendar") == [2]
+    finally:
+        conn.close()

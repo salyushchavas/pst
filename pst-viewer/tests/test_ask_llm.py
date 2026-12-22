@@ -127,6 +127,15 @@ def test_json_validate_failed_is_bad_output(server, provider, limiter):
         go(provider, limiter)
 
 
+@pytest.mark.parametrize("code", ["tool_use_failed", "output_parse_failed"])
+def test_a_reply_the_service_could_not_parse_is_bad_output_and_sent_again(server, provider, limiter, code):
+    """Groq's output_parse_failed (seen live: a malformed function call) is the model's fault on this try, like
+    tool_use_failed: BadOutput (sent again), never a refusal that ends the answer."""
+    server.error(400, code=code, message="Parsing failed")
+    with pytest.raises(BadOutput):
+        go(provider, limiter)
+
+
 def test_not_json_is_bad_output(server, provider, limiter):
     server.push(200, {"choices": [{"finish_reason": "stop", "message": {"content": "not json"}}], "usage": {}})
     with pytest.raises(BadOutput):

@@ -440,10 +440,30 @@ def fenced_text(text: str, limit: int) -> str:
     return text[:limit]
 
 
+def _letters(word: str) -> str:
+    """A word as a pattern that also reads its fullwidth letters ("ＤＡＴＡ") and any case."""
+    return "".join(f"[{c.lower()}{c.upper()}{chr(ord(c.lower()) + 0xFEE0)}{chr(ord(c.upper()) + 0xFEE0)}]"
+                   for c in word)
+
+
+# what can make a marker look whole to a reader and not to a plain match: zero-width and other invisible format
+# characters (U+200B-U+200F, U+2060-U+2064, U+FEFF, the soft hyphen, the bidi marks)
+_INVISIBLE = re.compile("[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]")
+_GT = "(?:>|\uff1e|\u203a|&gt;)"
+_LT = "(?:<|\uff1c|\u2039|&lt;)"
+_FENCE_END = re.compile(_letters("data") + f"[\\s_.:-]*{_GT}\\s*{_GT}\\s*{_GT}")
+_FENCE_START = re.compile(f"{_LT}\\s*{_LT}\\s*{_LT}[\\s_.:-]*" + _letters("data"))
+
+
 def _defang(value):
-    """Mailbox text inside the DATA fence: the closing marker must never appear in it."""
+    """Mailbox text inside the DATA fence: no marker of the fence may appear in it, in any case, spacing or
+    fullwidth form, nor hidden by invisible characters ("DATA\u200b>>>")."""
     if isinstance(value, str):
-        return value.replace("DATA>>>", "DATA> > >")
+        if not any(ch in value for ch in "<>\uff1c\uff1e\u2039\u203a&"):
+            return _INVISIBLE.sub("", value) if _INVISIBLE.search(value) else value
+        value = _INVISIBLE.sub("", value)
+        value = _FENCE_END.sub("DATA> > >", value)
+        return _FENCE_START.sub("< < <DATA", value)
     if isinstance(value, dict):
         return {k: _defang(v) for k, v in value.items()}
     if isinstance(value, list):

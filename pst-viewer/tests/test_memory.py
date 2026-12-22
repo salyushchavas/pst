@@ -919,3 +919,15 @@ def test_ids_are_accepted_only_as_the_memory_prints_them(mem, raw):
     assert "error" in mem.fetch([raw])[0]
     assert M.parse_id("fact:1") == ("fact", 1) and M.parse_id("result:by_month") == ("result", "by_month")
     assert mem.forget(["fact:1"])["forgotten"] == ["fact:1"]
+
+
+def test_a_fact_its_source_does_not_hold_word_for_word_is_shown_not_confirmed(mem):
+    b = Batch("t:nc", chat=CHAT_A, extractor="collect")
+    who = b.entity(*KAVYA)
+    b.fact(who, "Rate", "$90/hr", evidence=[{"ref": "e:5", "quote": "rate 90 an hour"}], confidence=0.3,
+           note="not found word for word in its source")
+    b.fact(who, "Client", "Northwind", evidence=[{"ref": "e:6", "quote": "client: Northwind"}])
+    res = mem.submit(b)
+    weak, sure = (Memory._fact_line(mem.store.fact(r.id), CHAT_A) for r in res.facts)
+    assert "NOT CONFIRMED (confidence 0.3: not found word for word in its source)" in weak
+    assert "NOT CONFIRMED" not in sure and "no source kept" not in sure

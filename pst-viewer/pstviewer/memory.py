@@ -106,6 +106,8 @@ STATUSES = ("asserted", "derived", "superseded", "forgotten")
 ACTIVE = ("asserted", "derived")
 RELATIONS = ("updates", "extends", "derives")
 LAYERS = ("result", "calc", "fact", "entity", "turn", "note")
+CONFIRMED_AT = 0.5       # a fact below this confidence is shown as NOT CONFIRMED wherever the AI reads it
+
 # recall: verified result sets and calculations first, then facts and entities, then turns, then notes
 LAYER_WEIGHT = {"result": 1.6, "calc": 1.5, "fact": 1.4, "entity": 1.3, "turn": 1.0, "note": 0.9}
 
@@ -2084,6 +2086,11 @@ class Memory:
             when.append(f"valid {(f.valid_from or '…')[:10]} to {(f.valid_to or '…')[:10]}")
         if f.origin == "derived":
             when.append("derived, not evidence")
+        if f.confidence is not None and f.confidence < CONFIRMED_AT:
+            # a value its source does not hold word for word (collect's flagged cells): never read as a fact
+            when.append(f"NOT CONFIRMED (confidence {f.confidence:.1f}" + (f": {_clip(f.note, 60)})" if f.note else ")"))
+        if not (f.n_evidence + f.evidence_more):
+            when.append("no source kept")
         if when:
             bits.append("(" + "; ".join(when) + ")")
         refs = cls._fact_refs(f, chat)

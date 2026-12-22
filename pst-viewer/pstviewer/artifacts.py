@@ -321,7 +321,11 @@ def _columns_of(p: dict, columns: list[str], where: str, src) -> list[_Col]:
         wanted = list(range(len(columns)))
     if not isinstance(wanted, list) or not wanted:
         raise SpecError(f"{where}: columns must be a list of column names (or objects with name, as, format).")
+    if cols and wanted == list(range(len(columns))) and len(columns) > 1 and _norm(columns[0]) == _norm(SNO):
+        wanted = wanted[1:]     # the source's own S.No column: the file's one S.No stands for it
     for c in wanted:
+        if cols and isinstance(c, str) and len(wanted) > 1 and _norm(c) == _norm(SNO):
+            continue            # named S.No in columns: the file's one S.No stands for it (never two)
         if isinstance(c, dict):
             _keys(c, {"name", "column", "as", "format", "width"}, f"{where}, a column")
             ref = c.get("name", c.get("column"))

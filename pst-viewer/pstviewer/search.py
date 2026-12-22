@@ -16,6 +16,20 @@ try:
 except ImportError:          # pragma: no cover - Python without zoneinfo: the offset alone is used
     ZoneInfo = None
 
+# type:email reads as type:mail (the Help names emails; the groups' own key is "mail")
+_TYPE_ALIASES = {"email": "mail", "emails": "mail", "mails": "mail", "message": "mail", "messages": "mail",
+                 "event": "calendar", "events": "calendar", "contact": "contacts", "task": "tasks", "note": "notes"}
+
+
+def _negate_since(query, n_where: int, neg) -> None:
+    """A filter written with a minus (-year:2025, -type:calendar, -before:…) leaves its emails out: the conditions
+    it added (from n_where on) become one NOT (…). Their parameters keep their order, so they still line up."""
+    if neg and len(query.where) > n_where:
+        added = query.where[n_where:]
+        del query.where[n_where:]
+        query.where.append("NOT (" + " AND ".join(f"({c})" for c in added) + ")")
+
+
 TYPE_GROUPS = {
     "mail": ("mail", "report", "post"),
     "calendar": ("appointment", "meeting"),
@@ -311,8 +325,10 @@ def parse_search(q: str, query: Query, *, has_index: bool = False, zone: str | N
             if cond:
                 query.where.append(f"NOT ({cond})" if neg else cond)
                 continue
+        n_where = len(query.where)
         if (fld in ("before", "after") and _DATE.match(value) or fld == "year" and value.isdigit()) \
                 and _days_cond(fld, value, zone, query):
+            _negate_since(query, n_where, neg)
             continue
         if fld in ("before", "after") and _DATE.match(value):
             if fld == "before":
@@ -321,15 +337,19 @@ def parse_search(q: str, query: Query, *, has_index: bool = False, zone: str | N
             else:
                 query.where.append("i.date >= ?")
                 query.params.append(value)
+            _negate_since(query, n_where, neg)
             continue
         if fld == "year" and value.isdigit():
             query.where.append("substr(i.date,1,4) = ?")
             query.params.append(value)
+            _negate_since(query, n_where, neg)
             continue
-        if fld in ("type", "kind") and value.lower() in TYPE_GROUPS:
-            types = TYPE_GROUPS[value.lower()]
+        kind_word = _TYPE_ALIASES.get(value.lower(), value.lower())
+        if fld in ("type", "kind") and kind_word in TYPE_GROUPS:
+            types = TYPE_GROUPS[kind_word]
             query.where.append(f"i.item_type IN ({','.join('?' * len(types))})")
             query.params.extend(types)
+            _negate_since(query, n_where, neg)
             continue
         if fld == "skill":
             if not has_index:
@@ -352,6 +372,7 @@ def parse_search(q: str, query: Query, *, has_index: bool = False, zone: str | N
             col = {"category": "categories", "tag": "tags", "topic": "topics"}[fld]
             query.where.append(f"EXISTS (SELECT 1 FROM json_each(i.{col}) WHERE lower(value) LIKE ?)")
             query.params.append(f"%{value.lower()}%")
+            _negate_since(query, n_where, neg)
             continue
         if not fld and has_index and not in_or_group:
             skill = skills.resolve(value)
@@ -468,12 +489,25 @@ def build(params: dict, *, has_index: bool = False) -> Query:
         query.params.append(params["thread"])
 
     if params.get("q"):
-        parse_search(str(params["q"])[:500], query, has_index=has_index, zone=zone)
+        parse_search(fitted_query(params["q"]), query, has_index=has_index, zone=zone)
         # Words also find an attached email (as its own result); filters alone ("year:2024", "is:unread") list
         # what the same filters chosen in the sidebar list, so the two counts agree
         if not (query.match or query.searched):
             query.where[0] = "i.parent_item_id IS NULL"
     return query
+
+
+MAX_QUERY = 500          # characters of a search: a longer one is refused and said so, never cut without a word
+
+
+def fitted_query(q) -> str:
+    """The query with its spaces made single; SearchError when it is longer than MAX_QUERY (cutting it would search
+    for something other than what was written, and say nothing)."""
+    text = " ".join(str(q or "").split())
+    if len(text) > MAX_QUERY:
+        raise SearchError(f"the search is {len(text)} characters long; it can be at most {MAX_QUERY}: search for "
+                          "fewer words (the ones that matter), or run several searches")
+    return text
 
 
 def _where(query: Query, include_match: bool = True) -> tuple[str, list]:
@@ -492,15 +526,15 @@ def ask_clause(q: str, *, has_index: bool) -> tuple[str, list]:
     """SQL "i.id IN (...)" for the emails the search box finds for `q`, run exactly as the search box runs it
     (an Ask's search, written by the AI from the question). Raises SearchError for a query it cannot read."""
     query = Query()
-    parse_search(str(q or "")[:500], query, has_index=has_index)
+    parse_search(fitted_query(q), query, has_index=has_index)
     where, args = _where(query)
     return f"i.id IN (SELECT i.id FROM items i WHERE i.parent_item_id IS NULL AND {where})", args
 
 
 def ask_check(q: str, *, has_index: bool = True) -> str:
     """The query as the search box reads it, or "" when it reads nothing (no word, no filter) or cannot be read."""
-    text = " ".join(str(q or "").split())[:500]
-    if not text:
+    text = " ".join(str(q or "").split())
+    if not text or len(text) > MAX_QUERY:
         return ""
     query = Query()
     try:

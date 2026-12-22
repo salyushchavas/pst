@@ -314,8 +314,8 @@ class GroqProvider:
             if isinstance(err, dict):
                 code, etype = _safe_code(err.get("code")), _safe_code(err.get("type"))
                 message = str(err.get("message") or "")
-                bad = code in ("json_validate_failed", "tool_use_failed")
-                draft = _draft(err.get("failed_generation"), calls=code == "tool_use_failed") if bad else None
+                bad = code in _BAD_OUTPUT_CODES
+                draft = _draft(err.get("failed_generation"), calls=code != "json_validate_failed") if bad else None
                 failed = _failed_shape(err.get("failed_generation"), message) if bad else ""
         except (OSError, ValueError, http.client.HTTPException):
             pass
@@ -346,7 +346,7 @@ class GroqProvider:
         if status == 413:
             return RequestTooLarge()
         if status == 400:
-            if code in ("json_validate_failed", "tool_use_failed"):
+            if code in _BAD_OUTPUT_CODES:
                 return BadOutput("The AI service's answer did not match the expected form.")
             if code == "context_length_exceeded":
                 return RequestTooLarge()
@@ -602,6 +602,11 @@ def _wait(limiter: Limiter, seconds: float, why: str, should_stop: Callable[[], 
         remaining -= step
     if should_stop():
         raise Stopped()
+
+
+# Groq's 400 codes for a reply the model wrote in a broken form (bad JSON, a malformed function call, output it
+# could not parse): the model's fault on this try, so the request is sent again (BadOutput), never a refusal.
+_BAD_OUTPUT_CODES = frozenset({"json_validate_failed", "tool_use_failed", "output_parse_failed"})
 
 
 def _purpose(req: ChatRequest) -> str:

@@ -63,7 +63,7 @@ def test_without_a_cap_requests_are_not_shrunk(tmp_path):
     root, truth, aliases = many_kinds(tmp_path)
     ai = FakeAI([dict(zip(FIELDS, r)) for r in truth], aliases=aliases)
     out = go(root, spec(), ai, cpt=CPT)
-    assert ai.n("collect_map") == 1                  # 30 kinds fit the one request of 40 they may share
+    assert ai.n("collect_map") == -(-30 // collect.SIGS_PER_REQUEST)   # only the fixed count per request
     assert max(r.max_output_tokens for r in ai.requests if r.schema_name == "collect_records") == 8_000
     assert set(values(rows(root, out))) == as_truth(truth)
 
@@ -78,11 +78,41 @@ def test_a_table_kind_too_big_for_any_request_is_said(tmp_path):
     out = go(root, spec(), ai, request_tokens=CAP, cpt=CPT)
     assert all(size(r) <= CAP for r in ai.requests)
     assert ai.n("collect_map") == 0                  # never sent to be refused
-    assert "could not be checked with the AI" in out.result_text
+    assert "could not be judged by the AI" in out.result_text
 
 
 def test_failed_mapping_requests_are_said(tmp_path):
     root, truth, aliases = many_kinds(tmp_path, kinds=3, per=2)
     ai = FakeAI([dict(zip(FIELDS, r)) for r in truth], aliases=aliases, fail={"tables_with_these_columns": -1})
     out = go(root, spec(), ai, request_tokens=CAP, cpt=CPT)
-    assert "could not be checked with the AI" in out.result_text
+    assert "could not be judged by the AI" in out.result_text
+
+
+class _CutOff(FakeAI):
+    """Every mapping answer is cut off (the model's reasoning used the whole allowed output)."""
+
+    def __call__(self, req):
+        if req.schema_name == "collect_map":
+            with self.lock:
+                self.requests.append(req)
+                self.kinds[req.schema_name] = self.kinds.get(req.schema_name, 0) + 1
+            from pstviewer.aitypes import OutputTruncated
+            raise OutputTruncated()
+        return super().__call__(req)
+
+
+def test_answers_that_keep_failing_stop_the_run_instead_of_spending_on_every_request(tmp_path):
+    root, truth, aliases = many_kinds(tmp_path, kinds=60, per=1)         # 5 mapping requests' worth of tables
+    ai = _CutOff([dict(zip(FIELDS, r)) for r in truth], aliases=aliases)
+    out = go(root, spec(), ai, cpt=CPT)
+    maps = [r for r in ai.requests if r.schema_name == "collect_map"]
+    # a failing request of several tables is asked in halves (never with more room: a smaller answer is the
+    # cure); a request of one table once more with twice the room, never a third identical try. Then the run
+    # stops after a few failures in a row, before the other requests are sent at all
+    many = [r for r in maps if r.user.count('"columns"') > 1]
+    assert many and len({r.max_output_tokens for r in many}) == 1
+    one = [r for r in maps if r.user.count('"columns"') == 1]
+    assert one and max(r.max_output_tokens for r in one) == 2 * min(r.max_output_tokens for r in one)
+    assert len(maps) <= 12, len(maps)
+    assert out.coverage.get("stopped") == "failing"
+    assert "times in a row" in out.result_text

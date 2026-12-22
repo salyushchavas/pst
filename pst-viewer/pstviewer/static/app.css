@@ -746,6 +746,8 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 /* a link the AI wrote */
 .chat-link-out { color: var(--accent-ink, var(--ask-ink)); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
 .chat-link-out:hover { text-decoration-thickness: 2px; }
+.chat-link-unseen { overflow-wrap: anywhere; }
+.chat-link-note { color: var(--danger); font-size: 0.92em; }
 .chat-list strong { font-weight: 650; }
 /* a small "| a | b |" table the AI wrote in its answer: no tabs, no paging */
 .chat-grid-text .chat-table { max-width: 100%; }

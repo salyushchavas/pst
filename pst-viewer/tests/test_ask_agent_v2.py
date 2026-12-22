@@ -507,3 +507,60 @@ def test_the_free_plan_answers_the_old_way_and_still_keeps_its_turns(session_cop
     assert prov.requests[0].system == askagent.SYSTEM            # the lookup SYSTEM, its room unchanged
     cm = memory.Memory(s.dir).chat(workspace.chat_of(ask_dir))
     assert [(t.role, t.text) for t in cm.turns()] == [("user", "hello"), ("assistant", answer["text"])]
+
+
+# ------------------------------------------------------------------------------- an answer the step limit forced
+def test_an_answer_given_because_no_lookup_was_left_says_so(session):
+    """The AI that keeps looking up is told to answer, and to say what its lookups leave out; the answer carries
+    out_of_steps so the chat says it may leave something out. An answer the AI chose to give carries none."""
+    def search(req):
+        n = len([r for r in prov.requests if r.schema_name == "agent"])
+        return {"step": "sql", "query": f"SELECT count(*) AS n{n} FROM emails WHERE year > {2000 + n}"}
+
+    def answer(req):
+        assert "say in the answer what it leaves out" in req.user
+        return {"content": "I counted the emails of some years only."}
+
+    prov = Script(*([search] * 40))
+    prov.replies = [search] * 60
+
+    def chat(req):
+        if "Answer now: no more lookups" in req.user:
+            prov.replies = [answer]
+        return Script.chat(prov, req)
+
+    prov.chat = chat
+    _code, _dir, ans, _steps = _ask(session, "how many emails in every year, one by one?", prov)
+    assert ans["text"] == "I counted the emails of some years only."
+    assert ans.get("checks", {}).get("out_of_steps") is True
+
+    quick = Script({"step": "sql", "query": "SELECT count(*) AS n FROM emails"}, {"content": "There are some."})
+    _code, _dir, ans2, _ = _ask(session, "how many emails?", quick)
+    assert not (ans2.get("checks") or {}).get("out_of_steps")
+
+
+def test_collect_reads_the_chats_earlier_questions_with_this_one():
+    """A follow-up ("now only the paid ones") keeps the conditions set before: collect is told the earlier
+    questions of the chat, oldest first, with the new message first."""
+    from types import SimpleNamespace
+    store = {"shown": "now only the paid ones"}
+    w = SimpleNamespace(get=lambda k, d=None: store.get(k, d),
+                        earlier_questions=["orders from Northwind in 2024", "with their totals"])
+    q = askwork.AgentWork._question_for_collect(w)
+    assert q.startswith("now only the paid ones (Earlier in this chat the user asked, oldest first: "
+                        "<orders from Northwind in 2024> <with their totals>;")
+    w.earlier_questions = []
+    assert askwork.AgentWork._question_for_collect(w) == "now only the paid ones"
+
+
+def test_a_follow_up_ask_knows_the_earlier_questions(session):
+    first = Script({"content": "Hello."})
+    _c, d1, _a, _s = _ask(session, "orders from Northwind in 2024", first)
+    second = Script({"content": "Fine."})
+    _c, d2, _a, _s = _ask(session, "now only the paid ones", second, earlier=d1.name)
+    from pstviewer.askstore import AskStore as _S
+    job = askjob._Job.__new__(askjob._Job)
+    job.dir = d2
+    with _S(d2) as st:
+        job.store = st
+        assert job.earlier_questions() == ["orders from Northwind in 2024"]

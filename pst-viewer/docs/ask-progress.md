@@ -723,3 +723,108 @@ code from before the fix.
   - A list over sheet_rows repeats rows sent again in later monthly files. The WARNING fires only for counts and
     sums.
 - Full suite with every change of 2026-12-22: 6057 passed, 11 skipped in 907.43s (0:15:07).
+
+## Real tests of the owner's own question (2026-12-22, after the push)
+
+The owner's exact question: "provide data in excel format … only the candidates who are placed" (name, phone,
+email, date, vendor, amount). It was run on a copy of the real session with the real AI, masking on, with a cost
+stop on each run, and checked row by row against the 173-entry reference (138 people).
+
+| Run | What the AI did | Reference people found | Cost |
+|---|---|---|---|
+| A | 12 searches for the word "placed", the same call 7 times, said "no data" | 0 | $0.045 |
+| B (catalog, loop guard) | went to the tables, then Groq output_parse_failed ended the answer | – | $0.024 |
+| C (retry fix, pandas note) | collect + make_file, but collect's mapping said "no" to 157 of 158 layouts | 6 records | $0.058 |
+| collect alone (mapping fix) | 43 layouts yes, 1,026 records | 138 of 138 (173 of 173 entries) | $0.055 |
+| D | SQL on 2 files, "Productive" only, no phone/email | 120 of 138 | $0.033 |
+| E (collect rule) | collect; whole table shown under the reply (1,107 rows) | 138 of 138 (173 of 173 entries) | $0.069 |
+
+The round cost $0.284 in total. With the earlier $0.089 the real-AI total for the day is $0.373.
+
+Fixed from these runs (each with a test):
+- Data catalog in every full-tools request: each spreadsheet layout with file_name, sheet, columns and row
+  counts, largest first, about 700 tokens (Mailbox.catalog; tests/test_ask_catalog.py).
+- Loop guard: a call repeated again gets REPEAT_AGAIN, which turns the AI to another approach.
+- Groq output_parse_failed is retried as bad output, like tool_use_failed (test in test_ask_llm.py).
+- A missing library in python (pandas) gets an APP NOTE: standard library only, use table()/sql
+  (test_ask_python_real.py).
+- collect mapping:
+  - 12 table kinds per request, not 40. At 40 the model rushed and mapped none.
+  - The rules say: decide by what a row is; never reject for a missing field; match columns by meaning in any
+    wording.
+- SYSTEM_FULL:
+  - A list of every record of a kind is collect's job, even when the files are found.
+  - A status word keeps every value that may mean it, and the answer says which values there are and how many
+    rows each has.
+
+Open:
+- Precision: 259 people beyond the reference. Part are real placements from C2C and invoice sheets that the
+  hand-made reference does not hold. Part come from bench hotlists, payroll and employee lists.
+- One person appears on many rows (monthly copies).
+- The answer did not make the Excel file it was asked for. The table's own download is Excel.
+- The AI's path still varies between runs (run D against run E).
+- Python has the standard library only. The spec says "maths and data libraries"; adding numpy/pandas to the
+  sandbox is open.
+
+## Offline fixes from the requirement cross-check (2026-12-22, no AI cost)
+
+docs/ask-requirements-map.md checks 90 requirements from the owner's messages against the code and tests. These
+gaps from it are now closed, each with a test:
+- One S.No: a saved table whose first column is the AI's own 1, 2, 3 under an S.No heading (SQL
+  `row_number() AS "S.No"`) shows only the app's S.No, in the chat, its pages and the files
+  (askwork.own_sno_column; tests/test_ask_one_sno.py). A "#" column of other numbers stays as data.
+  make_file no longer refuses a source with its own S.No column.
+- SYSTEM_FULL now says that the app adds S.No itself, and that a record whose requested fields are blank stays in
+  the list.
+- The viewer's top bar no longer has the "Temporary: deleted automatically …" hover tip.
+- The search box: a minus now leaves out what year:, before:, after:, type: and category: find
+  (`-year:2025`), and type:email works as the Help says (test_search7.py).
+- Made-up links (problem list #2, marked Critical and Missing in the map): the server lists each web link in an
+  answer that no RESULT of its ask holds, nor the question (askagent.links_not_in_results, kept in the answer's
+  checks). The chat shows such a link as its words, followed by "(not found in the emails Ask read: check this
+  link before you use it)", and never as a link to open. A real link stays a link, and the words stay as the AI
+  wrote them (tests/test_ask_made_up_links.py). Still open: the downloaded files still write such a link as a
+  link.
+- A file the mailbox held only part of (extract's "Only N of M bytes" note) is now told to the AI as
+  "incomplete: the mailbox held only part of this file", in read_file, the files list and an email's attachment
+  list, with the read-in-part APP NOTE (test_viewer7.py).
+
+## Engineering assessment and offline fixes (2026-12-23, no AI cost, not committed)
+
+The full assessment is in `architecture-assessment.md`. What changed, all without a paid run:
+
+- **Events.** A record keeps its events apart (`event_on`; without it, a value from an older event that disagrees
+  is marked). Every event is saved one row each, and the AI is told by an APP NOTE to filter that set when
+  conditions span two fields.
+- **Identity.** One name with two emails or phones stays two records, now also when records are joined by
+  `match_on` on the person's name. One name written two ways with the same email or phone is joined. Anagrams and
+  company containment no longer join. "First Name" / "Last Name" columns join.
+- **Units.** `per()` in SQL and Python. "$85 hourly" and "4,000 monthly" are read as numbers.
+- **Prompts.** The MAP and FACT prompts use examples from many businesses, with no benchmark wording. Payments are
+  never proof by code.
+- **Coverage said:**
+  - words found only inside attachments;
+  - searches over 500 characters refused with a reason (no longer cut);
+  - an answer forced by the step limit;
+  - spreadsheets that could not be read, named.
+- **Checks shown.** Numbers in an answer that no result holds are shown under it. Earlier answers' own words are no
+  longer evidence. A later question is told which numbers of an earlier answer were unconfirmed. Memory facts below
+  0.5 confidence show NOT CONFIRMED.
+- **Injection.** The data fence and "APP NOTE" can no longer be imitated in any case, in full-width letters, with
+  escapes or with invisible characters.
+- **Bugs found and fixed:**
+  - the app's notes on one step were cut at 400 characters, so later notes were lost;
+  - "No record of this kind was found" was printed when records existed;
+  - the heading-less row was never read;
+  - "First Name" / "Last Name" never matched;
+  - first-pass MAP decisions were lost on a stop;
+  - the request-size check counted the schema without spaces.
+- **Follow-ups.** Collect is told the chat's earlier questions.
+- **Offline eval.** `evals/offline_eval.py` covers 7 made-up worlds and 19 questions: 18 of 18 comparable cases
+  right, against 12 for the last commit.
+- **Benchmark replay.** Run 6 (frozen key and matcher) is unchanged: F1 90.9%, 0 field changes.
+- **Field check of run 6:**
+  - Date is a start date in 152 of 184;
+  - Amount is a rate in only 58 of 175, because the field was named "Amount" (the collect tool now asks for
+    precise field names);
+  - 164 amounts write no period.

@@ -139,17 +139,18 @@ save_table("upper", [{"name": r["name"].upper(), "nfd": unicodedata.normalize("N
 
 def test_value_parsers_agree_with_sql(tmp_path):
     texts = ["$1,234.50", "(1,200)", "2.5m", "12%", "about 12 or 13", "03/11/2024", "11.03.2024", "Mar 5, 2025",
-             "KUMAR, Ravi K.", "Ravi Kumar <ravi.kumar@bluepeak.example>"]
+             "KUMAR, Ravi K.", "Ravi Kumar <ravi.kumar@bluepeak.example>", "$90/hr", "$110K/PA", "$85 hourly"]
     code = f"""
 texts = {texts!r}
 print(json.dumps([[num(t), find_num(t), percent(t), iso_date(t), iso_month(t), name_key(t), email_of(t),
-                   domain_of(t)] for t in texts]))
+                   domain_of(t), per(t)] for t in texts]))
 """
     with _run(tmp_path, "import json\n" + code) as r:
         assert r.ok, r.error
         got = json.loads(r.stdout)
     want = [[values.to_number(t), values.find_number(t), values.percent(t), values.to_date(t), values.to_month(t),
-             values.name_key(t), values.email_of(t), values.domain_of(t)] for t in texts]
+             values.name_key(t), values.email_of(t), values.domain_of(t), values.per(t)] for t in texts]
+    assert [w[-1] for w in want[-3:]] == ["hour", "year", "hour"]
     assert got == json.loads(json.dumps(want))
 
 

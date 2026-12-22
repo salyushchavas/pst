@@ -294,6 +294,24 @@ def test_an_index_built_before_still_says_read_in_part(indexed_small, session_co
         box.run(_act("read_file", ids=[att]))
 
 
+def test_a_file_the_mailbox_held_only_part_of_is_told_as_incomplete(indexed_small, session_copy):
+    """11: a stored copy shorter than the file (extract's "Only … bytes" note) was read to the AI as if whole."""
+    s = session_copy(indexed_small)
+    blob = indexed_small.truth["cases"]["R05"]["blob"]
+    mail = sqlite3.connect(s.dir / "mail.db")
+    mail.execute("UPDATE attachments SET note = ? WHERE blob = ?",
+                 ("Only 3 of 1,000 bytes of this file could be read from the mailbox: it may be incomplete.", blob))
+    mail.commit()
+    mail.close()
+    box = askagent.Mailbox(indexdb.open_mail(s.dir), askagent.sizes(True, 6500, 1800), today=TODAY)
+    att, item = _att_of(box, blob)
+    box.atts.add(att)
+    out = box.run(_act("read_file", ids=[att]))
+    assert f"\n[{askagent.SHORT_COPY}: what its text does not show may be in the part that is missing]\n" in out
+    assert any("read only in part" in n for n in box.app)
+    assert askagent.SHORT_COPY in " ".join(box._att_list([item])[item])
+
+
 def test_attachment_downloads_and_zips_are_byte_for_byte_the_stored_file(viewer_site):
     """11: every attachment downloaded alone, in its email's zip, and in an answer's zip is the stored file."""
     from pstviewer.sessions import manager

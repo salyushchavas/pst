@@ -1001,7 +1001,7 @@ def _result_blocks(store: AskStore, bid: str, block: dict, limit: int | None) ->
             last = page.rows[-1].n
     finally:
         ws.close()
-    t = _make_table(columns, rows, title=title, total=info.n_rows, own=False)
+    t = _make_table(columns, rows, title=title, total=info.n_rows, own=block.get("skip") == 1)
     out: list = [t]
     if t.total > len(t.rows):
         out.append(Block(f"The first {len(t.rows):,} of {t.total:,} rows are shown here; the Excel file has "

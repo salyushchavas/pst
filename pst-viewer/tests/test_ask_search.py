@@ -113,3 +113,29 @@ def test_export_with_skill_filter(tmp_path, indexed_small):
     finally:
         con.close()
     assert len(rows) - 1 == n
+
+
+def test_ask_search_says_when_the_words_are_only_inside_attachments(indexed_small):
+    """The AI's search counts the emails' own words; one whose word is only inside its attached file is said, with
+    how to find it, never silently left out of "0 emails match"."""
+    from pstviewer import askagent
+    case = indexed_small.truth["cases"]["PDF_REREAD"]
+    box = askagent.Mailbox(indexdb.open_mail(indexed_small.dir), askagent.sizes(True, 16000, 4000))
+    try:
+        out = box.run({"tool": "search", "query": case["word"]})
+        assert out.startswith("0 emails match")
+        note = " ".join(box.app)             # an APP NOTE, outside DATA
+        assert "1 more email holds these words only inside an attached file" in note and "in:attachments" in note
+        box.run({"tool": "count", "query": case["word"]})
+        assert "only inside an attached file" in " ".join(box.app)
+        box.run({"tool": "search", "query": f"in:attachments {case['word']}"})
+        assert "only inside an attached file" not in " ".join(box.app)
+    finally:
+        box.conn.close()
+
+
+def test_a_search_too_long_is_refused_with_a_reason_never_cut(with_ix):
+    with pytest.raises(SearchError) as ei:
+        search.list_items(with_ix, {"q": "invoice " * 80})
+    assert "at most 500" in str(ei.value)
+    assert search.ask_check("invoice " * 80) == ""

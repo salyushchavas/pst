@@ -22,7 +22,7 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from . import agentadapters, askreadall, charts, chatmemory, config, indexdb, memory, readability, workspace
 
@@ -148,6 +148,11 @@ def _spec(args: dict, keys: tuple[str, ...]) -> dict:
     return {k: v for k, v in args.items() if k in keys and v is not None}
 
 
+def _clip_text(s: str, n: int) -> str:
+    s = " ".join(str(s or "").split())
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
 class AgentWork:
     """The tools of one ask, over the chat's workspace and the session's memory."""
 
@@ -157,8 +162,10 @@ class AgentWork:
                  should_stop: Callable[[], bool] = lambda: False,
                  progress: Callable[..., None] | None = None, tpm: int = 0, approved: dict | None = None,
                  where: Callable[[str], tuple[str, list]] | None = None, debug: bool = False,
-                 call_parallel: Callable | None = None, parallel: int = 1, request_tokens: int = 0):
+                 call_parallel: Callable | None = None, parallel: int = 1, request_tokens: int = 0,
+                 earlier_questions: Sequence[str] = ()):
         self.debug = bool(debug)            # the job's debug (local mode, PSTV_ASK_DEBUG): tracebacks in the log
+        self.earlier_questions = [str(q) for q in earlier_questions if str(q).strip()][-3:]
         self.session_dir = Path(session_dir)
         self.ask_dir = Path(ask_dir)
         self.ask = ask
@@ -440,6 +447,16 @@ class AgentWork:
         return lines
 
     # ------------------------------------------------------------------------------------------ collect
+    def _question_for_collect(self) -> str:
+        """The user's message as collect reads it: this one, and (a follow-up) the earlier questions of the chat,
+        whose conditions hold unless this one changes them ("only the current ones" two messages back)."""
+        now = str(self.get("shown", "") or self.get("request", "") or "").strip()
+        if not self.earlier_questions:
+            return now[:2000]
+        before = " ".join(f"<{_clip_text(q, 300)}>" for q in self.earlier_questions)
+        return _clip_text(f"{now} (Earlier in this chat the user asked, oldest first: {before}; their conditions "
+                          "still hold unless this message changes them.)", 2000)
+
     def t_collect(self, args: dict) -> str:
         ok, why = agentadapters.collect_available()
         if not ok:
@@ -463,7 +480,8 @@ class AgentWork:
                                         cpt=self.cpt, today=self.today, tz_min=self.tz_min,
                                         should_stop=self.should_stop, progress=progress, budget_tokens=budget,
                                         parallel=par, call_thread_safe=par > 1,
-                                        request_tokens=self.request_tokens or None)
+                                        request_tokens=self.request_tokens or None,
+                                        question=self._question_for_collect())
         if out is None:
             return NOT_AVAILABLE
         name = str(getattr(out, "result", "") or "")
@@ -493,6 +511,24 @@ class AgentWork:
             self.app.append(f"Every record is saved as {name} ({int(getattr(out, 'n_records', 0) or 0):,} rows) and is "
                             f"shown in full under your reply (or where you put [[table:{name}]]). Do not retype "
                             "the rows; write your explanation or summary; compute totals with sql over it.")
+            look = str(getattr(out, "look_result", "") or "")
+            if look:
+                n_look = int(getattr(out, "look_records", 0) or 0)
+                self._add_table(look, auto=True, note=f"Needs a look: {n_look:,} record{'s' if n_look != 1 else ''} "
+                                "kept apart, not confirmed: the column \"Kept apart because\" says why for each "
+                                "row. They are not in the list above; each row opens its source.")
+                self.app.append(f"{look} ({n_look:,} rows, needs a look) is shown under it, apart: say in the answer "
+                                "what it is and how many it holds, and never count its rows in the main list.")
+            events = str(getattr(out, "events_result", "") or "")
+            if events:
+                self.app.append(f"{events} holds every event of these records, one row each with only its own values "
+                                "(not shown unless you place it). When the user's conditions are on two or more "
+                                f"fields at once, filter {events} with sql, never {name}, then count each record once.")
+        unread = [str(x) for x in (getattr(out, "unread_files", None) or [])]
+        if unread:
+            self.app.append(f"{len(unread):,} spreadsheet(s) in scope could not be read, so their rows are in no result: "
+                            f"say so in the answer, naming them ({self.mask('; '.join(unread[:5]))}"
+                            + (f"; and {len(unread) - 5:,} more" if len(unread) > 5 else "") + ").")
         left = int(getattr(out, "left", 0) or 0)
         if left and not approved:
             tokens = int(((cov.get("emails") or {}).get("est_tokens_left")) or 0)
@@ -705,11 +741,14 @@ class AgentWork:
         if info is None:
             return
         flags = (info.stats or {}).get("flags") or {}
-        self.blocks["tables"][name] = {"title": info.title or info.name, "columns": list(info.columns),
+        skip = own_sno_column(self.ws, name, info)
+        self.blocks["tables"][name] = {"title": info.title or info.name, "columns": list(info.columns)[skip:],
                                        "total": int(info.n_rows),
                                        "flags": {k: int(flags.get(k) or 0) for k in ("by_name", "conflict",
                                                                                      "unverified")},
                                        "coverage": coverage or None, "auto": bool(auto)}
+        if skip:
+            self.blocks["tables"][name]["skip"] = 1     # the AI's own 1, 2, 3 column: the chat's S.No stands for it
         notes = [x for x in (info.note or "cut at the safety cap" if info.truncated else "", note) if x]
         if notes:
             self.blocks["tables"][name]["note"] = " ".join(notes)
@@ -917,6 +956,22 @@ def _cell(v: Any) -> str:
     return str(v)
 
 
+def own_sno_column(ws, name: str, info) -> int:
+    """1 when a saved table's first column is the AI's own row numbers (an S.No heading over 1, 2, 3 …, as
+    askagent.own_sno reads it in a written table): the chat and the files number every table with one S.No, so
+    that column is left out of both (two S.No columns side by side otherwise). 0 otherwise."""
+    from . import askagent          # askagent imports this module: read it when it is needed
+    cols = list(getattr(info, "columns", None) or [])
+    if len(cols) < 2 or not askagent.sno_head(cols[0]):
+        return 0
+    try:
+        page = ws.rows(name, 0, MAX_PAGE)
+    except Exception:  # noqa: BLE001 - a table that cannot be read keeps every column
+        return 0
+    first = [_cell(r.values[0]) if r.values else "" for r in page.rows]
+    return 1 if askagent.own_sno(cols[0], first) else 0
+
+
 def results_page(session_dir: Path, ask_dir: Path, answer: dict, rs: str, offset: int = 0, limit: int = 500) -> dict | None:
     """One page of a table block's rows, as the contract gives them: cells (text), a flag per cell, the source
     emails of each cell and the one email a row click opens (its newest source email). None when the answer has no
@@ -957,7 +1012,13 @@ def results_page(session_dir: Path, ask_dir: Path, answer: dict, rs: str, offset
             if any(notes):
                 row["notes"] = notes        # what a cell's evidence says about it (a copy, a total kept ...)
             rows.append(row)
-        return {"columns": list(page.columns), "total": int(page.total), "offset": offset, "rows": rows}
+        skip = 1 if block.get("skip") == 1 and len(page.columns) > 1 else 0
+        if skip:
+            for row in rows:
+                for key in ("cells", "flags", "items", "also", "notes"):
+                    if isinstance(row.get(key), list):
+                        row[key] = row[key][1:]
+        return {"columns": list(page.columns)[skip:], "total": int(page.total), "offset": offset, "rows": rows}
     finally:
         mail.close()
         ws.close()

@@ -207,6 +207,9 @@ class FakeAI:
         self.requests: list[ChatRequest] = []
         self.kinds: dict[str, int] = {}
         self.seen_tables: dict[str, int] = {}
+        self.fact = ""                     # what the fact request answers (most tests: WHAT names a kind only)
+        self.counts: list[str] = []        # ... and the user's own rules it read (what counts, what does not)
+        self.not_counts: list[str] = []
 
     def __call__(self, req: ChatRequest):
         with self.lock:
@@ -222,6 +225,8 @@ class FakeAI:
             data = self._map(req)
         elif req.schema_name == "collect_records":
             data = self._extract(req)
+        elif req.schema_name == "collect_fact":
+            data = {"fact": self.fact, "counts": list(self.counts), "not": list(self.not_counts)}
         elif req.schema_name == "collect_match":
             data = self.match(req) if self.match else {"blocks": []}
         else:
@@ -241,12 +246,17 @@ class FakeAI:
             mapping = []
             for fi, f in enumerate(fields, 1):
                 col = next((c for c, name in cols.items() if name == _fold(f) or self.aliases.get(name) == f), None)
-                mapping.append({"field": fi, "column": col})
+                mapping.append({"field": fi, "column": col, "and_column": None, "kind": ""})
             names = set(cols.values())
-            use = "yes" if any(m["column"] for m in mapping) else "no"
-            if names & self.never or (first and names & self.reject_first):
-                use = "no"
-            out.append({"table": t["table"], "use": use, "columns": mapping, "why": "scripted"})
+            records = any(m["column"] for m in mapping) and not (names & self.never or
+                                                                (first and names & self.reject_first))
+            # a model that describes, never decides: rows are records, and (asked about a fact) a column records it
+            fact = "\nFACT: " in req.user
+            first_col = next((m["column"] for m in mapping if m["column"]), None)
+            out.append({"table": t["table"], "row_is": "scripted", "one_record_per_row": "yes" if records else "no",
+                        "evidence": [{"column": first_col, "kind": "act"}] if fact and records and first_col else [],
+                        "status_column": None, "status_values": [], "rules_met": [], "rules_against": [],
+                        "columns": mapping, "why": "scripted"})
         return {"tables": out}
 
     def _extract(self, req: ChatRequest) -> dict:

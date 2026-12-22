@@ -423,6 +423,11 @@ def _clean_cells(cells: Any, columns: Sequence[str], counts: dict, vals: Sequenc
         note = info.get("note").strip() if isinstance(info.get("note"), str) else ""
         if note:
             entry["note"] = note[:500]
+        kind = info.get("kind")             # what kind of value the cell holds ("hourly rate", "invoice date")
+        if isinstance(kind, str) and kind.strip():
+            entry["kind"] = " ".join(kind.split())[:60]
+        if info.get("other_event") is True:  # its value is from an older row that disagrees with the newest one
+            entry["other_event"] = True
         if isinstance(also, list) and len(also) > 50 or len(note) > 500:
             counts["cells_shortened"] = counts.get("cells_shortened", 0) + 1     # said, never silent
         if entry:
@@ -1301,6 +1306,9 @@ _HELPERS = [
     ("find_num(text)", "the first number in free text"),
     ("percent(x)", "'12%' -> 0.12"),
     ("currency(x)", "'USD', 'EUR', ... or '$'"),
+    ("per(x)", "the period a rate is written per: 'hour', 'day', 'week', 'month', 'year' ('$90/hr' -> 'hour', "
+               "'$110K/PA' -> 'year'), NULL when none: compare, sum or average amounts only within one per() and "
+               "one currency(), never an hourly rate with a yearly one"),
     ("iso_date(x [, 'dmy'|'mdy'])", "'YYYY-MM-DD' from any written day (month first unless it cannot be)"),
     ("iso_datetime(x)", "'YYYY-MM-DDTHH:MM:SS'"),
     ("iso_month(x)", "'YYYY-MM'"),
@@ -1318,7 +1326,7 @@ _HELPERS = [
     ("cell(cells, header, 'Column')", "a spreadsheet row's value by its column name"),
     ("src_union(_src)", "aggregate: every source of the grouped rows"),
 ]
-_FUNCTION_NAMES = frozenset(("num", "find_num", "percent", "currency", "iso_date", "iso_datetime", "iso_month",
+_FUNCTION_NAMES = frozenset(("num", "find_num", "percent", "currency", "per", "iso_date", "iso_datetime", "iso_month",
                              "iso_year", "excel_date", "days_between", "email_day", "name_key", "norm", "loose",
                              "email_of", "domain_of", "phone_key", "regexp", "regex_find", "regex_count", "cell",
                              "src_union", "ws_day", "ws_body"))
@@ -1537,7 +1545,7 @@ def _register(conn: sqlite3.Connection, guard: _Guard, tz_min: int) -> str:
     det = {"deterministic": True}
     for name, n, fn in [
         ("num", 1, values.to_number), ("find_num", 1, values.find_number), ("percent", 1, values.percent),
-        ("currency", 1, values.currency), ("iso_date", 1, iso_date), ("iso_date", 2, iso_date),
+        ("currency", 1, values.currency), ("per", 1, values.per), ("iso_date", 1, iso_date), ("iso_date", 2, iso_date),
         ("iso_datetime", 1, values.to_datetime), ("iso_datetime", 2, values.to_datetime),
         ("iso_month", 1, values.to_month), ("iso_month", 2, values.to_month), ("iso_year", 1, values.to_year),
         ("iso_year", 2, values.to_year), ("excel_date", 1, values.excel_date),

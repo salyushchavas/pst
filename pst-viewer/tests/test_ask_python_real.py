@@ -38,3 +38,16 @@ def test_python_code_that_tries_the_network_is_refused(session, monkeypatch):
     print("RESULT>>", out[:800])
     assert "\nconnected" not in out and not out.strip().endswith("connected")
     assert any(w in out.lower() for w in ("blocked", "not allowed", "refused", "error", "permission")), out
+
+
+def test_a_missing_library_is_told_with_what_to_use_instead(session):
+    """Seen live: the AI's code imported pandas. The sandbox has the standard library only: the RESULT says so and
+    names what to use, so the next step does not try the same import again."""
+    from pstviewer import agentadapters, workspace
+    ws = workspace.Workspace.open(session.dir, "chatnolib1", create=True)
+    try:
+        out = agentadapters.run_python(ws, "import pandas as pd\nprint(1)", [], mask=lambda t: t)
+    finally:
+        ws.close()
+    assert not out.ok
+    assert "pandas is not available here" in out.text and "standard library only" in out.text

@@ -725,3 +725,9 @@ def test_a_column_name_no_table_has_gets_the_closest_real_names(ws):
     assert "named 'Amount'" not in r.text                            # a real column: no hint
     _, ok = rows(ws, "SELECT cell(cells, header, 'customer') AS c FROM sheet_rows WHERE kind = 'table'")
     assert "No spreadsheet table has a column named" not in ok.text
+
+
+def test_per_is_a_sql_helper_and_its_use_is_said(ws):
+    got, _ = rows(ws, "SELECT per('$90/hr'), per('$110K/PA'), per('Rs 50,000 per month'), per('5000')")
+    assert got == [["hour", "year", "month", None]]
+    assert "per(x)" in W.helper_text() if hasattr(W, "helper_text") else any(h[0] == "per(x)" for h in W._HELPERS)

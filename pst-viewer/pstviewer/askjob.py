@@ -813,7 +813,8 @@ class _Job:
             # static SYSTEM and functions (the prefix Groq caches), masked as everything sent
             brief_room = min(askwork.BRIEF_TOKENS, max(0, size.request_tokens // 16))
             extra = {"views": work.schema_text(), "unread": askwork.unread_line(self.session_dir),
-                     "brief": askwork.brief_text(self.session_dir, work.chat, request, self.masker.mask, brief_room)}
+                     "brief": askwork.brief_text(self.session_dir, work.chat, request, self.masker.mask, brief_room),
+                     "catalog": self.masker.mask(box.catalog())}
             work.add_turn("user", request)          # L7: the message, verbatim
         earlier = askagent.fit_earlier(earlier, request, self.today, owner, stats, size, box.cpt, hint, **extra)
         head = askagent.head(request, self.today, owner, stats, earlier, hint, **extra)
@@ -883,7 +884,31 @@ class _Job:
             should_stop=self.should_stop, progress=progress, tpm=int(MINUTE_SHARE * tpm) if tpm else 0,
             # collect builds every request to fit this (input plus allowed output): the plan refuses one past it
             request_tokens=min(size.request_tokens, tpm) if tpm else size.request_tokens,
-            approved=approved, where=lambda q: box._where(q)[:2], debug=self.debug)
+            approved=approved, where=lambda q: box._where(q)[:2], debug=self.debug,
+            earlier_questions=self.earlier_questions())
+
+    def earlier_questions(self, most: int = 3) -> list[str]:
+        """The user's own earlier questions in this chat, oldest first (at most `most`, the latest ones): a
+        follow-up ("now only the current ones", "and for 2023?") keeps the conditions they set, so collect is told
+        them with the new message (its sheets are judged by the user's words). Empty when there are none."""
+        out: list[str] = []
+        seen: set[str] = set()
+        aid = self.store.get("earlier_ask")
+        while isinstance(aid, str) and re.fullmatch(r"[A-Za-z0-9_-]{6,40}", aid) and aid not in seen \
+                and len(out) < most:
+            seen.add(aid)
+            path = self.dir.parent / aid
+            if not (path / "ask.db").exists():
+                break
+            try:
+                with AskStore(path) as other:
+                    q = str(other.get("shown") or other.get("request") or "").strip()
+                    aid = other.get("earlier_ask")
+            except (OSError, sqlite3.Error):
+                break
+            if q:
+                out.append(q)
+        return out[::-1]
 
     def reworks_earlier(self, request: str) -> bool:
         """A question typed after an answer the AI looked up that only asks for that answer in another shape ("put
@@ -2756,6 +2781,10 @@ def earlier_answer(store: AskStore) -> tuple[str, list[str], list[int]]:
         return (f"{askagent.UNCHECKED} {text}" if text else text), [], []
     if askagent.NOT_LOOKED_UP in text:
         text = f"{askagent.UNCHECKED} {text}"
+    checks = answer.get("checks") if isinstance(answer.get("checks"), dict) else {}
+    unproved = [str(x) for x in (checks.get("examples") or []) if str(x).strip()][:5]
+    if answer.get("v") == 2 and int(checks.get("numbers_not_in_results") or 0) > 0 and unproved:
+        text = f"{askagent.UNPROVED.format(', '.join(unproved))} {text}"
     items = [i for i in (answer.get("items") or []) if isinstance(i, int) and not isinstance(i, bool)]
 
     def cite(m: re.Match) -> str:

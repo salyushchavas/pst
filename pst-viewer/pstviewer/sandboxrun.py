@@ -1350,7 +1350,7 @@ class _Session:
 def _value_functions(values) -> list[tuple]:
     """The SQL tool's helper functions, by the same names (workspace.open_query_connection), so SQL and Python agree."""
     return [("num", values.to_number, 1), ("find_num", values.find_number, 1), ("percent", values.percent, 1),
-            ("currency", values.currency, 1), ("iso_date", values.to_date, 1), ("iso_date", values.to_date, 2),
+            ("currency", values.currency, 1), ("per", values.per, 1), ("iso_date", values.to_date, 1), ("iso_date", values.to_date, 2),
             ("iso_datetime", values.to_datetime, 1), ("iso_month", values.to_month, 1),
             ("iso_year", values.to_year, 1), ("excel_date", values.excel_date, 1),
             ("days_between", values.days_between, 2), ("name_key", values.name_key, 1), ("norm", values.norm, 1),

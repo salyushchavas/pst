@@ -13,6 +13,7 @@ Tests replace `load_sandbox` / `load_collect` with fakes; nothing here calls an 
 from __future__ import annotations
 
 import dataclasses
+import re
 import importlib
 import logging
 from dataclasses import dataclass, field
@@ -88,6 +89,14 @@ def run_python(ws, code: str, inputs: list[str], *, mask: Callable[[str], str], 
     res = mod.run(code, tables, limits, work_root=work_root, tz_min=tz_min, should_stop=should_stop)
     try:
         text = res.text(mask=mask)
+        missing = re.search(r"No module named '([\w.]+)'", text) if not res.ok else None
+        if missing:
+            # the AI reached for a library the sandbox does not have (pandas, numpy …): say what to use instead,
+            # so the next step works instead of trying the same import again
+            text += (f"\nAPP NOTE: {missing.group(1).split('.')[0]} is not available here: the sandbox has the "
+                     "standard library only (csv, json, statistics, math, decimal, collections, itertools, re, "
+                     "datetime). table(name) gives a saved result's rows as dicts and save_table(name, rows) saves "
+                     "one; sql does joins, filters, groups and sums.")
         trusted = not getattr(res, "status_lost", False)
         infos, charts = ([], [])
         if res.ok and trusted:
