@@ -845,6 +845,10 @@ class Mailbox:
         self._pages_total: bool | None = None   # whether the index keeps a PDF's number of pages (_part_cols)
         self.work: askwork.AgentWork | None = None  # the workspace tools (sql, collect, chart …), set by the job
         self.partial = ""                   # the last step did not read everything (askwork.AgentWork.partial)
+        self.files_read: set[int] = set()   # attachments read_file showed (their text, any part)
+        self._file_words: str | None = None  # the words of the last search, count or files list (FTS,
+                                            # as attachment text is searched): _unread_matches
+        self._told_files: frozenset = frozenset()   # the unread matching files last named
 
     # ---- helpers
     def mask(self, text: str) -> str:
@@ -1425,6 +1429,7 @@ class Mailbox:
         the subject lines name what is listed."""
         query = _plain_query(query, self.named)
         where, args, parsed = self._where(query)
+        self._remember_words(parsed)
         total = self._total(where, args)
         self._short_period(query)
         self._in_attachments_only(query, parsed)
@@ -1595,6 +1600,7 @@ class Mailbox:
         query = _plain_query(query, self.named)
         group_by, then_by = _keys(group_by, then_by)
         where, args, parsed = self._where(query)
+        self._remember_words(parsed)
         total = self._total(where, args)
         self._short_period(query)
         self._in_attachments_only(query, parsed)
@@ -1942,7 +1948,8 @@ class Mailbox:
         """The attachments of the emails a query finds, counted by kind (resumes and trackers as the index read
         them), one page of them."""
         query = _plain_query(query, self.named)
-        where, args, _ = self._where(query)
+        where, args, parsed = self._where(query)
+        self._remember_words(parsed)
         self._short_period(query)
         cond, more = self._kind_sql(kind)
         join = " LEFT JOIN ix.att_text t ON t.blob = a.blob" if self.has_ix else ""
@@ -2007,7 +2014,7 @@ class Mailbox:
         cols = (", t.status, t.is_tracker, t.text" if self.has_ix else
                 ", NULL AS status, 0 AS is_tracker, NULL AS text") + self._part_cols()
         join = " LEFT JOIN ix.att_text t ON t.blob = a.blob" if self.has_ix else ""
-        r = self.conn.execute(f"SELECT a.filename, a.item_id, a.embedded_item_id, a.note AS att_note{cols} "
+        r = self.conn.execute(f"SELECT a.filename, a.item_id, a.embedded_item_id, a.blob, a.note AS att_note{cols} "
                               f"FROM attachments a{join} WHERE a.id = ?", (ids[0],)).fetchone()
         if r is None:
             return "That file is not in this mailbox."
@@ -2047,7 +2054,71 @@ class Mailbox:
         tail = f"\n[part {part} of {len(chunks)}: read_file id={ids[0]} part={part + 1} goes on]" \
             if part < len(chunks) else "\n[the rest of this file was not read: it is not in this text]" \
             if in_part else ""
-        return f"{head_}:\n{in_part}{chunks[part - 1]}{tail}"
+        self.files_read.add(ids[0])
+        unread = self._unread_matches(ids[0], r["blob"], int(r["item_id"]))
+        return f"{head_}:\n{in_part}{chunks[part - 1]}{tail}" + (f"\n{unread}" if unread else "")
+
+    def _remember_words(self, parsed) -> None:
+        """The words a search, count or files list looked for, as attachment text is searched (in:attachments' own,
+        or the plain words, which _ATT_MATCH reads the same way): the files that hold them are the ones an answer
+        from one file must not leave unread (_unread_matches)."""
+        words = parsed and (parsed.att_match or parsed.match)
+        if words:
+            self._file_words = words
+
+    def _unread_matches(self, att_id: int, blob, item_id: int) -> str:
+        """After a file is read: the other files a RESULT showed that hold the words last searched and are not read
+        yet, named with their emails' days, newer or older than this one: a line for the RESULT (file names are
+        mailbox text, so inside DATA), and what to do with it an APP NOTE. An answer from one of several matching
+        files leaves out what the others hold: a newer copy of the same record with another value, or another
+        record of the same name (two people called the same). Code finds which files those are; the AI reads them.
+        Said once for each set of files (part 2 of the same file says nothing new)."""
+        if not self._file_words or not self.has_ix:
+            return ""
+        others = sorted(self.atts - self.files_read)
+        if not others:
+            self._told_files = frozenset()
+            return ""
+        try:
+            rows = self.conn.execute(
+                "SELECT a.id, a.filename, a.blob, i.id AS item_id, i.date FROM attachments a "
+                "JOIN items i ON i.id = a.item_id WHERE a.id IN (SELECT value FROM json_each(?)) "
+                "AND a.embedded_item_id IS NULL AND a.blob IS NOT NULL "
+                "AND a.blob IN (SELECT t.blob FROM ix.att_text t WHERE t.rowid IN "
+                "(SELECT rowid FROM ix.fts_att WHERE fts_att MATCH ?)) ORDER BY i.date DESC, a.id DESC",
+                (json.dumps(others), self._file_words)).fetchall()
+            read_blobs = {b for (b,) in self.conn.execute(
+                "SELECT blob FROM attachments WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps(sorted(self.files_read)),)) if b is not None}
+            this = self.conn.execute("SELECT date FROM items WHERE id = ?", (item_id,)).fetchone()
+        except sqlite3.Error:
+            return ""                       # words the attachments' index cannot read as written: nothing said
+        read_blobs.add(blob)
+        seen: set = set()
+        # a copy of a file already read (the same bytes attached again) is read; each other file named once
+        rows = [r for r in rows if r["blob"] not in read_blobs and not (r["blob"] in seen or seen.add(r["blob"]))]
+        told = frozenset(r["id"] for r in rows)
+        if not rows or told == self._told_files:
+            self._told_files = told
+            return ""
+        self._told_files = told
+        mine = str(this["date"] or "") if this else ""
+
+        def side(d) -> str:
+            d = str(d or "")
+            return "newer" if mine and d > mine else "older" if mine and d < mine else "same day"
+
+        named = [f'@{r["id"]} {self.mask(r["filename"] or "file")[:40]} (in #{r["item_id"]}, '
+                 f'{self._day(r["date"])}, {side(r["date"])})' for r in rows[:4]]
+        more = f" and {len(rows) - 4:,} more" if len(rows) > 4 else ""
+        one = len(rows) == 1
+        self.app.append(
+            "Other files hold the words searched and are not read yet (the RESULT's last line). Before answering "
+            f"from @{att_id} alone, read those that may hold the same record: a newer file may give it another "
+            "value, and another file may hold a different record under the same name (two people called the same). "
+            "Say which file each fact comes from, and when they disagree, say so.")
+        return (f"[{len(rows):,} other file{'' if one else 's'} shown hold{'s' if one else ''} the words searched, "
+                f"not read yet: {', '.join(named)}{more}]")
 
     def _attached_email(self, att_id: int, name: str, child: int) -> str:
         """An email attached inside another (a forwarded .msg): it is not in the mailbox's own list, so this is
@@ -7067,6 +7138,44 @@ def links_not_in_results(text: str, seen: list[str]) -> list[str]:
     return list(dict.fromkeys(h for h in links if _link_key(h) not in hay))[:50]
 
 
+# Characters gpt-oss writes that look like a plain space or hyphen but are not one: a name or date copied from the
+# chat with them is not found in Excel or a search box. Shown as the plain ones (en dashes and minus signs stay).
+_DISPLAY_CHARS = str.maketrans({**{c: " " for c in (0xA0, 0x2002, 0x2003, 0x2007, 0x2009, 0x202F)}, 0x2011: "-"})
+_INLINE_MARKER = re.compile(r"[ \t]*\[\[(table|chart|file):([A-Za-z0-9_.-]{1,120})\]\][ \t]*")
+
+
+def _own_line_markers(text: str) -> str:
+    """A block marker written inside a sentence ("The total is 289,000. [[table:totals]]") on a line of its own,
+    where the app draws the block (a marker inside a line is no marker: it would show as typed). The words stay as
+    written, in order; a code block, a `code` span and a markdown table row are left as they are."""
+    lines = text.split("\n")
+    code = _code_lines(lines)
+    out = []
+    for line, is_code in zip(lines, code):
+        if is_code or line.lstrip().startswith("|") or askwork.ANY_MARKER.fullmatch(line.rstrip("\r")):
+            out.append(line)
+            continue
+        spans = [m.span() for m in _CODE_SPAN.finditer(line)]
+        hits = [m for m in _INLINE_MARKER.finditer(line) if not any(a <= m.start() < b for a, b in spans)]
+        if not hits:
+            out.append(line)
+            continue
+        parts, last = [], 0
+        for m in hits:
+            before = line[last:m.start()]
+            if before.strip():
+                parts.append(before.rstrip())
+            parts.append(f"[[{m.group(1)}:{m.group(2)}]]")
+            last = m.end()
+        after = line[last:].strip()
+        if after and re.fullmatch(r"[.,;:!?)\]]+", after) and len(parts) > 1 and not parts[-2].startswith("[["):
+            parts[-2] += after                 # "see [[table:a]]." : the full stop stays with its words
+        elif after:
+            parts.append(after)
+        out.extend(parts)
+    return "\n".join(out)
+
+
 def _finish_v2(action: dict, box: Mailbox, *, steps: int) -> Final:
     """An answer with the workspace tools (docs/ask-answer-contract.md, version 2): the AI's words whole, exactly as
     it wrote it (markdown tables included: they are its words), its cites of emails it was shown numbered [1] [2]
@@ -7074,6 +7183,7 @@ def _finish_v2(action: dict, box: Mailbox, *, steps: int) -> Final:
     workspace, never retyped), charts and files made in this ask. No table is taken out of its words."""
     final = Final(steps=steps, v=2)
     text = _outside_code(textutil.clean_text(str(action.get("answer") or "")).strip(), _gpt_cites)
+    text = _own_line_markers(text.translate(_DISPLAY_CHARS))
     atts = _att_items(box, [text])
     text, order = _number_whole(text, box.ids, atts)
     final.text, final.sources = text, order

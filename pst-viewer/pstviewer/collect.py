@@ -1019,7 +1019,14 @@ You read what a list is asked to hold. Reply with JSON that matches the schema, 
 - fact: what must have happened to each record, or hold for it, for it to be on the list, in a few words ("hired
   by a client", "paid", "shipped to a customer", "closed", "approved"), as QUESTION or WHAT says it ("only the ones
   who paid" sets "paid" even when WHAT says "payment record"); "" when both only name a kind of thing
-  ("customers", "every order", "invoices from one supplier").
+  ("customers", "every order", "invoices from one supplier"). Naming the kind never sets a fact: "all orders"
+  is not "ordered", "every ticket" is not "issued". A condition on one particular value the records hold is
+  never the fact, because the list keeps every record and that condition is checked on its values afterwards: a
+  date or period ("joined in 2023", "a visit before March"), an amount or count ("over 10 units"), one person,
+  place or party the question names (a manager, a city, a supplier by name), or a total, average or difference
+  to work out. Keep the happening whole, with the kind of party it is with: "patients referred to a specialist in
+  2023" sets "referred to a specialist"; "approved requests over $500" sets "approved"; "who joined in 2023"
+  sets "".
 - counts: the user's own rules in QUESTION for what shows fact ("a renewed contract still counts", "a partial
   delivery counts"), each in their words, shortly; [] when QUESTION sets none. Never add rules of your own.
 - not: the user's own rules in QUESTION for what does not show fact ("a cancelled order does not count"); []
@@ -2203,6 +2210,7 @@ class _Run:
         fact = self.fact()
         rules = self.rules()
         question = self.masker.mask(_plain(self.ctx.question, MAX_QUESTION)) if self.ctx.question else ""
+        wave: list[tuple[list[SigInfo], int, ChatRequest, int]] = []     # (tables, sample rows, request, estimate)
         i = 0
         while i < len(sigs):
             self.check_stop()
@@ -2229,44 +2237,98 @@ class _Run:
                 continue
             i += len(part)
             est = self.est_request(MAP_SYSTEM, user, out_room // 2)
-            if not self.afford(est):
-                raise _Stop("budget")
-            data = self._send(ChatRequest(purpose="extract", system=MAP_SYSTEM, user=user, schema_name="collect_map",
-                                          schema=map_schema(), max_output_tokens=out_room, effort=self.map_effort,
-                                          est_input_tokens=est - out_room // 2), what="map", split=len(part) > 1)
-            if data is None:
-                kind, tries = self.last_fail or ("error", 0)
-                self.counts[f"map_failed_{kind}"] += 1
-                self.book.log(self.run, "map_failed", layouts=len(part), error=kind, tries=tries,
-                              ids=[s.sig[:12] for s in part])
-                if len(part) > 1 and kind != "busy":   # asked again in halves, down to one table a request
-                    # (a busy service is not helped by smaller requests: llm.call already waited for it)
-                    h = (len(part) + 1) // 2
-                    self.split_depth += 1
-                    try:
-                        out.update(self._ask_map(part[:h], rows, note, vals))
-                        out.update(self._ask_map(part[h:], rows, note, vals))
-                    finally:
-                        self.split_depth -= 1
-                    continue
-                for s in part:              # not judged (alone, or the service busy): never dropped silently
-                    out[s.sig] = ("unsure", auto_map(s.header, self.spec.fields),
-                                  f"the AI could not be asked: {FAIL_LABELS.get(kind, FAIL_LABELS['error'])}", None,
-                                  {})
-                continue
-            got = parse_map(data, self.spec, part, fact)
-            missing = [s for s in part if s.sig not in got]
-            if missing and len(part) > 1:           # the answer left tables out: those are asked again, alone
-                got.update(self._ask_map(missing, rows, note, vals))
-            for s in part:
-                out[s.sig] = got.get(s.sig) or ("unsure", auto_map(s.header, self.spec.fields), "not answered", None,
-                                                {})
-                self._judged[s.sig] = out[s.sig]
+            wave.append((part, rows, ChatRequest(
+                purpose="extract", system=MAP_SYSTEM, user=user, schema_name="collect_map", schema=map_schema(),
+                max_output_tokens=out_room, effort=self.map_effort, est_input_tokens=est - out_room // 2), est))
+            if len(wave) >= self.parallel or i >= len(sigs):
+                self._map_wave(wave, out, note, vals, fact)
+                wave = []
+        if wave:
+            self._map_wave(wave, out, note, vals, fact)
         return out
+
+    def _map_wave(self, wave: list[tuple[list[SigInfo], int, ChatRequest, int]], out: dict, note: str,
+                  vals: dict, fact: str) -> None:
+        """Mapping requests sent together (self.parallel at once when the call is thread-safe; one alone otherwise),
+        their answers then read in the order the tables were given, as one at a time would read them: the same
+        answers make the same decisions. Each is afforded before it is sent; when the budget or a stop ends the
+        wave, the answers already back are read first (never paid for again), then the run stops."""
+        answers: list[tuple[dict | None, tuple | None] | None] = [None] * len(wave)
+        stop: _Stop | None = None
+        if len(wave) == 1 or self.parallel <= 1:
+            for j, (part, _rows, req, est) in enumerate(wave):
+                if not self.afford(est):
+                    stop = _Stop("budget")
+                    break
+                try:
+                    answers[j] = self._send_local(req, what="map", split=len(part) > 1)
+                except _Stop as e:
+                    stop = e
+                    break
+        else:
+            sent: dict[Future, int] = {}
+            with ThreadPoolExecutor(max_workers=min(self.parallel, len(wave))) as pool:
+                for j, (part, _rows, req, est) in enumerate(wave):
+                    if not self.afford(est):
+                        stop = _Stop("budget")
+                        break
+                    self.reserved += est
+                    sent[pool.submit(self._send_local, req, what="map", split=len(part) > 1)] = j
+                for fut, j in sent.items():
+                    exc = fut.exception()
+                    self.reserved -= wave[j][3]
+                    if isinstance(exc, _Stop):
+                        stop = stop or exc
+                    elif exc is not None:
+                        raise exc
+                    else:
+                        answers[j] = fut.result()
+        for (part, rows, _req, _est), answer in zip(wave, answers):
+            if answer is None:
+                continue                    # not sent (the wave stopped): the run stops below
+            data, fail = answer
+            self.last_fail = fail
+            self._map_answer(part, rows, data, fail, out, note, vals, fact)
+        if stop is not None:
+            raise stop
+
+    def _map_answer(self, part: list[SigInfo], rows: int, data: dict | None, fail: tuple | None, out: dict,
+                    note: str, vals: dict, fact: str) -> None:
+        """One mapping request's answer read into out: a failed one asked again in halves, tables it left out
+        asked again alone."""
+        if data is None:
+            kind, tries = fail or ("error", 0)
+            self.counts[f"map_failed_{kind}"] += 1
+            self.book.log(self.run, "map_failed", layouts=len(part), error=kind, tries=tries,
+                          ids=[s.sig[:12] for s in part])
+            if len(part) > 1 and kind != "busy":   # asked again in halves, down to one table a request
+                # (a busy service is not helped by smaller requests: llm.call already waited for it)
+                h = (len(part) + 1) // 2
+                self.split_depth += 1
+                try:
+                    out.update(self._ask_map(part[:h], rows, note, vals))
+                    out.update(self._ask_map(part[h:], rows, note, vals))
+                finally:
+                    self.split_depth -= 1
+                return
+            for s in part:              # not judged (alone, or the service busy): never dropped silently
+                out[s.sig] = ("unsure", auto_map(s.header, self.spec.fields),
+                              f"the AI could not be asked: {FAIL_LABELS.get(kind, FAIL_LABELS['error'])}", None,
+                              {})
+            return
+        got = parse_map(data, self.spec, part, fact)
+        missing = [s for s in part if s.sig not in got]
+        if missing and len(part) > 1:           # the answer left tables out: those are asked again, alone
+            got.update(self._ask_map(missing, rows, note, vals))
+        for s in part:
+            out[s.sig] = got.get(s.sig) or ("unsure", auto_map(s.header, self.spec.fields), "not answered", None,
+                                            {})
+            self._judged[s.sig] = out[s.sig]
 
     def fact(self) -> str:
         """What WHAT says happened to each record ("placed with a client"), asked once a run; "" when it names
-        only a kind of thing, or with no AI. A table's "yes" to a fact needs a column that shows it."""
+        only a kind of thing, when what the AI read holds a number (a date or amount: a condition on values), or
+        with no AI. A table's "yes" to a fact needs a column that shows it."""
         if self._fact is None:
             self._fact = ""
             if self.ctx.call is not None:
@@ -2281,6 +2343,11 @@ class _Run:
                                               schema_name="collect_fact", schema=fact_schema(), max_output_tokens=900,
                                               est_input_tokens=est - 300), what="map")
                 self._fact = _plain(str((data or {}).get("fact") or ""), 120)
+                if re.search(r"\d", self._fact):
+                    # a year, a date or an amount is a condition on the records' values ("a hearing after 1 June
+                    # 2024"), never what happened to them: every record is kept and that is checked on its values
+                    self.book.log(self.run, "fact_dropped", why="number")
+                    self._fact = ""
                 d = data if isinstance(data, dict) else {}
                 self._rules = {k: [_plain(str(r), MAX_RULE) for r in (d.get(k) or [])[:MAX_RULES]
                                    if isinstance(r, str) and r.strip()] for k in ("counts", "not")}
@@ -2715,7 +2782,15 @@ class _Run:
 
     def _send(self, req: ChatRequest, *, what: str, split: bool = False) -> dict | None:
         """One request (no batch bookkeeping): mapping and matching. None when it failed after its tries;
-        self.last_fail then says how: (its error's fixed name, tries).
+        self.last_fail then says how: (its error's fixed name, tries). The request is _send_local's."""
+        data, fail = self._send_local(req, what=what, split=split)
+        self.last_fail = fail
+        return data
+
+    def _send_local(self, req: ChatRequest, *, what: str, split: bool = False) -> tuple[dict | None, tuple | None]:
+        """One request, and how it failed ((its error's fixed name, tries), or None): kept by the caller, so
+        several can be out at once (_ask_map's waves). The counts and the failing streak are kept under the
+        book's lock.
 
         Each error is handled by what it is. A refused key or connection stops the run at once: no request can
         work. A request too large for the service, or refused by it, is never sent again unchanged. A cut-off
@@ -2739,13 +2814,14 @@ class _Run:
             except (QuotaExhausted, Stopped) as e:
                 raise _Stop("quota" if isinstance(e, QuotaExhausted) else "stopped") from None
             except (AuthFailed, TlsFailed) as e:
-                self.counts[f"{what}_errors"] += 1
-                self.last_fail = ("refused_key", tries)
+                self._count(f"{what}_errors")
+                with self.book.lock:
+                    self.last_fail = ("refused_key", tries)
                 log.info("collect %s request: the AI service refused the key or connection (%s)", what, e.code)
                 raise _Stop("ai_refused") from None
             except OutputTruncated:
                 kind = "cut_off"
-                self.counts[f"{what}_errors"] += 1
+                self._count(f"{what}_errors")
                 room = 2 * req.max_output_tokens
                 if split or grown or not self.fits(req.system, req.user, room, req.schema):
                     log.info("collect %s answer cut off, try %d: not sent again", what, tries)
@@ -2755,7 +2831,7 @@ class _Run:
                 continue
             except Exception as e:                     # AIError and the job's own failures
                 kind = fail_kind(e)
-                self.counts[f"{what}_errors"] += 1
+                self._count(f"{what}_errors")
                 log.info("collect %s request failed (%s), try %d", what, kind, tries)
                 if kind in ("too_large", "refused"):
                     break                              # the same request would be refused the same way
@@ -2763,19 +2839,24 @@ class _Run:
                     break                              # unreadable twice: a smaller request is the better try
                 continue
             if isinstance(res.data, dict):
-                self.fail_streak = 0
-                self.last_fail = None
-                return res.data
+                with self.book.lock:
+                    self.fail_streak = 0
+                return res.data, None
             kind = "bad_answer"
-            self.counts[f"{what}_errors"] += 1
+            self._count(f"{what}_errors")
             if (split or self.split_depth) and attempt >= 1:
                 break
-        self.last_fail = (kind, tries)
-        self.fail_streak += 1
-        if self.fail_streak >= FAIL_STREAK + self.split_depth:
-            self.counts["failing"] += 1
+        with self.book.lock:
+            self.fail_streak += 1
+            failing = self.fail_streak >= FAIL_STREAK + self.split_depth
+        if failing:
+            self._count("failing")
             raise _Stop("failing")
-        return None
+        return None, (kind, tries)
+
+    def _count(self, key: str) -> None:
+        with self.book.lock:
+            self.counts[key] += 1
 
     def _call_batch(self, req: ChatRequest) -> ChatResult:
         """One extraction request. An answer without its records list is a failed try (sent again, then the batch

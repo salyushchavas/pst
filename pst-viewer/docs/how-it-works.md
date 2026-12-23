@@ -216,7 +216,7 @@ check:      the answer is shown exactly as the AI wrote it (config.ASK_CHECK_REP
 |---|---|---|
 | `search`, `count` | the search engine above, over emails and attachments | no |
 | `read`, `thread` | read emails or a whole conversation (masked text) | no |
-| `files`, `read_file` | list attachments, read one file's text (says when a file is incomplete) | no |
+| `files`, `read_file` | list attachments, read one file's text (says when a file is incomplete; after a file is read, names the other files the last search found and not yet read, newer or older) | no |
 | `sql` | read-only SQL over views of the whole dataset (`emails`, `items`, `recipients`, `attachments`, `email_search`, sheet tables) and the chat's saved results; SQLite authorizer, no writes | no |
 | `python` | sandboxed Python over saved results: statistics, joins, transformations | no |
 | `collect` | every record of one kind, with the asked fields, from everything (section 8) | yes, in batches |
@@ -256,6 +256,29 @@ Each chat (a question and its follow-ups) has one `workspace.db`. Every table a 
 
 `askexport.py` downloads a whole answer (Excel, CSV, PDF, Word, HTML, Markdown, text, JSON) in the order the chat
 shows it.
+
+**What `sql` checks.** Two kinds of query are refused before they run, each with a one-line way to write it:
+- `iso_year()` compared with a year in quotes (`= '2024'`): it gives a number, and SQL never finds a number equal
+  to a text, so no row would match;
+- `src_union()` beside a plain column with no GROUP BY: it is an aggregate, so the query would become one row.
+
+After a query over the spreadsheet views runs, the app adds its own notes as APP NOTEs, outside the data fence:
+- **Versions.** Tables with the same columns come from several files, and one record has other values in another
+  file. `sheet_records` removes a copy only when every cell is equal, so a sum would take that record twice. The
+  note names the files and the column that identifies a record, and points to collect.
+- **Periods and currencies.** A column whose numbers the query uses holds amounts per different periods (per hour
+  and per year) or in different currencies.
+- **States filtered.** A filtered column with few values (a status) has each of its values listed, with counts.
+- **No rows.** A query that filters by a file or sheet name and keeps no row is shown the files and sheets that
+  exist.
+- **Not read.** Spreadsheet files that could not be read are named.
+
+`unread` names the files it could not read (up to 8 for each reason).
+
+**What the answer shows.** A block marker written inside a sentence (`… is 289,000. [[table:totals]]`) is moved
+onto a line of its own, so the table is drawn. Otherwise the user would see the marker as typed. The AI's narrow
+no-break spaces and non-breaking hyphens are shown as plain ones, so a copied name or date matches in Excel and in
+search. En dashes and minus signs stay as written.
 
 ### 7.4 Memory (`memory.py`, `chatmemory.py`)
 
@@ -301,7 +324,7 @@ The steps:
 | Step | AI? | What happens |
 |---|---|---|
 | SCAN | no | Every table of every spreadsheet and every email in scope, with exact sizes. Tables with the same normalised header form one **signature** (layout). |
-| MAP | yes, small | First, one small request turns the user's own message plus WHAT into the **fact** each record must show ("placed with a client"), or none. Then each layout is shown with its columns, a few sample rows and the values its columns repeat ("Feedback: Rejected 12, Cleared 3"). A first row holding an email or phone is data, not headings, so its columns are shown as "Column N". For every table the AI says what one row records; yes / no / unsure; which column holds each field; which columns **prove** the fact (a status, the other party, or work and billing; an amount or a date alone is not proof, so a "yes" without proof becomes "unsure"); and, when only some rows show it, the column and values that do (a **row filter**). Copies of one sheet take the answer held by most of their rows. Medium reasoning effort when the plan's requests are big enough. |
+| MAP | yes, small | First, one small request turns the user's own message plus WHAT into the **fact** each record must show ("placed with a client"), or none. A condition on one particular value (a date, an amount, a named person) is never the fact, and a fact that holds a number is dropped in code: every record is kept and the condition is checked on the values afterwards ("a hearing after 1 June 2024" would otherwise set every table aside). Then each layout is shown with its columns, a few sample rows and the values its columns repeat ("Feedback: Rejected 12, Cleared 3"). A first row holding an email or phone is data, not headings, so its columns are shown as "Column N". For every table the AI says what one row records; yes / no / unsure; which column holds each field; which columns **prove** the fact (a status, the other party, or work and billing; an amount or a date alone is not proof, so a "yes" without proof becomes "unsure"); and, when only some rows show it, the column and values that do (a **row filter**). Copies of one sheet take the answer held by most of their rows. Medium reasoning effort when the plan's requests are big enough. On a paid plan the requests go out up to 4 at once; their answers are read in the order the tables were given, so the decisions are the same as one at a time. |
 | SHEETS | no | Every row of every "yes" table becomes a draft record (with a row filter: only rows whose value shows the fact; the rest are counted and said). Each cell keeps its `s:` reference. |
 | EMAILS | yes, batches | Emails are sent with numbered lines. The AI returns values and line ranges; code copies the exact text from those lines. Each batch is saved as it returns and never sent twice. |
 | EXPAND | no | Values found (names, addresses) are searched again to find more sources. |

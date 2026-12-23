@@ -1312,7 +1312,7 @@ _HELPERS = [
     ("iso_date(x [, 'dmy'|'mdy'])", "'YYYY-MM-DD' from any written day (month first unless it cannot be)"),
     ("iso_datetime(x)", "'YYYY-MM-DDTHH:MM:SS'"),
     ("iso_month(x)", "'YYYY-MM'"),
-    ("iso_year(x)", "the year"),
+    ("iso_year(x)", "the year, as a number (2024): compare it with a number, iso_year(x) = 2024, never '2024'"),
     ("excel_date(n)", "an Excel day number as a day"),
     ("days_between(a, b)", "days from a to b"),
     ("email_day(date)", "an email's UTC date as the user's day"),
@@ -1374,6 +1374,7 @@ class SqlResult:
     seconds: float = 0.0
     capped: bool = False
     provenance: str = ""                        # "_src" | "email_id" | "sheet ids" | "file_id" | ""
+    notes: list[str] = field(default_factory=list)     # the app's own notes on this query (masked), for APP NOTEs
 
 
 class _Guard:
@@ -1891,7 +1892,7 @@ def run_sql(ws: Workspace, query: str, *, save_as: str = "", title: str = "", se
     started = time.monotonic()
     seconds = max(0.1, min(float(seconds or SQL_SECONDS), MAX_SQL_SECONDS))
     hide = mask or (lambda s: s)
-    why = _check_query(query)
+    why = _check_query(query) or _quoted_year(query) or _bare_src_union(query)
     if why:
         return SqlResult(ok=False, text=hide(why), error=hide(why))
     guard = _Guard(started + seconds, should_stop)
@@ -1910,6 +1911,363 @@ def run_sql(ws: Workspace, query: str, *, save_as: str = "", title: str = "", se
 
 
 _AGGREGATE = re.compile(r"\b(?:count|sum|avg|total|group_concat|group\s+by)\b", re.I)
+_COMPARED = re.compile(r"\s*(?:==?|!=|<>|<=|>=|<|>|(?:NOT\s+)?IN\s*\(|(?:NOT\s+)?BETWEEN)\s*'\s*\d{4}\s*'", re.I)
+
+
+def _quoted_year(query: str) -> str:
+    """Why a query is not run when it compares iso_year() with a year in quotes ('2024'): iso_year() gives a number,
+    and SQLite never finds a number equal to a text, so the filter keeps no row and the result reads as "none
+    in that year". "" otherwise."""
+    hit = re.search(r"'\s*\d{4}\s*'\s*(?:==?|!=|<>|<=|>=|<|>)\s*iso_year\s*\(", query, re.I)
+    for m in ([] if hit else re.finditer(r"\biso_year\s*\(", query, re.I)):
+        depth, i = 1, m.end()
+        while i < len(query) and depth:
+            c = query[i]
+            if c == "'":                       # a text in quotes, '' inside it included
+                i += 1
+                while i < len(query) and not (query[i] == "'" and query[i + 1:i + 2] != "'"):
+                    i += 2 if query[i:i + 2] == "''" else 1
+            elif c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            i += 1
+        if not depth and _COMPARED.match(query, i):
+            hit = m
+            break
+    if not hit:
+        return ""
+    return ("That query was not run: iso_year() gives a number (2024), and SQL never finds a number equal to the "
+            "text '2024', so that filter would keep no row. Compare it with the number, without quotes: "
+            "iso_year(x) = 2024.")
+
+
+_AGG_CALL = re.compile(r"\b(?:count|sum|avg|min|max|total|group_concat|json_group_array|json_group_object|"
+                       r"src_union)\s*\(", re.I)
+
+
+def _top_level(text: str, start: int = 0):
+    """(index, character) of each character of text outside quotes and brackets (depth 0), from start."""
+    depth, i = 0, start
+    while i < len(text):
+        c = text[i]
+        if c in "'\"":
+            j = i + 1
+            while j < len(text) and not (text[j] == c and text[j + 1:j + 2] != c):
+                j += 2 if text[j:j + 2] == c * 2 else 1
+            i = j + 1
+            continue
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+        elif depth == 0:
+            yield i, c
+        i += 1
+
+
+def _bare_src_union(query: str) -> str:
+    """Why a query is not run when it puts src_union() beside a plain column with no GROUP BY: src_union() is an
+    aggregate, so the whole query becomes one row, its plain columns taken from one row SQLite picks (a total that
+    names one customer, a "single" record). "" otherwise (only a plain SELECT is read; a WITH query is run)."""
+    q = query.strip()
+    if not re.match(r"select\b", q, re.I) or not re.search(r"\bsrc_union\s*\(", q, re.I) \
+            or re.search(r"\bgroup\s+by\b", q, re.I):
+        return ""
+    start = re.match(r"select\s+(?:distinct\s+)?", q, re.I).end()
+    end, items, last = None, [], start
+    for i, c in _top_level(q, start):
+        if c == "," :
+            items.append(q[last:i])
+            last = i + 1
+        elif c in "Ff" and re.match(r"from\b", q[i:], re.I) and re.match(r"\s", q[i - 1]):
+            end = i
+            break
+    if end is None:
+        return ""
+    items.append(q[last:end])
+    plain = [x.strip() for x in items if x.strip() and not _AGG_CALL.search(x)
+             and not re.fullmatch(r"(?:-?\d+(?:\.\d+)?|'(?:[^']|'')*')(?:\s+(?:AS\s+)?\w+)?", x.strip(), re.I)]
+    if not plain:
+        return ""
+    return ("That query was not run: src_union() is an aggregate, so without GROUP BY it makes the whole query one "
+            f"row, and {plain[0][:60]} would come from one row picked at random. Add GROUP BY the columns you show "
+            "(one row per group, with the sources of its rows), or select _src for each row's own sources.")
+
+
+_SHEET_VIEWS = re.compile(r"\bsheet_(?:records|rows|cells)\b", re.I)
+_BY_FILE = re.compile(r"\b(?:file_id|file_name|file_date)\b", re.I)
+_NUMBERS_USED = re.compile(r"\b(?:num|find_num|sum|avg|total|min|max)\s*\(|[<>]=?\s*-?\d", re.I)
+_NOTE_CACHE: dict = {}
+NOTE_SCAN_ROWS = 50_000             # rows read at most to tell a column's periods or a table's versions
+
+
+def _quoted_name(name: object) -> str:
+    """A file or column name from the dataset, for one of the app's notes: one line, short, in quotes."""
+    text = " ".join(re.sub(r"[\x00-\x1f<>\[\]{}`]", " ", str(name or "")).split())[:60]
+    return '"' + text.replace('"', "'") + '"'
+
+
+def _index_key(conn: sqlite3.Connection) -> tuple | None:
+    """What the dataset's notes depend on: the index file and when it last changed (None when not known)."""
+    try:
+        for _seq, db, path in conn.execute("PRAGMA database_list"):
+            if db == "ix" and path:
+                st = os.stat(path)
+                return (path, st.st_mtime_ns, st.st_size)
+    except (sqlite3.Error, OSError):
+        return None
+    return None
+
+
+def _cached(conn: sqlite3.Connection, what: tuple, make: Callable[[], object]):
+    key = _index_key(conn)
+    if key is None:
+        return make()
+    full = (key, what)
+    if full not in _NOTE_CACHE:
+        if len(_NOTE_CACHE) > 64:
+            _NOTE_CACHE.clear()
+        _NOTE_CACHE[full] = make()
+    return _NOTE_CACHE[full]
+
+
+def _versions(conn: sqlite3.Connection) -> list[tuple[list, list[tuple[str, str]]]]:
+    """Spreadsheet tables of one set of columns sent in several files where one record (the same first cell) is
+    written with other values in another file (a tracker sent again with a new amount or status): (header, [(file
+    name, newest email day)]) of each such set, at most three."""
+    out = []
+    try:
+        groups = [h for (h,) in conn.execute(
+            "SELECT header FROM ix.sheet_tables WHERE kind = 'table' AND header IS NOT NULL AND header <> '[]' "
+            "GROUP BY header HAVING count(DISTINCT blob) > 1 ORDER BY count(DISTINCT blob) DESC LIMIT 20")]
+        for header in groups:
+            seen: dict = {}
+            changed = False
+            for blob, key, row_hash in conn.execute(
+                    "SELECT r.blob, json_extract(r.cells, '$[0]'), r.row_hash FROM ix.sheet_rows r "
+                    "JOIN ix.sheet_tables t ON t.blob = r.blob AND t.tab = r.tab AND t.seg = r.seg "
+                    "WHERE t.header = ? AND t.kind = 'table' AND r.role = 'data' LIMIT ?", (header, NOTE_SCAN_ROWS)):
+                k = " ".join(str(key or "").lower().split())
+                if not k:
+                    continue
+                for other_blob, other_hash in seen.get(k, ()):
+                    if other_blob != blob and other_hash != row_hash:
+                        changed = True
+                        break
+                if changed:
+                    break
+                seen.setdefault(k, []).append((blob, row_hash))
+            if not changed:
+                continue
+            files = conn.execute(
+                "SELECT COALESCE(x.filename, ''), substr(max(i.date), 1, 10) AS d FROM ix.sheet_tables t "
+                "LEFT JOIN ix.att_text x ON x.blob = t.blob LEFT JOIN mail.attachments a ON a.blob = t.blob "
+                "LEFT JOIN mail.items i ON i.id = a.item_id WHERE t.header = ? GROUP BY t.blob ORDER BY d LIMIT 4",
+                (header,)).fetchall()
+            try:
+                cols = [str(c) for c in json.loads(header) if c not in (None, "")]
+            except ValueError:
+                cols = []
+            out.append((cols, [(str(f or ""), str(d or "")) for f, d in files]))
+            if len(out) >= 3:
+                break
+    except sqlite3.Error:
+        return []
+    return out
+
+
+def _versions_note(conn: sqlite3.Connection, query: str) -> str:
+    """A note for a query over the spreadsheet rows of every file when some record is in two files with other
+    values: sheet_records keeps a row once only when every cell is equal, so a changed record is there once per
+    version, and a count, sum or list over all files takes it twice. "" otherwise."""
+    where = re.search(r"\bwhere\b", query, re.I)
+    if not _SHEET_VIEWS.search(query) or (where and _BY_FILE.search(query, where.end())):
+        return ""                       # a query that already keeps to some files is not told again
+    sets = _cached(conn, ("versions",), lambda: _versions(conn))
+    if not sets:
+        return ""
+    cols, files = sets[0]
+    shown = ", ".join(f"{_quoted_name(f)} of {d}" if d else _quoted_name(f) for f, d in files[:3])
+    return (f"Spreadsheet tables with the same columns ({', '.join(_quoted_name(c) for c in cols[:6])}"
+            + (", ..." if len(cols) > 6 else "") + f") come from several files ({shown}"
+            + (" and more" if len(files) > 3 else "") + "), and some record is in two of them with other values "
+            "(a newer amount, status or date). sheet_records keeps a row once only when every cell is equal, so a "
+            "changed record is there once per file, and a count, sum or list over all of them takes it twice. To "
+            "count each record once with its newest values, use collect, or keep for each "
+            + (_quoted_name(cols[0]) if cols else "record") + " only its row from the newest file_date (row_hash "
+            "differs between two versions of a record, so it cannot tell them apart); say which you did."
+            + (f" {len(sets) - 1} more set(s) of tables are like this." if len(sets) > 1 else ""))
+
+
+def _column_periods(conn: sqlite3.Connection, column: str) -> tuple[dict, dict]:
+    """How the values of one spreadsheet column (by its name, in every table that has it) are written: {period:
+    count} by values.per() and {currency: count} by values.currency(), values naming none left out."""
+    periods: dict[str, int] = {}
+    currencies: dict[str, int] = {}
+    try:
+        heads = [h for (h,) in conn.execute(
+            "SELECT DISTINCT header FROM ix.sheet_tables WHERE kind = 'table' AND header IS NOT NULL LIMIT 5000")]
+        for header in heads:
+            k = values.header_index(header, column)
+            if k is None:
+                continue
+            for (v,) in conn.execute(
+                    "SELECT json_extract(r.cells, '$[' || ? || ']') FROM ix.sheet_rows r JOIN ix.sheet_tables t "
+                    "ON t.blob = r.blob AND t.tab = r.tab AND t.seg = r.seg WHERE t.header = ? AND r.role = 'data' "
+                    "LIMIT ?", (int(k), header, NOTE_SCAN_ROWS)):
+                if v in (None, ""):
+                    continue
+                p, c = values.per(v), values.currency(v)
+                if p:
+                    periods[p] = periods.get(p, 0) + 1
+                if c:
+                    currencies[c] = currencies.get(c, 0) + 1
+    except sqlite3.Error:
+        return {}, {}
+    return periods, currencies
+
+
+def _periods_note(conn: sqlite3.Connection, query: str) -> str:
+    """A note for a query that works with the numbers of a spreadsheet column (num(), a sum, a comparison) whose
+    values are written per different periods ($90/hr and $120,000/yr) or in different currencies, when the query
+    does not keep to one with per() or currency(). "" otherwise."""
+    if not _NUMBERS_USED.search(query):
+        return ""
+    names = list(dict.fromkeys(m.replace("''", "'") for m in _CELL_NAME.findall(query)))[:6]
+    said = []
+    for name in names:
+        periods, currencies = _cached(conn, ("periods", name.lower()), lambda n=name: _column_periods(conn, n))
+        if len(periods) > 1 and not re.search(r"\bper\s*\(", query, re.I):
+            said.append(f"{_quoted_name(name)} holds amounts per different periods ("
+                        + ", ".join(f"{p} {n:,}" for p, n in sorted(periods.items(), key=lambda x: -x[1])) + ")")
+        if len(currencies) > 1 and not re.search(r"\bcurrency\s*\(", query, re.I):
+            said.append(f"{_quoted_name(name)} holds amounts in different currencies ("
+                        + ", ".join(f"{c} {n:,}" for c, n in sorted(currencies.items(), key=lambda x: -x[1])) + ")")
+    if not said:
+        return ""
+    return ("; ".join(said) + ": compare, sum or average them only within one per() and one currency() (for "
+            "example WHERE per(cell(cells, header, 'Rate')) = 'hour'), and say in the answer which ones you left out.")
+
+
+def _unread_sheets(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    """(file name, why) of each spreadsheet file the index could not read (none of its rows is in any view)."""
+    try:
+        return [(str(f or ""), str(why or "failed")) for f, why in conn.execute(
+            "SELECT (SELECT a.filename FROM mail.attachments a WHERE a.blob = s.blob ORDER BY a.item_id LIMIT 1), "
+            "s.status FROM ix.sheet_tabs s WHERE s.tab = ? AND s.status NOT IN ('ok', 'truncated') "
+            "ORDER BY s.blob LIMIT 200", (indexdb.SHEET_FILE_TAB,))]
+    except sqlite3.Error:
+        return []
+
+
+def _unread_note(conn: sqlite3.Connection, query: str) -> str:
+    """A note for a query over the spreadsheet views when some spreadsheet file could not be read: its rows are
+    in no view and in no result, and the answer says so, naming it. "" otherwise."""
+    if not re.search(r"\bsheet_(?:records|rows|cells|tables)\b", query, re.I):
+        return ""
+    bad = _cached(conn, ("unread",), lambda: _unread_sheets(conn))
+    if not bad:
+        return ""
+    shown = "; ".join(f"{_quoted_name(f)} ({why})" for f, why in bad[:5])
+    return (f"{len(bad):,} spreadsheet file(s) could not be read, so their rows are in no sheet view and in no "
+            f"result: say so in the answer, naming them ({shown}" + (f"; and {len(bad) - 5:,} more" if len(bad) > 5
+                                                                    else "") + ").")
+
+
+def _sheet_files(conn: sqlite3.Connection) -> list[tuple[str, list[str], bool]]:
+    """(file name, its sheets with a table, whether it was read) of each spreadsheet file, at most 40."""
+    try:
+        rows = conn.execute(
+            "SELECT s.blob, (SELECT a.filename FROM mail.attachments a WHERE a.blob = s.blob ORDER BY a.item_id "
+            "LIMIT 1), group_concat(DISTINCT CASE WHEN s.tab >= 0 THEN s.name END), "
+            "max(CASE WHEN s.tab = ? AND s.status NOT IN ('ok', 'truncated') THEN 1 ELSE 0 END) "
+            "FROM ix.sheet_tabs s GROUP BY s.blob LIMIT 40", (indexdb.SHEET_FILE_TAB,)).fetchall()
+    except sqlite3.Error:
+        return []
+    return sorted((str(f or ""), [x for x in str(tabs or "").split(",") if x], not bad) for _b, f, tabs, bad in rows)
+
+
+def _empty_note(conn: sqlite3.Connection, query: str, info) -> str:
+    """A note for a query over the spreadsheets that keeps no row (or only empty values) while it filters by a
+    file or sheet named in quotes: the files and sheets there are, so a wrong name is not read as "no such
+    records". "" otherwise."""
+    if info is None or not re.search(r"\bsheet_(?:records|rows|cells|tables)\b", query, re.I) \
+            or not re.search(r"\b(?:file_name|sheet)\s*(?:=|==|<>|!=|LIKE|IN|GLOB)\s*\(?\s*'", query, re.I):
+        return ""
+    stats = (info.stats or {}).get("columns") or {}
+    empty = int(info.n_rows) == 0 or (int(info.n_rows) == 1 and stats
+                                      and all(not (v or {}).get("filled") for v in stats.values()))
+    if not empty:
+        return ""
+    files = _sheet_files(conn)
+    if not files:
+        return ""
+    shown = "; ".join(_quoted_name(f) + (f" (sheets {', '.join(_quoted_name(t) for t in tabs[:6])})" if tabs
+                                         else "") + ("" if ok else " (not read)") for f, tabs, ok in files[:12])
+    return ("This query kept no row while it filters by a file or sheet name: the spreadsheet files and their "
+            f"sheets are {shown}" + (f"; and {len(files) - 12} more" if len(files) > 12 else "")
+            + ". Check those names before saying there are no such records.")
+
+
+def _column_values(conn: sqlite3.Connection, column: str, most: int = 30) -> dict | None:
+    """{value: rows} of one spreadsheet column (by its name, in every table that has it); None when it holds more
+    than `most` different values (names, amounts, dates: not a set of states)."""
+    seen: dict[str, int] = {}
+    try:
+        heads = [h for (h,) in conn.execute(
+            "SELECT DISTINCT header FROM ix.sheet_tables WHERE kind = 'table' AND header IS NOT NULL LIMIT 5000")]
+        for header in heads:
+            k = values.header_index(header, column)
+            if k is None:
+                continue
+            for (v,) in conn.execute(
+                    "SELECT json_extract(r.cells, '$[' || ? || ']') FROM ix.sheet_rows r JOIN ix.sheet_tables t "
+                    "ON t.blob = r.blob AND t.tab = r.tab AND t.seg = r.seg WHERE t.header = ? AND r.role = 'data' "
+                    "LIMIT ?", (int(k), header, NOTE_SCAN_ROWS)):
+                key = " ".join(str(v if v is not None else "").split())
+                seen[key] = seen.get(key, 0) + 1
+                if len(seen) > most:
+                    return None
+    except sqlite3.Error:
+        return None
+    return seen
+
+
+def _filter_values_note(conn: sqlite3.Connection, query: str) -> str:
+    """A note for a query that filters a spreadsheet column of a few states (Status: Paid, Open, Void ...) by
+    text: every value the column holds, with how many rows, so a filter that keeps one more state (NOT IN
+    ('paid') keeps Void too) can be seen. "" otherwise."""
+    m = re.search(r"\bwhere\b", query, re.I)
+    if not m or not re.search(r"'[^']*[A-Za-z][^']*'", query[m.end():]):
+        return ""
+    names = list(dict.fromkeys(x.replace("''", "'") for x in _CELL_NAME.findall(query[m.end():])))[:4]
+    said = []
+    for name in names:
+        got = _cached(conn, ("values", name.lower()), lambda n=name: _column_values(conn, n))
+        if not got or len(got) < 2:
+            continue
+        shown = ", ".join(f"{_quoted_name(v) if v else '(blank)'} {n:,}"
+                          for v, n in sorted(got.items(), key=lambda x: (-x[1], x[0]))[:12])
+        said.append(f"{_quoted_name(name)} holds {shown}")
+    if not said:
+        return ""
+    return ("; ".join(said) + ": check that the filter keeps exactly the values the user means, and say which "
+            "ones the answer leaves out.")
+
+
+def _sheet_notes(conn: sqlite3.Connection, query: str) -> list[str]:
+    """The app's notes on a query over the spreadsheets (versions of a record, mixed periods, files not read)."""
+    out = []
+    for make in (_versions_note, _periods_note, _filter_values_note, _unread_note):
+        try:
+            note = make(conn, query)
+        except Exception as e:  # noqa: BLE001 - a note that cannot be made leaves the result as it is
+            log.info("sql note not made: %s", type(e).__name__)
+            note = ""
+        if note:
+            out.append(note)
+    return out
 
 
 def _repeat_warning(conn: sqlite3.Connection, query: str) -> str:
@@ -2060,9 +2418,10 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
                          if column_token(c) else s for c, s in summaries.items()}
         text = hide(_ai_text(info, preview, summaries, took, prov, capped) + _repeat_warning(conn, query) +
                     _column_hint(conn, query))
+        notes = [hide(n) for n in _sheet_notes(conn, query) + [_empty_note(conn, query, info)] if n]
         log.info("workspace %s: sql saved result %d (%d rows) in %.2f s", ws.chat_id[:6], info.id, info.n_rows, took)
         return SqlResult(ok=True, text=text, info=info, columns=list(info.columns), preview=preview,
-                         summaries=summaries, seconds=took, capped=capped, provenance=prov)
+                         summaries=summaries, seconds=took, capped=capped, provenance=prov, notes=notes)
     except (sqlite3.Error, sqlite3.Warning) as exc:
         if writer is not None:
             writer.abort()

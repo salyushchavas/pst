@@ -789,7 +789,7 @@ gaps from it are now closed, each with a test:
   "incomplete: the mailbox held only part of this file", in read_file, the files list and an email's attachment
   list, with the read-in-part APP NOTE (test_viewer7.py).
 
-## Engineering assessment and offline fixes (2026-12-23, no AI cost, not committed)
+## Engineering assessment and offline fixes (2026-12-23, no AI cost; committed as 1d97c75)
 
 The full assessment is in `architecture-assessment.md`. What changed, all without a paid run:
 
@@ -828,3 +828,46 @@ The full assessment is in `architecture-assessment.md`. What changed, all withou
   - Amount is a rate in only 58 of 175, because the field was named "Amount" (the collect tool now asks for
     precise field names);
   - 164 amounts write no period.
+
+## The paid test round (2026-12-23, $0.753 of the approved $1)
+
+Real AI runs over the made-up worlds and the benchmark mailbox. Results and costs are in
+`docs/architecture-assessment.md` section 5.1.
+
+- **Fact step.** A condition on one particular value (a date, an amount, a named person) is no longer the fact,
+  and a fact holding a number is dropped in code. The happening keeps the kind of party it is with ("placed with
+  a client"). Pack A went from 10 to 15-17 of 19.
+- **sql refuses two traps:** `iso_year() = '2024'` (no row ever matches) and `src_union()` with no GROUP BY (one
+  row). Each refusal gives a one-line way to write the query.
+- **sql notes as APP NOTEs:**
+  - a record in two files with other values (named files, the record's key column, collect suggested);
+  - amounts per different periods or currencies;
+  - every value of a filtered status column;
+  - the files and sheets there are, when a file or sheet filter keeps no row;
+  - spreadsheets not read, named.
+- **unread** names the files it could not read.
+- **Answers.**
+  - A table marker inside a sentence is put on its own line. Before, the chat showed "[[table:x]]" as text in
+    about 1 answer of 5.
+  - Narrow no-break spaces and non-breaking hyphens are shown as plain ones.
+- **Pack B (whole asks):** 17 of 31 turns right before the fixes and 23 of 31 after, checked by hand.
+- **Pack C (benchmark with "Start date" / "Bill rate"):**
+  - the rate comes from a rate column in 78% of filled cells, against 33% for "Amount";
+  - recall was the same as run 6 (86.5%);
+  - precision fell to 74.8%, because the AI's table decisions change from run to run (37 of 158 tables flipped
+    across 3 runs).
+- Proposed: ask MAP twice and set aside the tables it reads two ways.
+
+
+## Matching files, MAP in parallel, multi-pass test (2026-12-23, $0.161 more of the same $1)
+
+- **Every matching file.** After a file is read, the other files the last search found and not yet read are named
+  in the result (newer or older), with an APP NOTE to read them before answering from one alone. Paid check: "two
+  people of one name" went from 0 of 2 to 2 of 2 ($0.044).
+- **MAP in parallel.** Table-decision requests go out up to 4 at once when the AI call is thread-safe (paid plan),
+  read in order, so the decisions are the same. The same 4 requests: 66.9 s one by one, 35.7 s together.
+- **Multi-pass retrieval tested, voting not built.** Results are in `docs/architecture-assessment.md` 5.2 ($0.117):
+  - identical requests agree on 33 of 48 fragile tables;
+  - order, batch-mates and position show no effect beyond that noise;
+  - two reads plus a third for disagreements gave no gain (81.8% against 82.6% for one read).
+- Round total $0.914 of the approved $1.

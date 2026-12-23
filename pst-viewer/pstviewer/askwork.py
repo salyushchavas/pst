@@ -379,6 +379,8 @@ class AgentWork:
         if name:
             self._show_table_note(name)
             self._label("Running a query…", rows=int(res.info.n_rows))
+        for note in getattr(res, "notes", None) or []:
+            self.app.append(note)               # the app's own notes on the data read (outside DATA)
         self.remember_step("sql", args, {"text": res.text, "result": name}, preview=res.text)
         return res.text
 
@@ -729,11 +731,39 @@ class AgentWork:
             log.info("readability report not made: %s", type(e).__name__)
             return "What could not be read is not known yet (the index is not ready)."
         lines = [readability.summary(rep)]
+        names = self._attachment_names([i for r in rep.get("reasons") or [] for i in (r.get("attachment_ids") or [])[:8]])
         for r in rep.get("reasons") or []:
             ids = ", ".join(f"#{i}" for i in (r.get("item_ids") or [])[:20])
+            files = [names[i] for i in (r.get("attachment_ids") or [])[:8] if names.get(i)]
             lines.append(f"- {r.get('label')}: {r.get('attachments', 0)} attachments in {r.get('emails', 0)} emails"
-                         + (f" (emails {ids})" if ids else ""))
+                         + (f" (emails {ids})" if ids else "")
+                         + (f"; files {', '.join(files)}" + (", ..." if r.get("attachments", 0) > len(files) else "")
+                            if files else ""))
+        if names:
+            lines.append("Name these files in the answer when the user should know what was not read.")
         return "\n".join(lines)
+
+    def _attachment_names(self, ids: list[int]) -> dict[int, str]:
+        """{attachment id: its file name, masked, quoted} for a few attachments ({} when the mail cannot be read)."""
+        ids = sorted({int(i) for i in ids if isinstance(i, int)})[:200]
+        if not ids:
+            return {}
+        try:
+            conn = indexdb.open_mail(self.session_dir)
+            try:
+                rows = conn.execute(f"SELECT id, filename FROM attachments WHERE id IN ({','.join('?' * len(ids))})",
+                                    ids).fetchall()
+            finally:
+                conn.close()
+        except Exception as e:              # noqa: BLE001 - the counts are said without names
+            log.info("attachment names not read: %s", type(e).__name__)
+            return {}
+        out = {}
+        for i, name in rows:
+            text = " ".join(re.sub(r"[\x00-\x1f<>\[\]{}`]", " ", str(name or "")).split())[:60]
+            if text:
+                out[int(i)] = '"' + self.mask(text).replace('"', "'") + '"'
+        return out
 
     # ------------------------------------------------------------------------------------------ the answer's blocks
     def _add_table(self, name: str, *, coverage: str = "", auto: bool = False, note: str = "") -> None:

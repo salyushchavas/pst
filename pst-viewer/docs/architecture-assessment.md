@@ -357,6 +357,133 @@ scans.
 Each run is scored by code against known answers. Each AI call's tokens and cost are logged, and the total is
 reported before the next pack starts.
 
+### 5.1 Paid evaluation results (2026-12-23, approved: "run the paid tests under $1")
+
+Every request went through a metered provider. A request that would have passed the cap was never sent.
+
+| Pack | What ran | Requests | Cost |
+|---|---|---|---|
+| A | The 19 offline-eval questions with the real AI inside collect (fact, table descriptions, email reading), 5 runs | 208 | $0.117 |
+| B | 30 whole asks (31 turns) as the site runs them, the real AI choosing every step, over the made-up worlds; 2 full runs and 3 targeted reruns | 473 | $0.415 |
+| C | Benchmark run 6 again on the private mailbox, with the fields "Start date" and "Bill rate", 2 runs | 59 | $0.216 |
+| FACT probe | The fact request alone, 12 questions twice | 24 | $0.006 |
+| Total | | 765 | **$0.753** |
+
+**Pack A (collect with the real AI).**
+- Before the fixes: 10 of 19 right. With a scripted AI it is 19 of 19.
+- The main cause: the fact step turned value conditions into a fact. Examples: "started in 2024", "never worked
+  under Dana Whitfield", "hearing after 1 June 2024". No column shows such a happening, so whole tables were set
+  aside. In one case, payment status was taken for "net billed".
+- After the fixes, three full runs scored 16, 17 and 15 of 19, varying from run to run.
+- Still failing:
+  - ship-1 is disputed. The AI says "Held at depot" is not delivered; the eval wants it set aside for a look. The
+    eval is unchanged.
+  - people-1: the AI made person records from email header lines.
+  - The fact still flips now and then on two questions (staff-3, acct-4).
+
+**Pack B (the whole agent).**
+- Run 1: 17 of 31 turns right, checked by hand. Run 2, after the fixes: 23 of 31.
+- Targeted reruns after the later fixes also put these right: a2, a5, i5, s9 and c3.
+- Most wrong answers came from the agent using `sql` over raw spreadsheet rows, which has none of collect's
+  protections:
+  - two versions of one record added together (Dock 9: 60,000 + 64,000);
+  - hourly and yearly rates averaged (30,062.5);
+  - `iso_year() = '2024'`, which matches no row;
+  - `src_union()` with no GROUP BY collapsing the query into one row ("Contoso owes the most", from a void
+    invoice);
+  - the wrong file queried, then "March has no contracts";
+  - unreadable files not named.
+- In about 8 of 38 answers, a table marker written inside a sentence was shown as typed, with no table.
+- Each of these now has a check in code (section 7.3 of how-it-works).
+- Still wrong in some runs, all AI reasoning:
+  - s7 reads "work on" as "lead";
+  - p1 stops at one of two people of one name, after reading emails, not the sheet;
+  - a3 counts a credit note as an invoice, but now says so;
+  - i3 does not mention a contract missing from the later file;
+  - c2 sometimes reads one file only.
+
+**Pack C (benchmark, fields named as meant).**
+- Field accuracy improved clearly. "Bill rate" was read from a rate column in 160 of 204 filled cells (78%).
+  "Amount" in run 6 came from a rate column in 58 of 175 (33%). "Start date" came from start-date columns in 155
+  of 173 filled cells.
+- Run 1 found fewer people (recall 74.3%). The new fact rule had dropped "with a client" from "placed with a
+  client". Fixed: the happening is kept whole, with the kind of party it is with.
+- Run 2 found the same 199 key people as run 6 (recall 86.5%), but added 63 people the key does not hold
+  (precision 74.8%, F1 80.2%).
+- **The AI's table decisions are not stable.** Across three real runs of the same task at temperature 0, only 121
+  of 158 tables got the same decision each time. One run's F1 moves between about 80% and 91% with no code change.
+  A single paid run is not a reliable measure of a change to MAP.
+
+**Scorer changes, both to accept answers that were right.**
+- home-1 reads the month with or without its year ("April 2024" is April).
+- Pack B's "none" pattern also accepts "no rows".
+- The answer key, its matcher and every other expected answer are unchanged.
+
+**Proposed next (needs your approval, since it raises cost).** Ask MAP twice for each table and set aside, for a
+look, any table the two answers disagree on. This adds about $0.10 to a benchmark-sized run. It turns the
+run-to-run swing into a visible "needs a look" count, so it no longer moves the wrong-people count silently.
+*Withdrawn after section 5.2: setting disagreements aside lowered F1 (78.5%).*
+
+### 5.2 Multi-pass retrieval: what was tested (2026-12-23, within the same $1)
+
+The question: does reading in another order, in other batches or from another angle recover what one pass
+misses, and is it worth its cost? Deterministic checks came first, paid tests only where they left a question.
+
+**What already existed** (no change needed):
+- a coverage ledger: every email and table is included, set aside or read, with its reason (`col_sources`,
+  `col_sigs`, `col_batches`);
+- a second look at "unsure" tables with 10 rows instead of 3;
+- an audit of rejected tables (their columns or values meet the records found, plus a seeded sample), asked
+  again with more rows;
+- an audit of set-aside emails, and the fallback pass;
+- copies of one sheet reconciled to one decision.
+
+**Where the misses come from** (free, from three saved benchmark runs and the frozen key):
+- Almost every missed and wrong person comes from one stage, the AI's yes/no per table (MAP). Run 6: 31 of
+  31 missed. Run C02: 26 of 31 missed, and 54 of 66 wrong rows.
+- They cluster in about 8 table layouts. Those layouts flip between runs, while copies of one sheet move together
+  within a run.
+- The warning signs the code can see (unsure, a copy outvoted, the AI's own words against its decision, flipped
+  by the audit) cover only a small share of the costly decisions: 5 of 103, 42 of 152 and 23 of 101 people or rows
+  in the three runs. Most wrong decisions are confident and consistent.
+
+**Arrangement test** (paid, $0.117). The same 48 layouts (37 that flipped, 11 stable controls), the same code, the
+same fact, five arrangements. Each arrangement's decisions were replayed through the code with no AI and scored
+against the frozen key:
+
+| Arrangement | Found | Wrong people | Precision | Recall | F1 |
+|---|---|---|---|---|---|
+| A1: the run's order, 12 a request | 167 | 17 | 88.8% | 72.6% | 79.9% |
+| A2: A1's requests again, unchanged | 156 | 8 | 94.5% | 67.8% | 79.0% |
+| B: each batch in reverse order | 183 | 32 | 83.2% | 79.6% | 81.3% |
+| C: shuffled batch-mates | 196 | 8 | 95.6% | 85.2% | 90.1% |
+| majority of the four reads | 183 | 9 | 94.8% | 79.6% | 86.5% |
+| two reads, a third where they disagree (4 ways) | 161-183 | 8-24 | 86.7-94.7% | 70.0-79.6% | 78.5-85.1% (mean 81.8%) |
+| two reads, disagreements set aside | 162 | 17 | 88.5% | 70.4% | 78.5% |
+
+D (3 tables a request) was stopped by the cap; its partial answers were not saved (about $0.02 lost).
+
+Findings:
+- **The same request twice agrees on only 33 of 48 of these tables.** Shuffled and reversed arrangements agree with
+  A1 on 31 and 27. Any two reads agree on 26 to 33. Order, batch-mates and position show no effect beyond that
+  noise. Only 16 of 48 tables got one decision in all four reads, and only 6 of the 11 "stable" controls.
+- Voting helps only with many reads: the majority of four was 86.5% once, at four times the cost. Two reads plus a
+  third (31-46% of tables) averaged 81.8%, against 82.6% for one read. **Not built:** no measurable benefit.
+- **Time.** The same 4 requests took 66.9 s one after another and 35.7 s sent together. 12-table requests often
+  came back unreadable or cut off and were halved (A1: 5 failed tries; B: 10), which costs time too.
+
+**What was built.**
+- MAP requests go out in waves of up to 4 at once when the AI call is thread-safe (a paid plan). Answers are read
+  in the order the tables were given, so the same answers make the same decisions (`tests/test_collect_parallel_map.py`).
+- Chat answers: after a file is read, the other files the last search found and not yet read are named, newer or
+  older (`tests/test_unread_matches.py`). Paid check ($0.044): "two people of one name" went from 0 of 2 to 2 of 2.
+  The contract-value question used sql in both runs, so it did not exercise this path; it was right once and cut
+  off by the cap once.
+
+**What would help next** (not tested). The variance is in each read, not in the arrangement. So the next tests are
+on the read itself: low against medium reasoning effort (variance and failed answers), and 6 tables a request
+against 12.
+
 ## 6. Priorities and acceptance criteria
 
 | Priority | Work | Accepted when |

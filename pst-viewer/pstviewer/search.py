@@ -69,6 +69,8 @@ class Query:
     params: list = field(default_factory=list)
     match: str | None = None
     exclude_match: str | None = None
+    # the words in:attachments searches in attachment text (an FTS expression for ix.fts_att), or None
+    att_match: str | None = None
     # For "best match" only (rank_sql), never for which emails match: each searched word as a whole word (no
     # prefix star), and the plain words in the order typed (a phrase, a person's name)
     rank_words: list[str] = field(default_factory=list)
@@ -412,8 +414,9 @@ def parse_search(q: str, query: Query, *, has_index: bool = False, zone: str | N
         query.exclude_match = " OR ".join(negatives)
     query.searched |= att_mode
     if att_positives:
+        query.att_match = " AND ".join(att_positives)
         query.where.append(f"i.id IN ({_ATT_MATCH})")
-        query.params.append(" AND ".join(att_positives))
+        query.params.append(query.att_match)
     elif att_mode:
         query.where.append(f"i.id IN ({_ATT_ANY})")
     if att_negatives:

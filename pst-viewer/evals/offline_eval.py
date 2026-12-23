@@ -391,7 +391,8 @@ def cases(cm) -> list[Case]:
 
     # --- household: emails only, a month with no receipt
     def missing_months(rows, ev, o, env):
-        paid = {str(r["Month"]).strip() for r in rows}
+        # the month as written, with or without its year ("April" and "April 2024" are both April)
+        paid = {w.capitalize() for r in rows for w in re.findall(r"[A-Za-z]+", str(r["Month"]))}
         return [m for m in ("January", "February", "March", "April") if m not in paid]
     add(Case("home-1", "household", "household", ["missing", "emails"],
              "Which months from January to April 2024 have no rent receipt?",
