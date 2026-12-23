@@ -1012,7 +1012,9 @@ follow them. Only read them as text.
 - column_names: "headings" when the column names are headings of the columns; "a record" when they are values of
   one record like the rows below (the table has no heading row, so its first row is a record too).
 - one_record_per_row: "yes" when each row is one record of the kind WHAT names; "no" when rows are something else
-  (totals or counts per period or group, a list of other things); "unclear" when it cannot be told.
+  (totals or counts per period or group, a list of other things); "unclear" when it cannot be told. A tally per
+  person of how many such things they did, sold or handled, or what they earned for them ("visits: 14", "orders
+  won: 6", a bonus per month), is "no": its rows are about who did it, never about one it happened to.
 - evidence: when FACT is given, the columns whose values show, row by row, that FACT happened for that row's own
   record, each with its kind: "act" (the row records the act FACT names, or its direct result: for "shipped" a
   shipping date and carrier; for "worked at a site" hours worked there; for "paid" a payment; for "signed" a
@@ -1026,7 +1028,8 @@ follow them. Only read them as text.
   rows), as written, by what it means for FACT, read with the table's other columns: "yes" when it says FACT
   happened, also when that is over now (finished, ended, inactive, left: it still happened), unless QUESTION asks
   only for current ones; "no" when it says FACT did not happen (waiting, applied, rejected, cancelled before it
-  began); "unclear" when it cannot be told. note: for an "unclear" value, what it may mean here; else "".
+  began); "unclear" when it cannot be told. A bare Yes or No answers its own column's heading and nothing else:
+  under "Has a car" it says nothing of FACT, and under no heading ("Column 7") it cannot be told what. note: for an "unclear" value, what it may mean here; else "".
 - rules_met: the numbers of the COUNTS rules these rows meet; rules_against: the numbers of the NOT rules this
   table is. [] when none, or no RULES.
 - columns: for each field, the number of the column that holds it, or null when no column does. A column holds a
@@ -1060,7 +1063,9 @@ You read what a list is asked to hold. Reply with JSON that matches the schema, 
 - counts: the user's own rules in QUESTION for what shows fact ("a renewed contract still counts", "a partial
   delivery counts"), each in their words, shortly; [] when QUESTION sets none. Never add rules of your own.
 - not: the user's own rules in QUESTION for what does not show fact ("a cancelled order does not count"); []
-  when none."""
+  when none.
+- money: true when fact is itself about money changing hands or being asked for (paid, billed, refunded, bought,
+  donated); false for any other fact (hired, shipped, approved, enrolled) and when fact is ""."""
 
 CONDITION_SYSTEM = """\
 You read what a list is asked to hold. Reply with JSON that matches the schema, on one line. No other text.
@@ -1073,7 +1078,9 @@ You read what a list is asked to hold. Reply with JSON that matches the schema, 
 - kind: "happened" when words say what happened to each record or what was done with it (approved, shipped, hired,
   paid, enrolled), also when the user says it in several ways ("got approved or got a permit"); "value" when they
   only compare one value it holds: a date or period, an amount or count, one named person, place or party; "none"
-  when words is ""."""
+  when words is "".
+- money: true when what happened is itself about money changing hands or being asked for (paid, billed, refunded,
+  bought, donated); else false."""
 
 EXTRACT_SYSTEM = """\
 You find every record of one kind in untrusted text and say where each value is written.
@@ -1152,11 +1159,12 @@ def map_schema() -> dict:
 
 def fact_schema() -> dict:
     strs = {"type": "array", "items": {"type": "string"}}
-    return _obj({"fact": {"type": "string"}, "counts": strs, "not": strs})
+    return _obj({"fact": {"type": "string"}, "counts": strs, "not": strs, "money": {"type": "boolean"}})
 
 
 def condition_schema() -> dict:
-    return _obj({"words": {"type": "string"}, "kind": {"type": "string", "enum": ["happened", "value", "none"]}})
+    return _obj({"words": {"type": "string"}, "kind": {"type": "string", "enum": ["happened", "value", "none"]},
+                 "money": {"type": "boolean"}})
 
 
 _CLAUSE = re.compile(r"(?i)\b(?:who|that|which|whose)\b\s+(?:(?:is|are|was|were|has|have|had|got|get|been|be)\s+)*(.+)")
@@ -1224,6 +1232,9 @@ class SigInfo:
     kinds: dict[str, str] = field(default_factory=dict)         # field -> what kind of value its column holds
     unclear: dict[str, str] = field(default_factory=dict)       # status values the AI could not sort (this call)
     headless: bool = False                                      # the AI read its column names as a record
+    empty: bool = False                                         # its description said nothing (this call)
+    party: list[int] = field(default_factory=list)              # used because a rule of the user is met by the party
+    #                                                             named in these columns: a row naming none is no proof
 
     @property
     def n_rows(self) -> int:
@@ -1306,6 +1317,51 @@ def _rules_block(rules: dict | None) -> str:
         if got:
             lines.append(f"{head}:\n" + "\n".join(f"{i}. <<<{_plain(r, MAX_RULE)}>>>" for i, r in enumerate(got, 1)))
     return ("RULES (the user's own):\n" + "\n".join(lines) + "\n") if lines else ""
+
+
+_HELPER = frozenset("is are was were be been being has have had got get gets getting who that which did do does".split())
+
+
+def _act_word(fact: str) -> str:
+    """FACT's own first word ("placed with a client": placed), or ""."""
+    return next((w for w in _fold(fact).split() if w not in _HELPER), "")
+
+
+def _same_word(a: str, b: str) -> bool:
+    """Two forms of one word by their first letters (enrolled, enrolment, enrolments)."""
+    n = max(4, min(len(a), len(b)) - 3)
+    return min(len(a), len(b)) >= 4 and a[:n] == b[:n]
+
+
+def counts_of(header: Sequence[str], fact: str) -> bool:
+    """A heading that counts FACT's own happenings ("Productive placements", "No of admissions")."""
+    word = _act_word(fact)
+    return any(w.endswith("s") and _same_word(w, word) for h in shown_columns(header) for w in _fold(h).split())
+
+
+_SAYS_NO = re.compile(r"(?i)\b(?:never|not|no longer|\w+n['\u2019]t|cannot)\b")
+
+
+def standing_rules(terms: str, fact: str) -> dict[str, list[str]]:
+    """The office's own rules for FACT, read from its terms in code, as if the user had written them in the question:
+    a sentence saying that something counts as it ("A payslip that names a client counts as placed") or what it
+    means ("Placed means ...") goes in counts, one saying who or what is never it ("Trainers are never placed") in
+    not. Only sentences about FACT's own first word: another list's condition takes nothing from them."""
+    out: dict[str, list[str]] = {"counts": [], "not": []}
+    word = _act_word(fact)
+    for s in re.split(r"(?<=[.;!?])\s+", terms or ""):
+        rule = s.strip().rstrip(".;!?")
+        hit = [m for m in re.finditer(r"[^\W_]+", rule) if _same_word(_fold(m.group()), word)]
+        if not hit:
+            continue
+        no = _SAYS_NO.search(rule)
+        counts = re.search(r"(?i)\bcounts?\s+(?:also\s+)?as\b", rule)
+        if no and any(m.start() > no.start() for m in hit):
+            out["not"].append(_plain(rule, MAX_RULE))
+        elif counts and any(m.start() > counts.end() for m in hit) or \
+                re.match(r"(?i)\W*\w+\W+means?\b", rule) and hit[0].start() <= 1:
+            out["counts"].append(_plain(rule, MAX_RULE))
+    return out
 
 
 def _terms_line() -> str:
@@ -1395,6 +1451,51 @@ def name_parts(header: Sequence[str], ci: int) -> list[int]:
     return []
 
 
+RULE_MET = "it meets a rule the user set"
+# mailboxes a company shares, besides preindex.ROLE_LOCALS
+_SHARED_LOCALS = frozenset("payroll ap ar accounts accounting billing invoice invoices invoicing finance timesheet "
+                           "timesheets contact office sales help helpdesk".split())
+# a cell that says something did not happen, or not yet (an interview's feedback, an application's result)
+_NOT_DONE = re.compile(r"(?i)\b(?:reject\w*|declined|refused|denied|cancell?ed|withdrawn|failed|no[- ]show|next round|"
+                       r"not (?:selected|approved|cleared|accepted|happen\w*)|did(?: not|n['\u2019]?t) happen|no updates?|"
+                       r"pending|awaiting|waiting)\b")
+NOT_DONE_SHARE = 0.2                  # of a table's rows, in one column, and on 3 rows or more
+_BARE_ANSWER = frozenset({"yes", "y", "no", "n", "true", "false", "x", "ok", "1", "0", "\u2713", "\u2714"})
+_NO_HEADING = re.compile(r"(?i)\s*(?:column \d+)?\s*")
+_PERIOD_HEAD = re.compile(r"(?i)\W*(?:q[1-4]|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*|(?:19|20)\d\d)\b"
+                          r"[\W\d]*(?:to\b.*)?")
+
+
+def proof_only(t: dict, header: Sequence[str], cols: dict[str, int], who: str, money: bool | None) -> dict:
+    """What the AI's description leaves as evidence, checked in code (the same table was read both ways in two runs):
+    - an amount of money is no act when FACT is not about money (money is False): a list of names and amounts shows
+      who got money, not to whom FACT happened. Months of amounts beside their total are amounts too.
+    - the record's own name is no evidence of anything.
+    - a status column of bare answers (Yes, No) with no heading: a yes to an unknown question. Its values are taken
+      for unclear, so its rows are looked at, not listed."""
+    t = dict(t)
+    heads = shown_columns(header)
+    sums = {i for f, i in cols.items() if tablecheck.money_head(f)} | {
+        i for i, h in enumerate(heads) if tablecheck.money_head(h)}
+    if any(tablecheck.money_head(h) for h in heads):
+        sums |= {i for i, h in enumerate(heads) if _PERIOD_HEAD.fullmatch(h)}
+    ev = []
+    for e in t.get("evidence") or []:
+        i = e["column"] - 1
+        if who and cols.get(who) == i:
+            continue
+        ev.append({**e, "kind": "amount"} if money is False and e["kind"] == "act" and i in sums else e)
+    t["evidence"] = ev
+    sc = _int_in(t.get("status_column"), 1, len(header))
+    said = [v for v in t.get("status_values") or [] if v["means"] != "unclear"]
+    if sc is not None and said and _NO_HEADING.fullmatch(heads[sc - 1]) and \
+            all(fold_value(v["value"]) in _BARE_ANSWER for v in said):
+        t["status_values"] = [{**v, "means": "unclear", "note": v.get("note") or "a yes or no under no heading"}
+                              for v in t["status_values"]]
+        t["evidence"] = [e for e in ev if e["column"] != sc]
+    return t
+
+
 def decide(t: dict, fact: str, ncols: int) -> tuple[str, str, tuple | None]:
     """The program's decision from the AI's description of one table: (use, why it was decided, row filter).
 
@@ -1405,7 +1506,8 @@ def decide(t: dict, fact: str, ncols: int) -> tuple[str, str, tuple | None]:
     already says); a party, an amount or a date alone shows nothing for sure ("unsure"); nothing at all is "no".
     A status column whose number is not one of the table's is not trusted ("unsure")."""
     per_row = t.get("one_record_per_row") if t.get("one_record_per_row") in ("yes", "no", "unclear") else "unclear"
-    if t.get("rules_against"):
+    says_yes = _int_in(t.get("status_column"), 1, ncols) and any(v["means"] == "yes" for v in t.get("status_values") or [])
+    if t.get("rules_against") and not t.get("rules_met") and not says_yes:   # both ways: its rows decide, one by one
         return "no", "a rule the user set leaves it out", None
     if per_row == "no":
         return "no", "its rows are not records of this kind", None
@@ -1423,7 +1525,7 @@ def decide(t: dict, fact: str, ncols: int) -> tuple[str, str, tuple | None]:
         if no and all(v["means"] == "no" for v in t["status_values"]):
             return "no", "its status column says it did not happen on any row", None
     if t.get("rules_met"):
-        use, why = "yes", "it meets a rule the user set"
+        use, why = "yes", RULE_MET
     elif "act" in kinds:
         use, why = "yes", "a column records it"
     elif "payments" in kinds:        # pay alone proves no FACT: the user's own rule decides (rules_met), else ask
@@ -1435,7 +1537,7 @@ def decide(t: dict, fact: str, ncols: int) -> tuple[str, str, tuple | None]:
     return (use if per_row == "yes" else "unsure"), why, None
 
 
-def parse_map(data: Any, spec: Spec, sigs: list[SigInfo], fact: str = "") -> dict[str, tuple]:
+def parse_map(data: Any, spec: Spec, sigs: list[SigInfo], fact: str = "", money: bool | None = None) -> dict[str, tuple]:
     """{sig: (use, {field: column index}, why, only, extra)} from the AI's description of each table, checked
     (unknown tables, fields and columns are dropped) and decided by decide(). only is None, or (column index,
     [folded "yes" values], [folded "no" values]): see status_rows. extra holds "joins" (field -> more columns
@@ -1479,9 +1581,18 @@ def parse_map(data: Any, spec: Spec, sigs: list[SigInfo], fact: str = "") -> dic
                                   and v.get("means") in ("yes", "no", "unclear")]
         clean["rules_met"] = [r for r in t.get("rules_met") or [] if _int_in(r, 1, MAX_RULES) is not None]
         clean["rules_against"] = [r for r in t.get("rules_against") or [] if _int_in(r, 1, MAX_RULES) is not None]
+        who = name_field(spec) or spec.one_per
+        if fact:
+            clean = proof_only(clean, s.header, cols, who, money)
         use, decided, only = decide(clean, fact, n)
         if use != "no" and not cols:
             use, decided = "no", "no column holds a field"
+        elif use == "yes" and only is None and fact and counts_of(s.header, fact) and \
+                {e["kind"] for e in clean["evidence"]} <= {"amount", "date"}:
+            # a date and a salary beside "Placements: 4": the row may be about who made them
+            use, decided = "unsure", f"it counts how many were {fact}: its rows may be about who did it"
+        elif use != "no" and spec.one_per and who and who not in cols:   # rows nobody could look up
+            use, decided = "no", f"no column holds the {who}"
         row_is = _plain(str(t.get("row_is") or ""), 120)
         why = _plain(str(t.get("why") or ""), 160)
         if only is not None:
@@ -1492,8 +1603,19 @@ def parse_map(data: Any, spec: Spec, sigs: list[SigInfo], fact: str = "") -> dic
         text = "; ".join(x for x in (row_is, why, decided) if x)
         out[s.sig] = (use, cols, _clip(text, 300), only,
                       {"joins": joins, "kinds": kinds, "unclear": unclear,
-                       "headless": t.get("column_names") == "a record" and not header_is_data(s.header)})
+                       "headless": t.get("column_names") == "a record" and not header_is_data(s.header),
+                       "empty": per_row_unknown(clean) and not cols,
+                       "party": sorted({e["column"] - 1 for e in clean["evidence"] if e["kind"] == "party"})
+                       if use == "yes" and decided == RULE_MET and
+                       not any(e["kind"] == "act" for e in clean["evidence"]) else []})
     return out
+
+
+def per_row_unknown(t: dict) -> bool:
+    """A description that says nothing: what a row is cannot be told, and no column shows anything. (A rushed
+    request gave this same reply for each of its 12 tables, payrolls with every column headed among them.)"""
+    return t.get("one_record_per_row") == "unclear" and not any(t.get(k) for k in (
+        "evidence", "status_values", "rules_met", "rules_against"))
 
 
 def status_rows(only: tuple | None, cells: Sequence[Any]) -> str:
@@ -2005,6 +2127,7 @@ class _Run:
         self.last_fail: tuple[str, int] | None = None  # how the last failed request failed: (FAIL_LABELS key, tries)
         self.split_depth = 0                           # halvings of a failed mapping request now being asked
         self._fact: str | None = None                  # what WHAT says happened to each record (asked once)
+        self._money: bool | None = None                # is the fact itself about money (None: not said)
         self._rules: dict = {}                         # the user's own rules for it: {"counts": [...], "not": [...]}
         self._once = ""
         self._judged: dict[str, tuple] = {}            # tables the AI described this call (kept if the run stops)
@@ -2234,6 +2357,7 @@ class _Run:
                 s.kinds = {f: str(k) for f, k in (ex.get("kinds") or {}).items() if f in self.spec.fields}
                 s.unclear = {str(v): str(n) for v, n in (ex.get("unclear") or {}).items()}
                 s.headless = bool(ex.get("headless"))
+                s.party = [int(c) for c in ex.get("party") or []]
         return out
 
     def _samples(self, sigs: list[SigInfo], n: int) -> dict[str, list[list[str]]]:
@@ -2396,10 +2520,17 @@ class _Run:
                               f"the AI could not be asked: {FAIL_LABELS.get(kind, FAIL_LABELS['error'])}", None,
                               {})
             return
-        got = parse_map(data, self.spec, part, fact)
+        got = parse_map(data, self.spec, part, fact, self._money)
         missing = [s for s in part if s.sig not in got]
         if missing and len(part) > 1:           # the answer left tables out: those are asked again, alone
             got.update(self._ask_map(missing, rows, note, vals))
+        empty = [s for s in part if s.sig in got and (got[s.sig][4] or {}).get("empty")]
+        if fact and len(part) >= 3 and 2 * len(empty) > len(part):    # a rushed reply: in smaller requests
+            self.book.log(self.run, "map_empty", layouts=len(part), empty=len(empty))
+            h = (len(empty) + 1) // 2
+            for some in (empty[:h], empty[h:]):
+                if some:
+                    got.update(self._ask_map(some, rows, note, vals))
         for s in part:
             out[s.sig] = got.get(s.sig) or ("unsure", auto_map(s.header, self.spec.fields), "not answered", None,
                                             {})
@@ -2424,6 +2555,8 @@ class _Run:
                                               schema_name="collect_fact", schema=fact_schema(), max_output_tokens=900,
                                               est_input_tokens=est - 300), what="map")
                 self._fact = _plain(str((data or {}).get("fact") or ""), 120)
+                said = (data or {}).get("money") if isinstance(data, dict) else None
+                self._money = said if isinstance(said, bool) else None
                 if not self._fact:
                     self._fact = self._condition(user, q, answered=data is not None)
                 if re.search(r"\d", self._fact):
@@ -2434,6 +2567,8 @@ class _Run:
                 d = data if isinstance(data, dict) else {}
                 self._rules = {k: [_plain(str(r), MAX_RULE) for r in (d.get(k) or [])[:MAX_RULES]
                                    if isinstance(r, str) and r.strip()] for k in ("counts", "not")}
+                for k, more in standing_rules(config.ASK_TERMS, self._fact).items():
+                    self._rules[k] = [*self._rules[k], *more][:MAX_RULES]
                 self.book.log(self.run, "fact", given=bool(self._fact), counts=len(self._rules["counts"]),
                               against=len(self._rules["not"]))
         return self._fact
@@ -2456,6 +2591,8 @@ class _Run:
             got = _plain(str(d.get("words") or ""), 120) if d["kind"] == "happened" else ""
         else:
             got = "" if answered else clause[:120]
+        said = d.get("money") if isinstance(d, dict) else None
+        self._money = said if isinstance(said, bool) else None
         got = happened(got)
         self.book.log(self.run, "condition", given=bool(got), first_answered=answered)
         return got
@@ -2474,8 +2611,9 @@ class _Run:
                           "only=excluded.only, joins=excluded.joins",
                           (self.run, s.sig, _j(s.header), s.use, _j(s.map), s.why, s.asked, s.origin,
                            _j(list(s.only)) if s.only else "",
-                           _j({"joins": s.joins, "kinds": s.kinds, "unclear": s.unclear, "headless": s.headless})
-                           if s.joins or s.kinds or s.unclear or s.headless else ""))
+                           _j({"joins": s.joins, "kinds": s.kinds, "unclear": s.unclear, "headless": s.headless,
+                               "party": s.party})
+                           if s.joins or s.kinds or s.unclear or s.headless or s.party else ""))
                 state = "included" if s.use in ("yes", "unsure") and s.map else "excluded"
                 for t in s.tables:
                     c.execute("UPDATE col_sources SET state=?, origin=?, why=? WHERE run=? AND sid=? AND "
@@ -2520,6 +2658,7 @@ class _Run:
                     self._apply(s, again[s.sig])
                     s.map, s.asked = s.map or mp, 2
             self._alike(todo)
+            self._not_done(todo)
             for s in todo:
                 if s.use == "unsure" and not s.map:
                     s.map = auto_map(s.header, self.spec.fields)
@@ -2533,7 +2672,8 @@ class _Run:
         extra = d[4] if len(d) > 4 else {}
         s.joins, s.kinds = dict(extra.get("joins") or {}), dict(extra.get("kinds") or {})
         s.unclear = dict(extra.get("unclear") or {})
-        s.headless = bool(extra.get("headless"))
+        s.headless, s.empty = bool(extra.get("headless")), bool(extra.get("empty"))
+        s.party = [int(c) for c in extra.get("party") or []]
 
     def _alike(self, sigs: list[SigInfo]) -> None:
         """Tables with nearly the same columns (copies of one sheet for other months) hold the same kind of rows:
@@ -2548,7 +2688,7 @@ class _Run:
                 continue
             weight: Counter = Counter()
             for s in m:
-                weight[s.use or "no"] += max(1, s.n_rows)
+                weight[s.use or "no"] += 0 if s.empty else max(1, s.n_rows)      # a reply that says nothing has no vote
             (use, n1), *rest = weight.most_common()
             if rest and rest[0][1] == n1:
                 use = "unsure"
@@ -2563,6 +2703,8 @@ class _Run:
                     mp = {**{f: pr[ci] for f, ci in donor.map.items() if ci in pr}, **(s.map or {})}
                     if only is None and donor.only is not None and donor.only[0] in pr:
                         only = (pr[donor.only[0]], *[list(x) if x is not None else None for x in donor.only[1:]])
+                    if not s.party and s.use != "yes" and donor.party:
+                        s.party = [pr[c] for c in donor.party if c in pr]
                     if not joins and donor.joins:
                         joins = {f: [pr[c] for c in cs if c in pr] for f, cs in donor.joins.items()
                                  if all(c in pr for c in cs)}
@@ -2573,6 +2715,36 @@ class _Run:
                 changed += 1
         if changed:
             self.book.log(self.run, "alike", changed=changed)
+
+    def _not_done(self, sigs: list[SigInfo]) -> None:
+        """A used table with no status column named, though one of its columns says on many rows that it did not
+        happen ("Rejected", "Went for next round"): those rows are left out. A table that is used only because it
+        meets a rule (it names a party) shows steps before the fact then, so its other rows are for a look; one with
+        a column that records the act keeps them."""
+        if not self.fact():
+            return
+        for s in sigs:
+            if s.use not in ("yes", "unsure") or s.only is not None or not s.map or header_is_data(s.header):
+                continue
+            seen: list[Counter] = [Counter() for _ in s.header]
+            n = 0
+            for t in s.tables:
+                for _no, _role, cells in self._table_rows(t, limit=VALUES_ROWS - n, roles=("data",)):
+                    n += 1
+                    for i, c in enumerate(list(cells)[:len(s.header)]):
+                        if i not in s.map.values():
+                            seen[i][fold_value(c)] += 1
+                if n >= VALUES_ROWS:
+                    break
+            hits = [(sum(k for v, k in c.items() if _NOT_DONE.search(v)), i) for i, c in enumerate(seen)]
+            most, i = max(hits, default=(0, 0))
+            if most < 3 or most < NOT_DONE_SHARE * n:
+                continue
+            no = sorted(v for v in seen[i] if _NOT_DONE.search(v))
+            yes = [] if RULE_MET in (s.why or "") else sorted({"", *(v for v in seen[i] if not _NOT_DONE.search(v))})
+            s.only = (i, yes, no)
+            s.why = _clip(f"{s.why} (column {i + 1} says on {most} of {n} rows that it did not happen)", 300)
+            self.book.log(self.run, "not_done", rows=n, said=most)
 
     # -------------------------------------------------------------------------------------------- c: sheet rows
     def _read_tables(self) -> None:
@@ -2619,6 +2791,11 @@ class _Run:
                     left_out["unclear_value"] += 1
                     look = (f"its {_clip(shown_columns(t.header)[oc], 40)} is \"{v}\": it cannot be told whether that "
                             "means it") if v else f"its {_clip(shown_columns(t.header)[oc], 40)} is empty"
+                elif s.party and all(_NO_VALUE.fullmatch(" ".join(str(
+                        cells[c] if c < len(cells) and cells[c] is not None else "").split()) or "-") for c in s.party):
+                    left_out["no_party"] += 1
+                    look = "its row names no " + " or ".join(
+                        _clip(shown_columns(t.header)[c], 40) for c in s.party[:3]) + ", which the user's rule asks for"
                 vals: dict[str, str] = {}
                 for f, ci in s.map.items():
                     parts = [cells[c] if c < len(cells) else "" for c in [ci, *s.joins.get(f, [])]]
@@ -3614,6 +3791,7 @@ class _Run:
                 flipped.append(s)
             else:
                 s.why = (s.why + " (checked again)").strip()
+        self._not_done(flipped)
         self._save_sigs(chosen)
         before = self._n_drafts()
         if flipped:
@@ -3733,7 +3911,9 @@ class _Run:
                 look_recs, _one = one_per_records(look_recs, one_per, self.spec.fields, one_ent, eo, apart_on,
                                                   is_name)
                 # a record of the main set already has this one: its unclear rows add nothing to look at
-                names = [r.values.get(one_per) for r in recs]
+                # (every spelling its rows use counts, not only the one shown)
+                names = [v for r in recs for v in dict.fromkeys([r.values.get(one_per), *(
+                    m.vals.get(one_per) for m in r.members)])]
                 both, _amb = same_groups(names + [r.values.get(one_per) for r in look_recs], names=is_name)
                 found = {i - len(names) for g in both if any(j < len(names) for j in g) for i in g if i >= len(names)}
                 rstats["look_of_found"] = len(found)
@@ -3781,6 +3961,7 @@ class _Run:
                 rstats["look_why"] = dict(Counter(next((k for k, v in LOOK_KINDS.items()
                                                         if v == look_why.get(id(r))), "row") for r in look_recs))
         rstats["look_records"] = len(look_recs)
+        rstats["shared_address"] = self._shared_addresses(recs)
         rstats["other_size"] = self._one_kind_of_number(recs, sig_of, set(one_ent)) if one_per and not eo else 0
         enrich = self._enrich(recs)
         rows = [self._row(r) for r in recs]
@@ -3821,6 +4002,23 @@ class _Run:
                        look_result=linfo.name if linfo else None, look_records=len(look_recs),
                        events_result=rstats.get("events_set"), events_records=rstats.get("events_rows", 0),
                        unread_files=[f"{n} ({why})" for n, why in self._unreadable_names()])
+
+    def _shared_addresses(self, recs: list["Record"]) -> int:
+        """Emails of named records that are a shared mailbox (payroll@, hr@): kept, marked in the cell and counted in
+        words, because such an address is a company's, not that person's own."""
+        from .preindex import ROLE_LOCALS            # here: preindex is heavy and imports much
+        c, n = named_contact(self.spec), 0
+        if not (c.get("name") and c.get("email")):
+            return 0
+        for r in recs:
+            v = str(r.values.get(c["email"]) or "").strip().casefold()
+            if "@" in v and v.split("@", 1)[0] in ROLE_LOCALS | _SHARED_LOCALS:
+                cell = dict(r.cells.get(c["email"]) or {})
+                cell["note"] = "; ".join(x for x in (cell.get("note"), "a shared mailbox of a company, so probably "
+                                                                       "not this person's own address") if x)
+                r.cells[c["email"]] = cell
+                n += 1
+        return n
 
     def _one_kind_of_number(self, recs: list["Record"], sig_of: Callable, skip: set) -> int:
         """A money field of a record joined from several sheets takes its newest value; but 12400 under "Total" and
@@ -4568,6 +4766,9 @@ class _Run:
             lines.append(f"Rows that name nothing: {rstats['nameless']:,} (no {self._once or 'name'}, only dates or "
                          "numbers, or a column heading in its place): in no list; they stay in sheet_rows. Say how "
                          "many in a few words.")
+        if (rstats or {}).get("shared_address"):
+            lines.append(f"Emails that are a company's shared mailbox (payroll@, hr@): {rstats['shared_address']:,}, "
+                         "marked in their cells; probably not the person's own. Say so in a few words.")
         if self.ctx.call is not None and self._fact == "" and t["used"]:
             lines.append(NO_CONDITION)
         if (rstats or {}).get("events_set"):

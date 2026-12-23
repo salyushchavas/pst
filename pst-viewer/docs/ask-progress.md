@@ -936,4 +936,28 @@ $10.30 offer to read all emails.
   neither, not checked one by one. Emails were not read in these replays.
 - Tried and removed: giving the terms to the step that reads the condition. It took no rule from them and made "list
   all vendors" a condition.
-- **Not done:** the whole question has not been run again with the real AI after these fixes (about $0.11).
+
+## What counts as proof (2026-12-23, about $0.18 of AI)
+
+The owner's whole question was run again with the real AI on a clean copy, at the site's own limit ($0.135, 141 s): 200
+rows, no blank names, nobody twice. Checked row by row against the attachments, about 26 rows were wrong and 174 more sat
+under "needs a look". Each cause was fixed in code, by a rule that knows no business:
+- **The office's rules now act as rules.** Sentences of `PSTV_ASK_TERMS` such as "X counts as placed", "Placed means ..." and
+  "... never placed" are read in code and sent to the table step as the user's own rules, only for a list about that
+  same fact. Before, the AI saw them as background and often answered "no column shows it".
+- **The party a rule asks for is looked for in every row**, not only in the headings: 34 people of payroll sheets whose
+  vendor cell is blank go to "needs a look", with that reason.
+- **Money is no proof** of a fact that is not about money: name-and-incentive sheets listed the people who made the sales.
+  The condition step now also says whether the fact is about money. A tally per person ("Placements: 4") is no proof either.
+- **A bare Yes under no heading is no proof.** On a sheet with no heading row it answered "would relocate".
+- **"Rejected", "Waiting", "next round"** in many rows of one column: those rows are left out, and the other rows of a sheet
+  used only by a rule go to "needs a look" (interview sheets).
+- **An empty reply is asked again.** One request answered "cannot tell" for all 12 of its tables; that outvoted the
+  copies of the same payroll the AI did read. It has no vote now.
+- Sheets with no name column are not used for a list of people. Shared mailboxes (payroll@, hr@) are marked.
+- **Result, replaying the saved real answers ($0.049 for the 36 layouts that were wrong or unsure):** 204 rows. All 150
+  people the attachments show as placed are there. The checked list used before had 169: 17 of them only have interview
+  rows and 2 are marked not productive with no start date, so that list was wrong, not the app. No recruiter, bench, interview-only or name-only row is left in it; 54 rows
+  are under "needs a look" (one person was in both lists, under another spelling of the name: fixed). About 47 rows are not on the checked list and were not proved right or wrong one by one.
+- Tried and removed: a line telling the AI that interviews meet no rule. It changed nothing; the code rule does it.
+- **Not done:** the whole question has not been run again with the real AI after these fixes (about $0.14).
