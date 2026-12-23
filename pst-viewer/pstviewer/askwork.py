@@ -24,13 +24,29 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from . import agentadapters, askreadall, charts, chatmemory, config, indexdb, memory, readability, workspace
+from . import (agentadapters, askreadall, charts, chatmemory, config, indexdb, memory, readability, tablecheck,
+               units, workspace)
 
 log = logging.getLogger("pstviewer.askwork")
 
 TOOLS = ("sql", "python", "collect", "read_all", "chart", "make_file", "recall", "fetch", "forget", "unread")
 NOT_AVAILABLE = agentadapters.NOT_AVAILABLE
 NOT_RUN = "Not run yet:"            # an estimate: the step waits for the user's Continue (an APP NOTE)
+# the user's message asks to see a table (again): its table is drawn even when an earlier answer drew it
+_ASKS_TABLE = re.compile(r"(?i)\b(?:tables?|tabular|lists?|show|again|excel|xlsx|csv|pdf|sheets?|spreadsheet|files?|"
+                         r"rows?|columns?|download|export)\b")
+SAME_TABLE = "(The table is in the answer above.)"
+CHECK_ROWS = 3000                   # rows of a saved result the app checks (tablecheck) before it is shown
+HIDE_ROWS = 20_000                  # rows read to tell a column of the app's own numbers (the chat leaves it out)
+NOTE_IDS = ("This result has a column of the app's own email or file numbers (named in the RESULT's last lines). "
+            "People read \"email id\" as an email address: the chat and its files leave that column out (each row "
+            "opens its email). Name columns in the user's words (Name, Email, Amount ...).")
+NOTE_MONEY = ("A money column holds a number its email writes only as a number naming something (an invoice, order "
+              "or reference number), never as money: see the RESULT's last lines. Take the amount the email writes "
+              "as money, run the query again and show only the fixed result.")
+NOTE_LOOK = ("Other emails read like the ones this result came from and are not in it (the RESULT's last lines): "
+             "records of the same kind for other people or periods, or later replies. Before answering, read or "
+             "query them and add what belongs; leave out only those the question does not ask for.")
 MARKER = re.compile(r"^[ \t]*\[\[(table|chart|file):([A-Za-z0-9_.-]{1,64})\]\][ \t]*$", re.M)
 BLOCK_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}")     # a block id a marker may name (docs/ask-answer-contract.md)
 SORT_IN_SQL_ROWS = 200_000          # make_file sorts and splits in memory: past this, the AI sorts in SQL (NOTES-artifacts)
@@ -359,9 +375,11 @@ class AgentWork:
                 name = str(calc.outputs[0].get("name") or "")
                 if self.ws.info(name) is not None:
                     self._show_table_note(name)
-                    self.remember_step("sql", args, {"reused": calc.ref, "result": name}, preview=calc.stdout)
+                    checks = self._table_checks(name)
+                    stdout = calc.stdout + ("\n" + checks if checks else "")
+                    self.remember_step("sql", args, {"reused": calc.ref, "result": name}, preview=stdout)
                     return f"(The same query over the same data was run before: its result {name} is reused.)\n" \
-                           + calc.stdout
+                           + stdout
         self._label("Running a query…")
         started = time.monotonic()
         res = workspace.run_sql(self.ws, query, save_as=save_as, title=title, mask=self.mask, ask=self.ask,
@@ -381,12 +399,160 @@ class AgentWork:
             self._label("Running a query…", rows=int(res.info.n_rows))
         for note in getattr(res, "notes", None) or []:
             self.app.append(note)               # the app's own notes on the data read (outside DATA)
-        self.remember_step("sql", args, {"text": res.text, "result": name}, preview=res.text)
-        return res.text
+        checks = self._table_checks(name) if name else ""
+        text = res.text + ("\n" + checks if checks else "")
+        self.remember_step("sql", args, {"text": text, "result": name}, preview=text)
+        return text
 
     def _show_table_note(self, name: str) -> None:
         self.app.append(f"Saved as {name}. To show it, put [[table:{name}]] on a line of its own in your reply: "
                         "the app draws every row from the saved result; never retype its rows.")
+
+    # ------------------------------------------------------------------------------------------ checks of a table
+    def _exists(self, n: int) -> bool:
+        """Is n an email of this mailbox (cached)?"""
+        cache = self.__dict__.setdefault("_exists_cache", {})
+        if n not in cache:
+            try:
+                cache[n] = self.conn.execute("SELECT 1 FROM items WHERE id = ?", (int(n),)).fetchone() is not None
+            except (sqlite3.Error, OverflowError, AttributeError):
+                cache[n] = False
+        return cache[n]
+
+    def _email_text(self, i: int, cache: dict) -> str:
+        """An email's subject, text and its attachments' text, as the checks read it (cached per check)."""
+        if i in cache:
+            return cache[i]
+        text = ""
+        try:
+            r = self.conn.execute("SELECT subject, body_kind, raw_html, body_html, body_text, body_full FROM items "
+                                  "WHERE id = ?", (int(i),)).fetchone()
+            if r is not None:
+                text = f"{r['subject'] or ''}\n{units.email_body(r)}"
+                if indexdb.has_index(self.conn):
+                    for (t,) in self.conn.execute("SELECT t.text FROM attachments a JOIN ix.att_text t ON "
+                                                  "t.blob = a.blob WHERE a.item_id = ?", (int(i),)):
+                        text += "\n" + (t or "")
+                        if len(text) > 400_000:
+                            break
+        except (sqlite3.Error, OverflowError, AttributeError, TypeError) as e:
+            log.info("check: email text not read: %s", type(e).__name__)
+        cache[i] = text[:400_000]
+        return cache[i]
+
+    def _subjects(self) -> list[tuple[int, str, str]]:
+        """(id, date, subject) of every email of the mailbox, read once per ask (the look-alike check)."""
+        got = self.__dict__.get("_subjects_cache")
+        if got is None:
+            try:
+                got = [(int(r[0]), str(r[1] or ""), str(r[2] or "")) for r in self.conn.execute(
+                    f"SELECT i.id, i.date, i.subject FROM items i WHERE {indexdb.eligible_sql('i')}")]
+            except (sqlite3.Error, AttributeError) as e:
+                log.info("check: subjects not read: %s", type(e).__name__)
+                got = []
+            self.__dict__["_subjects_cache"] = got
+        return got
+
+    def _row_emails(self, r: workspace.Row, id_cols: list[int]) -> list[int]:
+        """The emails a saved row comes from: its email refs, the emails carrying its file refs, else the number in
+        a column of the app's own email numbers."""
+        ids = workspace.email_ids(r.src)
+        if not ids and any(isinstance(x, str) and x[:2] in ("f:", "s:") for x in r.src):
+            try:
+                ids = workspace.source_emails(self.conn, r.src)[:21]
+            except (sqlite3.Error, AttributeError):
+                ids = []
+        if not ids:
+            for k in id_cols:
+                n = tablecheck._whole(r.values[k]) if k < len(r.values) else None
+                if n is not None and self._exists(n):
+                    return [n]
+        return list(ids)
+
+    def _hidden_columns(self, name: str, info, rows: list | None = None) -> list[int]:
+        """The columns of a saved result holding only the app's own numbers for each row's source (tablecheck)."""
+        if rows is None:
+            rows = []
+            for r in self.ws.iter_rows(name):
+                rows.append(r)
+                if len(rows) >= HIDE_ROWS:
+                    break
+        return tablecheck.ref_columns(list(info.columns), [(r.values, r.src) for r in rows], self._exists)
+
+    def _money_note(self, name: str, info, hide: list[int]) -> str:
+        """Under a table shown: its money cells whose number the email writes only as a number naming something
+        (the check the AI was told of when the result was saved; said again here when it was shown unfixed)."""
+        mc = self.__dict__.get("_money_cache", {}).get(name)
+        if mc is None:
+            try:
+                rows = []
+                for r in self.ws.iter_rows(name):
+                    rows.append(r)
+                    if len(rows) >= CHECK_ROWS:
+                        break
+                cache: dict = {}
+                mc = tablecheck.money_findings(list(info.columns), [(r.n, r.values, self._row_emails(r, hide))
+                                                                    for r in rows],
+                                               lambda i: self._email_text(i, cache))
+            except Exception as e:          # noqa: BLE001 - no check, no note
+                log.info("money check not made: %s", type(e).__name__)
+                return ""
+        if not mc.wrong:
+            return ""
+        first = mc.wrong[0]
+        n = len(mc.wrong)
+        return (f"Check: {n:,} amount{'s' if n != 1 else ''} may be the wrong number (row {first.row}: "
+                f"{_clip_text(first.value, 30)} is written in its email only as a number naming something, not as "
+                f"money{'; and ' + format(n - 1, ',') + ' more' if n > 1 else ''}).")
+
+    def _table_checks(self, name: str) -> str:
+        """The app's checks of a result just saved (tablecheck), before the AI shows it: lines for its RESULT (data
+        from the mailbox, masked) and an APP NOTE each for what to do. "" when nothing is found or the result cannot
+        be read. A check that fails is left out, never the step."""
+        try:
+            info = self.ws.info(name)
+            if info is None or not info.n_rows:
+                return ""
+            cols = list(info.columns)
+            rows = []
+            for r in self.ws.iter_rows(name):
+                rows.append(r)
+                if len(rows) >= CHECK_ROWS:
+                    break
+            lines, notes = [], []
+            hide = self._hidden_columns(name, info, rows)
+            if hide:
+                lines.append("Columns holding only the app's own numbers for each row's email or file: "
+                             + ", ".join(f'"{_clip_text(cols[k], 60)}"' for k in hide) + ".")
+                notes.append(NOTE_IDS)
+            emails_of = [(r.n, r.values, self._row_emails(r, hide)) for r in rows]
+            cache: dict = {}
+            mc = tablecheck.money_findings(cols, emails_of, lambda i: self._email_text(i, cache))
+            self.__dict__.setdefault("_money_cache", {})[name] = mc
+            if mc.wrong:
+                parts = []
+                for f in mc.wrong[:4]:
+                    said = f"; that email writes as money: {', '.join(f.amounts[:6])}" if f.amounts else ""
+                    parts.append(f"row {f.row}'s {_clip_text(f.column, 40)} {_clip_text(f.value, 30)} is in email "
+                                 f"#{f.email} only as a number naming something (\"…{_clip_text(f.around, 110)}…\"), "
+                                 f"never as money{said}")
+                more = f" ({len(mc.wrong) - 4:,} more like it)" if len(mc.wrong) > 4 else ""
+                lines.append(f"Check of the money cells ({len(mc.wrong):,} of {mc.checked:,} wrong): "
+                             + "; ".join(parts) + more + ".")
+                notes.append(NOTE_MONEY)
+            sources = {i for _, _, ids in emails_of for i in ids}
+            look = tablecheck.lookalikes(sources, self._subjects()) if sources else []
+            if look:
+                shown = "; ".join(f'#{i} {d[:10]} "{_clip_text(s, 90)}"' for i, d, s in look[:6])
+                lines.append(f"{len(look):,} other email{'s' if len(look) != 1 else ''} read like this result's emails "
+                             f"but {'are' if len(look) != 1 else 'is'} not in it: {shown}"
+                             + (f"; and {len(look) - 6:,} more" if len(look) > 6 else "") + ".")
+                notes.append(NOTE_LOOK)
+            self.app.extend(notes)
+            return self.mask("\n".join(lines)) if lines else ""
+        except Exception as e:              # noqa: BLE001 - a check that cannot run leaves the step as it is
+            log.info("check of a saved result not made: %s", type(e).__name__)
+            return ""
 
     # ------------------------------------------------------------------------------------------ python
     def t_python(self, args: dict) -> str:
@@ -422,6 +588,9 @@ class AgentWork:
         names = [getattr(i, "name", "") for i in out.results if getattr(i, "name", "")]
         for n in names:
             self._show_table_note(n)
+            checks = self._table_checks(n)
+            if checks:
+                lines.append(f"Checks of {n}:\n{checks}")
         specs = [dict(c) for c in out.charts if isinstance(c, dict)]
         lines += self._charts_of(specs, names)
         if not out.trusted:
@@ -772,17 +941,90 @@ class AgentWork:
             return
         flags = (info.stats or {}).get("flags") or {}
         skip = own_sno_column(self.ws, name, info)
-        self.blocks["tables"][name] = {"title": info.title or info.name, "columns": list(info.columns)[skip:],
+        try:
+            hide = [k for k in self._hidden_columns(name, info) if k >= skip]
+        except Exception as e:              # noqa: BLE001 - a table that cannot be read keeps every column
+            log.info("hidden columns not found: %s", type(e).__name__)
+            hide = []
+        cols = list(info.columns)
+        self.blocks["tables"][name] = {"title": info.title or info.name,
+                                       "columns": [c for k, c in enumerate(cols) if k >= skip and k not in hide],
                                        "total": int(info.n_rows),
                                        "flags": {k: int(flags.get(k) or 0) for k in ("by_name", "conflict",
                                                                                      "unverified")},
                                        "coverage": coverage or None, "auto": bool(auto)}
         if skip:
             self.blocks["tables"][name]["skip"] = 1     # the AI's own 1, 2, 3 column: the chat's S.No stands for it
-        notes = [x for x in (info.note or "cut at the safety cap" if info.truncated else "", note) if x]
+        if hide:
+            # the app's own email or file numbers: each row opens its email; people read "email_id 12" as a broken
+            # address (results_page and the table's files leave these columns out)
+            self.blocks["tables"][name]["hide"] = [cols[k] for k in hide]
+        notes = [x for x in (info.note or "cut at the safety cap" if info.truncated else "", note,
+                             self._money_note(name, info, hide)) if x]
         if notes:
             self.blocks["tables"][name]["note"] = " ".join(notes)
         self._save_blocks()
+
+    def earlier_tables(self) -> set[str]:
+        """The saved results the earlier answers of this chat drew as tables (by name), newest ask first."""
+        from .askstore import AskStore
+        names: set[str] = set()
+        here, seen = self.ask_dir, set()
+        earlier = self.get("earlier_ask", None)
+        for _ in range(50):
+            if not isinstance(earlier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", earlier) or earlier in seen:
+                break
+            seen.add(earlier)
+            d = here.parent / earlier
+            if not (d / "ask.db").exists():
+                break
+            try:
+                with AskStore(d) as st:
+                    answer = st.get("answer")
+                    earlier = st.get("earlier_ask")
+            except Exception as e:          # noqa: BLE001 - an earlier ask that cannot be read: nothing known of it
+                log.info("earlier ask not read: %s", type(e).__name__)
+                break
+            tables = ((answer or {}).get("blocks") or {}).get("tables") if isinstance(answer, dict) else None
+            for bid, block in (tables or {}).items() if isinstance(tables, dict) else ():
+                if isinstance(block, dict):
+                    names.add(str(block.get("name") or bid))
+        return names
+
+    def drop_repeats(self, text: str) -> str:
+        """A reply's table markers naming a saved result an earlier answer of this chat already drew: the same table
+        again under a follow-up ("so he did not reply?") reads as no answer at all, so the marker becomes a line
+        saying it is above. Kept when the user's message asks for a table, list or file, and when the reply would
+        hold nothing else."""
+        asked = str(self.get("shown", "") or self.get("request", "") or "")
+        if _ASKS_TABLE.search(asked) or not any(k == "table" for k, _ in markers(text)):
+            return text
+        before = self.earlier_tables()
+        if not before:
+            return text
+        catalog = None
+
+        def name_of(bid: str) -> str:
+            nonlocal catalog
+            m = re.fullmatch(r"rs_(\d+)", bid)
+            if not m:
+                return bid
+            if catalog is None:
+                catalog = {i.id: i.name for i in self.ws.catalog()}
+            return catalog.get(int(m.group(1)), bid)
+
+        out, dropped = [], 0
+        for line in text.split("\n"):
+            m = MARKER.fullmatch(line)
+            if m and m.group(1) == "table" and name_of(m.group(2)) in before:
+                dropped += 1
+                if dropped == 1:
+                    out.append(SAME_TABLE)
+                continue
+            out.append(line)
+        new = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+        words = [x for x in segments(new) if isinstance(x, str) and x.strip() and x.strip() != SAME_TABLE]
+        return new if dropped and words else text
 
     def answer_blocks(self, text: str) -> dict:
         """The blocks the answer shows: tables its markers name (any saved result of the chat) and those collect made
@@ -1002,6 +1244,13 @@ def own_sno_column(ws, name: str, info) -> int:
     return 1 if askagent.own_sno(cols[0], first) else 0
 
 
+def hidden_columns(block: dict) -> set[str]:
+    """The columns of a table block the chat and its files leave out: the app's own email or file numbers
+    (AgentWork._add_table; an answer made before this has none)."""
+    got = (block or {}).get("hide")
+    return {c for c in got if isinstance(c, str)} if isinstance(got, list) else set()
+
+
 def results_page(session_dir: Path, ask_dir: Path, answer: dict, rs: str, offset: int = 0, limit: int = 500) -> dict | None:
     """One page of a table block's rows, as the contract gives them: cells (text), a flag per cell, the source
     emails of each cell and the one email a row click opens (its newest source email). None when the answer has no
@@ -1011,6 +1260,7 @@ def results_page(session_dir: Path, ask_dir: Path, answer: dict, rs: str, offset
     if not isinstance(block, dict):
         return None
     name = str(block.get("name") or rs)
+    hide = hidden_columns(block)
     offset, limit = max(0, int(offset)), max(1, min(int(limit), MAX_PAGE))
     ws = workspace.Workspace.for_ask(Path(ask_dir), create=False)
     if ws is None:
@@ -1036,6 +1286,13 @@ def results_page(session_dir: Path, ask_dir: Path, answer: dict, rs: str, offset
                 also.append([_cell(x) for x in entry.get("also") or []])
                 notes.append(str(entry.get("note") or ""))
             own = workspace.source_emails(mail, r.src) if r.src else []
+            if not own:
+                # no refs: a column of the app's own email numbers (left out below) still opens the row's email
+                for k, col in enumerate(page.columns):
+                    n = tablecheck._whole(r.values[k]) if col in hide and k < len(r.values) else None
+                    if n is not None:
+                        own = [n]
+                        break
             row = {"cells": cells, "flags": flags, "items": items, "item": own[0] if own else None}
             if any(also):
                 row["also"] = also          # the other values of a conflict cell (docs/ask-answer-contract.md)
@@ -1043,12 +1300,14 @@ def results_page(session_dir: Path, ask_dir: Path, answer: dict, rs: str, offset
                 row["notes"] = notes        # what a cell's evidence says about it (a copy, a total kept ...)
             rows.append(row)
         skip = 1 if block.get("skip") == 1 and len(page.columns) > 1 else 0
-        if skip:
+        keep = [k for k, c in enumerate(page.columns) if k >= skip and c not in hide]
+        if len(keep) < len(page.columns):
             for row in rows:
                 for key in ("cells", "flags", "items", "also", "notes"):
                     if isinstance(row.get(key), list):
-                        row[key] = row[key][1:]
-        return {"columns": list(page.columns)[skip:], "total": int(page.total), "offset": offset, "rows": rows}
+                        row[key] = [row[key][k] for k in keep if k < len(row[key])]
+        return {"columns": [page.columns[k] for k in keep], "total": int(page.total), "offset": offset,
+                "rows": rows}
     finally:
         mail.close()
         ws.close()

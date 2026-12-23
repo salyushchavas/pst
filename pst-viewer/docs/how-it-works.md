@@ -275,10 +275,27 @@ After a query over the spreadsheet views runs, the app adds its own notes as APP
 
 `unread` names the files it could not read (up to 8 for each reason).
 
+**Checks of every saved table** (`tablecheck.py`, no AI). After any `sql` or `python` result is saved, the app
+checks it before the AI shows it. What it finds goes into the RESULT (as data, masked), and an APP NOTE says what
+to do:
+- **The app's own numbers.** A column that holds only each row's own email number or file id (an `email_id` of
+  12, 13, 14). People read "email id" as an email address, and each row already opens its email, so the chat and
+  the table's Excel/PDF leave that column out.
+- **Money.** A cell of a money column (amount, total, fee, rate, balance…) whose number its own email writes only
+  as a number naming something ("Invoice Number: 2207"), never as money ("$900"). The AI is told the amounts that
+  email does write. If the table is shown unfixed anyway, a note under it says which amount may be wrong. A number
+  the emails don't write at all may be a sum, so it is only counted. At most 400 emails are read per check.
+- **Look-alike emails left out.** Other emails whose subject reads like the table's source emails (another
+  person's invoice reminder, a later reply) and that are not in the table, newest first. The AI reads or queries
+  them and adds what belongs, or leaves out what the question doesn't ask for.
+
 **What the answer shows.** A block marker written inside a sentence (`… is 289,000. [[table:totals]]`) is moved
 onto a line of its own, so the table is drawn. Otherwise the user would see the marker as typed. The AI's narrow
 no-break spaces and non-breaking hyphens are shown as plain ones, so a copied name or date matches in Excel and in
-search. En dashes and minus signs stay as written.
+search. En dashes and minus signs stay as written. A follow-up's reply is not drawn with a table that an earlier
+answer of the chat already drew ("so he didn't reply?" gets words); a line says the table is above. The table is
+drawn again when the user's message asks for a table, list or file, or when the reply holds nothing else. The AI
+is told to answer in words first and draw a table only for a list of several records.
 
 ### 7.4 Memory (`memory.py`, `chatmemory.py`)
 

@@ -1001,6 +1001,12 @@ def _result_blocks(store: AskStore, bid: str, block: dict, limit: int | None) ->
             last = page.rows[-1].n
     finally:
         ws.close()
+    hide = askwork.hidden_columns(block)
+    if hide:
+        # the app's own email or file numbers, left out as the chat leaves them out (askwork._add_table)
+        keep = [k for k, c in enumerate(columns) if c not in hide]
+        columns, rows = [columns[k] for k in keep], [[r[k] for k in keep if k < len(r)] for r in rows]
+        checks = [c for c in checks if c[1] not in hide]
     t = _make_table(columns, rows, title=title, total=info.n_rows, own=block.get("skip") == 1)
     out: list = [t]
     if t.total > len(t.rows):

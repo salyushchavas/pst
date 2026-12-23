@@ -871,3 +871,20 @@ Real AI runs over the made-up worlds and the benchmark mailbox. Results and cost
   - order, batch-mates and position show no effect beyond that noise;
   - two reads plus a third for disagreements gave no gain (81.8% against 82.6% for one read).
 - Round total $0.914 of the approved $1.
+
+## Table checks and words-first follow-ups (2026-12-23, no AI cost)
+
+Found by the owner on the live site: an "invoices paid" list whose third amount was the invoice's number (2207,
+not $900), whose `email_id` column showed the app's email numbers (read as a broken address), which left out a
+second person's invoice reminders, and a follow-up ("so he didn't reply?") answered with the same table again.
+- **Checks of every saved table** (`tablecheck.py`, no AI): a column of the rows' own email numbers is left out of
+  the chat and its files; a money cell whose email writes the number only as a reference number is told to the AI
+  (with the amounts that email does write) and noted under the table if shown unfixed; other emails that read
+  like the table's emails and are not in it are named to the AI.
+- **Words first.** The AI answers in words and draws a table only for a list; a follow-up is not drawn with a table
+  an earlier answer drew unless the user asks for a table, list or file.
+- Replayed on the owner's mailbox with a scripted AI: all three checks fire on the exact table; the follow-up gets
+  words. Real-AI behaviour not measured (no paid run).
+- Noticed, not changed: the `emails` view's `body` is the plain text Outlook keeps, where an HTML table is
+  flattened column by column (headings first, then the values), so "the number after the table" is easy to take
+  wrongly. The money check reads the email as the chat shows it ("Header: value" rows).
