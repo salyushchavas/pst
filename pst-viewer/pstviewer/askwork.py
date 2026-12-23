@@ -469,6 +469,15 @@ class AgentWork:
                     return [n]
         return list(ids)
 
+    @staticmethod
+    def _unproved(columns: list[str], r: workspace.Row) -> list:
+        """A row's values for the money check, without those read from a spreadsheet's own cell: there the column's
+        heading says what the number is. (Its email's text writes the same cell bare, which read as "not money".)"""
+        def cell_of_a_sheet(c: str) -> bool:
+            src = ((r.cells or {}).get(c) or {}).get("src") if isinstance(r.cells, dict) else None
+            return bool(src) and all(isinstance(x, str) and x.startswith("s:") for x in src)
+        return [None if cell_of_a_sheet(c) else v for c, v in zip(columns, r.values)]
+
     def _hidden_columns(self, name: str, info, rows: list | None = None) -> list[int]:
         """The columns of a saved result holding only the app's own numbers for each row's source (tablecheck)."""
         if rows is None:
@@ -491,8 +500,8 @@ class AgentWork:
                     if len(rows) >= CHECK_ROWS:
                         break
                 cache: dict = {}
-                mc = tablecheck.money_findings(list(info.columns), [(r.n, r.values, self._row_emails(r, hide))
-                                                                    for r in rows],
+                mc = tablecheck.money_findings(list(info.columns), [
+                    (r.n, self._unproved(list(info.columns), r), self._row_emails(r, hide)) for r in rows],
                                                lambda i: self._email_text(i, cache))
             except Exception as e:          # noqa: BLE001 - no check, no note
                 log.info("money check not made: %s", type(e).__name__)
@@ -527,7 +536,8 @@ class AgentWork:
                 notes.append(NOTE_IDS)
             emails_of = [(r.n, r.values, self._row_emails(r, hide)) for r in rows]
             cache: dict = {}
-            mc = tablecheck.money_findings(cols, emails_of, lambda i: self._email_text(i, cache))
+            mc = tablecheck.money_findings(cols, [(r.n, self._unproved(cols, r), ids) for r, (_n, _v, ids) in
+                                                  zip(rows, emails_of)], lambda i: self._email_text(i, cache))
             self.__dict__.setdefault("_money_cache", {})[name] = mc
             if mc.wrong:
                 parts = []
@@ -681,7 +691,8 @@ class AgentWork:
                          "shown, but say in the answer that its records did not pass every check.")
             self.app.append(f"Every record is saved as {name} ({int(getattr(out, 'n_records', 0) or 0):,} rows) and is "
                             f"shown in full under your reply (or where you put [[table:{name}]]). Do not retype "
-                            "the rows; write your explanation or summary; compute totals with sql over it.")
+                            "the rows; write your explanation or summary; compute totals with sql over it. In your "
+                            "words call it the list, never by this saved name (the reader does not know it).")
             look = str(getattr(out, "look_result", "") or "")
             if look:
                 n_look = int(getattr(out, "look_records", 0) or 0)
@@ -689,7 +700,8 @@ class AgentWork:
                                 "kept apart, not confirmed: the column \"Kept apart because\" says why for each "
                                 "row. They are not in the list above; each row opens its source.")
                 self.app.append(f"{look} ({n_look:,} rows, needs a look) is shown under it, apart: say in the answer "
-                                "what it is and how many it holds, and never count its rows in the main list.")
+                                "what it is and how many it holds (call it the needs-a-look list, never its saved name), and "
+                                "never count its rows in the main list.")
             events = str(getattr(out, "events_result", "") or "")
             if events:
                 self.app.append(f"{events} holds every event of these records, one row each with only its own values "
@@ -707,8 +719,13 @@ class AgentWork:
             est = {"tokens": tokens,
                    "cost_usd": float(cost) if isinstance(cost, (int, float)) else config.ai_cost(tokens * 0.8, tokens * 0.2),
                    "seconds": int(tokens / max(1, self.tpm) * 60) if self.tpm else int(tokens / 4000 * 20)}
-            text += "\n" + self._ask_first(f"Reading the {left:,} sources collect has not read yet", est,
-                                           "collect", {**args, "continue": True})
+            if est["cost_usd"] <= config.ASK_OFFER_USD or args.get("everything") is True:
+                text += "\n" + self._ask_first(f"Reading the {left:,} emails and tables not read yet", est,
+                                               "collect", {**args, "continue": True})
+            else:           # nobody asked for that: a price for everything left is no next step
+                self.app.append(f"{left:,} emails or tables were not read (reading them all would cost about "
+                                f"${est['cost_usd']:.2f}). Do not offer that. Say in one sentence that they were not "
+                                "read, and that the user can name a person, company or period to look there.")
         self.remember_step("collect", args, {"text": text, "result": name, "coverage": cov}, preview=text)
         return text
 
@@ -730,6 +747,15 @@ class AgentWork:
         sc = askreadall.scope(self.conn, where, wargs, attachments=attachments, cpt=self.cpt,
                               room_tokens=self.room_tokens, order="newest" if args.get("order") == "newest" else "oldest")
         if not sc.units:
+            from . import askagent      # askagent imports this module: read it when it is needed
+
+            def count(q: str) -> int:
+                w, a = self.where(q)
+                return int(self.conn.execute(f"SELECT COUNT(*) FROM items i WHERE {w}", a).fetchone()[0])
+            line = askagent.word_counts_line(askagent.word_counts(query, count))
+            if line:
+                self.app.append(f"Nothing holds all of those words. {line} Read with the words that find emails, "
+                                "joined with OR, or other ways of writing them, before answering that there is none.")
             return "0 emails match that query: nothing to read. Change the query, or answer."
         est = askreadall.estimate(sc, tpm=self.tpm)
         if est["tokens"] > config.AGENT_AUTO_TOKENS:

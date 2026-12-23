@@ -888,3 +888,52 @@ second person's invoice reminders, and a follow-up ("so he didn't reply?") answe
 - Noticed, not changed: the `emails` view's `body` is the plain text Outlook keeps, where an HTML table is
   flattened column by column (headings first, then the values), so "the number after the table" is easy to take
   wrongly. The money check reads the email as the chat shows it ("Header: value" rows).
+- **Real check ($0.027 for the two questions):** the follow-up ("so he didn't reply?") was answered in words, rightly
+  (he replied, with the reason). The first question failed another way: the AI searched the word "paid", which no
+  email holds (they write "payment", "balance", "pending"), found nothing and said so. Fixed offline: a search or
+  read_all of several words that finds nothing now tells the AI how many emails each word finds alone ("paid 0,
+  amount 4, invoice 13"), and a single word that finds nothing is told the emails may write it other ways. A
+  further $0.0415 was spent by mistake (a test script imported another pack, which ran at import).
+
+## Preparing starts when the file is read (2026-12-23, no AI cost)
+
+- The index was started only when Ask was first opened. It now starts as soon as the file is read, while the person
+  looks at the mailbox (`PSTV_PREINDEX_EARLY`, on; not with an Ask access code). The work takes as long as before;
+  it is the wait after opening Ask that shrinks.
+- A mailbox with a question waiting is prepared before the others.
+- Not overlapped: reading needs the whole file, so it still starts after the upload.
+
+## A list that lost its condition (2026-12-23, about $0.13 of AI)
+
+Found by the owner on the live site: "list the people who are placed" gave 1,281 rows from 613 of 875 tables: every
+person of every spreadsheet, 567 rows with only a date, a number or an address, a form's labels as people, and a
+$10.30 offer to read all emails.
+- **Cause 1: no condition.** collect asks the AI once what must have happened to each record; an empty (or failed)
+  answer meant "none", and every table that lists people was taken. The live run's log cannot be seen, but a replay of
+  saved table answers with no condition gives nearly the same numbers (621 tables, 7,261 rows; live 613 and 7,511).
+  Now an empty answer is asked again another way when the words hold a condition; when neither request can be
+  answered, the words themselves are the condition; a list made with none says so. Emails are read with it too.
+- **Cause 2: the name rules were off.** They ran only when the AI said which field is the person's name. A field headed
+  "Name" beside an email or phone is now taken as one.
+- Rows that name nobody (blank name and only dates or numbers, or a column heading in its place) are counted in words,
+  in no list. A list offers to read the rest only up to `PSTV_ASK_OFFER_USD` ($1). The AI is told not to write the
+  app's own set names.
+- **Office terms** (`PSTV_ASK_TERMS`): the owner writes once what the office's words mean (client, vendor, whose a
+  personal address is); every question, table and email request gets them. The program itself knows no business.
+- **Real check of the owner's exact question** ($0.111, one run, with office terms, collect limited to 265,000 tokens;
+  the site's limit is 400,000): the condition held (317 of 875 tables) and no $10 offer was made, but the list was not
+  right yet: 438 rows for 174 people, and "107 amounts may be the wrong number", which was untrue.
+- **Fixed after it, checked by replaying that run's saved table answers (no AI):**
+  - one row per person: the AI had said "one per Email" and named no contact fields, and most rows have no email. The
+    name field is now found by its heading, so the list is one per Name: 159 rows for 159 people.
+  - an amount read from a spreadsheet's own cell is no longer doubted (its column heading says what it is).
+  - a newer sheet's total replaced an hourly rate. When two numbers under different headings are ten times
+    apart or more, the heading most of the list uses is shown and the cell says what the other source writes: 27
+    amounts changed. 17 amounts of 1,000 or more remain: no usual rate was found for those people.
+- **A sentence in the office terms finds the payroll people** ($0.009, the 13 refused layouts asked again): with "A
+  payroll row that names a vendor or a client counts as placed", 162 of the 169 people of a list checked by hand are
+  found (136 without it). The list has 230 rows: 171 on the checked list, 30 on its "needs a look" part, 29 on
+  neither, not checked one by one. Emails were not read in these replays.
+- Tried and removed: giving the terms to the step that reads the condition. It took no rule from them and made "list
+  all vendors" a condition.
+- **Not done:** the whole question has not been run again with the real AI after these fixes (about $0.11).

@@ -255,10 +255,19 @@ def system(size: Sizes) -> str:
     hold them; else the lookup SYSTEM (a paid plan's with _PAID_LOOKING_UP among the lookup rules). The same text
     for every request of a plan, so the prompt cache still serves it."""
     if full_tools(size):
-        return SYSTEM_FULL
+        return with_terms(SYSTEM_FULL)
     if size.steps <= _FREE_STEPS:
-        return SYSTEM
-    return SYSTEM.replace(_PAID_AT, _PAID_LOOKING_UP + _PAID_AT, 1)
+        return SYSTEM               # its small requests have no room for more
+    return with_terms(SYSTEM.replace(_PAID_AT, _PAID_LOOKING_UP + _PAID_AT, 1))
+
+
+TERMS_HEAD = ("OFFICE TERMS (written by this site's owner: what this office means by its words. Read questions and data by "
+              "them; the user's own message wins where it says otherwise; what a record itself states wins over a "
+              "general rule about addresses, and say so when it matters):\n")
+
+
+def with_terms(text: str) -> str:
+    return f"{text}\n\n{TERMS_HEAD}{config.ASK_TERMS}" if config.ASK_TERMS else text
 
 
 def schema() -> dict:
@@ -1423,10 +1432,20 @@ class Mailbox:
                             "words), or read those files.")
 
     def _none_found(self, query: str) -> None:
-        """0 found for several words, each of which an email must hold: said, with what may find some."""
+        """0 found for several words, each of which an email must hold: said, with what may find some and how
+        many emails each word finds alone (a word no email holds is said in other words there: "paid" in mail
+        that writes "payment", "balance", "pending")."""
         if _required_terms(query) >= 2:
+            def count(q: str) -> int:
+                where, args, _ = self._where(q)
+                return self._total(where, args)
+            line = word_counts_line(word_counts(query, count))
             self.app.append("Nothing holds all of those words: each plain word must be in the email. Fewer words, "
-                            "or words joined with OR, may find some.")
+                            "or words joined with OR, may find some." + (f" {line}" if line else "")
+                            + " A word no email holds may be written other ways: try them joined with OR.")
+        elif _required_terms(query) == 1:
+            self.app.append("No email holds that word. The emails may say it other ways (another form or words "
+                            "near it in meaning): search those joined with OR before answering that there is none.")
 
     # ---- tools
     def search(self, query: str, order: str = "best", page: int = 1, brief: bool = False) -> str:
@@ -2411,15 +2430,51 @@ def _negated(term: str) -> str:
 def _required_terms(query) -> int:
     """How many plain words (or phrases) an email must hold for the query to find it: not one OR'd, not one
     left out, not a filter."""
-    toks = [(m.group(1), m.group(2), m.group(4)) for m in _TERM.finditer(_plain_query(query))]
-    n = 0
+    return len(_required_spans(query)[1])
+
+
+def _required_spans(query) -> tuple[str, list[tuple[int, int]]]:
+    """The query as searched and the (start, end) of each plain word or phrase an email must hold (see
+    _required_terms)."""
+    text = _plain_query(query)
+    ms = list(_TERM.finditer(text))
+    toks = [(m.group(1), m.group(2), m.group(4)) for m in ms]
+    out = []
     for k, (neg, fld, word) in enumerate(toks):
         if neg or fld or word == "OR":
             continue
         if (k and toks[k - 1][2] == "OR") or (k + 1 < len(toks) and toks[k + 1][2] == "OR"):
             continue
-        n += 1
-    return n
+        out.append(ms[k].span())
+    return text, out
+
+
+def word_counts(query: str, count) -> list[tuple[str, int]]:
+    """A query of several required words that found nothing: each word alone, with the query's other parts
+    (filters, OR groups) kept, and how many emails it finds: (word as written, count). count(query) -> int, or
+    raises for a query the search box cannot read (that word is left out). At most 6 words."""
+    text, spans = _required_spans(query)
+    if len(spans) < 2:
+        return []
+    out = []
+    for k, (a, b) in enumerate(spans[:6]):
+        rest = text
+        for j, (c, d) in sorted(enumerate(spans), key=lambda x: -x[1][0]):
+            if j != k:
+                rest = rest[:c] + rest[d:]
+        try:
+            out.append((text[a:b], int(count(" ".join(rest.split())))))
+        except Exception:               # noqa: BLE001 - a word the search box cannot take alone is not counted
+            continue
+    return out
+
+
+def word_counts_line(counts: list[tuple[str, int]]) -> str:
+    """'Each word alone: invoice 21 emails, amount 12, paid 0.' ("" for none)."""
+    if not counts:
+        return ""
+    parts = [f"{w} {n:,} email{'s' if n != 1 else ''}" if i == 0 else f"{w} {n:,}" for i, (w, n) in enumerate(counts)]
+    return "Each word alone (with the query's other parts): " + ", ".join(parts) + "."
 
 
 _NAME_PART = re.compile(r"[A-Za-z][A-Za-z'’-]+")

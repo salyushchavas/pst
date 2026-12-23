@@ -312,6 +312,7 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_DOWNLOADS_DIR` | `dist/downloads` | desktop app downloads offered on the site |
 | `PSTV_LOG_FILE` | none | also write the log to this file (session id prefixes, states and exit codes; never file names) |
 | `GROQ_API_KEY` | none | switches "Ask the mailbox" on; the one Groq key (read at start, then removed from the environment) |
+| `PSTV_ASK_TERMS` | none | what your office means by its words, in plain sentences (up to 1,500 characters), given to the AI with every question |
 | `PSTV_ASK_CODE` | none | if set, people must type this code once per browser session to use Ask (recommended on public sites) |
 | `PSTV_AI_PROVIDER` | groq | the AI service; only `groq` works in this version (anything else switches Ask off) |
 | `PSTV_GROQ_MODEL` | openai/gpt-oss-120b | the Groq model (`openai/gpt-oss-20b` also works; Qwen models are not supported) |
@@ -337,8 +338,10 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_AI_SLICE_SECONDS` | 300 | when others are waiting, a question takes turns after this long |
 | `PSTV_AI_CONCURRENCY` | 3 | reading calls one question sends at once on a paid Groq plan (1 to 6); the free plan always sends one at a time |
 | `PSTV_COLLECT_AUTO_TOKENS` | 400000 | tokens (sent and written) one "every record of a kind" collection may use without asking; past it the best-ranked sources are read, the rest are counted with their cost, and "continue" reads them |
+| `PSTV_ASK_OFFER_USD` | 1.0 | a list that left emails unread offers to read them (Continue) only up to this cost |
 | `PSTV_COLLECT_BATCH_TOKENS` | 6000 | email text per AI request of such a collection |
 | `PSTV_COLLECT_PARALLEL` | 4 | its requests out at once (1 to 8), when the question's AI calls can be sent together |
+| `PSTV_PREINDEX_EARLY` | 1 | prepare a mailbox for Ask as soon as it is read (0, or when an Ask access code is set = when Ask is first opened) |
 | `PSTV_PREINDEX_PARALLEL` | 1 | mailboxes prepared for Ask at the same time (never ahead of a file being read) |
 | `PSTV_PREINDEX_WORKERS` | 0 | processes that read attachment text while preparing (0 = 2, or 1 on a one-CPU server) |
 | `PSTV_DOC_SECONDS` | 20 | time allowed to read one attachment |

@@ -634,7 +634,7 @@ def test_prompt_injection_in_a_cell_is_data(tmp_path):
     rs = rows(mb.root, out)
     assert set(values(rs)) == as_truth(data)                          # kept as the cell's text, nothing else
     for r in ai.requests:
-        if r.schema_name == "collect_fact":                         # only the asked WHAT: no file text at all
+        if r.schema_name in ("collect_fact", "collect_condition"):  # only the asked WHAT: no file text at all
             assert "DATA" not in r.user and "Ignore all" not in r.user
             continue
         assert r.user.count("DATA>>>") == 1 and r.user.count("<<<DATA") == 1

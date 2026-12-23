@@ -141,6 +141,46 @@ def test_preindex_starts_only_after_want_index(env):
     assert len(env.indexes) == 1                            # once
 
 
+def _reader_done(env, s) -> None:
+    """The file's reader ends well: status.json says ready."""
+    s.state, s.proc = "processing", _FakeProc("ingest")
+    s.proc.end(0)
+    (s.dir / "status.json").write_text('{"status": "ready", "stats": {"items": 1}}')
+    env.manager._finished(s)
+    assert s.state == "ready"
+
+
+def test_preindex_starts_as_soon_as_the_file_is_read(env, monkeypatch):
+    s = env.session(indexed=False)
+    _reader_done(env, s)
+    env.manager._tick()
+    assert [d for d, _p in env.indexes] == [s.dir]           # nobody opened Ask
+    # turned off, an access code, or no AI key: only when Ask is opened, as before
+    monkeypatch.setattr(config, "ASK_CODE", "a-code")
+    coded = env.session(indexed=False)
+    _reader_done(env, coded)
+    assert not coded.index_wanted
+    monkeypatch.setattr(config, "ASK_CODE", "")
+    monkeypatch.setattr(config, "PREINDEX_EARLY", False)
+    late = env.session(indexed=False)
+    _reader_done(env, late)
+    assert not late.index_wanted
+    monkeypatch.setattr(config, "PREINDEX_EARLY", True)
+    monkeypatch.setattr(config, "_GROQ_KEY", "")
+    nokey = env.session(indexed=False)
+    _reader_done(env, nokey)
+    assert not nokey.index_wanted
+
+
+def test_a_mailbox_with_a_question_waiting_is_prepared_first(env):
+    old = env.session(indexed=False, created=time.time() - 60)
+    old.index_wanted = True
+    new = env.session(indexed=False, created=time.time())
+    env.manager.start_ask(new.id, new.owner, "Java placements in 2024")
+    env.manager._tick()
+    assert [d for d, _p in env.indexes] == [new.dir]
+
+
 def test_preindex_never_ahead_of_a_queued_reader_and_gives_way(env, monkeypatch):
     monkeypatch.setattr(config, "MAX_PARALLEL_JOBS", 1)
     m = env.manager

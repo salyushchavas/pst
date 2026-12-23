@@ -710,6 +710,10 @@ class Manager:
             s.finished = time.time()
             s.last_seen = max(s.last_seen, s.finished)   # give the person time to come back to it
             s.drop_copy()   # if Windows still held it when the reader tried
+            # Prepared for Ask now, not when Ask is first opened. With an access code only people who may use Ask
+            # start this heavy job (app.ask_status), so it waits for them.
+            if config.PREINDEX_EARLY and config.ask_enabled() and not config.ASK_CODE:
+                s.index_wanted = True
             log.info("session %s ready items=%s", s.id[:6], (st.get("stats") or {}).get("items"))
         else:
             self._failed(s, st.get("message") or self._exit_message(code), f"reader exit code {code}")
@@ -1536,7 +1540,9 @@ class Manager:
         if any(sid in self.sessions and self.sessions[sid].state == "queued" for sid in self.queue):
             return      # never ahead of a file waiting to be read
         building = sum(1 for s in self.sessions.values() if s.preindex is not None)
-        for s in sorted(self.sessions.values(), key=lambda x: x.created):
+        # a mailbox with a question waiting goes first, then the oldest
+        for s in sorted(self.sessions.values(),
+                        key=lambda x: (not any(a.waiting_index for a in x.asks.values()), x.created)):
             if building >= config.PREINDEX_PARALLEL or self._running() + building >= config.MAX_PARALLEL_JOBS:
                 return
             if not s.index_wanted or s.state != "ready" or s.preindex is not None or self._index_ready(s):

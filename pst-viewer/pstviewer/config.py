@@ -174,6 +174,9 @@ AI_TIMEOUT_SECONDS = _bounded(_float("PSTV_AI_TIMEOUT_SECONDS", 60), 5.0, 600.0)
 # Optional code that unlocks Ask alone (PSTV_ACCESS_CODE still gates the whole site). Recommended on public
 # sites: the free allowance is shared by everyone who uses the server.
 ASK_CODE = os.environ.get("PSTV_ASK_CODE", "")
+# What this office means by its own words (who a client is, whose a personal address is), in plain sentences written by
+# the site's owner. Given to the AI with every question; the program itself knows no business.
+ASK_TERMS = " ".join(os.environ.get("PSTV_ASK_TERMS", "").replace("<<<", "").replace(">>>", "").split())[:1500]
 
 # How much one question reads, and how it is cut into AI requests (estimated tokens).
 ASK_MAX_UNITS = _bounded(_int("PSTV_ASK_MAX_UNITS", 400), 1, 2000)            # safety cap, conversations per question
@@ -226,6 +229,9 @@ AI_CONCURRENCY = _bounded(_int("PSTV_AI_CONCURRENCY", 3), 1, 6)
 # collect (every record of a kind, collect.py): the tokens one call may spend without asking (input and output;
 # past it the best-ranked sources are read and "continue" reads the rest), the data tokens of one extraction
 # request, and how many requests it sends at once when the job's call path is thread-safe.
+# A list that left sources unread offers to read them (Continue) only up to this cost; above it the answer says what was
+# not read instead.
+ASK_OFFER_USD = _bounded(_float("PSTV_ASK_OFFER_USD", 1.0), 0.0, 1000.0)
 COLLECT_AUTO_TOKENS = _bounded(_int("PSTV_COLLECT_AUTO_TOKENS", 400_000), 0, 100_000_000)
 COLLECT_BATCH_TOKENS = _bounded(_int("PSTV_COLLECT_BATCH_TOKENS", 6_000), 500, 100_000)
 COLLECT_PARALLEL = _bounded(_int("PSTV_COLLECT_PARALLEL", 4), 1, 8)
@@ -246,7 +252,9 @@ ASK_USER_SHARE = _bounded(_float("PSTV_ASK_USER_SHARE", 0.4), 0.01, 1.0)
 AI_SLICE_SECONDS = _bounded(_int("PSTV_AI_SLICE_SECONDS", 300), 30, 3600)
 ASK_MIN_MINUTES = _bounded(_int("PSTV_ASK_MIN_MINUTES", 5), 0, 600)
 
-# The search index Ask builds the first time it is opened on a mailbox (attachment text, skills, people).
+# The search index Ask needs, built once per mailbox (attachment text, skills, people).
+# Started as soon as the file is read, while the person looks at the mailbox (it uses no AI); 0: when Ask is opened.
+PREINDEX_EARLY = _int("PSTV_PREINDEX_EARLY", 1) != 0
 PREINDEX_PARALLEL = _bounded(_int("PSTV_PREINDEX_PARALLEL", 1), 1, 8)
 PREINDEX_WORKERS = _bounded(_int("PSTV_PREINDEX_WORKERS", 0), 0, 16)          # 0 = min(2, number of CPUs)
 DOC_SECONDS = _bounded(_float("PSTV_DOC_SECONDS", 20), 1.0, 600.0)             # per attachment

@@ -208,6 +208,7 @@ class FakeAI:
         self.kinds: dict[str, int] = {}
         self.seen_tables: dict[str, int] = {}
         self.fact = ""                     # what the fact request answers (most tests: WHAT names a kind only)
+        self.condition = {"words": "", "kind": "none"}     # the second look, when the fact request found none
         self.counts: list[str] = []        # ... and the user's own rules it read (what counts, what does not)
         self.not_counts: list[str] = []
 
@@ -227,6 +228,8 @@ class FakeAI:
             data = self._extract(req)
         elif req.schema_name == "collect_fact":
             data = {"fact": self.fact, "counts": list(self.counts), "not": list(self.not_counts)}
+        elif req.schema_name == "collect_condition":
+            data = dict(self.condition)
         elif req.schema_name == "collect_match":
             data = self.match(req) if self.match else {"blocks": []}
         else:

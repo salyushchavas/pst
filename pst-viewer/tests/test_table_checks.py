@@ -110,6 +110,16 @@ def test_an_invoice_number_taken_for_an_amount_is_found_and_a_real_amount_is_not
     assert summed.absent == 1 and not summed.wrong
 
 
+def test_an_amount_read_from_a_spreadsheets_own_column_is_not_doubted():
+    """107 right amounts of a list were called "may be the wrong number": their emails' text writes a cell bare."""
+    def row(src):
+        return workspace.Row(n=1, values=["Ravi Kumar", "1400"], src=["s:ab:0:0:2"], cells={"Amount": {"src": src}})
+    cols = ["Name", "Amount"]
+    assert askwork.AgentWork._unproved(cols, row(["s:ab:0:0:2"])) == ["Ravi Kumar", None]
+    for src in (["e:7"], ["s:ab:0:0:2", "e:7"], []):               # an email's own words are still checked
+        assert askwork.AgentWork._unproved(cols, row(src)) == ["Ravi Kumar", "1400"]
+
+
 def test_a_column_of_the_rows_own_email_numbers_is_found_and_a_count_is_not():
     rows = [([12, "a@x.test", 3], ["e:12"]), ([13, "b@x.test", 3], ["e:13"]), ([14, "c@x.test", 9], ["e:14"])]
     assert tablecheck.ref_columns(["email_id", "recipient", "n"], rows, lambda n: True) == [0]
@@ -207,3 +217,28 @@ def test_the_money_check_reads_at_most_so_many_emails():
     rows = [(n, [900], [n]) for n in range(1, 11)]
     mc = tablecheck.money_findings(["amount"], rows, lambda i: "Invoice Number: 900", max_emails=4)
     assert mc.checked == 4 and len(mc.wrong) == 4 and mc.unchecked == 6
+
+
+def test_each_word_of_a_query_that_found_nothing_is_counted_alone():
+    from pstviewer import askagent
+    counts = {"amount": 4, "invoice": 13}
+    got = askagent.word_counts("paid amount invoice", lambda q: counts.get(q, 0))
+    assert got == [("paid", 0), ("amount", 4), ("invoice", 13)]
+    assert askagent.word_counts_line(got) == ("Each word alone (with the query's other parts): paid 0 emails, "
+                                              "amount 4, invoice 13.")
+    # filters and OR groups stay with each word; one word, or only OR'd words, give nothing to split
+    seen = []
+    askagent.word_counts('from:accounts paid "amount due" OR balance invoice', lambda q: seen.append(q) or 0)
+    assert seen == ['from:accounts paid "amount due" OR balance', 'from:accounts "amount due" OR balance invoice']
+    assert askagent.word_counts("paid", lambda q: 0) == [] and askagent.word_counts("paid OR payment", len) == []
+
+
+@pytest.mark.agent
+def test_read_all_and_search_that_find_nothing_tell_the_ai_what_each_word_finds(tmp_path, paid):
+    root, _ids = _invoices(tmp_path)
+    prov = Script({"step": "read_all", "args": {"query": "paid amount invoice", "instruction": "who paid"}},
+                  {"step": "search", "query": "paid", "order": "oldest", "page": 1, "brief": True},
+                  {"content": "None found."})
+    _ask(root, "who paid their invoices?", prov)
+    assert "Each word alone (with the query's other parts): paid 0 emails, amount 1, invoice" in prov.requests[1].user
+    assert "No email holds that word. The emails may say it other ways" in prov.requests[2].user
