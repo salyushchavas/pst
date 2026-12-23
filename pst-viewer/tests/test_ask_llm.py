@@ -572,6 +572,16 @@ def test_json_validate_failed_without_a_usable_draft(server, provider, limiter, 
     assert ei.value.draft is None
 
 
+def test_json_validate_failed_because_the_room_ran_out_is_a_cut_off_answer(server, provider, limiter):
+    """Groq answers a JSON reply that hits max_completion_tokens with a 400: sending the same request again is paid
+    for and fails the same way, so it is told from an answer of the wrong shape."""
+    server.push(400, {"error": {"message": "Failed to validate JSON.", "type": "invalid_request_error",
+                                "code": "json_validate_failed", "failed_generation":
+                                "max completion tokens reached before generating a valid document"}})
+    with pytest.raises(OutputTruncated):
+        go(provider, limiter)
+
+
 OTPM = ("Request too large for model `qwen/qwen3.8-27b` in organization `org_x` service tier `on_demand` on output "
         "tokens per minute (OTPM): Limit 1000, Requested 2000. The request's expected output tokens exceed the "
         "enforced limit; reduce max_tokens (or the request's expected output) and try again.")

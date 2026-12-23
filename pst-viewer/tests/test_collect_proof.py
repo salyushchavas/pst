@@ -224,3 +224,274 @@ def test_a_person_listed_under_one_spelling_is_not_also_for_a_look_under_another
     call.ai.counts = ["a row that names a school counts"]
     out = go(root, SPEC, call)
     assert [r.values[0] for r in rows_of(root, out.result)] == ["Dana Whitfeld"] and not out.look_result
+
+
+# ------------------------------------------------------------------------------------ a rule said to be met
+RULES = ["Enrolled means the pupil started a course at a school", "A fee row that names a school counts as enrolled",
+         "Anyone with a start date counts as enrolled", "A paid deposit slip counts as enrolled"]
+
+
+def _with_rules(header, answer, rules=RULES):
+    answer = {"table": 1, "row_is": "x", "one_record_per_row": "yes", "evidence": [], "status_column": None,
+              "status_values": [], "rules_met": [], "rules_against": [], "why": "", "columns": _cols(Name=1), **answer}
+    return collect.parse_map({"tables": [answer]}, collect.parse_spec(SPEC), [_sig(header)], "enrolled", False,
+                             rules)["s1"]
+
+
+def test_a_rule_said_to_be_met_needs_a_column_that_shows_what_it_asks_for():
+    """Found on a real mailbox: a sheet of names, amounts and months "meets the rule" of a row that names a vendor,
+    with no vendor in it."""
+    heads = ["Name", "Deposit", "Amount", "Month"]
+    money = [{"column": 2, "kind": "amount"}, {"column": 3, "kind": "amount"}, {"column": 4, "kind": "date"}]
+    for rule in (1, 2):
+        got = _with_rules(heads, {"evidence": money, "rules_met": [rule]})
+        assert got[0] == "unsure" and collect.RULE_NOT_SHOWN in got[2]
+        assert _with_rules(heads, {"rules_met": [rule]})[0] == "unsure"           # nothing shown: looked at, not lost
+    assert _with_rules(heads, {"evidence": [{"column": 3, "kind": "payments"}], "rules_met": [2]})[2].endswith(
+        collect.PAYS_ONLY)
+    with_school = {"evidence": [{"column": 2, "kind": "party"}], "rules_met": [2]}
+    got = _with_rules(["Name", "School", "Fee"], with_school)
+    assert got[0] == "yes" and got[4]["party"] == [1]
+    # what the rule asks for need not be a party: the date it names, or a heading that shares its words
+    assert _with_rules(["Name", "DOJ"], {"evidence": [{"column": 2, "kind": "date"}], "rules_met": [3]})[0] == "yes"
+    # a rule that asks for nothing special is the AI's to read, and an act is its own proof
+    assert _with_rules(["Name", "Slip"], {"rules_met": [4]})[0] == "yes"
+    assert _with_rules(["Name", "Course start"], {"evidence": [{"column": 2, "kind": "act"}], "rules_met": [1]})[0] == "yes"
+    # a rule against it still leaves it out
+    assert _with_rules(heads, {"evidence": money, "rules_met": [2], "rules_against": [1]})[0] == "no"
+
+
+def test_a_name_of_0_is_an_empty_linked_cell_and_no_person(tmp_path):
+    mb = Mailbox(tmp_path / "mb")
+    mb.mail("Fees", "attached", files=[("fees.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Fee period"], ["Dana Whitfield", "Northwind", "June"], ["0", "0", "0"], ["0", "0", "0"],
+        ["Omar Haddad", "0", "June"]])))])
+    root = mb.build()
+    call = _ai({"Fee period": lambda n, a: a.update(evidence=[{"column": 2, "kind": "party"}], rules_met=[1])})
+    out = go(root, SPEC, call)
+    assert [r.values[0] for r in rows_of(root, out.result)] == ["Dana Whitfield"]
+    assert [r.values[0] for r in rows_of(root, out.look_result)] == ["Omar Haddad"]          # a school of 0 is none
+
+
+def test_a_newer_na_never_hides_the_older_value():
+    def draft(n, day, **vals):
+        return collect.Draft(f"c{n}", "sheet", f"t:{n}", vals, {f: {"src": [f"s:{n}"]} for f in vals}, [f"s:{n}"], day, n)
+    old = draft(1, "2024-01-05", Name="Dana Whitfield", Amount="62", Date="2024-01-02")
+    for said in ("N/A", "-", "n.a."):
+        new = draft(2, "2024-06-05", Name="Dana Whitfield", Amount="62", Date=said)
+        r = collect.build_record([old, new], ["Name", "Amount", "Date"], ("k",), history=True, entity=["Name"])
+        assert r.values["Date"] == "2024-01-02" and len(r.events) <= 1
+        assert "a newer source writes only" in r.cells["Date"]["note"] and r.cells["Date"]["src"] == ["s:1"]
+    # when no source gives more, what they write is shown as it is; "TBD" is a statement and stays the newest
+    r = collect.build_record([new], ["Name", "Date"], ("k",), history=True, entity=["Name"])
+    assert r.values["Date"] == "n.a."
+    tbd = draft(3, "2024-07-05", Name="Dana Whitfield", Date="TBD")
+    assert collect.build_record([old, tbd], ["Name", "Date"], ("k",), history=True, entity=["Name"]).values["Date"] == "TBD"
+
+
+def test_a_mapping_answer_has_room_for_every_table_of_its_request():
+    """Measured on a real mailbox: 12 tables took 4,000 to 4,600 tokens, against 4,640 allowed, and 6 of 13 requests
+    were cut off, paid for and asked again."""
+    run = collect._Run(collect.parse_spec(SPEC), collect.Ctx(session_dir=".", chat="c", request_tokens=16_000))
+    assert run.map_effort == "medium" and run.map_out(collect.SIGS_PER_REQUEST) >= 8_000
+    assert run.map_out(1) < run.map_out(6) < run.map_out(12) < 16_000 // 2 + 1_000
+
+
+# ------------------------------------------------------------------------ one person, one address, one meaning
+def _rec(n, name, day="2024-01-05", **vals):
+    vals = {"Name": name, **vals}
+    d = collect.Draft(f"c{n}", "sheet", f"t:{n}", vals, {f: {"src": [f"s:{n}"], "flag": "ok"} for f in vals},
+                      [f"s:{n}"], day, n)
+    return collect.build_record([d], FIELDS, (name,), history=True, entity=["Name", "Email"])
+
+
+def _joined(*recs, apart_on=("Email",)):
+    out, st = collect.one_per_records(list(recs), "Name", FIELDS, ["Name", "Email"], (), apart_on, True)
+    return sorted(r.values["Name"] for r in out), st
+
+
+def test_two_spellings_with_two_facts_nobody_else_has_are_one_person():
+    a = _rec(1, "Kavitha Ramesh Rao", School="Northwind", Date="2024-03-04")
+    b = _rec(2, "Kavita Ramish Rao", School="Northwind", Date="2024-03-04")        # two letters off: not one spelling
+    assert len(_joined(a, b)[0]) == 1
+    # one fact is not two, and a pair of facts a third name has too says nothing
+    names, st = _joined(_rec(1, "Kavitha Ramesh Rao", School="Northwind", Date="2024-03-04"),
+                        _rec(2, "Kavita Ramish Rao", School="Northwind", Date="2024-05-06"))
+    assert len(names) == 2 and len(st["maybe_pairs"]) == 1
+    names, _st = _joined(_rec(1, "Kavitha Ramesh Rao", School="Northwind", Date="2024-03-04"),
+                         _rec(2, "Kavita Ramish Rao", School="Northwind", Date="2024-03-04"),
+                         _rec(3, "Omar Haddad", School="Northwind", Date="2024-03-04"))
+    assert len(names) == 3
+    # their own addresses say they are two
+    names, _st = _joined(_rec(1, "Kavitha Ramesh Rao", School="Northwind", Date="2024-03-04", Email="k.ramesh@example.com"),
+                         _rec(2, "Kavita Ramish Rao", School="Northwind", Date="2024-03-04", Email="kr77@example.com"))
+    assert len(names) == 2
+    # different people of one school and day are never alike
+    assert _joined(_rec(1, "Priya Nair", School="Northwind", Date="2024-03-04"),
+                   _rec(2, "Arjun Mehta", School="Northwind", Date="2024-03-04"))[1]["maybe_pairs"] == []
+
+
+def test_names_alike_is_open_but_not_loose():
+    like = collect.names_alike
+    assert like("Kenji Sato", "Kenji R Sato") and like("Anu Priya Nair", "Priya Nair") and like("Anu P Nair", "Anu Priya Nair")
+    assert not like("Priya Nair", "Priya Mehta") and not like("Priya", "Priya Nair") and not like("", "Priya Nair")
+    assert like("Priya", "Priya Nair", one_word=True)
+    # one letter in a word that sorts on the other side of the next one
+    assert len(collect.same_groups(["Cristin Krol Mehta", "Kristin Krol Mehta"])[0]) == 1
+
+
+
+
+def test_an_address_written_like_one_persons_name_is_not_another_persons(tmp_path):
+    """Found on a real mailbox: an "Email ID" column that holds the account holder's address, not the pupil's."""
+    mb = Mailbox(tmp_path / "mb")
+    mb.mail("Old", "attached", date="2024-01-05", files=[("old.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Email ID"], ["Omar Haddad", "Contoso", "omar.h@example.com"]])))])
+    mb.mail("Fees", "attached", date="2024-06-05", files=[("fees.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Email ID"],
+        ["Arjun Whitfield", "Northwind", "arjunwhitfield7@example.com"], ["Omar Haddad", "Contoso", "arjunwhitfield7@example.com"],
+        ["Rhea Castellan", "Fabrikam", "arjunwhitfield7@example.com"],
+        ["Kenji Sato", "Northwind", "family55@example.com"], ["Priya Nair", "Contoso", "family55@example.com"]])))])
+    root = mb.build()
+    call = _ai({"Email ID": lambda n, a: a.update(evidence=[{"column": 2, "kind": "party"}], rules_met=[1])},
+               aliases={"Email ID": "Email"})
+    out = go(root, SPEC, call)
+    got = {r.values[0]: r.values[1] for r in rows_of(root, out.result)}
+    assert got == {"Arjun Whitfield": "arjunwhitfield7@example.com", "Omar Haddad": "omar.h@example.com", "Rhea Castellan": "",
+                   "Kenji Sato": "family55@example.com", "Priya Nair": "family55@example.com"}
+    assert "written like another person's name: 2" in out.result_text
+    assert "given for several people of different names: 2 rows" in out.result_text
+
+
+def _status_sheets(mb, odd=None, bare=None):
+    """Four kinds of sheet with a Status column, and one more the AI reads another way or not at all."""
+    for k, extra in enumerate(("Room", "Tutor", "Book", "Bus")):
+        mb.mail(f"S{k}", "attached", files=[(f"s{k}.xlsx", "xlsx", xlsx(sheet("F", [
+            ["Name", "School", "Status", extra], [f"Pupil{'abcd'[k]} Whitfield", "Northwind", "Active", "x"],
+            [f"Pupil{'abcd'[k]} Haddad", "Northwind", "On hold", "x"]])))])
+    mb.mail("Last", "attached", files=[("last.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Status", "Garden"], ["Lena Moreau", "Contoso", "Active", "x"],
+        ["Kenji Sato", "Contoso", "on-hold", "x"]])))])
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_a_status_value_most_sheets_read_as_no_is_for_a_look_where_one_does_not(tmp_path, named):
+    mb = Mailbox(tmp_path / "mb")
+    _status_sheets(mb)
+    root = mb.build()
+
+    def says(on_hold):
+        return lambda n, a: a.update(status_column=3, status_values=[
+            {"value": "Active", "means": "yes", "note": ""}, {"value": on_hold[0], "means": on_hold[1], "note": ""}])
+    usual = says(("On hold", "no"))
+    last = says(("on-hold", "yes")) if named else (
+        lambda n, a: a.update(evidence=[{"column": 2, "kind": "party"}], rules_met=[1]))
+    call = _ai({"Room": usual, "Tutor": usual, "Book": usual, "Bus": usual, "Garden": last})
+    out = go(root, SPEC, call)
+    names = {r.values[0] for r in rows_of(root, out.result)}
+    assert "Lena Moreau" in names and "Kenji Sato" not in names and not any("Haddad" in n for n in names)
+    assert [r.values[0] for r in rows_of(root, out.look_result)] == ["Kenji Sato"]           # asked about, not dropped
+    assert 'Values read so: "on hold"' in out.result_text and '"on-hold"' in out.result_text
+
+
+def test_numbers_of_another_size_that_nothing_better_replaces_are_said(tmp_path):
+    mb = Mailbox(tmp_path / "mb")
+    people = [f"Pupil{chr(97 + i)} Whitfield{chr(97 + i)}" for i in range(12)]
+    mb.mail("Rates", "attached", files=[("r.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Rate"], *[[p, "Northwind", str(50 + i)] for i, p in enumerate(people)]])))])
+    mb.mail("Sums", "attached", files=[("s.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Collected amount"], ["Omar Haddad", "Contoso", "1480"], ["Lena Moreau", "Contoso", "61"]])))])
+    root = mb.build()
+    yes = lambda n, a: a.update(evidence=[{"column": 2, "kind": "party"}], rules_met=[1])  # noqa: E731
+    out = go(root, SPEC, _ai({"Rate": yes, "Collected amount": yes},
+                               aliases={"Rate": "Amount", "Collected amount": "Amount"}))
+    assert "Amount: 1 rows show a number of another size than the rest, from other columns (Collected amount: 1)" in out.result_text
+    r = next(r for r in rows_of(root, out.result) if r.values[0] == "Omar Haddad")
+    assert r.values[FIELDS.index("Amount")] == "1480"                      # shown as it is, and marked
+
+
+def test_a_row_for_a_look_still_gives_a_confirmed_person_the_rate_of_the_same_job(tmp_path):
+    mb = Mailbox(tmp_path / "mb")
+    people = [f"Pupil{chr(97 + i)} Whitfield{chr(97 + i)}" for i in range(12)]
+    mb.mail("Rates", "attached", files=[("r.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Status", "Rate"], *[[p, "Northwind", "Active", str(50 + i)] for i, p in enumerate(people)],
+        ["Omar Haddad", "Contoso", "Paused", "64"], ["Kenji Sato", "Fabrikam", "Paused", "66"]])))])
+    mb.mail("Sums", "attached", files=[("s.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Collected amount"], ["Omar Haddad", "Contoso", "1480"], ["Kenji Sato", "Northwind", "1733"]])))])
+    root = mb.build()
+    rates = lambda n, a: a.update(status_column=3, status_values=[  # noqa: E731
+        {"value": "Active", "means": "yes", "note": ""}, {"value": "Paused", "means": "unclear", "note": "maybe"}])
+    sums = lambda n, a: a.update(evidence=[{"column": 2, "kind": "party"}], rules_met=[1])  # noqa: E731
+    out = go(root, SPEC, _ai({"Rate": rates, "Collected amount": sums},
+                             aliases={"Rate": "Amount", "Collected amount": "Amount"}))
+    got = {r.values[0]: r.values[FIELDS.index("Amount")] for r in rows_of(root, out.result)}
+    assert got["Omar Haddad"] == "64"             # the same school: the same job's rate
+    assert got["Kenji Sato"] == "1733"            # another school: another job, so its rate says nothing here
+    assert not out.look_result
+
+
+def test_the_usual_size_of_a_list_decides_not_which_heading_is_a_little_more_common(tmp_path):
+    """Found on a real mailbox: totals headed "Amount" stood on one more record than rates headed "Billing Rate", so
+    the total was shown though most of the list (headed "PO Rate") held rates."""
+    mb = Mailbox(tmp_path / "mb")
+    a = [f"Pupil{chr(97 + i)} Whitfield{chr(97 + i)}" for i in range(8)]
+    b = [f"Tutor{chr(97 + i)} Haddad{chr(97 + i)}" for i in range(4)]
+    mb.mail("PO", "attached", date="2024-01-05", files=[("p.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "PO Rate"], *[[p, "Northwind", str(50 + i)] for i, p in enumerate(a)]])))])
+    mb.mail("Bill", "attached", date="2024-01-06", files=[("b.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Billing Rate"], *[[p, "Contoso", str(60 + i)] for i, p in enumerate(b)]])))])
+    mb.mail("Sums", "attached", date="2024-06-05", files=[("s.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Total amount"], *[[p, "Contoso", str(9000 + i)] for i, p in enumerate(b)],
+        ["Omar Mehta", "Contoso", "7000"]])))])
+    root = mb.build()
+    yes = lambda n, x: x.update(evidence=[{"column": 2, "kind": "party"}], rules_met=[1])  # noqa: E731
+    out = go(root, SPEC, _ai({"PO Rate": yes, "Billing Rate": yes, "Total amount": yes},
+                             aliases={"PO Rate": "Amount", "Billing Rate": "Amount", "Total amount": "Amount"}))
+    got = {r.values[0]: r.values[FIELDS.index("Amount")] for r in rows_of(root, out.result)}
+    assert [got[p] for p in b] == ["60", "61", "62", "63"] and got["Omar Mehta"] == "7000"
+
+
+def _yes(n, a):
+    a.update(evidence=[{"column": 2, "kind": "party"}], rules_met=[1])
+
+
+def test_the_rate_in_the_same_row_is_shown_when_the_ai_took_the_total(tmp_path):
+    """Found on a real mailbox: an invoice sheet with "Billing rate" and "Amount" side by side."""
+    mb = Mailbox(tmp_path / "mb")
+    a = [f"Pupil{chr(97 + i)} Whitfield{chr(97 + i)}" for i in range(12)]
+    mb.mail("Rates", "attached", date="2024-01-05", files=[("r.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Fee rate"], *[[p, "Northwind", str(50 + i)] for i, p in enumerate(a)]])))])
+    mb.mail("Bills", "attached", date="2024-06-05", files=[("b.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Fee rate", "Hours", "Pay", "Bill total"], ["Omar Haddad", "Contoso", "64", "160", "40", "10240"],
+        [a[0], "Northwind", "51", "160", "40", "0"]])))])
+    root = mb.build()
+
+    def total(n, x):
+        _yes(n, x)
+        for c in x["columns"]:
+            if c["column"] == n["Fee rate"]:
+                c["column"] = n["Bill total"]
+    out = go(root, SPEC, _ai({"Fee rate": _yes, "Bill total": total}, aliases={"Fee rate": "Amount"}))
+    rows = {r.values[0]: r for r in rows_of(root, out.result)}
+    k = FIELDS.index("Amount")
+    assert rows["Omar Haddad"].values[k] == "64" and rows[a[0]].values[k] == "50"      # and no "0" for a rate
+    assert "another size than the rest" not in out.result_text
+
+
+def test_a_party_who_is_one_of_the_people_of_the_list_is_no_party(tmp_path):
+    """Found on a real mailbox: "PAID TO" held the person who received the money, a record of the list himself."""
+    mb = Mailbox(tmp_path / "mb")
+    mb.mail("Pupils", "attached", files=[("p.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Room"], ["Omar Haddad", "Contoso", "1"], ["Kenji Sato", "Northwind", "2"]])))])
+    mb.mail("Paid", "attached", files=[("q.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "Paid to", "Pay period"], ["Priya Nair", "Omar Haddad", "June"], ["Kenji Sato", "Omar Haddad", "June"],
+        ["Arjun Mehta", "Fabrikam", "June"]])))])
+    root = mb.build()
+    call = _ai({"Room": _yes, "Pay period": _yes}, aliases={"Paid to": "School"})
+    out = go(root, {**SPEC, "contact": {"name": "Name", "email": "Email"}}, call)
+    got = {r.values[0]: r.values[2] for r in rows_of(root, out.result)}
+    assert got == {"Omar Haddad": "Contoso", "Kenji Sato": "Northwind", "Arjun Mehta": "Fabrikam"}
+    look = rows_of(root, out.look_result)
+    assert [r.values[0] for r in look] == ["Priya Nair"]
+    assert any("Paid to names Omar Haddad, who is one of the people of this list" in str(v) for v in look[0].values)
+    assert "1 because the party its row names is one of the people of this list" in out.result_text

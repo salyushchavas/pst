@@ -321,7 +321,10 @@ class GroqProvider:
             pass
         finally:
             e.close()
-        error = self._error_for(status, code, message, e.headers)
+        if code == "json_validate_failed" and _CUT_OFF.search(f"{message} {err.get('failed_generation') or ''}"[:2000]):
+            error: AIError = OutputTruncated()   # out of room mid-answer: a smaller request helps, the same never does
+        else:
+            error = self._error_for(status, code, message, e.headers)
         if isinstance(error, BadOutput):
             error.draft = draft
             error.failed_shape = failed
@@ -360,6 +363,7 @@ class GroqProvider:
         return Refused()
 
 
+_CUT_OFF = re.compile(r"(?i)\bmax(?:imum)? completion tokens reached\b")
 _TOO_LARGE = re.compile(r"(?i)\brequest too large\b")
 _OUTPUT_LIMIT = re.compile(r"(?i)output tokens per minute\b[^:]*:\s*limit\s+(\d{2,7})")
 # A cap below this leaves too little room for any answer: the request fails as too large instead.

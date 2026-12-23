@@ -110,7 +110,7 @@ def test_answers_that_keep_failing_stop_the_run_instead_of_spending_on_every_req
     # cure); a request of one table once more with twice the room, never a third identical try. Then the run
     # stops after a few failures in a row, before the other requests are sent at all
     many = [r for r in maps if r.user.count('"columns"') > 1]
-    assert many and len({r.max_output_tokens for r in many}) == 1
+    assert many and all(r.max_output_tokens <= many[0].max_output_tokens for r in many)
     one = [r for r in maps if r.user.count('"columns"') == 1]
     assert one and max(r.max_output_tokens for r in one) == 2 * min(r.max_output_tokens for r in one)
     assert len(maps) <= 12, len(maps)

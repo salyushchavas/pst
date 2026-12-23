@@ -960,4 +960,41 @@ under "needs a look". Each cause was fixed in code, by a rule that knows no busi
   rows and 2 are marked not productive with no start date, so that list was wrong, not the app. No recruiter, bench, interview-only or name-only row is left in it; 54 rows
   are under "needs a look" (one person was in both lists, under another spelling of the name: fixed). About 47 rows are not on the checked list and were not proved right or wrong one by one.
 - Tried and removed: a line telling the AI that interviews meet no rule. It changed nothing; the code rule does it.
-- **Not done:** the whole question has not been run again with the real AI after these fixes (about $0.14).
+- The whole question was then run again: see the next section.
+
+## The same question again, and what it cost (2026-12-23)
+
+Run on a clean copy with the code pushed above, with the office's terms set. **The test's own cost stop ended it before
+the AI wrote its answer**; the list itself was saved: 242 rows, 54 under "needs a look". Checked row by row:
+- **A rule the AI only said was met.** Four sheet kinds with names, amounts and a month but no vendor were used, because the
+  AI said they meet the rule "a payroll row that names a vendor". Now a rule counts only when a column shows what the
+  rule's own words ask for (`rule_shown`); else the rows go to "needs a look" and say so.
+- **A mapping answer had too little room.** 12 sheet kinds need 4,000 to 4,600 tokens and more; 4,640 were allowed. 6 of the
+  first 13 requests were cut off, paid for and asked again. The room now grows with the number of sheet kinds. Groq
+  reports a JSON answer that ran out of room as an error 400; it is now read as cut off, so the same request is not sent twice.
+- **A name of "0"** (a spreadsheet link to an empty cell) was listed as a person. It is a blank now, for a party too.
+- **A newer "N/A" or "-" hid an older real value.** The newest value that says something is shown; the cell notes the "N/A".
+- **One person listed twice.** When the call did not say which field is a person's name, names were joined as if they were
+  companies'. The sheets' own column kinds now tell. Two spellings that also share two facts nobody else has (the same
+  vendor and start date) are one person; other look-alike names are listed as pairs, not joined. One letter changed in a word
+  that sorts elsewhere ("Cristin" / "Kristin" beside "Krol") is found now.
+- **Another person's email.** An "Email ID" column held the account holder's address. An address written like one person's
+  name is not shown for another; one given for several people and like nobody's name is kept and marked. A resume's `info@`
+  is no longer filled in as a person's address.
+- **One status read both ways** ("Non-Productive": yes in one sheet kind, no in six, not looked at in two). The odd ones go to
+  "needs a look" with the value named, and the note lists which status values were left out, so the user can say otherwise.
+- **Totals in a list of rates.** The number shown was chosen by which heading is more common, so "Amount" beat "Billing
+  Rate" by one record. Now it is chosen by the list's usual size of number; a "0" is no rate; and when the AI took an
+  invoice's total, the rate in the same row is used. What nothing better replaces is marked and counted (10 rows, were 84).
+- **"Paid to" is not a vendor** when it names one of the people of the same list: it says who got the money. Those 19 people
+  go to "needs a look". A row there still gives a confirmed person what it says of the same job.
+- **Result, the saved list built again (no AI):** 164 rows (was 242), 111 under "needs a look", each with its reason. Of
+  the 150 people on the checked list, 146 are in it and 4 are under "needs a look" because their status is
+  "Non-Productive". No recruiter, bench or interview-only row, no "0". 16 rows are not on the checked list: 12 name a
+  vendor (one is probably another spelling), 4 have only a name, an amount and "Active". Of 136 amounts compared
+  with the checked list, 115 are equal; most of the others are another rate of the same person.
+  Four sheet kinds were decided from assumed AI evidence (its own words were not kept), so this still needs a real run.
+- **Costs told before were too low.** The test meter left out requests that failed. This run: $0.155 told, $0.179 known, and
+  12 more failed requests whose tokens Groq does not report (at most about $0.06). The run before: $0.135 told, $0.149
+  known, at most about $0.03 more. The meter counts failed requests now, at their most when the service gives no number.
+- **Not done:** a full run with these fixes, to its written answer.

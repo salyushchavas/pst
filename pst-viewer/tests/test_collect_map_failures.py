@@ -126,7 +126,7 @@ def test_a_request_whose_answer_is_too_long_is_halved_not_sent_again_with_more_r
     out = go(root, _sheets_only(), ai, cpt=CPT)
     maps = _maps(ai)
     assert [_tables_in(r) for r in maps] == [12, 6, 6]                    # one cut off, then two halves
-    assert len({r.max_output_tokens for r in maps}) == 1                  # never more room: smaller requests
+    assert all(r.max_output_tokens <= maps[0].max_output_tokens for r in maps)     # never more room: smaller requests
     assert _names(rows(root, out)) == {r[0] for r in truth[:24]}
     assert out.coverage["tables"]["unjudged"] == {"layouts": 0}
     assert "could not be judged" not in out.result_text
