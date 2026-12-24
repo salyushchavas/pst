@@ -87,7 +87,7 @@ def test_the_reasoning_is_never_in_what_the_user_or_the_text_form_gets(box, buil
 def test_steps_stored_before_and_steps_the_app_takes_itself_are_calls_too():
     n = askagent._normal
     for step in ({"step": "by_date", "query": "x", "first": "oldest"}, {"step": "list_emails", "query": "x"},
-                 {"step": "read_file", "id": 7, "part": 2}, {"step": "thread", "id": 3}, {"step": "search", "query": "x"},
+                 {"step": "read_file", "ids": [7], "part": 2}, {"step": "thread", "id": 3}, {"step": "search", "query": "x"},
                  {"step": "read", "ids": [1, 2]}, {"step": "count", "query": "x", "group_by": "month"},
                  {"step": "sql", "query": "SELECT 1", "name": "one"}):
         name, args = askagent._as_call({"action": askagent._kept(n(step))})
@@ -159,3 +159,34 @@ def test_a_service_that_refuses_the_conversation_is_sent_one_text_at_once():
 
 def test_the_size_of_a_conversation_counts_its_reasoning_and_calls():
     assert llm._request_chars(_req(turns=TURNS)) == llm._request_chars(_req()) - len("U") + len("Q" "hm" "search" "{}" "R")
+
+
+# ------------------------------------------------------------------------------------------------ what the app holds the AI to
+def test_an_answer_with_a_date_nothing_holds_is_sent_back_once(box, built):
+    i = built[1][0]
+    read, wrong, right = _call("read", ids=[i]), f"It was sent on 9 March 2024 [#{i}].", f"It was sent on 4 March 2024 [#{i}]."
+    final, reqs, _ = _ask(box, [_call("search", query="kiosk lease"), read, _call("answer", answer=wrong), _call("answer", answer=right)])
+    assert "4 March 2024" in final.text and "9 March" not in final.text and len(reqs) == 4
+    said = reqs[-1].turns[-1]["content"]
+    assert "No RESULT holds this date: 9 March 2024." in said and wrong in said and "hange nothing else" in said
+    assert reqs[-1].tool_choice == "none"           # nothing is looked up again: only the date is put right
+    # a call where only the answer was asked for, twice: the answer as it was stays
+    final, reqs, _ = _ask(askagent.Mailbox(box.conn, box.size), [_call("search", query="kiosk lease"), read, _call("answer", answer=wrong),
+                                                                 _call("search", query="kiosk"), _call("search", query="kiosk keys")])
+    assert "9 March 2024" in final.text and len(reqs) == 5 and not final.failed
+    final, reqs, _ = _ask(askagent.Mailbox(box.conn, box.size), [_call("search", query="kiosk lease"), read, _call("answer", answer=wrong),
+                                                                 _call("answer", answer=wrong)])
+    assert "9 March 2024" in final.text and len(reqs) == 4            # once: what it keeps to is its answer
+    final, reqs, _ = _ask(askagent.Mailbox(box.conn, box.size), [_call("search", query="kiosk lease"), read, _call("answer", answer=right)])
+    assert "4 March 2024" in final.text and len(reqs) == 3            # a date the email holds costs nothing
+    # a question that needs no email: its date is general knowledge
+    final, reqs, _ = _ask(askagent.Mailbox(box.conn, box.size), [_call("answer", answer="New Year's Eve is on 31 Dec, Epiphany on 6 Jan 2025.")] * 2,
+                          "Hi! On which day is Epiphany next year?")
+    assert "6 Jan 2025" in final.text and "No RESULT holds this date" not in str(reqs[-1].turns or reqs[-1].user)
+
+
+def test_the_answer_is_asked_for_after_three_calls_for_a_name_that_is_nowhere(box):
+    looks = [_call("search", query=q) for q in ("lena moreau", "lena moreau pay", "moreau", "lena")]
+    final, reqs, kept = _ask(box, [*looks, _call("answer", answer="Nothing in the mailbox names Lena Moreau.")], "lena moreau pay")
+    assert "Nothing in the mailbox" in final.text and [r.tool_choice for r in reqs] == ["auto"] * 4 + ["none"]
+    assert sum("stands in no email" in str(s.get("result")) for s in kept) == 3 and not final.checks.get("out_of_steps")

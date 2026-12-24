@@ -24,13 +24,13 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from . import (agentadapters, askbrief, askreadall, askrules, charts, chatmemory, config, indexdb, memory, readability, tablecheck,
+from . import (agentadapters, askbrief, askreadall, askrules, charts, chatmemory, comparing, config, indexdb, memory, readability, tablecheck,
                units, workspace)
 from .aitypes import AuthFailed, ProviderUnavailable, QuotaExhausted, Stopped, TlsFailed
 
 log = logging.getLogger("pstviewer.askwork")
 
-TOOLS = ("sql", "python", "collect", "read_all", "chart", "make_file", "recall", "fetch", "forget", "remember", "unread")
+TOOLS = ("sql", "compare", "python", "collect", "read_all", "chart", "make_file", "recall", "fetch", "forget", "remember", "unread")
 NOT_AVAILABLE = agentadapters.NOT_AVAILABLE
 NOT_RUN = "Not run yet:"            # an estimate: the step waits for the user's Continue (an APP NOTE)
 # the user's message asks to see a table (again): its table is drawn even when an earlier answer drew it
@@ -412,6 +412,39 @@ class AgentWork:
         checks = self._table_checks(name) if name else ""
         text = res.text + ("\n" + checks if checks else "")
         self.remember_step("sql", args, {"text": text, "result": name}, preview=text)
+        return text
+
+    # ------------------------------------------------------------------------------------------ compare
+    def _side(self, ref: str) -> comparing.Side:
+        """One of two lists to compare: a saved result by its name, or a spreadsheet by its @id or name."""
+        info = self.ws.info(ref) if ref else None
+        if info is not None:
+            return comparing.side_of_result(info.name, list(info.columns), (
+                (r.values, next(iter(r.src), "")) for r in self.ws.iter_rows(info.name)))
+        side = comparing.side_of_file(self.conn, ref) if ref and indexdb.has_index(self.conn) else None
+        if side is None:
+            raise comparing.CannotCompare(f"{self.mask(ref)[:80]!r} is no file's @id and no saved result: find the two files first "
+                                          "(files, search), then give their @ids.")
+        return side
+
+    def t_compare(self, args: dict) -> str:
+        self._label("Comparing two lists…")
+        try:
+            got = comparing.compare(self._side(_text_arg(args, "left", "a", limit=300)), self._side(_text_arg(args, "right", "b", limit=300)),
+                                    _text_arg(args, "by", "column", limit=100))
+        except comparing.CannotCompare as e:
+            return f"That call could not be run: {self.mask(str(e))}"
+        columns, rows = comparing.rows(got)
+        with self.ws.create("compared", columns, title="Two lists compared", made_by={"tool": "compare", "args": args},
+                            ask=self.ask) as w:
+            for cells, src in rows:
+                w.add(cells, src)
+            info = w.close()
+        self.app.append(f"These lists are whole and made by code: state them as they are, and say plainly that nobody or nothing is new or "
+                        f"gone where one is \"none\". Cite the emails of the two files. For a long list only: [[table:{info.name}]] on a "
+                        "line of its own shows each one and where it stands.")
+        text = comparing.told(got, self.mask)
+        self.remember_step("compare", args, {"text": text, "result": info.name}, preview=text)
         return text
 
     def _show_table_note(self, name: str) -> None:

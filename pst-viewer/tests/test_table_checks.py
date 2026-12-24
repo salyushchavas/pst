@@ -241,4 +241,5 @@ def test_read_all_and_search_that_find_nothing_tell_the_ai_what_each_word_finds(
                   {"content": "None found."})
     _ask(root, "who paid their invoices?", prov)
     assert "Each word alone (with the query's other parts): paid 0 emails, amount 1, invoice" in prov.requests[1].user
-    assert "No email holds that word. The emails may say it other ways" in prov.requests[2].user
+    assert "written nowhere: paid" in prov.requests[2].user
+    assert "A word for a kind of thing: search other words for it, joined with OR" in prov.requests[2].user

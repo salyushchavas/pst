@@ -110,7 +110,7 @@ def test_a_small_result_shows_what_is_near_it_and_a_large_one_or_nothing_alike_d
     assert "Closest emails" not in box.search("orchard fence")
     box.app.clear()
     got = box.search("zeppelin")
-    assert "Closest emails" not in got and "No email holds that word" in " ".join(box.app)
+    assert "Closest emails" not in got and "written nowhere: zeppelin" in " ".join(box.app)
 
 
 # ------------------------------------------------------------------------------------------------ plural and singular

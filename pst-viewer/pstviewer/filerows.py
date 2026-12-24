@@ -116,6 +116,12 @@ def _flat(bare: str, lo: int, hi: int) -> str:
     return "".join(out)
 
 
+def top_level(query: str) -> str:
+    """A query, the same length, without its words in quotes, its comments and the SELECTs inside its brackets."""
+    bare = _bare(query)
+    return _flat(bare, 0, len(bare))
+
+
 def _named(conn: sqlite3.Connection, query: str, flat: str, lo: int, alias: str, alone: bool) -> tuple[frozenset, bool]:
     """The files this SELECT keeps the table to (none when it names none, or in a way that cannot be told), and whether
     each was named by itself, never several by one pattern."""

@@ -1179,7 +1179,7 @@ right in both wordings (4 of 13 before). These are questions the fixes were made
 | A bill rate | two values given, none chosen | the row with the asked columns filled comes first |
 | The hours of a month | half of a table printed in two parts | the totals of the parts are added up |
 
-**None of these fixes has been asked of the real AI yet.** They show the right facts when looked at by hand.
+These fixes were asked of the real AI in the next round (below).
 
 **Compared with about 30 products and teams** (email assistants, company search, legal search, "ask your data" tools, document readers) and the
 model's own documents. What we already had: keyword search with an AI that searches in steps (it beats vector search in the tests that
@@ -1191,10 +1191,81 @@ compared both), exact counts by code, a quote for each value, office terms writt
 | One file read whole in SQL | our own check: 80 of 152 files lost rows | built, 152 of 152 right |
 | Worked queries for the AI | [LinkedIn](https://arxiv.org/html/2507.14372v1): 48% good answers with them, 24% without | built |
 | The same words in other forms, in lists | our own check: 12 of 35 people | built, 32 of 35 |
-| A second reader | [Anthropic](https://claude.com/blog/how-anthropic-enables-self-service-data-analytics-with-claude): +6% | built, off until measured |
+| A second reader | [Anthropic](https://claude.com/blog/how-anthropic-enables-self-service-data-analytics-with-claude): +6% | built, measured, taken out again: it saw none of 6 wrong answers (below) |
 | A pause when the service's allowance ends in a big read | our own check: 2 of 2 such reads failed with a wrong message | built |
 | High thinking effort | [this model, one test](https://arxiv.org/html/2508.10925): 62.0 at medium, 67.8 at high | a setting; not measured here |
 | Facts of every email taken out when a mailbox is loaded | [one study](https://arxiv.org/html/2511.08505v1): 0.90 against 0.33 with fields designed by hand, but worse than plain search on another set with guessed ones | not built: it costs money for every mailbox |
 | Saved right answers used again | [Databricks](https://www.databricks.com/blog/genie-one-accuracy-why-curated-agents-need-governed-context) | not built |
 
 **Still weak:** "everyone we ..." from emails, one long payment thread, and different answers to different wordings.
+
+## Asked again, with new questions too (2026-12-24, $0.986 of AI)
+
+**Whole answers by the real AI, checked against the truth by hand:**
+
+| | Asked | Right |
+|---|---|---|
+| The same 24 wordings as the round before | 24 | **19** (17 before) |
+| 10 questions never asked before, truth written down first | 10 | **8** |
+| The wrong and unfinished ones asked once more, after more fixes | 11 | 2 (5 wrong, 4 cut off by the money cap) |
+
+The last line is the one to learn from. **A question can be right in one run and wrong in the next.** The first line was run
+without the office's terms that the live site has (a mistake of the test); the other two had them.
+
+**Why the last ones were wrong.** Read step by step, the right value was mostly already in front of the AI:
+
+| Wrong | What the app had shown | What the AI did |
+|---|---|---|
+| Reminders and new requests counted | both right numbers, replies said apart | gave two other totals |
+| A person nobody mentions | "written nowhere, do not look again" | looked four more times, never answered |
+| A start date | the row with the right date | wrote another day beside it |
+| Two payroll files compared by names | the files | compared the names of the sheet tabs |
+| A vendor's invoices added up | the 13 invoices | added a column of another sheet first, ran out of money after finding the invoices |
+
+So more notes to the AI bring little now. What was built instead is in the code (how-it-works.md 7.1 and the tools):
+
+| Built | Checked how |
+|---|---|
+| A word found nowhere is not looked for again; the answer is asked for after three tries | free tests |
+| A date no result holds goes back once, only the date is changed | on 116 saved answers it stops 6: five wrong ones, and one right in what was asked with a made-up date beside it. One asked of the real AI: right after it |
+| A sum says which sheets it added up | the real AI saw it and went to the invoices |
+| Up to 20 files opened in one step | free tests; before, 13 invoices took 15 requests |
+| Replies counted apart, words typed short ("rte", "strt"), our own company named to the AI | free tests |
+
+The first form of the date rule let the AI look again: it put the date right and made a right rate wrong. Now it may change the date only.
+
+**The second reader** (the same AI reading the answer against its emails): 0 of 6 wrong answers seen, 0 of 13 right ones disturbed. Taken out.
+
+**Not finished for lack of money:** a long payment thread (two wordings), the payroll comparison in short words, "everyone we ..." (two wordings).
+
+This round ended with "what limits it now is the AI model". That was said too early: see the next section.
+
+## An outside review, checked against our own wrong answers (2026-12-24, no AI cost)
+
+Another AI reviewed the design from a description without private data. Its main claim: the loop's design is the problem more than the model.
+Each point was checked against the code and the 13 latest wrong or unfinished answers.
+
+| What it said | What we found |
+|---|---|
+| Let code pick the value, count and compare; the AI only says it | **Right.** In 9 of the 13 the right value was already in front of the AI |
+| The SQL example teaches a wrong total | **Right.** It summed a column over every sheet; our own test had even expected that total |
+| The rules contradict each other ("search again" and "stop") | **Right.** Put right |
+| A count's "neither" mixes two things | **Right.** Put right |
+| The scores are too small to be firm | **Right.** 19 of 24 means anywhere from about 60% to 91%, 8 of 10 from 49% to 94% |
+| First of all, block numbers no result holds | **Would have caught 0 of the 13.** Each wrong number was a real one, of another row or another count |
+
+**Built from it, all by code:**
+
+| Built | Checked on the real mailbox, without the AI |
+|---|---|
+| `compare`: two lists against each other | the two payroll files the AI got wrong every time: equal to the truth found by hand |
+| A count says what its emails are | the reminders and the new requests each stand on a line of their own |
+| What was asked is read off the row that holds most of it | right for the two people the AI kept getting wrong; what that row lacks comes from the others |
+| An answer with another row's value goes back once | on 110 saved answers it stops 4, all 4 wrong, no right one |
+
+**Not measured yet: whether the real AI answers better with this.** These checks show what the AI is now given, not what it says.
+
+**Still weak:** one vendor's invoices added up, a long payment thread, "everyone we ..." from emails.
+
+**The next paid check** should give the same saved evidence to the model at two efforts, and to another model if a key is there. That tells
+the design and the model apart. The emails of a question then go to another company, so the owner decides.

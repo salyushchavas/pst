@@ -128,12 +128,92 @@ def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS, ask
             kinds[kind] = max(old, row, key=lambda x: (x.score, x.date, x.row_no))
     for kind, row in kinds.items():
         row.older = seen[kind] - 1 - row.beside
-    ends = {w.casefold()[:4] for w in asked if len(w) >= 3} - {w[:4] for w in words}
+    ends = {w for w in map(str.casefold, asked) if len(w) >= 3} - set(known)
 
     def fits(x: Row) -> int:
-        names = " ".join(str(h or "") for h, v in zip(x.header, x.cells) if v.strip()).casefold()
-        return sum(re.search(r"(?<![^\W_])" + re.escape(w), names) is not None for w in ends)
+        return len(set().union(*(words for _n, _v, words in _asked_columns(x, ends))))
     return sorted(kinds.values(), key=lambda x: (-x.score, -fits(x), [-ord(c) for c in x.date[:10]]))[:limit]
+
+
+def _asked_columns(x: Row, ends: set[str]) -> list[tuple[str, str, frozenset]]:
+    """The filled columns of a row that these words of a question name: (the column, its value, the words)."""
+    out = []
+    for h, v in zip(x.header, x.cells):
+        names = re.findall(r"[^\W_]+", str(h or "").casefold())
+        said = frozenset(w for w in ends if any(n.startswith(w[:4]) or typed_for(w, n) for n in names)) if v.strip() else None
+        if said:
+            out.append((" ".join(str(h).split()), " ".join(v.split()), said))
+    return out
+
+
+@dataclass
+class ReadOut:
+    """What was asked, read off the rows by code. taken: the first row's columns (name, value); others: a column's other values in
+    the other rows [(name, value, row)]; settled: one value each can be given, since the first row holds more of what was asked
+    than any row that says otherwise. Asked for a rate alone, a sheet of shares and one of rates hold it alike: not settled.
+    lacking: asked columns the first row has not, as the other rows give them, the row that holds most of what was asked first."""
+    row: Row
+    taken: list[tuple[str, str]]
+    others: list[tuple[str, str, Row]]
+    settled: bool
+    lacking: list[tuple[str, str, Row]] = field(default_factory=list)
+
+
+def read_out(found: list[Row], words: list[str], asked: list[str]) -> ReadOut | None:
+    """The asked columns of the first row, and what other rows of the same record say in them; None when the question names no
+    column of it, or the rows are many records. None too when it asks for a part of what a row totals (its December, two of its
+    months) or mostly for something no column names: a row's "Total Hours" is no answer to those."""
+    asks = {w.casefold() for w in asked} - {w.casefold() for w in words}
+    ends = {w for w in asks if len(w) >= 3}
+    if not found or found[0].beside:
+        return None
+    row = " ".join(found[0].cells).casefold()
+    if any((re.search(r"\d", w) or _PERIOD.fullmatch(w)) and w not in row for w in asks):
+        return None
+    got = _asked_columns(found[0], ends)
+    # "start date": the column that holds both words, not also "Till Date"
+    got = [g for g in got if not any(g[2] < o[2] for o in got) and mask_value(column_token(g[0]), g[1]) == g[1]]
+    if not got or len(got) > 6:
+        return None
+    n = len(set().union(*(g[2] for g in got)))
+    if len(got) < 2 and 2 * n <= len(ends) and len(ends) > 1:
+        return None
+    others, settled = [], True
+    for name, value, _said in got:
+        key = _column(name)
+        for r in found[1:]:
+            for h, v in zip(r.header, r.cells):
+                v = " ".join(v.split())
+                if v and _column(h) == key and not _same(value, v) and not any(
+                        o[0] == name and _same(o[1], v) for o in others):
+                    others.append((name, v, r))
+                    if len(set().union(*(g[2] for g in _asked_columns(r, ends)))) >= n:
+                        settled = False
+    held, lacking = set().union(*(g[2] for g in got)), []
+    for r in sorted(found[1:], key=lambda r: -len(set().union(*(g[2] for g in _asked_columns(r, ends))))):
+        for name, v, said in _asked_columns(r, ends):
+            if said - held and mask_value(column_token(name), v) == v and not any(
+                    _column(o[0]) == _column(name) and _same(o[1], v) for o in lacking):
+                lacking.append((name, v, r))
+    return ReadOut(found[0], [(a, b) for a, b, _ in got], others, settled, lacking)
+
+
+_PERIOD = re.compile(r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|"
+                     r"nov(?:ember)?|dec(?:ember)?|(?:to|yester)day|days?|weeks?|months?|quarters?|years?)(?:ly)?")
+
+
+def _column(name) -> str:
+    return re.sub(r"[\W_]+", "", str(name or "").casefold())
+
+
+def typed_for(a: str, b: str) -> bool:
+    """One word written short for the other, letters left out between its first and last ("rte": rate, "strt": start,
+    "amt": amount, a column "St Dt": start date)."""
+    a, b = sorted((a, b), key=len)
+    if len(a) < 2 or len(b) < 4 or len(a) == len(b) or a[0] != b[0] or a[-1] not in (b[-1], b.rstrip("aeiou")[-1:]):
+        return False
+    left = iter(b)
+    return all(c in left for c in a)
 
 
 def lines(found: list[Row], mask: Callable[[str], str], day: Callable[[str], str]) -> list[str]:

@@ -140,6 +140,29 @@ class Words:
         return [t for d, _n, t in near if d == near[0][0]][:3]
 
 
+def nowhere(conn: sqlite3.Connection, words: list[str], has_index: bool = False) -> list[str]:
+    """Of these words, those this mailbox writes nowhere, not even inside a longer word: no email, name, address, file name,
+    text of a file or row of a spreadsheet. A search that finds nothing says only that; without this the AI looked for a
+    person who does not exist in 22 requests, reading every table."""
+    out = []
+    Words(conn, has_index)              # makes the emails' word list it reads
+    for w in list(dict.fromkeys(t.lower() for x in words for t in tokens(x)))[:MAX_PARTS]:
+        if len(w) < 3 or w.isdigit():
+            continue
+        like = "%" + re.sub(r"([\\%_])", r"\\\1", w) + "%"
+        looks = [("SELECT 1 FROM fts WHERE fts MATCH ? LIMIT 1", _quoted(w, star=True))]
+        if has_index:
+            looks.append(("SELECT 1 FROM ix.fts_att WHERE fts_att MATCH ? LIMIT 1", _quoted(w, star=True)))
+        looks.append(("SELECT 1 FROM temp.mail_words WHERE term LIKE ? ESCAPE '\\' LIMIT 1", like))
+        if has_index:
+            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.file_words USING fts5vocab('ix', 'fts_att', 'row')")
+            looks += [("SELECT 1 FROM temp.file_words WHERE term LIKE ? ESCAPE '\\' LIMIT 1", like),
+                      ("SELECT 1 FROM ix.sheet_rows WHERE cells LIKE ? ESCAPE '\\' LIMIT 1", like)]
+        if not any(conn.execute(sql, (arg,)).fetchone() for sql, arg in looks):
+            out.append(w)
+    return out
+
+
 _IN_SUBJECT = re.compile(r'(-)?(?:([a-z]+):)?(?:"([^"]*)"|(\S+))', re.I)
 _SMALL = frozenset("about after again also and any are been being but can come could did does for from had has have her him his how "
                    "into its just may more most not now off only our out over regarding same she should some than that the their them "

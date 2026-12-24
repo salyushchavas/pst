@@ -118,13 +118,22 @@ def test_a_count_over_one_file_is_not_sent_to_the_table_that_would_be_wrong(ws):
 
 def test_the_examples_the_ai_is_given_work_as_they_stand(ws):
     text = ws.schema_text()
-    want = {0: [("Lena Moreau",)], 1: None, 2: [("Lena Moreau", "Active"), ("Omar Haddad", "Left"),
-                                               ("Priya Nair", "Active"), ("Ravi Kumar", "Active")]}
+    want = {0: [("Lena Moreau", 2000.0, "2"), ("Priya Nair", 900.0, "1"), ("Ravi Kumar", 1200.0, "1")],      # one file: no other sheet's rows
+            1: [("Lena Moreau", "Active"), ("Omar Haddad", "Left"), ("Priya Nair", "Active"), ("Ravi Kumar", "Active")]}
+    assert len(workspace.SQL_EXAMPLES) == len(want)
     for k, (_what, sql) in enumerate(workspace.SQL_EXAMPLES):
         assert sql in text
-        sql = sql.replace("1234", f"'{_id(ws, 'Roster_April.xlsx')}'").replace("1200", f"'{_id(ws, 'Roster_March.xlsx')}'")
-        got, _ = _rows(ws, sql)
-        if k == 1:
-            assert {(r[0], float(r[1]), r[2]) for r in got} >= {("Omar Haddad", 700.0, "1"), ("Lena Moreau", 2000.0, "2")}
-        else:
-            assert sorted(tuple(r[:2]) if k == 2 else r for r in got) == want[k]
+        got, _ = _rows(ws, sql.replace("1234", f"'{_id(ws, 'Roster_April.xlsx')}'"))
+        assert sorted((r[0], float(r[1]), r[2]) if k == 0 else tuple(r[:2]) for r in got) == want[k]
+
+
+def test_a_total_says_which_sheets_it_adds_up(ws):
+    """Asked for a vendor's invoices, the AI added the Amount column of another sheet and called it the invoices."""
+    _got, r = _rows(ws, "SELECT sum(num(cell(cells, header, 'Amount'))) t FROM sheet_records WHERE cell(cells, header, 'Status') = 'Active'")
+    assert "What this adds up: 4 rows of 2 sheets:\n- Roster_May.xlsx, sheet Main: 3 rows, such as Name: " in r.text
+    assert "such as Name: " in r.text and "Status: Active; Amount: $" in r.text and workspace.ADDED_NOTE in r.notes
+    _got, r = _rows(ws, "SELECT coalesce(sum(num(cell(cells, header, 'Amount'))), 0) t FROM file_records GROUP BY file_name ORDER BY 1 LIMIT 1")
+    assert "11 rows of 3 sheets" in r.text
+    for q in ("SELECT count(*) FROM sheet_records", "SELECT 'sum' FROM sheet_records", "SELECT sum(1) FROM files",
+              "WITH a AS (SELECT 1 x) SELECT sum(x) FROM a", "SELECT sum(1) FROM sheet_records UNION SELECT 1"):
+        assert "What this adds up" not in _rows(ws, q)[1].text, q

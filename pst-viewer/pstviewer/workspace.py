@@ -1343,12 +1343,9 @@ _RAW_TABLE_NAMES = _raw_tables()
 # from the column list alone most often gets wrong. (LinkedIn's data bot gave half as many good answers without its
 # examples: arxiv.org/abs/2507.14372.) Each is run by a test.
 SQL_EXAMPLES = (
-    ("in one file and not in another (0 rows is the answer \"none\"; ask it the other way round too)",
-     "SELECT cell(cells, header, 'Name') AS name FROM file_records WHERE file_id = 1234 EXCEPT "
-     "SELECT cell(cells, header, 'Name') FROM file_records WHERE file_id = 1200"),
-    ("a total for each, amounts written as text",
+    ("a total for each in one file, amounts written as text",
      "SELECT cell(cells, header, 'Name') AS name, SUM(num(cell(cells, header, 'Amount'))) AS total, COUNT(*) AS n, "
-     "src_union(_src) AS _src FROM sheet_records WHERE cell(cells, header, 'Name') <> '' GROUP BY name_key(name)"),
+     "src_union(_src) AS _src FROM file_records WHERE file_id = 1234 AND cell(cells, header, 'Name') <> '' GROUP BY name_key(name)"),
     ("the newest row of each",
      "SELECT name, status, file_date, _src FROM (SELECT cell(cells, header, 'Name') AS name, cell(cells, header, "
      "'Status') AS status, file_date, _src, row_number() OVER (PARTITION BY name_key(cell(cells, header, 'Name')) "
@@ -2327,6 +2324,37 @@ def _repeat_warning(conn: sqlite3.Connection, query: str) -> str:
             "row once, from the newest file), or over file_records for one file, unless every copy is wanted.")
 
 
+ADDED_NOTE = ("The end of the RESULT says which sheets' rows were added up. A column (Amount) means what its own sheet is about: if these "
+              "are not the records the question asks for, that total is no answer. Take the values from the right emails or files "
+              "(read and read_file open many at once), list them in the answer, and add those up.")
+
+
+def _added_up(conn: sqlite3.Connection, query: str) -> str:
+    """The sheets whose rows a sum adds, each with a row of it: a total alone does not say what it is a total of (asked for
+    one vendor's invoices, the AI added the Amount column of an incentive sheet, and said it was the invoices)."""
+    flat = filerows.top_level(query)
+    m = re.match(r"\s*select\b(?P<cols>.*?)\bfrom\b(?P<rest>.*?)(?=\b(?:group\s+by|having|order\s+by|limit|window)\b|;|\Z)", flat,
+                 re.I | re.S)
+    if not m or filerows._SET.search(flat) or not re.search(r"\b(?:sum|total|avg)\b", m.group("cols"), re.I) or \
+            not re.search(r"\b(?:sheet_records|sheet_rows|file_records)\b", query[m.start("rest"):m.end("rest")], re.I):
+        return ""
+    try:
+        rows = conn.execute("SELECT file_name, sheet, count(*), cells, header, sum(count(*)) OVER (), count(*) OVER () FROM "
+                            f"{query[m.start('rest'):m.end('rest')]} GROUP BY file_id, sheet ORDER BY 3 DESC, 1 LIMIT 6").fetchall()
+        lines = []
+        for file, tab, n, cells, header, _all, _sheets in rows:
+            names, vals = json.loads(header or "[]"), json.loads(cells or "[]")
+            row = "; ".join(f"{names[k] if k < len(names) and names[k] else f'Column {k + 1}'}: {str(v)[:40]}"
+                            for k, v in enumerate(vals) if str(v or "").strip())
+            lines.append(f"- {str(file or '')[:80]}, sheet {str(tab or '')[:40]}: {n:,} row{'' if n == 1 else 's'}, such as {row[:360]}")
+    except (sqlite3.Error, ValueError, TypeError):
+        return ""                       # joined to another table, or written another way: said by nothing
+    if not rows:
+        return ""
+    more = f"\n- and {rows[0][6] - len(rows):,} more sheets" if rows[0][6] > len(rows) else ""
+    return f"\nWhat this adds up: {rows[0][5]:,} rows of {rows[0][6]:,} sheet{'' if rows[0][6] == 1 else 's'}:\n" + "\n".join(lines) + more
+
+
 _FILE_IS = re.compile(r"(\bfile_id\s*(?:==?|!=|<>)\s*)'?@?(\d{1,9})'?(?![\w.'])", re.I)
 _FILE_IN = re.compile(r"(\bfile_id\s+(?:NOT\s+)?IN\s*\()((?:\s*'?@?\d{1,9}'?\s*,?)+)(\))", re.I)
 
@@ -2515,9 +2543,11 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
             # an ID column's (SSN, DOB ...) smallest and largest values are its values: not shown
             summaries = {c: {k: v for k, v in s.items() if k not in ("numbers", "dates")}
                          if column_token(c) else s for c, s in summaries.items()}
+        added = _added_up(conn, query) if info.n_rows else ""
         text = hide(_ai_text(info, preview, summaries, took, prov, capped) + _repeat_warning(conn, query) +
-                    _column_hint(conn, query))
-        notes = [hide(n) for n in [whole, *_sheet_notes(conn, query), _empty_note(conn, query, info)] if n]
+                    _column_hint(conn, query) + added)
+        notes = [hide(n) for n in [whole, *_sheet_notes(conn, query), _empty_note(conn, query, info),
+                                   ADDED_NOTE if added else ""] if n]
         log.info("workspace %s: sql saved result %d (%d rows) in %.2f s", ws.chat_id[:6], info.id, info.n_rows, took)
         return SqlResult(ok=True, text=text, info=info, columns=list(info.columns), preview=preview,
                          summaries=summaries, seconds=took, capped=capped, provenance=prov, notes=notes)

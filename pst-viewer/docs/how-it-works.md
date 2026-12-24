@@ -204,10 +204,14 @@ request 2:  the same as request 1 + that step and its RESULT → the next tool c
             thought before it, then that call's RESULT (conversation(), PSTV_ASK_TURNS). Its makers call that
             thinking "crucial for the performance of tool calling"; before, it was thrown away at every step. It is
             kept with the ask's steps, never shown and never logged. A service that refuses the form gets one text.
-second      (PSTV_ASK_REVIEW, off until it is measured) a separate short request sees only the question, the answer and
-reader:     the emails it rests on, and lists mistakes with the exact words that show them (askreview.py). The program
-            drops every point whose quote is not in those texts, and the first AI corrects its answer once.
 last:       the AI writes the answer in its own words
+held to     (paid plan) three things a note alone did not stop, so the program does:
+by code:    - a word looked up in everything and found nowhere (Mailbox._nowhere) is not looked for again: the call is
+              not run, and after three such calls the answer is asked for (MOST_VAIN);
+            - an answer with a date no RESULT holds, in any way of writing it (dates_not_in), goes back once to have
+              that date put right and nothing else changed, with no lookup. If no corrected one comes, it stays as it was;
+            - an answer that gives another row's value for a column the question names, and not the one the app read out
+              (other_than_read, 7.2e), goes back once the same way: "Bill Rate: 75, not 8 (that stands in @7 sheet Shares)".
 check:      the answer is shown exactly as the AI wrote it (config.ASK_CHECK_REPAIR is off on the site); the
             program checks its words against every RESULT it was shown, and shows what it finds under it:
             - numbers the answer writes that no result holds (prose_numbers): "Check before you use it: …";
@@ -223,10 +227,11 @@ check:      the answer is shown exactly as the AI wrote it (config.ASK_CHECK_REP
 
 | Tool | What it does | AI inside? |
 |---|---|---|
-| `search`, `count` | the search engine above, over emails and attachments (a query no email matches whole is shown the closest emails and what each lacks, 7.2c; what is shown beside a page, 7.2e; one word that finds nothing is told the emails may write it other ways) | no |
+| `search`, `count` | the search engine above, over emails and attachments (a query no email matches whole is shown the closest emails and what each lacks, 7.2c; what is shown beside a page, 7.2e; one word that finds nothing is told the emails may write it other ways; words written nowhere in any email, file or row are named, with the nearest spelling). `count` says replies and forwards apart, and groups the rest by their subjects without numbers | no |
 | `read`, `thread` | read emails or a whole conversation (masked text) | no |
-| `files`, `read_file` | list attachments, read one file's text (says when a file is incomplete; after a file is read, names the other files the last search found and not yet read, newer or older) | no |
-| `sql` | read-only SQL over views of the whole dataset (`emails`, `items`, `recipients`, `attachments`, `email_search`, sheet tables) and the chat's saved results; SQLite authorizer, no writes | no |
+| `files`, `read_file` | list attachments, read files' text, up to 20 in one step on a paid plan (says when a file is incomplete; after a file is read, names the other files the last search found and not yet read, newer or older) | no |
+| `sql` | read-only SQL over views of the whole dataset (`emails`, `items`, `recipients`, `attachments`, `email_search`, sheet tables) and the chat's saved results; SQLite authorizer, no writes. A sum over spreadsheet rows says which files and sheets it added up, with a row of each (`workspace._added_up`) | no |
+| `compare` | two spreadsheet files, sheets or saved lists against each other: who is only in one, who is in both, what changed for those (`comparing.py`). The column that names each row is never guessed between two: the AI is told the choices and says which the question means. Two spellings close to each other are named as perhaps one, never joined unsaid | no |
 | `python` | sandboxed Python over saved results: statistics, joins, transformations | no |
 | `collect` | every record of one kind, with the asked fields, from everything (section 8) | yes, in batches |
 | `read_all` | map-reduce reading of everything a query finds (summaries, timelines; a query that finds nothing gets the same word counts as `search`) | yes, in batches |
@@ -302,6 +307,10 @@ An answer is only as good as what the AI was shown. These are done by code, on a
   whole result, each once, with how many emails and from when to when: for "everyone" and "everything").
 - **Spreadsheet rows.** A search that names a record also shows its rows: one for each kind of table, from the newest file that has it.
   Under them stands **what is not the same in every row**, with the place of each value. The AI may not pick one silently.
+- **What was asked, read off a row** (`rowfind.read_out`). When the question names columns ("partner, bill rate, start date"), the app reads them
+  off the row that holds most of them, says what other rows hold in the same columns, and gives from other rows what that row lacks. When two rows
+  hold as much of what was asked and differ, it says "more than one value" and the AI may not choose. It reads out nothing when the question names
+  a period or a number the row does not hold ("hours in May" is not the row's total), or when most of the question names no column.
 - **The newest too.** A page by relevance is followed by the newest matches. A long thread carries every old email with it, so the newest
   emails that say the words *themselves*, not only in the text they quote, are shown apart. A conversation has at most two rows before the others.
 - **One person's facts never start `collect`** (a minute and a few cents): the rows are given instead. Asked for again, it runs.
@@ -311,7 +320,8 @@ An answer is only as good as what the AI was shown. These are done by code, on a
   A PDF an older email brought first says so ("not new: it first came … in #…"), so a reminder does not pass for the latest invoice.
 - **Subjects in other forms.** Under a `list_emails` stand the subjects that hold the same words in another form and are not in the list
   (`closest.subject_match`): "Overdue invoices of" listed 12 of 35 people chased, and 32 with "Overdue Invoice of" beside it.
-- **Replies in a count.** `count` says how many of the emails are replies or forwards and how many our side sent.
+- **What a count counted.** Replies and forwards first; the rest split into our side's and others'; then the rest by subject without its
+  numbers ("9 Reminder: invoice …", "4 New invoice …"). Each group adds up to the whole, so one line can be the answer.
 - **What it cites is opened.** An answer that cites an email the AI saw only as a line of a list is checked against the whole email: the
   program opens it.
 - **Every way the AI cites an email becomes a link** (`_loose_cites`): `[#52 → @16]`, "email #52", a file's number, a file's name. Never a
@@ -324,7 +334,9 @@ An answer is only as good as what the AI was shown. These are done by code, on a
 records are there" and wrong for one file: a roster sent every month repeats most rows, so March's file showed only the people who had left
 and everyone in April's looked new. On one real mailbox 80 of 152 spreadsheets lost rows this way, 57 of them more than half. Now a SELECT
 over `sheet_records` that names its files is run over `file_records` (the same columns, every row of each file). When it adds several files
-up together, a row counts once among *those* files. The AI is told, and also given three worked queries (`workspace.SQL_EXAMPLES`).
+up together, a row counts once among *those* files. The AI is told, and also given two worked queries (`workspace.SQL_EXAMPLES`).
+The one for totals names its file: the example before it summed a column over every sheet of the mailbox, and the AI did the same.
+Two files against each other are the `compare` tool's work, not a query's.
 
 ### 7.2f Excel dates with day and month swapped (`sheetdates.py`)
 

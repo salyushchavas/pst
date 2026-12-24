@@ -315,7 +315,6 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_ASK_TERMS` | none | what your office means by its words, in plain sentences (up to 1,500 characters), given to the AI with every question; a sentence like "A payroll row that names a client counts as placed" or "Recruiters are never placed" is used as a rule when a question asks for placed people |
 | `PSTV_ASK_EFFORT` | `medium` | how hard the AI thinks at each step on a paid plan: `low`, `medium` or `high` (slower and a little dearer) |
 | `PSTV_ASK_TURNS` | `1` | the AI keeps what it thought between its steps (paid plan); `0`: each step starts without it, as before |
-| `PSTV_ASK_REVIEW` | `0` | `1`: a second reader compares each answer of facts with its emails before the user sees it: one more short request, about $0.002 a question |
 | `PSTV_ASK_CODE` | none | if set, people must type this code once per browser session to use Ask (recommended on public sites) |
 | `PSTV_AI_PROVIDER` | groq | the AI service; only `groq` works in this version (anything else switches Ask off) |
 | `PSTV_GROQ_MODEL` | openai/gpt-oss-120b | the Groq model (`openai/gpt-oss-20b` also works; Qwen models are not supported) |

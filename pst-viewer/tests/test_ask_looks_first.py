@@ -214,7 +214,7 @@ def test_a_value_the_sheets_do_not_agree_on_is_said_with_each_place(tmp_path):
     said = out.split("What is not the same in every row:")[1]
     assert "Bill Rate: " in said and "60 (@" in said and "9 (@" in said
     assert "Partner" not in said                                # "Northwind" and "Northwind Inc" are one
-    assert "never pick one value silently" in " ".join(box.app)
+    assert "say the other and where it stands" in " ".join(box.app)
     conn.close()
 
 
@@ -354,7 +354,9 @@ def test_a_count_says_how_many_are_replies_and_how_many_are_ours(tmp_path):
     mb.mail("Re: New payment request 1", "A question.", sender=RAVI)
     conn = indexdb.open_mail(mb.build())
     count = lambda q: _run(askagent.Mailbox(conn, askagent.sizes(True, 60_000, 6_000)), step="count", query=q)  # noqa: E731
-    assert "Of these 5: 1 are replies or forwards" in count('subject:"payment request"') and "4 are neither" in count("subject:request")
+    said = count('subject:"payment request"')
+    assert "Of these 5: 1 are replies or forwards (Re:, Fw:); of the other 4, " in said and "4  New payment request" in said
+    assert "Of these 5: 1 are replies" in count("subject:request")
     assert "replies" not in count("subject:request 3")
     assert "counts replies and forwards" in workspace._repeat_warning(conn, "SELECT count(*) FROM emails WHERE lower(subject) LIKE '%request%'")
     assert workspace._repeat_warning(conn, "SELECT count(*) FROM emails WHERE sender_email = 'x'") == ""
