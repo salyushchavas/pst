@@ -1092,6 +1092,7 @@ class Mailbox:
         self.work: askwork.AgentWork | None = None  # the workspace tools (sql, collect, chart …), set by the job
         self.partial = ""                   # the last step did not read everything (askwork.AgentWork.partial)
         self.files_read: set[int] = set()   # attachments read_file showed (their text, any part)
+        self._open_lists: dict[int, frozenset] | None = {}      # spreadsheets a step was about, with their columns (_two_lists)
         self._file_words: str | None = None  # the words of the last search, count or files list (FTS,
                                             # as attachment text is searched): _unread_matches
         self._told_files: frozenset = frozenset()   # the unread matching files last named
@@ -3218,6 +3219,11 @@ class Mailbox:
             out = self.work.run(tool, action.get("args") or {})
             self.app = list(self.work.app)
             self._dates_note(out)
+            if tool == "sql":
+                named = re.findall(r"\bfile_id\s*(?:=\s*@?(\d+)|in\s*\(([\d\s,@']+)\))", str((action.get("args") or {}).get("query") or ""), re.I)
+                self._two_lists([int(n) for a, b in named for n in re.findall(r"\d+", a or b)])
+            elif tool == "compare":
+                self._open_lists = None         # it knows
             self.partial = str(getattr(self.work, "partial", "") or "")
             # the emails a RESULT names (#12, or an e:12 source) may be cited: those that are in the mailbox
             named = {int(m.group(1)) for m in re.finditer(r"(?:(?<![\w#])#|\be:)(\d{1,12})\b", out)} - self.ids
@@ -3227,11 +3233,32 @@ class Mailbox:
             return out
         out = self._lookup(tool, action)
         self._dates_note(out)
+        if tool == "read_file":
+            self._two_lists([i for i in _ints(action.get("ids")) if i in self.files_read])
         if self.work is not None and tool in LOOKUPS and not out.startswith(_APP_MESSAGES):
             # L6: every lookup kept with its full RESULT (as the AI saw it, masked)
             self.work.remember_step(tool, {k: action.get(k) for k in ARGS if action.get(k) not in (None, [], "")},
                                     out, preview=out[:2000])
         return out
+
+    def _two_lists(self, att_ids: list[int]) -> None:
+        """Said once, when a second spreadsheet with the same columns is open: one step sets two lists against each other. With both
+        payroll files read, the AI began to write their names out by query, and the question ended before its answer."""
+        if self._open_lists is None or self.work is None or not self.has_ix or self.size.steps <= _FREE_STEPS:
+            return
+        for i in att_ids:
+            if i not in self._open_lists:
+                r = self.conn.execute("SELECT s.header FROM ix.sheet_tables s JOIN attachments a ON a.blob = s.blob WHERE a.id = ? AND s.kind = 'table' "
+                                      "ORDER BY s.n_rows DESC, s.tab, s.seg LIMIT 1", (i,)).fetchone()
+                self._open_lists[i] = frozenset(" ".join(str(h).casefold().split()) for h in json.loads(r[0] or "[]") if h) if r else frozenset()
+        open_ = [(i, h) for i, h in self._open_lists.items() if len(h) > 1]
+        for k, (i, h) in enumerate(open_):
+            for j, g in open_[k + 1:]:
+                if len(h & g) * 2 > len(h | g):
+                    self.app.append(f"Two lists with the same columns are open, @{i} and @{j}. If the question sets one against the other (who is new, who is "
+                                    f'gone, what changed), compare with left "@{i}", right "@{j}" and by, the column that names each one, gives all of it in one step.')
+                    self._open_lists = None
+                    return
 
     def _in_vain(self, tool: str, action: dict) -> str:
         """The word a call needs and nothing holds, when that was looked up already (_nowhere); "" lets it run. Told in a note

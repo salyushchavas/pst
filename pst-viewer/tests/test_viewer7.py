@@ -260,7 +260,9 @@ def test_read_file_says_a_file_was_read_only_in_part(indexed_small):
     head, rest = out.split("\n", 1)
     assert askagent._FILE_HEAD.match(out) and askagent._BLOCK.match(head)     # the head reads as before
     assert rest.startswith("[read in part: the first 6 pages of 8; the rest of the file was not read]\n")
-    assert out.endswith("[the rest of this file was not read: it is not in this text]")
+    text, after = out.split("\n[the rest of this file was not read: it is not in this text]")   # said once, where the file's text stops
+    assert text.endswith("release planning.")
+    assert after.startswith(f"\n[The email it came with, #{item} ") and after.count("\n[") == 1 and after.endswith("]")
     assert any("read only in part" in n for n in box.app)          # an APP NOTE: never "the file has no …"
     assert "truncated" not in out                                  # never the status code
 

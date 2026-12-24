@@ -107,3 +107,26 @@ def test_a_count_of_one_way_of_writing_says_so(box):
     assert "write it this way" in workspace._repeat_warning(box.conn, q)
     assert "write it this way" not in workspace._repeat_warning(box.conn, "SELECT count(*) FROM emails WHERE sender_email = 'dana@fabrikam.test'")
     assert "write it this way" not in workspace._repeat_warning(box.conn, "SELECT subject FROM emails WHERE lower(body) LIKE '%paint%'")
+
+
+@pytest.mark.parametrize("by_sql", [False, True])
+def test_two_open_lists_of_one_kind_are_said_to_be_one_step_apart(tmp_path, by_sql):
+    mb = Mailbox(tmp_path / "mb")
+    head = ["Member", "Desk", "Team"]
+    for month, names in (("May", ["Lena Moreau", "Omar Haddad"]), ("June", ["Lena Moreau", "Priya Nair"])):
+        mb.mail(f"Seats {month}", "Attached.", sender=RHEA, date="2026-05-02T10:00:00Z" if month == "May" else "2026-06-02T10:00:00Z",
+                files=[(f"seats_{month}.xlsx", "xlsx", xlsx(sheet("Seats", [head, *([n, k, "A"] for k, n in enumerate(names))])))])
+    mb.mail("Jobs", "Attached.", sender=RHEA, date="2026-06-03T10:00:00Z", files=[("jobs.xlsx", "xlsx", xlsx(sheet("Jobs", JOBS)))])
+    box = _box(mb, tmp_path)
+    may, june, jobs = _file(box, "seats_May.xlsx"), _file(box, "seats_June.xlsx"), _file(box, "jobs.xlsx")
+
+    def notes(*ids) -> str:
+        if by_sql:
+            box.run({"tool": "sql", "args": {"query": f"SELECT cells FROM sheet_records WHERE file_id IN ({', '.join(map(str, ids))})"}})
+        else:
+            for i in ids:
+                box.run({"tool": "read_file", "ids": [i]})
+        return " ".join(box.app)
+    assert "one step" not in notes(may, jobs)               # two files with other columns
+    assert f'left "@{may}", right "@{june}" and by, the column that names each one' in notes(june)
+    assert "one step" not in notes(may, june)               # said once
