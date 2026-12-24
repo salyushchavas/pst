@@ -23,6 +23,7 @@ import unicodedata
 from dataclasses import dataclass, field
 
 from . import search
+from .textutil import fold
 
 MAX_PARTS = 8           # parts of a query looked at
 POOL = 300              # emails weighed, the best of each way to look
@@ -78,6 +79,33 @@ def tokens(text: str) -> list[str]:
     """The words the index splits a text into, without accents, as it keeps them."""
     plain = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
     return [w for w in re.split(r"[^\w]+|_", plain) if w]
+
+
+def like(word: str) -> str:
+    return "%" + re.sub(r"([\\%_])", r"\\\1", word) + "%"
+
+
+def holds(conn: sqlite3.Connection, column: str) -> str:
+    """The SQL condition "this column holds the word", for two arguments (holds_args). SQLite's own LIKE knows no accents ("Jose" is not in
+    "José"), and a full reading of every row in Python is slow: only the few that hold a letter outside a-z are folded."""
+    try:
+        conn.execute("SELECT pstv_fold('')").fetchone()
+    except sqlite3.OperationalError:
+        last = ("", "")                 # one row is asked about for each word of a search: folded once
+
+        def folded(s) -> str:
+            nonlocal last
+            s, had = str(s or ""), last
+            if s != had[0]:
+                last = had = (s, fold(s))
+            return had[1]
+        conn.create_function("pstv_fold", 1, folded, deterministic=True)
+    return (f"({column} LIKE ? ESCAPE '\\' OR (length({column}) <> length(CAST({column} AS BLOB)) "
+            f"AND instr(pstv_fold({column}), ?) > 0))")
+
+
+def holds_args(word: str) -> tuple[str, str]:
+    return like(word), fold(word)
 
 
 class Words:
@@ -151,20 +179,26 @@ def nowhere(conn: sqlite3.Connection, words: list[str], has_index: bool = False)
     person who does not exist in 22 requests, reading every table."""
     out = []
     Words(conn, has_index)              # makes the emails' word list it reads
+    looks = [("SELECT 1 FROM fts WHERE fts MATCH ? LIMIT 1", True)]
+    if has_index:
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.file_words USING fts5vocab('ix', 'fts_att', 'row')")
+        looks.append(("SELECT 1 FROM ix.fts_att WHERE fts_att MATCH ? LIMIT 1", True))
+    looks += [(f"SELECT 1 FROM temp.{vocab} WHERE {holds(conn, 'term')} LIMIT 1", False)
+              for vocab in ("mail_words", "file_words")[:2 if has_index else 1]]
     for w in list(dict.fromkeys(t.lower() for x in words for t in tokens(x)))[:MAX_PARTS]:
         if len(w) < 3 or w.isdigit():
             continue
-        like = "%" + re.sub(r"([\\%_])", r"\\\1", w) + "%"
-        looks = [("SELECT 1 FROM fts WHERE fts MATCH ? LIMIT 1", _quoted(w, star=True))]
-        if has_index:
-            looks.append(("SELECT 1 FROM ix.fts_att WHERE fts_att MATCH ? LIMIT 1", _quoted(w, star=True)))
-        looks.append(("SELECT 1 FROM temp.mail_words WHERE term LIKE ? ESCAPE '\\' LIMIT 1", like))
-        if has_index:
-            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.file_words USING fts5vocab('ix', 'fts_att', 'row')")
-            looks += [("SELECT 1 FROM temp.file_words WHERE term LIKE ? ESCAPE '\\' LIMIT 1", like),
-                      ("SELECT 1 FROM ix.sheet_rows WHERE cells LIKE ? ESCAPE '\\' LIMIT 1", like)]
-        if not any(conn.execute(sql, (arg,)).fetchone() for sql, arg in looks):
+        if not any(conn.execute(sql, (_quoted(w, star=True),) if whole else holds_args(w)).fetchone() for sql, whole in looks):
             out.append(w)
+    if out and has_index:               # hidden sheets and rows past a file's text stand in the tables only: one reading for all words
+        each = ", ".join([f"MAX({holds(conn, 'cells')})"] * len(out))
+        try:
+            got = conn.execute(f"SELECT {each} FROM ix.sheet_rows", [a for w in out for a in holds_args(w)]).fetchone()
+        except sqlite3.OperationalError as e:
+            if "no such table" not in str(e):
+                raise
+            got = [0] * len(out)        # an index of before the spreadsheet tables
+        out = [w for w, n in zip(out, got) if not n]
     return out
 
 

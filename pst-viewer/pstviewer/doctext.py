@@ -105,11 +105,16 @@ class DocResult:
     hidden_text: bool
     note: str = ""          # a short code, never document text
     pages_total: int = 0    # a PDF's number of pages (0: not a PDF, or not known)
+    also: str = ""          # a spreadsheet: the hidden sheets and the rows that are not in its text, in words ("" when none are)
+
+    def whole(self) -> str:
+        """The text, and under it what the file holds besides it."""
+        return f"{self.text}\n\n{self.also}".strip() if self.also else self.text
 
 
 class _Reading:
     """What a reader found besides the text."""
-    __slots__ = ("pages_read", "hidden", "more", "note", "pages_total", "parts_unread", "parts_read")
+    __slots__ = ("pages_read", "hidden", "more", "note", "pages_total", "parts_unread", "parts_read", "also")
 
     def __init__(self) -> None:
         self.pages_read = 0
@@ -119,6 +124,7 @@ class _Reading:
         self.note = ""
         self.parts_unread = 0   # files inside this one (zip members, an email's attachments) not read
         self.parts_read = 0
+        self.also = ""          # what a spreadsheet holds that is not in its text
 
 
 class _Src:
@@ -262,11 +268,11 @@ def _extract(src: _Src, ext: str, limit: int, pdf_pages: int, ctx: _Ctx) -> DocR
     if not text:
         if kind == "pdf" and info.pages_read:
             return DocResult("scanned", "", info.pages_read, info.hidden, info.note)
-        return DocResult("empty", "", info.pages_read, info.hidden, info.note)
+        return DocResult("empty", "", info.pages_read, info.hidden, info.note, also=info.also)
     if kind == "pdf" and info.note == "scanned":
         return DocResult("scanned", text, info.pages_read, info.hidden, info.note)
     return DocResult("truncated" if info.more else "ok", text, info.pages_read, info.hidden, info.note,
-                     info.pages_total)
+                     info.pages_total, info.also)
 
 
 def text_of(path: Path, ext: str, limit: int) -> str:
@@ -1029,6 +1035,7 @@ def _pptx(z: _SafeZip, limit: int, info: _Reading) -> str:
 
 _CELL = re.compile(r"<c\b([^>]*?)(?:/>|>(.*?)</c>)", re.S)
 _ROW = re.compile(r"<row\b([^>]*?)(?:/>|>(.*?)</row>)", re.S)
+_FORMULA = re.compile(r"<f\b[^>]*?(?:/>|>([^<]*)</f>)")
 _ATTR = {k: re.compile(rf'\b{k}="([^"]*)"') for k in ("r", "t", "s")}
 _REF = re.compile(r"^([A-Za-z]{1,3})(\d*)$")
 _DATE_IDS = set(range(14, 23)) | {45, 46, 47}
@@ -1143,53 +1150,189 @@ def _xlsx(z: _SafeZip, limit: int, info: _Reading) -> str:
     targets = dict(re.findall(r'<Relationship\b[^>]*?Id="([^"]+)"[^>]*?Target="([^"]+)"', rels))
     targets.update({k: v for v, k in re.findall(r'<Relationship\b[^>]*?Target="([^"]+)"[^>]*?Id="([^"]+)"', rels)})
     sheets: list[tuple[str, str]] = []
+    hidden: list[tuple[str, str]] = []
     for m in re.finditer(r"<sheet\b([^>]*)/?>", wb):
         attrs = m.group(1)
         name = re.search(r'name="([^"]*)"', attrs)
         rid = re.search(r'r:id="([^"]*)"', attrs)
-        if re.search(r'state="(?:hidden|veryHidden)"', attrs):
-            info.hidden = True
-            continue
+        secret = bool(re.search(r'state="(?:hidden|veryHidden)"', attrs))
+        info.hidden = info.hidden or secret
         if name and rid and rid.group(1) in targets:
             target = targets[rid.group(1)].lstrip("/")
-            sheets.append(("xl/" + target if not target.startswith("xl/") else target, _unescape(name.group(1))))
+            (hidden if secret else sheets).append(("xl/" + target if not target.startswith("xl/") else target, _unescape(name.group(1))))
     if not sheets and not re.search(r"<sheet\b", wb):
         sheets = [(n, n.rsplit("/", 1)[-1]) for n in sorted(z.names) if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)]
 
-    out: list[str] = []
-    total = 0
+    page = _SheetPage(limit, info)
     for sheet, sheet_name in sheets:
-        if total >= limit:
-            info.more = True
-            break
-        xml = z.part(sheet)
+        try:
+            xml = z.part(sheet)
+        except Unreadable:
+            if not page.out:
+                raise
+            page.unopened(_cell(sheet_name))        # too large to open beside the others: what was read stays
+            continue
         if not xml:
             continue
-        out.append(f"[Sheet: {_cell(sheet_name)}]")
+        page.sheet(_cell(sheet_name))
         dim = re.search(r'<dimension\s+ref="([A-Za-z]+)\d*', xml)
         first_col = _col_index(dim.group(1)) if dim else 0
-        rows_done = 0
+        merged = _Merged([(int(r1), int(r2), _col_index(c1)) for c1, r1, c2, r2 in _MERGED.findall(xml)])
         last = 0
         for row in _ROW.finditer(xml):
-            if total >= limit or rows_done >= MAX_SHEET_ROWS:
-                info.more = True
-                break
-            line = _xlsx_row(row.group(2) or "", shared, is_date, has_time, epoch, first_col)
-            if line:
-                r = _ATTR["r"].search(row.group(1) or "")
-                n = int(r.group(1)) if r and r.group(1).isdigit() else last + 1
-                if last and n > last + 1:
-                    out.append("")          # blank rows: where one table of the sheet ends and the next starts
-                    total += 1
-                last = n
-                out.append(line)
-                total += len(line) + 1
-                rows_done += 1
-    return "\n".join(out)
+            r = _ATTR["r"].search(row.group(1) or "")
+            last = int(r.group(1)) if r and r.group(1).isdigit() else last + 1
+            if page.full:
+                if _HOLDS.search(row.group(2) or ""):
+                    page.unread(last)
+                continue
+            cells = _xlsx_row(row.group(2) or "", shared, is_date, has_time, epoch, first_col)
+            if cells:
+                merged.fill(last, cells)
+                page.row(last, " | ".join(cells.get(c, "") for c in range(first_col, max(cells) + 1)))
+    for sheet, sheet_name in hidden:
+        try:
+            xml = z.part(sheet) or ""
+        except Unreadable:
+            xml = ""                        # too large to open beside the others: named without its number of rows
+        page.hidden(_cell(sheet_name), sum(1 for row in _ROW.finditer(xml) if _HOLDS.search(row.group(2) or "")))
+    return page.text()
+
+
+_HOLDS = re.compile(r"<v>[^<]|<is>|<f\b")
+_MERGED = re.compile(r'<mergeCell\s+ref="([A-Za-z]{1,3})(\d+):([A-Za-z]{1,3})(\d+)"')
+# what stands in a cell whose formula has no result in the file (written by a program that does not count): told apart from a
+# blank cell, and no number
+NO_RESULT = "(formula, no saved result)"
+SAME_CELL = "(same cell as above)"
+IN_TABLES = "These rows are only in the spreadsheet tables."
+
+
+def no_result(formula: str) -> str:
+    formula = " ".join(formula.split())
+    return f"={formula if len(formula) <= 60 else formula[:57] + '...'} {NO_RESULT}"
+
+
+def merged_value(value: str) -> str:
+    """The value of a merged cell as each further row it covers shows it: words as they are; a number with a remark, so that
+    one amount over three rows is seen in each and added up once."""
+    from . import values
+    return value if values.to_number(value) is None or value.endswith(SAME_CELL) else f"{value} {SAME_CELL}"
+
+
+class _Merged:
+    """The merged cells of one sheet, whose value belongs to every row they cover: (first row, last row, column from 0)."""
+
+    def __init__(self, ranges: list[tuple[int, int, int]]):
+        self.at: dict[int, list[tuple[int, int]]] = {}
+        for r1, r2, col in ranges:
+            if r2 > r1:
+                self.at.setdefault(r1, []).append((r2, col))
+        self.open: dict[int, tuple[int, str]] = {}      # column -> (last row, its value)
+
+    def fill(self, row_no: int, cells: dict[int, str]) -> None:
+        """Puts the values into a row's blank cells. The rows come from top to bottom; an empty one is never made."""
+        for col, (last, value) in list(self.open.items()):
+            if row_no > last:
+                del self.open[col]
+            elif not cells.get(col):
+                cells[col] = merged_value(value)
+        for last, col in self.at.get(row_no, ()):
+            if cells.get(col):
+                self.open[col] = (last, cells[col])
+
+
+class _SheetPage:
+    """A workbook's text within its limit: a "[Sheet: name]" line and the rows of each visible sheet, at most MAX_SHEET_ROWS a
+    sheet, an empty line where rows are left blank (one table ends, the next starts); at the end, what is not in it: the hidden
+    sheets, and the rows past the limit. Without that line nobody can know there is more."""
+
+    def __init__(self, limit: int, info: _Reading, max_rows: int | None = None):
+        self.limit, self.info, self.max_rows = limit, info, max_rows or MAX_SHEET_ROWS
+        self.out: list[tuple[str, int, int]] = []       # (line, its sheet, its row number; 0 for a sheet's own line)
+        self.total = 0
+        self.names: list[str] = []
+        self.left: dict[int, list[int]] = {}            # sheet -> [first row not shown, last one, how many]
+        self.secret: list[tuple[str, int]] = []
+        self.closed: list[str] = []
+        self.done = self.last = 0
+        self.full = False                               # rows of this sheet still come, and none more is taken
+
+    def sheet(self, name: str, line: bool = True) -> None:
+        self.names.append(name)
+        self.done = self.last = 0
+        self.full = self.total >= self.limit
+        if line and not self.full:
+            self._put(f"[Sheet: {name}]", 0)
+
+    def _put(self, line: str, row_no: int) -> None:
+        self.out.append((line, len(self.names) - 1, row_no))
+        self.total += len(line) + 1
+
+    def row(self, row_no: int, line: str) -> None:
+        if self.full or self.done >= self.max_rows or self.total >= self.limit:
+            self.full = True
+            self.unread(row_no)
+            return
+        if self.last and row_no > self.last + 1:
+            self._put("", 0)
+        self.last = row_no
+        self.done += 1
+        self._put(line, row_no)
+
+    def unread(self, row_no: int) -> None:
+        got = self.left.setdefault(len(self.names) - 1, [row_no, row_no, 0])
+        got[0], got[1] = min(got[0], row_no), max(got[1], row_no)
+        got[2] += 1
+
+    def unopened(self, name: str) -> None:
+        self.info.more = True
+        self.closed.append(name)
+
+    def hidden(self, name: str, rows: int) -> None:
+        self.info.hidden = True
+        self.secret.append((name, rows))
+
+    def _also(self) -> str:
+        said = [f'hidden sheet "{name[:60]}"' + (f" ({_rows(n)})" if n else "") for name, n in self.secret]
+        said += [f'sheet "{name[:60]}"' for name in self.closed]
+        shown = {k for _line, k, row_no in self.out if row_no}
+        for k, (first, last, n) in sorted(self.left.items()):
+            name = f'sheet "{self.names[k][:60]}"' if self.names[k] else ""
+            if k not in shown and name:
+                said.append(f"{name} ({_rows(n)})")
+            else:
+                said.append((f"rows {first:,} to {last:,}" if last > first else f"row {first:,}") + (f" of {name}" if name else ""))
+        parts = []
+        if said:
+            more = f"; and {len(said) - 8} more" if len(said) > 8 else ""
+            parts.append(f"[Also in this file: {'; '.join(said[:8])}{more}. {IN_TABLES}]")
+        blind = sum(line.count(NO_RESULT) for line, _k, _n in self.out)
+        if blind:
+            parts.append(f"[{blind:,} {'cell holds' if blind == 1 else 'cells hold'} a formula with no saved result: open the file in "
+                         "a spreadsheet program to see it.]")
+        return "\n".join(parts)
+
+    def text(self) -> str:
+        """The text; what is not in it goes to info.also."""
+        while self.total > self.limit + 1 and len(self.out) > 2:       # whole rows only: a row cut in two reads as a whole one
+            line, k, row_no = self.out.pop()
+            self.total -= len(line) + 1
+            if row_no:
+                got = self.left.setdefault(k, [row_no, row_no, 0])
+                got[0], got[1], got[2] = row_no, max(got[1], row_no), got[2] + 1
+        self.info.more = self.info.more or bool(self.left)
+        self.info.also = self._also()
+        return "\n".join(line for line, _k, _n in self.out)
+
+
+def _rows(n: int) -> str:
+    return f"{n:,} row" + ("" if n == 1 else "s")
 
 
 def _xlsx_row(xml: str, shared: list[str], is_date: list[bool], has_time: list[bool], epoch: date,
-              first_col: int) -> str:
+              first_col: int) -> dict[int, str]:
+    """{column from A: text} of one row's filled cells."""
     cells: dict[int, str] = {}
     next_col = first_col
     for attrs, inner in _CELL.findall(xml):
@@ -1222,13 +1365,12 @@ def _xlsx_row(xml: str, shared: list[str], is_date: list[bool], has_time: list[b
                 si = int(style.group(1)) if style and style.group(1).isdigit() else 0
                 if raw and si < len(is_date) and is_date[si]:
                     value = _serial_to_iso(raw, epoch, has_time[si])
+            if not raw and kind != "str" and (f := _FORMULA.search(inner)):
+                value = no_result(_unescape(f.group(1) or ""))
         value = _cell(value)
         if value:
             cells[col] = value
-    if not cells:
-        return ""
-    last = max(cells)
-    return " | ".join(cells.get(c, "") for c in range(first_col, last + 1))
+    return cells
 
 
 # xls, xlsb, ods: the rows sheets.py reads, as text in the layout _xlsx writes
@@ -1238,42 +1380,31 @@ def _sheet_text(path: Path, ext: str, limit: int, info: _Reading) -> str:
     empty in every row of the sheet taken off), at most MAX_SHEET_ROWS rows a sheet and `limit` characters, like
     an .xlsx. Hidden sheets are left out of the text (their rows are in the index's sheet tables)."""
     from . import sheets            # sheets imports this module
-    out: list[str] = []
-    total = 0
+    page = _SheetPage(limit, info)
 
     def on_sheet(raw: "sheets.RawSheet") -> None:
-        nonlocal total
         if raw.hidden:
-            info.hidden = True
+            page.hidden(_cell(raw.name), len(raw.rows))
             return
-        if total >= limit:
-            info.more = True
-            return
-        if raw.name or raw.index:
-            out.append(f"[Sheet: {_cell(raw.name)}]")
+        page.sheet(_cell(raw.name), line=bool(raw.name or raw.index))
         if raw.status not in ("ok", "empty") or raw.note:
             info.more = True        # the sheet was cut at a safety limit
-        rows = raw.rows
-        lead = min((next(i for i, c in enumerate(cells) if c) for _, cells in rows), default=0)
-        last = 0
-        for k, (n, cells) in enumerate(rows):
-            if total >= limit or k >= MAX_SHEET_ROWS:
-                info.more = True
-                break
-            if last and n > last + 1:
-                out.append("")              # blank rows between tables, as in an .xlsx's text
-                total += 1
-            last = n
-            line = " | ".join(_cell(c) for c in cells[lead:lead + MAX_COLUMNS])
-            out.append(line)
-            total += len(line) + 1
+        lead = min((next(i for i, c in enumerate(cells) if c) for _, cells in raw.rows), default=0)
+        merged = _Merged([(r1, r2, c1) for r1, r2, c1, _c2 in raw.merged])
+        for n, row in raw.rows:
+            if page.full:
+                page.unread(n)
+                continue
+            cells = {i: c for i, c in enumerate(row[:lead + MAX_COLUMNS]) if c}
+            merged.fill(n, cells)
+            page.row(n, " | ".join(_cell(cells.get(i, "")) for i in range(lead, max(cells, default=lead) + 1)))
 
     book = sheets.read_rows(path, ext, on_sheet)
     if book.status in sheets.FILE_FAILURES:
         if book.status == "locked":
             info.note = "password"
         raise Unreadable(book.status)
-    return "\n".join(out)
+    return page.text()
 
 
 # CSV
@@ -1285,31 +1416,22 @@ def _csv(text: str, limit: int, info: _Reading, delimiter: str | None) -> str:
             delimiter = csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
         except csv.Error:
             delimiter = ","
-    out: list[str] = []
-    total = 0
-    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
-    blank = False
+    page = _SheetPage(limit, info, MAX_SHEET_ROWS * 4)
+    page.sheet("", line=False)
     try:
-        for n, row in enumerate(reader):
-            if total >= limit or n >= MAX_SHEET_ROWS * 4:
-                info.more = True
-                break
+        for n, row in enumerate(csv.reader(io.StringIO(text), delimiter=delimiter), 1):
+            if page.full:
+                if any(c.strip() for c in row):
+                    page.unread(n)
+                continue
             cells = [_cell(c) for c in row[:MAX_COLUMNS]]
             while cells and not cells[-1]:
                 cells.pop()
-            if not cells:
-                blank = bool(out)
-                continue
-            if blank:
-                out.append("")              # blank rows between tables, as in an .xlsx's text
-                total += 1
-                blank = False
-            line = " | ".join(cells)
-            out.append(line)
-            total += len(line) + 1
+            if cells:
+                page.row(n, " | ".join(cells))
     except csv.Error:
         return text
-    return "\n".join(out)
+    return page.text()
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -1432,7 +1554,7 @@ def _part_reader(limit: int, pdf_pages: int, info: _Reading, ctx: _Ctx):
             info.parts_read += 1
             info.more = info.more or result.status == "truncated"
             ctx.chars_left[0] -= len(result.text)
-            return result.text, ""
+            return result.whole().replace(IN_TABLES, "These rows were not read."), ""
         if result.status == "empty":
             info.parts_read += 1
             return "", "no text in it"

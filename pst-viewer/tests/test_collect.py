@@ -6,13 +6,15 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections import Counter
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 
 import pytest
 
-from pstviewer import collect, memory, workspace
+from pstviewer import collect, indexdb, memory, workspace
 from pstviewer.aitypes import QuotaExhausted
 
 from collect_mailbox import FakeAI, Mailbox, email_of, person, sheet, xlsx
@@ -851,16 +853,38 @@ def test_two_records_of_one_email_that_contradict_stay_apart(tmp_path):
     assert sorted(r.values[3] for r in rs) == ["Contoso", "Northwind"]
 
 
-def test_summary_looking_data_rows_kept_and_real_totals_left_out_and_told(tmp_path):
+FEES = [["Kavya Raghunathan", "Northwind", 1200], ["Total Logistics", "Bluepeak", 800], ["Ravi Kumar", "Contoso", 950],
+        ["Count Basie Trust", "Fabrikam", 300]]
+
+
+def _fees(tmp_path):
     mb = fresh(tmp_path)
-    data = [["Kavya Raghunathan", "Northwind", 1200], ["Total Logistics", "Bluepeak", 800],
-            ["Ravi Kumar", "Contoso", 950], ["Count Basie Trust", "Fabrikam", 300]]
-    tab = [["Client", "Company", "Fee"], *data, ["Total fees", "", 3250], ["Average", "", 812.5]]
+    tab = [["Client", "Company", "Fee"], *FEES, ["Total fees", "", 3250], ["Average", "", 812.5]]
     mb.mail("Fees", "x", files=[("f.xlsx", "xlsx", xlsx(sheet("Fees", tab)))])
     mb.build()
+    return mb
+
+
+def test_names_that_read_as_totals_are_rows_and_real_totals_are_left_out_and_told(tmp_path):
+    """A company called "Total Logistics" is a client like the others, with nothing said against it: its fee totals no rows."""
+    mb = _fees(tmp_path)
     out = go(mb.root, {"what": "a fee billed", "fields": ["Client", "Company", "Fee"], "query": ""}, FakeAI())
     rs = rows(mb.root, out)
-    assert sorted(r.values[0] for r in rs) == sorted(x[0] for x in data)
+    assert sorted(r.values[0] for r in rs) == sorted(x[0] for x in FEES)
+    t = out.coverage["tables"]
+    assert t["summary_rows_left_out"] == 2 and t["summary_rows_kept"] == 0
+    assert not any("note" in cell(r, "Client") for r in rs)
+    assert "left out: 2 total rows" in out.result_text
+
+
+def test_summary_looking_data_rows_kept_and_real_totals_left_out_and_told(tmp_path):
+    """Rows the index holds as totals, by their words alone, are kept as records and said when they total nothing."""
+    mb = _fees(tmp_path)
+    with closing(sqlite3.connect(indexdb.db_path(mb.root))) as con, con:
+        assert con.execute("UPDATE sheet_rows SET role='summary' WHERE cells LIKE '%Total Logistics%' OR cells LIKE '%Count Basie%'").rowcount == 2
+    out = go(mb.root, {"what": "a fee billed", "fields": ["Client", "Company", "Fee"], "query": ""}, FakeAI())
+    rs = rows(mb.root, out)
+    assert sorted(r.values[0] for r in rs) == sorted(x[0] for x in FEES)
     t = out.coverage["tables"]
     assert t["summary_rows_left_out"] == 2 and t["summary_rows_kept"] == 2
     kept = {r.values[0]: r for r in rs}

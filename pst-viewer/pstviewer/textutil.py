@@ -35,6 +35,28 @@ def _strip_accents(s: str) -> str:
     return "".join(ch for ch in unicodedata.normalize("NFKD", s) if not unicodedata.combining(ch))
 
 
+_MARKS = re.compile("[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]+")
+# letters with a stroke or two letters in one, which no accent rule takes apart
+_ONE_LETTER = str.maketrans({"ø": "o", "ł": "l", "đ": "d", "ð": "d", "ħ": "h", "ŧ": "t", "ı": "i", "æ": "ae", "œ": "oe", "þ": "th"})
+
+
+def unaccented(s: str) -> str:
+    """The text without accents, its capitals kept."""
+    return s if s.isascii() else _MARKS.sub("", unicodedata.normalize("NFKD", s))
+
+
+def fold(s: str) -> str:
+    """The text without case and accents, its spaces and signs kept, so that two spellings of a name compare as one ("José Álvarez",
+    "JOSE ALVAREZ"). Quick, as it is run over every row of a mailbox that holds an accent."""
+    s = s.casefold()
+    if s.isascii():
+        return s
+    s = unaccented(s).translate(_ONE_LETTER)
+    if not s.isascii() and max(s) >= "\u0590":            # scripts with marks of their own
+        s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return s
+
+
 def _strip_edge_punct(s: str) -> str:
     if s.isascii():
         return s.strip(_PUNCT_EDGE + " ")
@@ -181,6 +203,74 @@ def _outlook_header_start(lines: list[str], offsets: list[int]) -> int | None:
     return None
 
 
+# The words mail programs write over a quoted email in other languages than English, case and accents folded: whom it is from, when it was
+# sent, to whom, about what; and "wrote".
+_HEAD_WORDS = {role: frozenset(words.split("|")) for role, words in {
+    "from": "von|de|da|van|fra|fran|od|от|ot|lahettaja|felado|kimden|gonderen|expediteur|remitente|mittente|afzender|absender|发件人|寄件者|差出人|보낸 사람",
+    "sent": "gesendet|datum|envoye|envoye le|date|enviado|enviado el|enviada|enviada em|enviado em|fecha|data|inviato|verzonden|sendt|skickat|"
+            "wyslano|odeslano|отправлено|дата|lahetetty|paivays|elkuldve|gonderildi|tarih|发送时间|日期|送信日時|보낸 날짜",
+    "to": "an|a|para|til|till|aan|do|кому|vastaanottaja|cimzett|kime|komu|destinataire|pour|收件人|宛先|받는 사람",
+    "cc": "cc|kopie|copie|copia|kopia|kopi|dw|копия|抄送",
+    "subject": "betreff|objet|sujet|asunto|assunto|oggetto|onderwerp|emne|amne|temat|тема|aihe|targy|konu|predmet|主题|主旨|件名|제목"}.items()}
+_HEAD_WORDS = {role: frozenset(fold(w) for w in words) for role, words in _HEAD_WORDS.items()}
+_HEAD_LINE = re.compile(r"^[ \t>*]*([^\W\d_][^\d:：<>@|]{0,24}?)[ \t\u00a0*]*[:：][ \t\u00a0*]*(.*)$")
+_WROTE = re.compile(r"(?<!\w)(?:schrieb|a ecrit|escribio|ha scritto|schreef|escreveu|napisal|napisala|napisal\(a\)|skrev|kirjoitti|irta|yazdi|sa skrev|"
+                    r"wrote|написал|написала|пишет|geschreven)(?!\w)")
+_TIME_OF_DAY = re.compile(r"(?<!\d)\d{1,2}[:.h]\d{2}(?!\d)")
+_A_YEAR = re.compile(r"(?<!\d)(?:19|20)\d\d(?!\d)")
+_RULE = re.compile(r"[ \t>*]*(?:_{5,}|-{3,}[^\n]{0,60}-{3,}|-{5,})[ \t*]*")
+
+
+def _head_role(line: str) -> tuple[str, str]:
+    """(what a "Label: value" line of a quoted email's heading says: from, sent, to, cc or subject; its value), ("", "") for another line."""
+    m = _HEAD_LINE.match(line)
+    said = " ".join(fold(m.group(1)).split()) if m else ""
+    return next(((role, m.group(2)) for role, words in _HEAD_WORDS.items() if said in words), ("", "")) if said else ("", "")
+
+
+def _foreign_heads(lines: list[str]) -> list[tuple[int, int]]:
+    """(first line, the line that says when) of each heading a mail program wrote over a quoted email in another language than English:
+    "Von:", "Gesendet:", "An:", "Betreff:" under each other, or one line with a date, "schrieb" or an address, and a colon at its end.
+    A block of labels must name three of the four and hold a subject or the sender's address: "Von: Berlin", "An: Hamburg" is a journey."""
+    out = []
+    taken = -1
+    for i, line in enumerate(lines):
+        if i <= taken:
+            continue
+        role, value = _head_role(line) if ":" in line or "：" in line else ("", "")
+        if role in ("from", "sent", "subject") and value.strip():
+            got, when, last = {role: value}, i if role == "sent" else -1, i
+            for j in range(i + 1, min(i + 8, len(lines))):
+                r, v = _head_role(lines[j])
+                if r and r not in got:
+                    got[r] = v
+                    when, last = j if r == "sent" else when, j
+                elif not lines[j].strip() or len(got) < 2 or _HEAD_LINE.match(lines[j]):
+                    break                               # a long list of names runs on to the next line; another label ends the heading
+            if "from" in got and len({"sent", "to", "subject"} & set(got)) >= 2 and ("subject" in got or EMAIL_RE.search(got["from"])) and (
+                    "sent" not in got or re.search(r"\d", got["sent"])):
+                out.append((i, when))
+                taken = last
+                continue
+        end = line.rstrip(" \t\u00a0*")
+        if not end.endswith((":", "：")) or len(end) < 8:
+            continue
+        for back in range(3):                           # the line may be broken in two or three
+            first = i - back
+            if first <= taken or back and not lines[first].strip():
+                break
+            said = fold(" ".join(x.strip(" \t>*") for x in lines[first:i + 1]))
+            if len(said) > 400:
+                break
+            wrote = _WROTE.search(said)
+            if _A_YEAR.search(said) and _TIME_OF_DAY.search(said) and (re.search(r"<[^<>\s]+@[^<>\s]+>\S*\s*[:：]$", said) or wrote and (
+                    EMAIL_RE.search(said) or len(said[wrote.end():].split()) <= 5)):
+                out.append((first, first))
+                taken = i
+                break
+    return out
+
+
 def _quote_run_start(lines: list[str], offsets: list[int]) -> int | None:
     run = 0
     for i, line in enumerate(lines):
@@ -196,7 +286,7 @@ def _quote_run_start(lines: list[str], offsets: list[int]) -> int | None:
 def split_quoted(text: str) -> tuple[str, str]:
     """(own_text, quoted_text): the text is cut at the first reply or forward marker at the start of a line
     (Outlook "-----Original Message-----" or From/Sent header block, Gmail "On ... wrote:", an underscore rule
-    followed by From:, three or more "> " lines, or a forwarded-message marker)."""
+    followed by From:, three or more "> " lines, or a forwarded-message marker), in other languages too (_foreign_heads)."""
     if not text:
         return "", ""
     cuts: list[int] = []
@@ -214,10 +304,58 @@ def split_quoted(text: str) -> tuple[str, str]:
     for found in (_outlook_header_start(lines, offsets), _quote_run_start(lines, offsets)):
         if found is not None:
             cuts.append(found)
+    heads = _foreign_heads(lines)
+    if heads:
+        first = heads[0][0]
+        above = next((k for k in range(first - 1, max(-1, first - 3), -1) if lines[k].strip()), None)
+        cuts.append(offsets[above if above is not None and _RULE.fullmatch(lines[above]) else first])     # the rule over it goes with it
     if not cuts:
         return text.rstrip(), ""
     cut = min(cuts)
     return text[:cut].rstrip(), text[cut:].strip()
+
+
+_WRITTEN = re.compile(r"^[ \t>*]*(?:(?:Sent|Date)[ \t*]*:|On\b(?=[^\n]{4,200}(?:\n[^\n]{0,200})?\swrote:))[^\n]*", re.I | re.M)
+_MONTH_NO = {m: k for k, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+# the months in other languages by how they begin, the longer beginnings first ("juin", "juil", "jui")
+_MONTHS_ELSEWHERE = sorted(((m, k) for k, said in enumerate((
+    "janu janv jan ene gen sty янв oca", "febr fevr fev feb lut фев sub", "marz mars maart marzo marc mar maa mrt мар", "avr apr abr kwi апр nis",
+    "mai mag may maj mei мая май", "juin juni jun giu cze июн haz", "juil juli jul lug lip июл tem", "aout aug ago sie авг", "sept sep set wrz сен eyl",
+    "okt oct ott out paz окт eki", "nov lis ноя kas", "dez dec dic des gru дек ara"), 1) for m in said.split()), key=lambda x: -len(x[0]))
+_DAY_ELSEWHERE = re.compile(r"(?<!\d)(\d{1,2})(?:\.|er|º|°)?\s+(?:de\s+)?([^\W\d_]{3,12})\.?\s+(?:de\s+)?((?:19|20)\d\d)(?!\d)")
+_DAY_IN_WORDS = re.compile(r"\b(?:(\d{1,2})(?:st|nd|rd|th)?[ \-./]+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[ \-./]*"
+                           r"(?:(\d{1,2})(?:st|nd|rd|th)?\b)?,?[ \-./]*(\d{4})\b", re.I)
+
+
+def _day_elsewhere(line: str) -> str:
+    """The day in a heading written in another language: "Montag, 6. Mai 2024", "6 de mayo de 2024", "06.05.2024" (with dots the day
+    stands first)."""
+    said = fold(line)
+    for m in _DAY_ELSEWHERE.finditer(said):
+        month = next((k for w, k in _MONTHS_ELSEWHERE if m.group(2).startswith(w)), 0)
+        if month and 1 <= int(m.group(1)) <= 31:
+            return f"{m.group(3)}-{month:02d}-{int(m.group(1)):02d}"
+    m = re.search(r"(?<!\d)(\d{1,2})\.(\d{1,2})\.((?:19|20)\d\d)(?!\d)", said)
+    return f"{m.group(3)}-{int(m.group(2)):02d}-{int(m.group(1)):02d}" if m and 1 <= int(m.group(2)) <= 12 and 1 <= int(m.group(1)) <= 31 else ""
+
+
+def quoted_day(quoted: str, pos: int) -> str:
+    """The day ("2025-10-28") the older email was sent that holds place `pos` of a thread's quoted text, by the nearest "Sent:",
+    "Date:" or "On ... wrote:" line above it; "" when none stands there or its date is written in figures only (03/04/2025 reads two ways)."""
+    line, at = "", -1
+    for m in _WRITTEN.finditer(quoted[:pos + 1]):
+        line, at = m.group(0), m.start()
+    lines = quoted[:pos + 1].split("\n")
+    for _first, when in reversed(_foreign_heads(lines)):
+        if when >= 0:
+            if sum(len(x) + 1 for x in lines[:when]) > at and (day := _day_elsewhere(" ".join(lines[when:when + 2]))):
+                return day
+            break
+    if m := re.search(r"\b(\d{4})-(\d\d)-(\d\d)\b", line):
+        return m.group(0)
+    m = _DAY_IN_WORDS.search(line)
+    day = int((m.group(1) or m.group(3) or 0)) if m else 0
+    return f"{m.group(4)}-{_MONTH_NO[m.group(2)[:3].lower()]:02d}-{day:02d}" if 1 <= day <= 31 else ""
 
 
 _BOILERPLATE = [re.compile(p, re.I) for p in (
@@ -609,7 +747,7 @@ def pack_lines(text: str, max_chars: int = 600) -> list[str]:
 
 
 __all__ = [
-    "clean_text", "norm", "loose", "name_key", "name_tokens", "EMAIL_RE", "PHONE_RE", "emails_in", "norm_phone",
+    "clean_text", "norm", "loose", "fold", "name_key", "name_tokens", "EMAIL_RE", "PHONE_RE", "emails_in", "norm_phone",
     "phones_in", "split_quoted", "strip_boilerplate", "signature_lines", "GENERIC_SUBJECT_WORDS", "norm_subject",
     "strip_subject_prefixes", "parse_date", "dates_in", "money_in", "money_parts", "pack_lines", "title_case_caps",
     "email_date", "email_day", "tz_minutes", "address_fits", "phone_shown",

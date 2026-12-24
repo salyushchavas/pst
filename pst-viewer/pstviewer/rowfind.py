@@ -14,24 +14,32 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable
 
+from . import closest
 from .collect import shown_columns
 from .mask import column_token, mask_value
+from .textutil import emails_in, fold, phones_in, unaccented
 from .values import compare, to_date
 
 MAX_KINDS = 7           # kinds of table shown, one row of each
 MAX_WORDS = 8
 MAX_CELL = 90
 MAX_ROW = 520
-SCAN_ROWS = 60_000      # a mailbox with no more rows is read whole; a larger one by the files its text index names
+SCAN_ROWS = 300_000     # a mailbox with no more rows is read whole (a tenth of a second); a larger one by the files its text index
+                        # names, and those that hold rows no text of theirs does
 MAX_HELD = 120          # different rows a search may hold before they are too many to show a few of
 NAME_ROWS = 40          # a word that names a record stands in no more different cells
 MAX_STATES = 4          # other states of one record told
+LIST_ROWS = 3_000       # rows of a list compared with another list's, to tell whether they are one list at two times
+ABOVE_ROWS = 300        # rows above a row looked at for a line of its own ("Terminated")
 HELD = 0.6              # the least share of the query's weight a row (with its columns' names) holds
 
 
 NAME_FILES = 200        # in a large mailbox a word is judged by this many of the spreadsheets that hold it
 _FILES = ("SELECT t.blob FROM ix.att_text t WHERE t.rowid IN (SELECT rowid FROM ix.fts_att WHERE fts_att MATCH ?) "
           "AND t.blob IN (SELECT blob FROM ix.sheet_tables)")
+# files with rows that are not in their text: a hidden sheet, or a sheet longer than the text
+_PARTLY = ("SELECT b.blob FROM ix.sheet_tabs b WHERE b.hidden = 1 UNION SELECT t.blob FROM ix.att_text t WHERE t.status = 'truncated' "
+           "AND t.blob IN (SELECT blob FROM ix.sheet_tables)")
 
 
 @dataclass
@@ -48,24 +56,24 @@ class Row:
     older: int = 0          # rows of the same kind of table, in other files or sheets, that hold it as well
     beside: int = 0         # other rows of the same table that hold it as well: a company's people, not one record
     kind: tuple = field(default_factory=tuple)
-    # the same record in other files or sheets of this kind where they say something else, the newest first: (row, its "version" (an
-    # older state of the list) or "entry" (a date of its own differs: another month, another order))
+    # rows with this name in other files or sheets of this kind where they say something else, the newest first: (row, its "version" (an
+    # older state of the list), "entry" (the same record at another date: another month, another order) or "other" (nothing shows that
+    # it is the same record: it may be another person of that name))
     before: list[tuple["Row", str]] = field(default_factory=list)
-
-
-def _like(word: str) -> str:
-    return "%" + re.sub(r"([%_\\])", r"\\\1", word) + "%"
+    at: tuple = field(default_factory=tuple)        # (blob, tab, seg): its table
+    title: str = ""                                 # the lines right above its table
+    above: str = ""                                 # the line of one cell that stands above it in its table ("Terminated")
 
 
 def _held(word: str, text: str) -> bool:
-    """A word at the start of one of the text's words; a long one inside one too (a name typed without its space)."""
+    """A word at the start of one of the text's words; a long one inside one too (a name typed without its space). Both folded."""
     return re.search(r"(?<![^\W_])" + re.escape(word), text) is not None or (len(word) >= 6 and word in text)
 
 
 def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS, asked: list[str] = ()) -> list[Row]:
     """The rows that hold these words, one of each kind of table. asked: the question's own words: of rows that hold the words
     alike, the one with the most of the asked columns filled comes first ("vendor, rate and start date")."""
-    words = [w for w in dict.fromkeys(w.casefold() for w in words) if len(w) > 1][:MAX_WORDS]
+    words = [w for w in dict.fromkeys(fold(w) for w in words) if len(w) > 1][:MAX_WORDS]
     if not words:
         return []
     total = conn.execute("SELECT COUNT(*) FROM ix.sheet_rows").fetchone()[0]
@@ -75,23 +83,24 @@ def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS, ask
     if total > SCAN_ROWS:
         found = {w: [r[0] for r in conn.execute(_FILES, (f'"{w}"*',))] for w in words if '"' not in w}
         near = sorted((b for b in found.values() if b), key=len)[:2]
-        blobs = list(dict.fromkeys(b for bs in near for b in bs))[:400]
+        blobs = list(dict.fromkeys([*list(dict.fromkeys(b for bs in near for b in bs))[:400], *(r[0] for r in conn.execute(_PARTLY))]))
         if not blobs:
             return []
         within, args = " AND r.blob IN (SELECT value FROM json_each(?))", [json.dumps(blobs)]
-    count = {w: conn.execute("SELECT COUNT(*) FROM ix.sheet_rows r WHERE r.role = 'data' AND r.cells LIKE ? ESCAPE "
-                             f"'\\'{within}", (_like(w), *args)).fetchone()[0] for w in words}
+    held = closest.holds(conn, "r.cells")
+    got = conn.execute(f"SELECT {', '.join([f'SUM({held})'] * len(words))} FROM ix.sheet_rows r WHERE r.role = 'data'{within}",
+                       [*(a for w in words for a in closest.holds_args(w)), *args]).fetchone()
+    count = {w: n or 0 for w, n in zip(words, got)}
     known = [w for w in words if count[w]]
     if not known:
         return []
     weight = {w: math.log(1 + total / (count[w] + 0.5)) for w in known}
     rare = sorted(known, key=lambda w: count[w])[:2]
     rows = conn.execute(
-        "SELECT r.blob, r.tab, r.seg, r.row_no, r.cells, t.header, b.name AS tab_name FROM ix.sheet_rows r "
+        "SELECT r.blob, r.tab, r.seg, r.row_no, r.cells, t.header, t.title, b.name AS tab_name FROM ix.sheet_rows r "
         "JOIN ix.sheet_tables t ON t.blob = r.blob AND t.tab = r.tab AND t.seg = r.seg "
         "LEFT JOIN ix.sheet_tabs b ON b.blob = r.blob AND b.tab = r.tab WHERE r.role = 'data' AND ("
-        + " OR ".join(["r.cells LIKE ? ESCAPE '\\'"] * len(rare)) + f"){within} LIMIT 20000",
-        [*map(_like, rare), *args]).fetchall()
+        + " OR ".join([held] * len(rare)) + f"){within} LIMIT 20000", [*(a for w in rare for a in closest.holds_args(w)), *args]).fetchall()
     whole = sum(weight.values())
     kept = []
     for r in rows:
@@ -99,7 +108,7 @@ def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS, ask
             header, cells = json.loads(r["header"] or "[]"), [str(c or "") for c in json.loads(r["cells"] or "[]")]
         except ValueError:
             continue
-        said, names = " ".join(cells).casefold(), " ".join(str(h or "") for h in header).casefold()
+        said, names = fold(" ".join(cells)), fold(" ".join(str(h or "") for h in header))
         own = [w for w in known if _held(w, said)]
         score = sum(weight[w] for w in known if w in own or _held(w, names)) / whole
         if score >= HELD and any(w in own for w in rare):
@@ -109,9 +118,10 @@ def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS, ask
     sent = {}
     for a in conn.execute(
             "SELECT a.blob, a.id, a.item_id, a.filename, i.date FROM attachments a JOIN items i ON i.id = a.item_id "
-            "WHERE a.inline = 0 AND a.blob IN (SELECT value FROM json_each(?)) ORDER BY i.date, a.id",
+            "WHERE a.inline = 0 AND a.blob IN (SELECT value FROM json_each(?)) "
+            "ORDER BY i.dup_of IS NOT NULL, coalesce(i.date, '') = '', i.date, a.id",
             (json.dumps(list({r["blob"] for _s, r, _h, _c in kept})),)):
-        sent[a["blob"]] = a             # the newest email that brought the file
+        sent.setdefault(a["blob"], a)   # the first email that brought the file: a list forwarded again in June is no list of June
     kinds: dict[tuple, Row] = {}
     table = Counter((r["blob"], r["tab"], r["seg"]) for r in {(r["blob"], r["tab"], r["seg"], r["row_no"]): r
                                                                for _s, r, _h, _c in kept}.values())
@@ -124,7 +134,7 @@ def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS, ask
         kind = tuple(re.sub(r"[\W_]+", "", str(h or "").casefold()) for h in header if h)
         row = Row(round(score, 2), str(a["date"] or ""), a["id"], a["item_id"], str(a["filename"] or ""),
                   str(r["tab_name"] or ""), int(r["row_no"]), header, cells, kind=kind,
-                  beside=table[(r["blob"], r["tab"], r["seg"])] - 1)
+                  beside=table[(r["blob"], r["tab"], r["seg"])] - 1, at=(r["blob"], r["tab"], r["seg"]), title=str(r["title"] or ""))
         seen[kind] += 1
         each.setdefault(kind, []).append(((r["blob"], r["tab"], r["seg"]), row))
         old = kinds.get(kind)
@@ -134,16 +144,32 @@ def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS, ask
             kinds[kind] = max(old, row, key=lambda x: (x.score, x.date, x.row_no))
     for kind, row in kinds.items():
         row.older = seen[kind] - 1 - row.beside
-        row.before = _other_states(row, each[kind], table)
-    ends = {w for w in map(str.casefold, asked) if len(w) >= 3} - set(known)
+        row.before = _other_states(conn, row, each[kind], table, known)
+    ends = {w for w in map(fold, asked) if len(w) >= 3} - set(known)
 
     def fits(x: Row) -> int:
         return len(set().union(*(words for _n, _v, words in _asked_columns(x, ends))))
-    return sorted(kinds.values(), key=lambda x: (-x.score, -fits(x), [-ord(c) for c in x.date[:10]]))[:limit]
+    out = sorted(kinds.values(), key=lambda x: (-x.score, -fits(x), [-ord(c) for c in x.date[:10]]))[:limit]
+    for row in out:
+        row.above = _line_above(conn, row)
+    return out
 
 
-def _other_states(row: Row, each: list[tuple[tuple, Row]], table: Counter) -> list[tuple[Row, str]]:
-    """What other files and sheets with the same headings say of this record, where it is something else: one of each, the newest first.
+def _line_above(conn: sqlite3.Connection, row: Row) -> str:
+    """The nearest line of one cell above a row in its table: often the heading of the rows under it ("Terminated", "East"), which says
+    what no cell of the row does. It can be a record with nothing but a name as well, so it is shown as what it is, a line above."""
+    if sum(1 for c in row.cells if c.strip()) < 2:
+        return ""
+    for cells, in conn.execute("SELECT cells FROM ix.sheet_rows WHERE blob = ? AND tab = ? AND seg = ? AND row_no < ? AND role IN ('data', 'note') "
+                               "ORDER BY row_no DESC LIMIT ?", (*row.at, row.row_no, ABOVE_ROWS)):
+        filled = [c for c in map(str, json.loads(cells or "[]")) if c.strip()]
+        if len(filled) == 1 and len(filled[0]) <= 60 and any(c.isalpha() for c in filled[0]):
+            return " ".join(filled[0].split())
+    return ""
+
+
+def _other_states(conn: sqlite3.Connection, row: Row, each: list[tuple[tuple, Row]], table: Counter, words: list[str]) -> list[tuple[Row, str]]:
+    """What other files and sheets with the same headings say of this name, where it is something else: one of each, the newest first.
     Two lists with the same headings were taken for one list sent again, and an older rate, a corrected date or another month's hours
     went with it unsaid. Only where each of them holds one row for these words: more rows are other records."""
     if row.beside:
@@ -156,9 +182,77 @@ def _other_states(row: Row, each: list[tuple[tuple, Row]], table: Counter) -> li
         if any(all(_same(a, b) for _h, a, b in _pairs(r, s)) for s in said):
             continue
         said.append(r)
-        own = any(a and b and (d := to_date(a)) and (e := to_date(b)) and d != e for _h, a, b in _pairs(row, r))
-        out.append((r, "entry" if own else "version"))
-    return out[:MAX_STATES]
+        out.append((r, _how(conn, row, r, words)))
+        if len(out) == MAX_STATES:
+            break
+    return out
+
+
+def _how(conn: sqlite3.Connection, a: Row, b: Row, words: list[str]) -> str:
+    """What row `b` of another file or sheet is to row `a` with the same headings and the same name: an older "version" of it only when
+    something shows that both lists are one list (Row.before). Two teams' lists with the same headings each had a Ravi Kumar, and one
+    man's rate was told as the other's of before."""
+    pairs = _pairs(a, b)
+    same, differs = _who(pairs)
+    if differs:
+        return "other"
+    here = [k for k, c in enumerate(a.cells) if any(_held(w, fold(c)) for w in words)]
+    if not (same or _alike(a, pairs, here) or _one_list(conn, a, b, here)):
+        return "other"
+    when = [{m for t in (r.tab, r.title) for m in _WHEN.findall(fold(t))} for r in (a, b)]
+    if when[0] and when[1] and when[0] != when[1] or any(x and y and (d := to_date(x)) and (e := to_date(y)) and d != e for _h, x, y in pairs):
+        return "entry"
+    names = [_WHEN.sub("", re.sub(r"[\W_]+", " ", fold(r.tab))).strip() for r in (a, b)]
+    if a.at[0] == b.at[0] or names[0] != names[1] and not all(n in _NO_NAME for n in names) and (not a.title or a.title != b.title):
+        return "entry" if same else "other"     # two sheets of one file, or "Active" and "Closed": two lists, not one at two times
+    return "version"
+
+
+_WHEN = re.compile(r"\d+|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|"
+                   r"dec(?:ember)?)(?![a-z])")
+_NO_NAME = frozenset(("", "sheet", "main", "data", "table", "tabelle", "feuil", "feuille", "hoja", "foglio", "blad", "planilha", "arkusz"))
+_NUMBER_OF_ITS_OWN = re.compile(r"(?<![a-z])(?:id|ids|no|nr|nos|num|number|code|ref|reference|ssn|badge)(?![a-z])(?! of\b)|#")
+
+
+def _who(pairs: list[tuple[str, str, str]]) -> tuple[bool, bool]:
+    """(an email address, a phone or a number of its own that both rows hold, one in which they differ)."""
+    same = differs = False
+    for h, x, y in pairs:
+        if not x or not y:
+            continue
+        for a, b in ((set(emails_in(x)), set(emails_in(y))), (set(phones_in(x)), set(phones_in(y)))):
+            if a and b:
+                same, differs = same or bool(a & b), differs or not a & b
+                break
+        else:
+            if _NUMBER_OF_ITS_OWN.search(fold(h)) and re.search(r"\d", x) and re.search(r"\d", y) and not to_date(x):
+                same, differs = same or _same(x, y), differs or not _same(x, y)
+    return same, differs
+
+
+def _alike(a: Row, pairs: list[tuple[str, str, str]], here: list[int]) -> bool:
+    """Do the rows agree on nearly all they say besides the name (three cells or more, three of four)?"""
+    name = {_column(a.header[k]) for k in here if k < len(a.header)}
+    both = [_same(x, y) for h, x, y in pairs if x and y and _column(h) not in name]
+    return sum(both) >= 3 and sum(both) * 4 >= 3 * len(both)
+
+
+def _one_list(conn: sqlite3.Connection, a: Row, b: Row, here: list[int]) -> bool:
+    """Do the two tables name the same others: at least half of the shorter one's rows, by the columns that hold the name?"""
+    if not here:
+        return False
+
+    def named(r: Row) -> set[tuple]:
+        out = set()
+        for cells, row_no in conn.execute("SELECT cells, row_no FROM ix.sheet_rows WHERE blob = ? AND tab = ? AND seg = ? AND role = 'data' LIMIT ?",
+                                          (*r.at, LIST_ROWS)):
+            cells = [str(c or "") for c in json.loads(cells or "[]")]
+            key = tuple(" ".join(sorted(re.findall(r"[^\W_]+", fold(cells[k])))) if k < len(cells) else "" for k in here)
+            if row_no != r.row_no and any(key):
+                out.add(key)
+        return out
+    x, y = named(a), named(b)
+    return bool(x & y) and len(x & y) * 2 >= min(len(x), len(y))
 
 
 def _pairs(a: Row, b: Row) -> list[tuple[str, str, str]]:
@@ -173,7 +267,7 @@ def _asked_columns(x: Row, ends: set[str]) -> list[tuple[str, str, frozenset]]:
     """The filled columns of a row that these words of a question name: (the column, its value, the words)."""
     out = []
     for h, v in zip(x.header, x.cells):
-        names = re.findall(r"[^\W_]+", str(h or "").casefold())
+        names = re.findall(r"[^\W_]+", fold(str(h or "")))
         said = frozenset(w for w in ends if any(n.startswith(w[:4]) or typed_for(w, n) for n in names)) if v.strip() else None
         if said:
             out.append((" ".join(str(h).split()), " ".join(v.split()), said))
@@ -191,18 +285,19 @@ class ReadOut:
     others: list[tuple[str, str, Row]]
     settled: bool
     lacking: list[tuple[str, str, Row]] = field(default_factory=list)
-    older: list[tuple[str, str, Row]] = field(default_factory=list)     # a column's value in an older version of the same list
+    older: list[tuple[str, str, Row]] = field(default_factory=list)     # a column's value in an older version of the same list, and
+    # nothing else: what another list with these headings says of the name stands in `others`, as it may be another person's
 
 
 def read_out(found: list[Row], words: list[str], asked: list[str]) -> ReadOut | None:
     """The asked columns of the first row, and what other rows of the same record say in them; None when the question names no
     column of it, or the rows are many records. None too when it asks for a part of what a row totals (its December, two of its
     months) or mostly for something no column names: a row's "Total Hours" is no answer to those."""
-    asks = {w.casefold() for w in asked} - {w.casefold() for w in words}
+    asks = {fold(w) for w in asked} - {fold(w) for w in words}
     ends = {w for w in asks if len(w) >= 3}
     if not found or found[0].beside:
         return None
-    row = " ".join(found[0].cells).casefold()
+    row = fold(" ".join(found[0].cells))
     if any((re.search(r"\d", w) or _PERIOD.fullmatch(w)) and w not in row for w in asks):
         return None
     got = _asked_columns(found[0], ends)
@@ -256,20 +351,49 @@ def typed_for(a: str, b: str) -> bool:
     return all(c in left for c in a)
 
 
+def _shown(r: Row) -> tuple[list[str], int, int]:
+    """(the row's filled cells with their columns' names as far as one line takes them, how many more it has, how many of those shown are
+    cut)."""
+    said, cut, size, left = [], 0, 0, 0
+    for k, (name, v) in enumerate(zip(shown_columns([str(h or "") for h in r.header]) + [""] * len(r.cells), r.cells)):
+        v = " ".join(v.split())
+        if not v:
+            continue
+        v = str(mask_value(column_token(name), v))
+        cell = f"{name or f'Column {k + 1}'}: {v if len(v) <= MAX_CELL else v[:MAX_CELL].rstrip() + ' […]'}"
+        if left or said and size + len(cell) > MAX_ROW:
+            left += 1
+            continue
+        said.append(cell)
+        size += len(cell) + 2
+        cut += len(v) > MAX_CELL
+    return said, left, cut
+
+
+def whole(r: Row) -> bool:
+    """Does lines() show everything this row holds: each filled column, and each cell to its end?"""
+    _said, left, cut = _shown(r)
+    return not left and not cut
+
+
 def lines(found: list[Row], mask: Callable[[str], str], day: Callable[[str], str]) -> list[str]:
+    """One line for each row: where it stands (its table's title, a line above it), its cells with their columns' names, and what of it
+    is not shown. A row cut without a word was read as all there is."""
     out = []
     for r in found:
-        said = []
-        for k, (name, v) in enumerate(zip(shown_columns([str(h or "") for h in r.header]) + [""] * len(r.cells), r.cells)):
-            v = " ".join(v.split())
-            if v:
-                v = str(mask_value(column_token(name), v))
-                said.append(f"{name or f'Column {k + 1}'}: {v[:MAX_CELL]}")
-        more = f" ({r.beside} more row{'s' if r.beside > 1 else ''} of this table hold it too: sql over sheet_records " \
-               "lists them all)" if r.beside else ""
+        said, left, cut = _shown(r)
+        lacks = [f"{left} more column{'s' if left > 1 else ''} of this row {'are' if left > 1 else 'is'} not shown"] if left else []
+        lacks += [f"{cut} long cell{'s' if cut > 1 else ''} of this row {'are' if cut > 1 else 'is'} cut"] if cut else []
+        more = f" […; {' and '.join(lacks)}: read them with sql over sheet_records (row_no {r.row_no}) or read_file @{r.att}]" if lacks else ""
+        more += f" ({r.beside} more row{'s' if r.beside > 1 else ''} of this table hold it too: sql over sheet_records " \
+                "lists them all)" if r.beside else ""
         more += f" ({r.older} more in other sheets or files of this kind)" if r.older > 0 else ""
+        # a line of group names ("January | February") is in the columns' names already
+        title = " / ".join(x for x in (" ".join(t.split()) for t in r.title.split("\n")) if x and " | " not in x)
+        where = f', under "{mask(title)[:80]}"' if title else ""
+        where += f', below the line "{mask(r.above)[:60]}"' if r.above else ""
         out.append(f"@{r.att} {mask(r.file)[:80]} | in #{r.item} ({day(r.date)[:10]}) | sheet {mask(r.tab)[:40]}, row "
-                   f"{r.row_no} | {mask('; '.join(said))[:MAX_ROW]}{more}")
+                   f"{r.row_no}{where} | {mask('; '.join(said))}{more}")
     return out
 
 
@@ -280,29 +404,32 @@ def names(conn: sqlite3.Connection, words: list[str]) -> list[str]:
     if not words:
         return []
     # the columns' names; "Worker: Ravi Kumar" in the heading row of a form is no column's name but its first line
-    heads = _headings(conn)
+    heads = {fold(h) for h in _headings(conn)}
     forms = [h for h in heads if ":" in h]
     heads = " ".join(h for h in heads if ":" not in h)
     large = conn.execute("SELECT COUNT(*) FROM ix.sheet_rows").fetchone()[0] > SCAN_ROWS
+    partly = [r[0] for r in conn.execute(_PARTLY)] if large else []
+    has = closest.holds(conn, "cells")
     many = max(20, conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] // 20)
     out = []
     for w in words:
-        if _held(w, heads):
+        plain = fold(w)
+        if _held(plain, heads):
             continue
         within, args = "", []
         if large:                           # only files whose text holds the word, and of very many only some
             if '"' in w:
                 continue
-            blobs = [r[0] for r in conn.execute(_FILES + " LIMIT ?", (f'"{w}"*', NAME_FILES))]
+            blobs = [r[0] for r in conn.execute(_FILES + " LIMIT ?", (f'"{w}"*', NAME_FILES))] + partly
             if not blobs:
                 continue
             within, args = " AND blob IN (SELECT value FROM json_each(?))", [json.dumps(blobs)]
-        cells = {c for r in conn.execute("SELECT cells FROM ix.sheet_rows WHERE role = 'data' AND cells LIKE ? ESCAPE '\\'"
-                                         f"{within} GROUP BY row_hash LIMIT ?", (_like(w), *args, NAME_ROWS + 1))
-                 for c in map(str, json.loads(r[0] or "[]")) if _held(w, c.casefold())}
+        cells = {c for r in conn.execute(f"SELECT cells FROM ix.sheet_rows WHERE role = 'data' AND {has}{within} GROUP BY row_hash LIMIT ?",
+                                         (*closest.holds_args(w), *args, NAME_ROWS + 1))
+                 for c in map(str, json.loads(r[0] or "[]")) if _held(plain, fold(c))}
         # a name fills a cell of its own; "started" stands in a remark
         short = sum(len(c.split()) <= 4 for c in cells)
-        if not cells and not any(_held(w, h) for h in forms) or len(cells) > NAME_ROWS or short * 2 < len(cells):
+        if not cells and not any(_held(plain, h) for h in forms) or len(cells) > NAME_ROWS or short * 2 < len(cells):
             continue
         # and few emails say it: "need" stands in every third
         if '"' not in w and conn.execute("SELECT COUNT(*) FROM (SELECT 1 FROM fts WHERE fts MATCH ? LIMIT ?)",
@@ -320,7 +447,7 @@ def _headings(conn: sqlite3.Connection) -> set[str]:
 def column_word(conn: sqlite3.Connection, w: str) -> bool:
     """A word of the sheets' column names ("vendor")."""
     try:
-        return any(_held(w, h) for h in _headings(conn) if ":" not in h)
+        return any(_held(fold(w), fold(h)) for h in _headings(conn) if ":" not in h)
     except (sqlite3.Error, ValueError):
         return False
 
@@ -330,7 +457,7 @@ def ordinary(conn: sqlite3.Connection, w: str) -> bool:
     small = big = 0
     for r in conn.execute("SELECT substr(i.body_text, 1, 20000) FROM items i WHERE i.id IN (SELECT rowid FROM fts WHERE fts "
                           "MATCH ? ORDER BY rowid DESC LIMIT 25)", (f'"{w}"',)):
-        for m in re.finditer(r"(?<![\w@./\-])" + re.escape(w) + r"(?![\w@/\-]|\.\w)", r[0] or "", re.I):
+        for m in re.finditer(r"(?<![\w@./\-])" + re.escape(unaccented(w)) + r"(?![\w@/\-]|\.\w)", unaccented(r[0] or ""), re.I):
             if m.group(0).islower():
                 small += 1
             else:
@@ -344,7 +471,7 @@ def differences(found: list[Row], mask: Callable[[str], str]) -> list[str]:
     got: dict[str, dict[str, list]] = {}
     names: dict[str, str] = {}
     # another month's row differs in everything: said once below, not column by column (read_out tells what the question names)
-    for r, how in [(r, "") for r in found] + [x for r in found for x in r.before if x[1] == "version"]:
+    for r, how in [(r, "") for r in found] + [x for r in found for x in r.before if x[1] != "entry"]:
         twice = Counter(_column(h) for h in r.header)
         for name, v in zip(map(str, r.header), r.cells):
             key, v = _column(name), " ".join(v.split())
@@ -353,7 +480,7 @@ def differences(found: list[Row], mask: Callable[[str], str]) -> list[str]:
             names.setdefault(key, " ".join(name.split())[:40])
             same = next((k for k in got.setdefault(key, {}) if _same(k, v)), v)
             got[key].setdefault(same, []).append((r, how))
-    where = {"": "", "version": ", an older version of that list"}
+    where = {"": "", "version": ", an older version of that list", "other": ", another row with this name; it may be another person"}
     out = []
     for key, by in got.items():
         if len(by) > 1:

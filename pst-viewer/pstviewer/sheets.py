@@ -32,6 +32,7 @@ doctext reads xls, xlsb and ods text through read_rows(), so att_text has their 
 
 from __future__ import annotations
 
+import bisect
 import codecs
 import csv
 import functools
@@ -50,8 +51,8 @@ from datetime import date
 from pathlib import Path
 from typing import Callable, Iterator
 
-from . import doctext
-from .textutil import clean_text
+from . import doctext, values
+from .textutil import clean_text, fold
 
 # Excel's own grid: no workbook holds more rows or columns, so these never cut an xlsx/xls/ods sheet; only a csv or
 # tsv can be longer. A sheet that reaches one is truncated and its note says by how much (see _Rows.sheet): rows
@@ -62,7 +63,9 @@ MAX_CELLS_PER_ROW = int(os.environ.get("PSTV_SHEET_MAX_CELLS_PER_ROW") or 16_384
 MAX_CELLS_PER_SHEET = 40_000_000         # stops a sheet of blank-padded rows; about 2 GB of cells in memory
 COUNT_SECONDS = 20.0                     # how long rows past a cap are counted before the count says "at least"
 MAX_SHEET_BYTES = 1024 ** 3              # decompressed worksheet and shared-string bytes read from one file
+MAX_STYLED_XLS = 8 * 1024 * 1024         # a larger .xls is read without its styles, and so without its merged cells
 MAX_RECORD = 16 * 1024 * 1024            # one .xlsb record (real ones are a few KB)
+GROUP_ROWS = 500                         # rows above a total looked at for the name of its group
 HEADER_SCAN = 15                         # a table's header is looked for among this many first non-empty rows
 MAX_TITLE_CHARS = 2000                   # the title text kept on a table (its rows are all kept, in full)
 MAX_VALUES_PER_COLUMN = 2000             # distinct values remembered per column while a sheet is split
@@ -155,6 +158,7 @@ class RawSheet:
     status: str = "ok"
     note: str = ""
     agg: set[int] = field(default_factory=set)
+    merged: list[tuple[int, int, int, int]] = field(default_factory=list)    # merged cells: first row, last row, first and last column (from 0)
 
 
 class _Handed(Exception):
@@ -604,6 +608,7 @@ class _Rows:
         self.count_until = 0.0
         self.cut_cells = 0                   # cells past MAX_CELLS_PER_ROW columns (not kept)
         self.agg: set[int] = set()
+        self.merged: list[tuple[int, int, int, int]] = []
 
     def add(self, row_no: int | None, cells: dict[int, str], agg: bool = False) -> None:
         """Past a cap, rows are counted and not kept; raises _Stop when counting has gone on for COUNT_SECONDS."""
@@ -659,7 +664,7 @@ class _Rows:
         elif note == "columns" and self.cut_cells:
             note = f"columns:{self.cut_cells}"
         return RawSheet(name=name, index=index, hidden=hidden, rows=self.rows, status=status, note=note,
-                        agg=self.agg)
+                        agg=self.agg, merged=self.merged)
 
 
 # ------------------------------------------------------------------------------------------------- headers
@@ -668,9 +673,24 @@ _NUMBER = re.compile(r"[-+(]?\s*[$€£₹¥]?\s*[\d,]*\.?\d+(?:[eE][-+]?\d+)?\s
 _DATE = re.compile(r"\d{4}-\d{1,2}-\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}"
                    r"|\d{1,2}:\d{2}(?::\d{2})?(?:\s?[AaPp][Mm])?")
 _KEY_VALUE = re.compile(r"[^:]{1,30}:\s+\S")
-# a row that sums up the rows above it, named by its first cell ("Total", "Grand total", "Average")
-_SUMMARY = re.compile(r"(?:grand\s+|sub[-\s]?)?totals?\b|sum\b|average\b|avg\b|mean\b|median\b|overall\b|count\b",
-                      re.I)
+# The words a total's label is made of, accents and case folded. _TOTALS say a total by themselves; _MAYBE can be a record's own
+# word too ("Balance", "Count": only a row that adds up is a total); _PLAIN may stand beside either ("Total hours", "Total for May").
+_TOTALS = frozenset("""total totals subtotal subtotals sum gesamt gesamtsumme gesamtbetrag summe zwischensumme endsumme somme soustotal
+    totale subtotale somma totaal subtotaal eindtotaal suma soma totalt summa toplam razem celkem osszesen yhteensa
+    итого всего 合计 合計 总计 總計 小计 小計 総計""".split())
+_MAYBE = frozenset("""balance payable due overall net gross average avg mean median count saldo solde restbetrag zahlbetrag payer pagar
+    durchschnitt mittelwert anzahl moyenne nombre promedio recuento media conteggio gemiddelde aantal""".split())
+_MEANS = frozenset("average avg mean median durchschnitt mittelwert moyenne promedio media gemiddelde overall".split())
+_COUNTS = frozenset("count anzahl nombre recuento conteggio aantal".split())
+_PLAIN = frozenset("""grand sub final all for of the in on per to and incl excl including excluding with without before after tax taxes vat
+    gst amount amounts paid unpaid open outstanding opening closing invoiced billed hours hrs days weeks months years minutes qty quantity
+    number no cost costs price prices value rate rows items records entries units this month week year date ytd mtd usd eur gbp inr
+    cad aud chf jpy general geral generale betrag netto brutto stunden der die das und fur im aus ht ttc montant heures de du des la le les
+    et pour a importe neto horas del el los las y para por importo ore di do e em q1 q2 q3 q4 h1 h2
+    january february march april may june july august september october november december jan feb mar apr jun jul aug sep sept oct nov dec
+    januar februar marz mai juni juli oktober dezember janvier fevrier mars avril juin juillet aout septembre octobre novembre decembre
+    enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre""".split())
+_ANY_TOTAL = re.compile("|".join(sorted(map(re.escape, _TOTALS | _MAYBE), key=len, reverse=True)))
 _NOTE_START = re.compile(r"(?:\*|†|notes?\b|n\.?b\.?\b|source\b|remarks?\b)", re.I)
 
 
@@ -678,7 +698,7 @@ _NOTE_START = re.compile(r"(?:\*|†|notes?\b|n\.?b\.?\b|source\b|remarks?\b)", 
 def _label_like(c: str) -> bool:
     """Could this cell be a column name? Short text with letters, not a number, date, address, link or a
     "Label: value" pair (those are data, or a title block's lines)."""
-    if not c or len(c) > 60 or "@" in c or "://" in c:
+    if not c or len(c) > 60 or "@" in c or "://" in c or c.endswith(doctext.NO_RESULT):
         return False
     letters = sum(ch.isalpha() for ch in c)
     if not letters or sum(ch.isdigit() for ch in c) > letters:
@@ -698,15 +718,92 @@ def _header_like(cells: list[str]) -> bool:
     return sum(1 for c in filled if _label_like(c)) * 2 > len(filled)
 
 
+_NAMED_PERIOD = re.compile(r"[^\W\d_]{1,12}\.?\d{0,2}[\s\-/.'’]{0,3}(?:19|20)\d\d|(?:19|20)\d\d[\s\-/]{0,3}[^\W\d_]{1,12}\.?\d{0,2}"
+                           r"|\d{1,2}[\s\-]{1,3}[^\W\d_]{3,12}\.?[\s\-,]{1,3}(?:19|20)?\d\d")          # "Jan 2024", "Q1 2024", "FY2024", "3 June 2024"
+# "6/3", "06/03/2024", "3.6.", "6/3 - 6/9"; never "10.5", which is a number
+_DAY_SPAN = re.compile(r"\d{1,2}/\d{1,2}(?:/\d{2,4})?|\d{1,2}\.\d{1,2}\.(?:\d{2,4})?"
+                       r"|\d{1,2}[/.]\d{1,2}(?:[/.]\d{0,4})?\s*(?:-|–|to)\s*\d{1,2}[/.]\d{1,2}(?:[/.]\d{0,4})?")
+_YEAR = re.compile(r"(?:19|20)\d\d")
+_YEAR_MONTH = re.compile(r"((?:19|20)\d\d)[-/](\d{1,2})|(\d{1,2})[-/]((?:19|20)\d\d)")
+MANY_DAYS = 7               # so many whole numbers in a row, each one more than the last, are days or weeks and no amounts
+
+
+@functools.lru_cache(maxsize=65536)
+def _period(c: str) -> tuple[str, int | None] | None:
+    """(kind, its place in time) of a cell that is a year, a month, a date or a span of days; the place is None when it does not
+    say one by itself."""
+    if not c or len(c) > 24:
+        return None
+    if _YEAR.fullmatch(c):
+        return "year", int(c)
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})(?: 00:00)?", c)
+    if m:
+        try:
+            return "date", date(int(m.group(1)), int(m.group(2)), int(m.group(3))).toordinal()
+        except ValueError:
+            return None
+    m = _YEAR_MONTH.fullmatch(c)
+    if m:
+        year, month = int(m.group(1) or m.group(4)), int(m.group(2) or m.group(3))
+        return ("month", year * 12 + month) if 1 <= month <= 12 else None
+    return ("named", None) if _DAY_SPAN.fullmatch(c) or _NAMED_PERIOD.fullmatch(c) else None
+
+
+def _period_heading(cells: list[str], below: list[tuple[int, list[str]]]) -> bool:
+    """Is the row a heading of years, months or dates ("Region | 2022 | 2023 | 2024") over the values under it? Its other cells are
+    column names, its periods are of one kind and follow each other, and the cells under them are something else: a record's
+    dates stand over dates, its years over years. Two years alone must be next to each other, as amounts can look like years,
+    and one period or two stand over numbers: a date over "TBD" is a record's."""
+    kinds: Counter = Counter()
+    at: dict[int, tuple[str, int | None]] = {}
+    days: list[int] = []
+    for i, c in enumerate(cells):
+        if not c:
+            continue
+        p = _period(c)
+        if p is not None:
+            at[i] = p
+            kinds[p[0]] += 1
+        elif c.isdigit() and len(c) <= 2:
+            days.append(i)
+        elif not _label_like(c):
+            return False
+    if not at and len(days) >= MANY_DAYS and all(int(cells[b]) == int(cells[a]) + 1 for a, b in zip(days, days[1:])):
+        kind, at = "day", {i: ("day", int(cells[i])) for i in days}
+    elif not at or days or len(kinds) > 1:
+        return False
+    else:
+        kind = next(iter(kinds))
+    places = [v for _k, v in at.values()]
+    if None in places:
+        if len({cells[i].casefold() for i in at}) < len(at):
+            return False
+    else:
+        steps = [b - a for a, b in zip(places, places[1:])]
+        if steps and not (all(x > 0 for x in steps) or all(x < 0 for x in steps)):
+            return False
+        if kind == "year" and (not steps or len(steps) == 1 and abs(steps[0]) != 1):
+            return False
+    vals = [row[i] for _, row in below[:5] for i in at if i < len(row) and row[i]]
+    same = sum(1 for v in vals if (_period(v) or ("",))[0] == kind)
+    if len(at) < 3 and (len(vals) < 2 or sum(1 for v in vals if _amount(v) is not None) * 3 < 2 * len(vals)):
+        return False
+    return bool(vals) and same * 3 <= len(vals)
+
+
+def _heading_like(cells: list[str], below: list[tuple[int, list[str]]]) -> bool:
+    return _header_like(cells) or _period_heading(cells, below)
+
+
 def _header_at(rows: list[tuple[int, list[str]]]) -> int | None:
     """Position of the header among the first HEADER_SCAN non-empty rows: a row whose cells are mostly
-    column-name-like, with the most non-empty cells; near ties (within a quarter) go to the earliest, because a
-    header with a blank cell has fewer cells than the full data rows under it. None: no row looks like one."""
+    column-name-like (or a heading of years, months or dates), with the most non-empty cells; near ties (within a quarter) go to
+    the earliest, because a header with a blank cell has fewer cells than the full data rows under it. None: no row looks like one."""
     cands: list[tuple[int, int]] = []
     for k, (_, cells) in enumerate(rows[:HEADER_SCAN]):
         filled = [c for c in cells if c]
         labels = sum(1 for c in filled if _label_like(c))
-        if filled and labels * 2 > len(filled):
+        if filled and (labels * 2 > len(filled) or len(filled) > 1 and _period_heading(cells, rows[k + 1:k + 6])):
             cands.append((k, len(filled)))
     if not cands:
         return None
@@ -780,12 +877,118 @@ def _value_over_values(cells: list[str], below: list[tuple[int, list[str]]]) -> 
     return False
 
 
-def _summary_row(cells: list[str]) -> bool:
-    """A total, sub-total or average row: its first cell says so and it holds a number."""
-    filled = [c for c in cells if c]
-    if len(filled) < 2 or not _SUMMARY.match(filled[0]):
-        return False
-    return any(_is_number(c) for c in filled[1:])
+@functools.lru_cache(maxsize=65536)
+def _total_words(c: str) -> tuple[str, str, str] | None:
+    """(how sure, what it measures, whose) when a cell reads as a total's label: "total" (that word alone: "Total", "Sub-total",
+    "Grand total"), "of" (with plain words beside it: "Total hours", "Total for May"), "maybe" ("Balance", "Average", "Count": a
+    record can be called that), or "named" (before or after other words: "Contoso Total", and "Total Quality Logistics"; whose =
+    those words)."""
+    low = fold(c)
+    if len(c) > 80 or not _ANY_TOTAL.search(low):
+        return None
+    words = re.findall(r"[^\W_]+", re.sub(r"\([^()]*\)", " ", low))
+    said = set(words)
+    measure = "mean" if said & _MEANS else "count" if said & _COUNTS and not said & _TOTALS else "sum"
+    other = [w for w in words if not (w in _TOTALS or w in _MAYBE or w in _PLAIN or w.isdigit())]
+    if not other:
+        if not said & _TOTALS:
+            return ("maybe", measure, "") if said & _MAYBE else None
+        return ("total" if said <= _TOTALS | {"grand", "sub", "general", "geral", "generale"} else "of"), measure, ""
+    ends = [k for k, w in enumerate(words) if w in _TOTALS]
+    if not ends:
+        return None
+    if ends[-1] == len(words) - 1:
+        rest = words[:ends[-1]]
+        rest = rest[:-1] if rest and rest[-1] in ("sub", "grand") else rest
+    elif ends[0] == 0 or ends[0] == 1 and words[0] in ("sub", "grand"):
+        rest = words[ends[0] + 1:]
+        rest = rest[1:] if len(rest) > 1 and rest[0] in ("for", "of", "de", "fur", "pour", "per", "di") else rest
+    else:
+        return None
+    return "named", measure, " ".join(rest)
+
+
+def _total_label(cells: list[str]) -> tuple[int, str, str, str] | None:
+    """(its column, how sure, what it measures, whose) of the cell that reads as a total's label, in a row that holds a number: the
+    first word of the row, or one of the two after it when nothing but a total's words stands there ("Contoso | Total | 300")."""
+    if not _ANY_TOTAL.search(fold("\n".join(cells))):
+        return None                       # nearly every row: one look at all of it
+    seen = 0
+    for i, c in enumerate(cells):
+        if not c or not _label_like(c.rstrip(" :.")):
+            continue
+        got = _total_words(c)
+        if got and (got[0] != "named" or not seen):
+            return (i, *got) if any(_amount(x) is not None for k, x in enumerate(cells) if k != i and x) else None
+        seen += 1
+        if seen == 3:
+            return None
+    return None
+
+
+@functools.lru_cache(maxsize=65536)
+def _amount(c: str) -> tuple[float, float] | None:
+    """(number, half its last written decimal) of a cell that is a number, as rounded amounts add up only about; None for a date
+    or words."""
+    if not c or len(c) > 40:
+        return None
+    try:
+        v = float(c)
+        if v != v or v in (float("inf"), float("-inf")):
+            return None
+    except ValueError:
+        if not any(ch.isdigit() for ch in c) or _DATE.fullmatch(c):
+            return None
+        v = values.to_number(c)
+        if v is None:
+            return None
+    m = re.search(r"[.,](\d+)\D*$", c)
+    n = len(m.group(1)) if m and not re.search(r"\d[,.]\d{3}\D*$", c) else 0
+    return float(v), 0.5 * 10 ** -n if n else 0.0
+
+
+class _Sums:
+    """What the rows above add up to in each column: all of them, those since the last total, and the totals themselves."""
+    __slots__ = ("all", "since", "totals", "last")
+
+    def __init__(self, other: "_Sums | None" = None):
+        self.all = {k: list(v) for k, v in other.all.items()} if other else {}
+        self.since = {k: list(v) for k, v in other.since.items()} if other else {}
+        self.totals = {k: list(v) for k, v in other.totals.items()} if other else {}
+        self.last = other.last if other else {}
+
+    @staticmethod
+    def _add(to: dict[int, list], nums: dict[int, tuple[float, float]]) -> None:
+        for i, (v, half) in nums.items():
+            got = to.setdefault(i, [0.0, 0, 0.0])
+            got[0] += v
+            got[1] += 1
+            got[2] += half
+
+    def row(self, nums: dict[int, tuple[float, float]]) -> None:
+        self._add(self.all, nums)
+        self._add(self.since, nums)
+
+    def total(self, nums: dict[int, tuple[float, float]]) -> None:
+        self._add(self.totals, nums)
+        self.since, self.last = {}, nums
+
+    def says(self, i: int, num: tuple[float, float], measure: str, least: int, whole: dict[int, list]) -> bool:
+        """Is the number in column `i` the sum (or the average, or the count) of at least `least` numbers above it, of the whole
+        table, of the totals above, or what is left of the last total?"""
+        v, half = num
+        for held in (self.since.get(i), self.all.get(i), whole.get(i), self.totals.get(i)):
+            if not held or held[1] < least:
+                continue
+            want = held[1] if measure == "count" else held[0]
+            slack = max(half, 1e-9) + abs(want) * 1e-9 + min(held[2], abs(want) * 0.005)
+            if want and abs(v - want) <= slack:
+                return True
+            if measure == "mean" and held[1] > 1 and abs(v - held[0] / held[1]) <= max(half, 0.005) + 1e-9:
+                return True
+        last, since = self.last.get(i), self.since.get(i)
+        return bool(last and since and measure == "sum" and any(abs(v - w) <= half + since[2] + 1e-6 for w in (
+            last[0] + since[0], last[0] - since[0]) if w))
 
 
 # ------------------------------------------------------------------------------------------------- segments
@@ -794,7 +997,8 @@ class _Table:
     """A table being built while a sheet is split: its header, rows (absolute column positions) and what its
     columns hold (how many cells, how many typed: numbers, dates, addresses... rather than words)."""
 
-    def __init__(self, header: tuple[int, list[str]] | None, title: str, agg: set[int]):
+    def __init__(self, header: tuple[int, list[str]] | None, title: str, agg: set[int], groups: list[str] | None = None):
+        self.groups = groups                   # the row of group names over the column names, when the sheet has two heading rows
         self.header_row = header[0] if header else 0
         self.header_cells = list(header[1]) if header else []
         self.header_key = _norm_row(self.header_cells) if header else None
@@ -802,6 +1006,7 @@ class _Table:
         self.title = title
         self.agg = agg
         self.rows: list[tuple[int, list[str], str]] = []
+        self.labelled: set[int] = set()        # rows with a cell that reads as a total's label
         self.at: dict[int, int] = {}           # row number -> its position in self.rows (a row is in a table once)
         if header:
             self.at[header[0]] = 0
@@ -852,7 +1057,7 @@ class _Table:
         """`lo`: the cells before it are known to be empty (a block's first column), so loops start there: a
         table far right of column A costs no more than one at column A."""
         if role is None:
-            role = "summary" if n in self.agg or _summary_row(cells[lo:] if lo else cells) else "data"
+            role = self._first_role(n, cells[lo:] if lo else cells)
         if n in self.at:
             self._merge(n, cells, role, lo)
             return
@@ -861,6 +1066,16 @@ class _Table:
         self._widen(cells, lo)
         if role == "data":
             self._count(cells, lo)
+
+    def _first_role(self, n: int, cells: list[str]) -> str:
+        """The role a row has while the sheet is split: whether a row that reads as a total is one is settled when the table is
+        whole (_settle_totals)."""
+        if n in self.agg:
+            return "summary"
+        got = _total_label(cells)
+        if got:
+            self.labelled.add(n)
+        return "summary" if got and got[1] in ("total", "of") else "data"
 
     def _merge(self, n: int, cells: list[str], role: str, lo: int) -> None:
         """Another part of a row the table holds already (two column blocks of one band going on with this
@@ -874,7 +1089,7 @@ class _Table:
         if roles <= {"header"}:
             new_role = "header"
         elif roles & {"data", "summary"}:
-            new_role = "summary" if "summary" in roles or n in self.agg or _summary_row(merged) else "data"
+            new_role = "summary" if "summary" in roles else self._first_role(n, merged)
         else:
             new_role = "note"
         self.rows[k] = (n, merged, new_role)
@@ -905,7 +1120,7 @@ class _Table:
     def add_text(self, rows: list[tuple[int, list[str]]]) -> None:
         """Text rows found inside or right after the table: notes, or records with most cells blank."""
         for n, cells in rows:
-            self.add(n, cells, "note" if _note_like(cells) else None)
+            self.add(n, cells, "note" if _note_like(cells) and not _total_label(cells) else None)
 
     def typed(self, i: int) -> float | None:
         """The share of the column's cells that are typed, or None when it has fewer than two."""
@@ -972,10 +1187,10 @@ class _Table:
         return (self.span[0], self.span[1]) if self.span else (0, 0)
 
     def segment(self) -> Segment:
-        self._trailing_totals()
+        self._settle_totals()
         c0, c1 = self.columns()
         rows = [(n, _trim(cells[c0:c1 + 1]), role) for n, cells, role in self.rows]
-        head = self.header_cells[c0:c1 + 1] if self.header_row else []
+        head = self._names()[c0:c1 + 1] if self.header_row else []
         width = max([len(head)] + [len(cells) for _, cells, _ in rows] + [1])
         header = [head[i] if i < len(head) and head[i] else f"Column {i + 1}" for i in range(width)]
         nums = [n for n, _, _ in rows]
@@ -983,19 +1198,141 @@ class _Table:
                        last_col=c1 + 1, header_row=self.header_row, header=header, title=self.title,
                        rows=sorted(rows, key=lambda r: r[0]), repeated_headers=self.repeated)
 
-    def _trailing_totals(self) -> None:
-        """A last row with only numbers and the table's first column empty, under rows that fill it: a total row
-        with no label. Flagged "summary", kept."""
-        if self.data_rows < 3 or not self.rows:
+    def _names(self) -> list[str]:
+        """The column names, with the group names written over them where they are needed: a column with no name of its own takes
+        the one above it, and a name used more than once says its group ("January Hours", "February Hours")."""
+        names = list(self.header_cells)
+        if not self.groups:
+            return names
+        names += [""] * (len(self.groups) - len(names))
+        used = Counter(c.casefold() for c in names if c)
+        group = ""
+        for i, c in enumerate(names):
+            group = (self.groups[i] if i < len(self.groups) else "") or group
+            if not c:
+                names[i] = self.groups[i] if i < len(self.groups) else ""
+            elif used[c.casefold()] > 1 and group and group.casefold() != c.casefold():
+                names[i] = f"{group} {c}"
+        return names
+
+    def _settle_totals(self) -> None:
+        """Which rows that read as a total are one. A total's number is the sum of the rows it stands under (_Sums.says), so a record
+        whose name only begins with such a word stays a record. A row that says "Total" and nothing else beside its numbers, where a
+        total stands (the last row of its group), is a total without that: there is no record it could be. Every other row whose
+        numbers do not tell stays data, where it is seen. A row with a name ("Total Quality Logistics") that adds up is no total
+        when a total under it counts it in. A last row with no label at all is a total when it adds up."""
+        rows = self.rows
+        first = self.columns()[0]
+        maybe: dict[int, tuple[int, str, str, str] | None] = {}
+        for k, (n, cells, role) in enumerate(rows):
+            if role in ("data", "summary"):
+                got = _total_label(cells) if n in self.labelled else None
+                if got or n in self.agg:
+                    maybe[k] = got
+                elif role == "summary":
+                    rows[k] = (n, cells, "data")
+        k = len(rows) - 1
+        n, cells, role = rows[k]
+        if role == "data" and k not in maybe and (first >= len(cells) or not cells[first]) and all(
+                _amount(c) is not None for c in cells if c) and sum(1 for r in rows if r[2] == "data") >= 3:
+            maybe[k] = (-1, "unnamed", "sum", "")
+        if not maybe:
             return
-        c0 = self.columns()[0]
-        firsts = [bool(cells[c0]) if c0 < len(cells) else False for _, cells, role in self.rows if role == "data"]
-        if sum(firsts[:-1]) < 0.9 * max(1, len(firsts) - 1):
-            return
-        n, cells, role = self.rows[-1]
-        filled = [c for c in cells if c]
-        if role == "data" and filled and not firsts[-1] and all(_is_number(c) for c in filled):
-            self.rows[-1] = (n, cells, "summary")
+        cols = {i for k in maybe for i, c in enumerate(rows[k][1]) if c and _amount(c) is not None}
+
+        def nums(cells: list[str]) -> dict[int, tuple[float, float]]:
+            return {i: a for i in cols if i < len(cells) and (a := _amount(cells[i])) is not None}
+
+        whole: dict[int, list] = {}
+        for k, (n, cells, role) in enumerate(rows):
+            if role == "data" and k not in maybe:
+                _Sums._add(whole, nums(cells))
+        sums = _Sums()                       # the rows above, with the named totals not settled yet read as totals
+        counted: _Sums | None = None         # the same with those read as records
+        open_: list[int] = []
+
+        def settle(as_totals: bool) -> None:
+            nonlocal sums, counted
+            for k in open_:
+                rows[k] = (rows[k][0], rows[k][1], "summary" if as_totals else "data")
+            if not as_totals and counted is not None:
+                sums = counted
+            open_.clear()
+            counted = None
+
+        for k, (n, cells, role) in enumerate(rows):
+            if role in ("header", "note"):
+                continue
+            here = nums(cells)
+            if k not in maybe:
+                sums.row(here)
+                if counted is not None:
+                    counted.row(here)
+                continue
+            got = maybe[k]
+            if n in self.agg or got is None:
+                is_total, unsure = True, False
+            else:
+                at, how, measure, whose = got
+                above = rows[k - 1][1] if k and rows[k - 1][2] != "header" else []
+                bare = not any(c and i != at and _amount(c) is None and not ((_total_words(c) or ("",))[0] in ("total", "of") or (
+                    i < at and i < len(above) and above[i] == c)) for i, c in enumerate(cells))
+                named = how == "named" and self._is_group(k, whose)
+                least = 1 if how in ("total", "of") or named else 2
+                some = any(sums.says(i, x, measure, least, whole) for i, x in here.items())
+                if how == "named" and not named:
+                    is_total = bare and bool(here) and all(sums.says(i, x, measure, least, whole) for i, x in here.items())
+                    unsure = is_total
+                else:
+                    is_total, unsure = some, False
+                    if not is_total and counted is not None and any(
+                            counted.says(i, x, measure, least, whole) for i, x in here.items()):
+                        settle(False)
+                        is_total = True
+                    elif not is_total and how == "total" and bare:
+                        after = rows[k + 1] if k + 1 < len(rows) else None
+                        is_total = (after is None or after[2] in ("header", "note") or k + 1 in maybe or after[0] > n + 1
+                                    or [bool(_amount(c)) for c in after[1] if c] == [False])     # the next group's name alone
+            if not is_total:
+                rows[k] = (n, cells, "data")
+                sums.row(here)
+                if counted is not None:
+                    counted.row(here)
+                continue
+            rows[k] = (n, cells, "summary")
+            if unsure:
+                counted = counted or _Sums(sums)
+                counted.row(here)
+                open_.append(k)
+            elif open_:
+                settle(True)
+            sums.total(here)
+
+    def _is_group(self, k: int, whose: str) -> bool:
+        """Do the rows right above row `k` belong to the group a total names ("Contoso Total" under Contoso's rows)? A group's name may
+        stand in its first row only, the cells under it left blank."""
+        if not whose:
+            return False
+        words = whose.split()
+        blank: set[int] | None = None
+        for j in range(k - 1, max(-1, k - 1 - GROUP_ROWS), -1):
+            _n, cells, role = self.rows[j]
+            if role == "summary":
+                break
+            if role != "data":
+                continue
+            for i, c in enumerate(cells):
+                if c and (blank is None or i in blank) and _amount(c) is None and _plain_words(c) == words:
+                    return True
+            empty = {i for i in range(len(self.header_cells) or len(cells)) if i >= len(cells) or not cells[i]}
+            blank = empty if blank is None else blank & empty
+            if not blank:
+                break
+        return False
+
+
+def _plain_words(c: str) -> list[str]:
+    return re.findall(r"[^\W_]+", fold(c))
 
 
 def _trim(cells: list[str]) -> list[str]:
@@ -1173,7 +1510,7 @@ class _Splitter:
         def head(c0: int, c1: int, nums: set[int]):
             top = [(n, [""] * c0 + by_no[n][c0:c1 + 1]) for n in heapq.nsmallest(HEADER_SCAN, nums)]
             at = _header_at(top)
-            return None if at is None or not _header_like(top[at][1]) else top[at]
+            return None if at is None or not _heading_like(top[at][1], top[at + 1:]) else top[at]
 
         hl, hr = head(l0, l1, nl_all), head(r0, r1, nr_all)
         if hl is None or hr is None:
@@ -1213,11 +1550,15 @@ class _Splitter:
         if text:
             self.done.append(_text_segment(text))
         self.pending = []
-        table = self._new(rest[at] if at is not None else None, _title(text))
+        over = rest[at - 1] if at else None       # group names over the column names ("January" over "Hours", "Amount")
+        if over is not None and not (over[0] == rest[at][0] - 1 and len(_filled(over[1])) > 1
+                                     and _group_names(over[1], rest[at][1], rest[at + 1:at + 4])):
+            over = None
+        table = self._new(rest[at] if at is not None else None, _title(text), over[1] if over else None)
         self._scan(table, rest[at + 1:] if at is not None else rest, touched, c0, c1)
 
-    def _new(self, header, title: str) -> _Table:
-        table = _Table(header, title, self.agg)
+    def _new(self, header, title: str, groups: list[str] | None = None) -> _Table:
+        table = _Table(header, title, self.agg, groups)
         self.tables.append(table)
         return table
 
@@ -1238,7 +1579,7 @@ class _Splitter:
         n, cells = rest[0]
         if table.is_repeat(cells):
             return not titled
-        if not _header_like(cells):
+        if not _heading_like(cells, rest[1:6]):
             return True
         return not self._new_header(table, cells, rest[1:4], titled, gap=max(1, self.gap), cols=cols)
 
@@ -1251,6 +1592,8 @@ class _Splitter:
         or, after `gap` blank rows, it holds column names only (see _after_gap). `cols`: the block's columns when
         its band was split at a blank column: the rows under the row fill only those, so the row is lined up
         against the part of the table's header over them (not the whole width, which any cut row would miss)."""
+        if (gap or titled) and not table.is_repeat(cells) and _period_heading(cells, below):
+            return True                     # years, months or dates over other values: no record of the table above
         if (not _header_like(cells) or table.is_repeat(cells) or table.fits(cells) or table.holds_kind(cells)
                 or _value_over_values(cells, below)):
             return False
@@ -1326,17 +1669,19 @@ class _Splitter:
             if _is_text_row(tail):
                 held.append((n, cells))
                 continue
-            if _header_like(tail) and self._new_header(table, cells, rows[k + 1:k + 4], titled=bool(held), gap=0,
-                                                       cols=(c0, c1) if self.split else None):
+            if (_header_like(tail) or held and _period_heading(cells, rows[k + 1:k + 6])) and self._new_header(
+                    table, cells, rows[k + 1:k + 4], titled=bool(held), gap=0, cols=(c0, c1) if self.split else None):
                 title = _title(held)
+                groups = None
                 if not held and len(table.rows) == 1 and table.header_row:
                     # two header rows (group names over the column names): the upper one titles the table
                     self.tables.remove(table)
+                    groups = table.header_cells
                     held = [(table.header_row, table.header_cells)]
                     title = "\n".join(x for x in (table.title, _title(held)) if x)[:MAX_TITLE_CHARS]
                 if held:
                     self.done.append(_text_segment(held))
-                table = self._new((n, cells), title)
+                table = self._new((n, cells), title, groups)
                 held = []
                 continue
             table.add_text(held)
@@ -1407,8 +1752,41 @@ def _shape(raw: RawSheet) -> Tab:
     tab.segments = _segments(rows, raw.agg)
     if written:
         _restore_written(tab.segments, written)
+    if raw.merged:
+        _fill_merged(tab.segments, raw.merged)
     _set_main(tab)
     return tab
+
+
+def _fill_merged(segments: list[Segment], merged: list[tuple[int, int, int, int]]) -> None:
+    """The value of a merged cell in every record it covers: a vendor merged over three rows is the vendor of the three. Done when
+    the tables are found, on records only: a title merged across the sheet stays one cell, and so does a line that is nothing but
+    one merged cell; across, only columns with a name of their own are filled. A number is repeated with a remark
+    (doctext.merged_value), so it is added up once."""
+    for seg in segments:
+        if seg.kind != "table":
+            continue
+        numbers = [n for n, _cells, _role in seg.rows]
+        off = seg.first_col - 1
+        for r1, r2, c1, c2 in merged:
+            k = bisect.bisect_left(numbers, r1)
+            if k == len(numbers) or numbers[k] != r1 or seg.rows[k][2] != "data" or not 0 <= c1 - off < len(seg.header):
+                continue
+            top = seg.rows[k][1]
+            value = top[c1 - off] if c1 - off < len(top) else ""
+            if not value or r1 == r2 and sum(1 for c in top if c) < 2:
+                continue
+            across = [i for i in range(c1 - off, min(c2 - off, len(seg.header) - 1) + 1)
+                      if i == c1 - off or seg.header[i] != f"Column {i + 1}"]
+            for j in range(k, bisect.bisect_right(numbers, r2)):
+                n, cells, role = seg.rows[j]
+                if role != "data":
+                    continue
+                new = cells + [""] * (across[-1] + 1 - len(cells))
+                for i in across:
+                    if not new[i]:
+                        new[i] = doctext.merged_value(value)
+                seg.rows[j] = (n, _trim(new), role)
 
 
 def _restore_written(segments: list[Segment], written: dict[int, list[str]]) -> None:
@@ -1432,7 +1810,9 @@ def _restore_written(segments: list[Segment], written: dict[int, list[str]]) -> 
 
 _P = r"(?:[A-Za-z_][\w.-]*:)?"           # an optional namespace prefix (<x:row>, written by some programs)
 _ROW = re.compile(rf"<{_P}row\b([^>]*?)(?:/>|>(.*?)</{_P}row>)", re.S)
-_ROW_OPEN = re.compile(rf"<{_P}row\b")
+_ROW_OPEN = re.compile(rf"<{_P}(?:row|mergeCell)\b")
+_ROW_OR_MERGED = re.compile(rf"{_ROW.pattern}|<{_P}mergeCell\s+([^>]*?)/?>", re.S)     # the merged cells stand after the rows
+_MERGED_REF = re.compile(r'(?:^|\s)ref="([A-Za-z]{1,3})(\d+):([A-Za-z]{1,3})(\d+)"')
 _CELL = re.compile(rf"<{_P}c\b([^>]*?)(?:/>|>(.*?)</{_P}c>)", re.S)
 _SI = re.compile(rf"<{_P}si\b[^>]*?(?:/>|>(.*?)</{_P}si>)", re.S)
 _SI_OPEN = re.compile(rf"<{_P}si\b")
@@ -1448,7 +1828,8 @@ _SI_ATTR = re.compile(r'(?:^|\s)si="(\d+)"')
 # up rows of the table. A range inside one row (SUM(B5:H5), a row's own total in a column of totals) or one that
 # ends at its own row (SUM(B$2:B5), a running total down a column) does not make its row a summary.
 _AGG = re.compile(r"(?:^|[^A-Za-z_.])(?:_xlfn\.)?(?:SUM|SUBTOTAL|AGGREGATE|AVERAGEA?|COUNTA?|MEDIAN)\s*\(", re.I)
-_RANGE = re.compile(r"([A-Za-z]{1,3})(\d+)\s*:\s*\.?([A-Za-z]{1,3})(\d+)")      # B2:B9, or [.B2:.B9] in OpenDocument
+# B2:B9, or [.B2:.B9] in OpenDocument; not a range of another sheet (May!B2:B9, [May.B2:.B9]), whose rows are none of this table's
+_RANGE = re.compile(r"(?:(?<=\[\.)|(?<![\w!.'\]]))([A-Za-z]{1,3})(\d+)\s*:\s*\.?([A-Za-z]{1,3})(\d+)")
 
 
 def _sums_rows(formula: str, row: int) -> bool:
@@ -1582,7 +1963,11 @@ def _sheet(z: doctext._SafeZip, part: str, name: str, index: int, hidden: bool, 
     status, note = "ok", ""
     shared_agg: dict[str, bool] = {}           # shared formulas: the master cell's formula, by its si
     try:
-        for m in _Stream(_chunks(z.z, part, budget), _ROW, _ROW_OPEN):
+        for m in _Stream(_chunks(z.z, part, budget), _ROW_OR_MERGED, _ROW_OPEN):
+            if m.group(3) is not None:
+                if ref := _MERGED_REF.search(m.group(3)):
+                    raw.merged.append((int(ref.group(2)), int(ref.group(4)), doctext._col_index(ref.group(1)), doctext._col_index(ref.group(3))))
+                continue
             r = _ROW_R.search(m.group(1))
             row_no = int(r.group(1)) if r else raw.last_no + 1
             cells, agg = _xlsx_cells(m.group(2) or "", ctx, shared_agg, row_no)
@@ -1618,6 +2003,7 @@ def _xlsx_cells(xml: str, ctx: tuple, shared_agg: dict[str, bool], row_no: int) 
             if m:
                 col = doctext._col_index(m.group(1))
         next_col = col + 1
+        f = None
         if "<" in inner and "f" in inner:
             f = _F.search(inner)
             if f:
@@ -1652,6 +2038,8 @@ def _xlsx_cells(xml: str, ctx: tuple, shared_agg: dict[str, bool], row_no: int) 
                     value = _number(value)
                     if value and si < len(codes) and codes[si]:
                         value = render_number(value, codes[si]) or value
+            if f and not raw and kind != "str":
+                value = doctext.no_result(doctext._unescape(f.group(2) or ""))
         if value:
             cells[col] = value
     return cells, agg
@@ -1664,7 +2052,7 @@ def _xlsx_cells(xml: str, ctx: tuple, shared_agg: dict[str, bool], row_no: int) 
 _B_ROW, _B_BLANK, _B_RK, _B_ERROR, _B_BOOL, _B_REAL, _B_ST, _B_ISST = 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07
 _B_FSTR, _B_FNUM, _B_FBOOL, _B_FERR = 0x08, 0x09, 0x0A, 0x0B
 _B_SI, _B_FMT, _B_XF = 0x13, 0x2C, 0x2F
-_B_WBPROP, _B_SHEET, _B_SHEETDATA_END = 0x0199, 0x019C, 0x0192
+_B_WBPROP, _B_SHEET, _B_SHEETDATA_END, _B_MERGED = 0x0199, 0x019C, 0x0192, 0x01B0
 _B_CELLXFS, _B_CELLXFS_END = 0x04E9, 0x04EA
 _ERRORS = {0x00: "#NULL!", 0x07: "#DIV/0!", 0x0F: "#VALUE!", 0x17: "#REF!", 0x1D: "#NAME?", 0x24: "#NUM!",
            0x2A: "#N/A", 0x2B: "#GETTING_DATA"}
@@ -1791,6 +2179,7 @@ def _xlsb_sheet(z: doctext._SafeZip, part: str, name: str, index: int, hidden: b
     status, note = "ok", ""
     row_no: int | None = None
     cells: dict[int, str] = {}
+    over = False
 
     def number(v: float, style: int) -> str:
         if style < len(is_date) and is_date[style]:
@@ -1808,7 +2197,13 @@ def _xlsb_sheet(z: doctext._SafeZip, part: str, name: str, index: int, hidden: b
                 row_no, cells = _U32.unpack_from(data, 0)[0] + 1, {}
                 continue
             if rid == _B_SHEETDATA_END:
-                break
+                over = True                 # the merged cells stand after the rows
+                continue
+            if over:
+                if rid == _B_MERGED and len(data) >= 16:
+                    r1, r2, c1, c2 = struct.unpack_from("<4I", data, 0)
+                    raw.merged.append((r1 + 1, r2 + 1, c1, c2))
+                continue
             if rid > _B_FERR or rid == _B_BLANK or len(data) < 8:
                 continue
             col = _U32.unpack_from(data, 0)[0]
@@ -1857,9 +2252,20 @@ def _xls(path: Path, take: Callable[[RawSheet], None]) -> None:
     except ImportError:
         raise doctext.Unreadable("unsupported") from None
     data = path.read_bytes()
+    damaged = (xlrd.XLRDError, AssertionError, IndexError, KeyError, ValueError, struct.error)
+
+    def open_book(styles: bool):
+        return xlrd.open_workbook(file_contents=data, on_demand=True, ragged_rows=True, logfile=_Discard(), verbosity=0,
+                                  formatting_info=styles)
+
+    styled = len(data) <= MAX_STYLED_XLS          # xlrd gives the merged cells only when it reads the styles too
     try:
-        book = xlrd.open_workbook(file_contents=data, on_demand=True, ragged_rows=True, logfile=_Discard(),
-                                  verbosity=0)
+        try:
+            book = open_book(styled)
+        except damaged as exc:
+            if not styled or "encrypt" in str(exc).lower():
+                raise
+            styled, book = False, open_book(False)
     except xlrd.XLRDError as exc:
         raise doctext.Unreadable("locked" if "encrypt" in str(exc).lower() else "failed") from None
     try:
@@ -1868,8 +2274,15 @@ def _xls(path: Path, take: Callable[[RawSheet], None]) -> None:
         for index in range(book.nsheets):
             name = _clean_name(names[index]) if index < len(names) else ""
             try:
-                sh = book.sheet_by_index(index)
-            except (xlrd.XLRDError, AssertionError, IndexError, KeyError, ValueError, struct.error):
+                try:
+                    sh = book.sheet_by_index(index)
+                except damaged:
+                    if not styled:
+                        raise
+                    book.release_resources()
+                    styled, book = False, open_book(False)          # a damaged style must not cost the rows
+                    sh = book.sheet_by_index(index)
+            except damaged:
                 take(RawSheet(name=name, index=index, hidden=False, rows=[], status="failed", note="damaged"))
                 continue
             take(_xls_sheet(sh, name, index, epoch, xlrd))
@@ -1880,6 +2293,7 @@ def _xls(path: Path, take: Callable[[RawSheet], None]) -> None:
 
 def _xls_sheet(sh, name: str, index: int, epoch: date, xlrd) -> RawSheet:
     raw = _Rows()
+    raw.merged = [(r1 + 1, r2, c1, c2 - 1) for r1, r2, c1, c2 in getattr(sh, "merged_cells", None) or ()]
     note = ""
     try:
         for r in range(sh.nrows):
@@ -2022,12 +2436,17 @@ def _ods_row(raw: _Rows, attrs: str, inner: str, made: list[int]) -> None:
     for cattrs, cinner in _O_CELL.findall(inner):
         n = _repeat(cattrs, "number-columns-repeated")
         value = _ods_value(cattrs, cinner or "")
+        formula = _attr(cattrs, "formula")
+        if formula and not value and not _attr(cattrs, "value-type"):
+            value = doctext.no_result(formula.partition("=")[2])
+        down, across = _repeat(cattrs, "number-rows-spanned"), _repeat(cattrs, "number-columns-spanned")
+        if value and times == 1 and (down > 1 or across > 1):
+            raw.merged.append((raw.last_no + 1, raw.last_no + down, col, col + across - 1))
         if value:
             written += 1
             if col >= MAX_CELLS_PER_ROW:
                 raw.note = raw.note or "columns"
                 break
-            formula = _attr(cattrs, "formula")
             agg = agg or bool(formula and _sums_rows(formula, raw.last_no + 1))
             for c in range(col, min(col + n, MAX_CELLS_PER_ROW)):
                 cells[c] = value

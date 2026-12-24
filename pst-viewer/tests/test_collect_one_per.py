@@ -7,6 +7,8 @@ import sqlite3
 from datetime import date
 from pathlib import Path
 
+import pytest
+
 from pstviewer import collect, contacts, indexdb, workspace
 
 from collect_mailbox import FakeAI, Mailbox, sheet, xlsx
@@ -272,10 +274,11 @@ def test_a_yes_to_a_fact_that_only_an_amount_shows_needs_a_look(tmp_path):
     assert sum(r.schema_name == "collect_fact" for r in ai.requests) == 1
 
 
-def test_a_total_or_adjustment_row_is_no_person_and_needs_a_look(tmp_path):
+@pytest.mark.parametrize("total, adds_up", [("170", False), ("150", True)])
+def test_a_total_or_adjustment_row_is_no_person_and_needs_a_look(tmp_path, total, adds_up):
     mb = Mailbox(tmp_path / "mb")
     tab = [["Name", "Company", "Amount"], ["Kavya Raghunathan", "Northwind", "100"], ["ravi kumar", "Contoso", "50"],
-           ["Consolidated Total", "", "150"], ["June payroll Adjustment 96Hrs", "", "10"], ["", "Fabrikam", "5"],
+           ["Consolidated Total", "", total], ["June payroll Adjustment 96Hrs", "", "10"], ["", "Fabrikam", "5"],
            ["Rhea", "Bluepeak", "20"]]
     mb.mail("Amounts", "attached", files=[("a.xlsx", "xlsx", xlsx(sheet("Amounts", tab)))])
     root = mb.build()
@@ -285,7 +288,9 @@ def test_a_total_or_adjustment_row_is_no_person_and_needs_a_look(tmp_path):
     # a single first name and a lower-case name are names; totals, adjustments and a blank name are not
     assert sorted(r.values[0] for r in rows_of(root, out.result)) == ["Kavya Raghunathan", "Rhea", "ravi kumar"]
     look = rows_of(root, out.look_result)
-    assert sorted(r.values[0] for r in look) == ["", "Consolidated Total", "June payroll Adjustment 96Hrs"]
+    # a total that is the sum of the rows above it is left out and said; one that is not is for the user to look at
+    assert sorted(r.values[0] for r in look) == ["", *([] if adds_up else ["Consolidated Total"]), "June payroll Adjustment 96Hrs"]
+    assert out.coverage["tables"]["summary_rows_left_out"] == adds_up and ("left out: 1 total row" in out.result_text) == adds_up
     assert all("person's name" in r.cells["Name"]["note"] or "no name" in r.cells["Name"]["note"] for r in look)
     assert "its name is no person's name" in out.result_text
     assert collect.no_person_name("Grand Total", needed=False) and not collect.no_person_name("", needed=False)

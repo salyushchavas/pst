@@ -30,7 +30,7 @@ from . import doctext, sheets
 
 BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from pstviewer.docworker import main; main()"
 _SECRET_ENV = ("GROQ_API_KEY", "PSTV_ASK_CODE", "PSTV_ACCESS_CODE")
-_FIELDS = ("status", "text", "pages_read", "hidden_text", "note", "pages_total")
+_FIELDS = ("status", "text", "pages_read", "hidden_text", "note", "pages_total", "also")
 
 
 def _limit_memory(memory_gb: float) -> None:
@@ -371,7 +371,7 @@ def _result(answer: bytes, limit: int) -> doctext.DocResult:
         return doctext.DocResult(status=str(data["status"]), text=str(data.get("text") or "")[:limit],
                                  pages_read=int(data.get("pages_read") or 0),
                                  hidden_text=bool(data.get("hidden_text")), note=str(data.get("note") or "")[:40],
-                                 pages_total=int(data.get("pages_total") or 0))
+                                 pages_total=int(data.get("pages_total") or 0), also=str(data.get("also") or "")[:2000])
     except (ValueError, KeyError, TypeError):
         return doctext.DocResult("failed", "", 0, False, "answer")
 

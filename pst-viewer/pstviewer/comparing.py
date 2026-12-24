@@ -16,6 +16,7 @@ import sqlite3
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Callable, Iterable, Iterator
 
 from . import rowfind, textutil, values
@@ -26,6 +27,7 @@ SAMPLE = 5_000          # rows read to see which column names each one
 MAX_NAMED = 60          # names written out of one list; the saved result holds them all
 MAX_CHANGED = 12        # columns whose values changed that are told
 CHANGES_SHOWN = 6       # changes written out of one column
+MAX_PAIRS = 250_000     # rows of one name in one list times those in the other: more are not paired row by row, and that is said
 MAX_ALIKE = 400         # names of each list held against each other for a slip of the pen
 _REF = re.compile(r"\s*(?:file|attachment)?\s*[@#]?\s*(\d{1,12})\s*(?:[/|:,]?\s*(?:sheet|tab)?\s*[:=]?\s*(.+?))?\s*", re.I)
 
@@ -225,6 +227,7 @@ class Compared:
     doubted: list[tuple[int, str, str, list[str]]]      # (side, who, column, values): one name, perhaps two people
     said: dict[str, list[str]]                          # one -> what changed, in words
     shown: dict[str, str]                               # one -> as written
+    unpaired: int = 0                                   # ones on so many rows that only their values were compared, not row by row
 
 
 def compare(left: Side, right: Side, by: str = "") -> Compared:
@@ -337,6 +340,7 @@ def _changes(c: Compared, who: dict[str, str]) -> None:
         for one in a:
             if one not in b:
                 continue
+            told: set[str] = set()
             for col in cols:
                 x, y = _distinct(a[one], col), _distinct(b[one], col)
                 if x == y:
@@ -357,6 +361,9 @@ def _changes(c: Compared, who: dict[str, str]) -> None:
                     gone, came = c.blanked.get(col, (0, 0))
                     c.blanked[col] = (gone + (not y), came + (not x))
                 c.said.setdefault(one, []).append(f"{c.left.columns[col]}: {_word(before)} -> {_word(now)}")
+                told.add(col)
+            if len(a[one]) > 1 or len(b[one]) > 1:
+                _moved(c, one, a[one], b[one], [x for x in cols if x not in told])
     # an email or a phone number is one person's; another number only where nearly every name has one of its own, the same on all its rows
     own = {at: _own_number((c.left, c.right)[at[0]], c.by, at[1]) for at in {(d[0], d[2]) for d in doubt} if agree[at] >= max(2, 3 * differ[at])}
     c.doubted = [d for d in doubt if _contact(d[3]) or own.get((d[0], d[2]))]
@@ -365,14 +372,86 @@ def _changes(c: Compared, who: dict[str, str]) -> None:
         ex.sort(key=lambda e: order.get(e[0], 0))
 
 
+def _moved(c: Compared, one: str, a: list[dict], b: list[dict], cols: list[str]) -> None:
+    """Values that changed places between the rows of one name: January's 100 is February's now, and the name holds the same amounts as
+    before. Rows that say the same are taken away, each of the others is held against the row of the other list it agrees with most, in
+    words and dates before amounts, and what still differs in `cols` (columns whose values are all still there) is told with its row."""
+    every = [x for x in c.left.columns if x != c.by and x in c.right.columns and x not in rowfind._COUNTER]
+    if not cols:
+        return
+    left = Counter(tuple(_value(r.get(x, "")) for x in every) for r in b)
+    gone = []
+    for r in a:
+        k = tuple(_value(r.get(x, "")) for x in every)
+        if left[k]:
+            left[k] -= 1
+        else:
+            gone.append((r, k))
+    came = []
+    for r in b:
+        k = tuple(_value(r.get(x, "")) for x in every)
+        if left[k]:
+            left[k] -= 1
+            came.append((r, k))
+    if not gone or not came:
+        return
+    if len(gone) * len(came) > MAX_PAIRS:
+        c.unpaired += 1
+        return
+    worth = [(1 if all(k[n][0] == "n" for _r, k in (*gone, *came) if k[n] != ("", "")) else 4) - n / 1000 for n in range(len(every))]
+    near = sorted(((sum(w for w, x, y in zip(worth, k, m) if x == y), -i, -j) for i, (_r, k) in enumerate(gone) for j, (_s, m) in enumerate(came)),
+                  reverse=True)
+    # the columns that tell the rows of this name apart, with how often each value stands in them
+    telling = {n: had for n, x in enumerate(every) if len(had := Counter(_value(q.get(x, "")) for q in a)) > 1}
+    used: tuple[set, set] = (set(), set())
+    counted: set[str] = set()
+    for score, i, j in near:
+        if score <= 0 or -i in used[0] or -j in used[1]:
+            continue
+        used[0].add(-i)
+        used[1].add(-j)
+        (r, k), (s, m) = gone[-i], came[-j]
+        agree = [n for n in telling if k[n] == m[n] and r.get(every[n])]
+        where = [r[every[n]] for n in ([n for n in agree if telling[n][k[n]] == 1][:1] or agree[:2])]
+        mark = f" ({', '.join(v[:40] for v in where)})" if where else ""
+        for x in cols:
+            before, now = r.get(x, ""), s.get(x, "")
+            if before == now or before and now and values.compare(before, now) != "other":
+                continue
+            if x not in counted:
+                counted.add(x)
+                c.changed[x] = c.changed.get(x, 0) + 1
+            ex = c.examples.setdefault(x, [])
+            if len(ex) < 50:
+                ex.append((one, _word(before) + mark, _word(now) + mark))
+            if len(c.said.setdefault(one, [])) < 40:
+                c.said[one].append(f"{c.left.columns[x]}: {_word(before)}{mark} -> {_word(now)}{mark}")
+
+
+@lru_cache(maxsize=65536)
+def _value(v: str) -> tuple[str, object]:
+    """A value as two rows are held against each other: "200" and "200.00" are one."""
+    if not v:
+        return "", ""
+    n = values.to_number(v) if len(v) <= 40 and re.search(r"\d", v) and not values.to_date(v) else None
+    return ("n", n) if n is not None else ("w", " ".join(v.casefold().split()))
+
+
 def _held_alike(x: list[str], y: list[str]) -> str:
     """Two sets of values: "same", "form" (one of them written with less), "other"."""
     if not x or not y:
         return "same" if not x and not y else "other"
     form = False
+    many = len(x) * len(y) > MAX_PAIRS                  # thousands of orders of one customer: each held against its like only
     for these, those in ((x, y), (y, x)):
+        whole = set(those)
+        near: dict[tuple, list[str]] = {}
+        for w in those if many else ():
+            near.setdefault(_value(w), []).append(w)
         for v in these:
-            got = {values.compare(v, w) for w in those}
+            if v in whole:
+                continue
+            got = {values.compare(v, w) for w in (near.get(_value(v), ()) if many else those)}
             if "same" not in got:
                 if "form" not in got:
                     return "other"
@@ -465,8 +544,11 @@ def told(c: Compared, mask: Callable[[str], str]) -> str:
                     "; …" if n > CHANGES_SHOWN else "") + ")" if n <= max(CHANGES_SHOWN, len(c.both) // 3) else ""))
         if len(few) > MAX_CHANGED:
             out.append(f"- and {len(few) - MAX_CHANGED} more columns (the saved result says each change)")
-    elif c.both:
+    elif c.both and not c.unpaired:
         out.append("Nothing else changed for those in both.")
+    if c.unpaired:
+        out.append(f"{c.unpaired:,} of those in both {'stand' if c.unpaired > 1 else 'stands'} on so many rows that only the values of each column were "
+                   "compared: which row holds which value was not compared.")
     if c.form:
         out.append("The same value written another way in one of them (no change): " + "; ".join(
             f"{mask(name_of(col))}: {n:,} (such as {cell(col, a)} and {cell(col, b)})" for col, (n, (_x, a, b)) in list(c.form.items())[:6]))

@@ -631,7 +631,7 @@ class _Builder:
         return result
 
     def _store_blob(self, b: _Blob, result: doctext.DocResult) -> None:
-        text = result.text
+        text = result.whole()               # a spreadsheet's hidden sheets and the rows past the text are named under it
         b.is_resume = bool(text) and _resume_signals(b.filename, b.ext, result) >= 3
         is_tracker = b.ext in sheets.EXTS and bool(text) and _is_tracker(text)
         found = skills.scan_detail(text) if text else {}
