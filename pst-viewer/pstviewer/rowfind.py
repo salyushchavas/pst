@@ -343,7 +343,8 @@ def differences(found: list[Row], mask: Callable[[str], str]) -> list[str]:
     when each value stands. The newest sheet's "rate" was somebody's share of it; the rate itself stood in four others."""
     got: dict[str, dict[str, list]] = {}
     names: dict[str, str] = {}
-    for r, how in [(r, "") for r in found] + [x for r in found for x in r.before]:
+    # another month's row differs in everything: said once below, not column by column (read_out tells what the question names)
+    for r, how in [(r, "") for r in found] + [x for r in found for x in r.before if x[1] == "version"]:
         twice = Counter(_column(h) for h in r.header)
         for name, v in zip(map(str, r.header), r.cells):
             key, v = _column(name), " ".join(v.split())
@@ -352,7 +353,7 @@ def differences(found: list[Row], mask: Callable[[str], str]) -> list[str]:
             names.setdefault(key, " ".join(name.split())[:40])
             same = next((k for k in got.setdefault(key, {}) if _same(k, v)), v)
             got[key].setdefault(same, []).append((r, how))
-    where = {"": "", "version": ", an older version of that list", "entry": ", another entry of that kind of list"}
+    where = {"": "", "version": ", an older version of that list"}
     out = []
     for key, by in got.items():
         if len(by) > 1:

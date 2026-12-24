@@ -259,7 +259,7 @@ def test_the_newest_that_say_it_themselves_are_shown_under_newer_ones_that_only_
     said = mb.mail("RE: Open invoices of Ravi Kumar", "The last invoice is still open.", sender=RAVI, thread="a",
                    date="2024-03-05T10:00:00Z")
     old = "\n\nFrom: Priya\nSent: Friday, March 1, 2024 10:00 AM\nTo: Omar\nSubject: Open invoices of Ravi Kumar\n\nWe confirm."
-    for n in range(40):
+    for n in range(80):                     # more than the page holds (50)
         mb.mail("RE: Open invoices of Lena", f"Reminder {n}, please pay." + old, sender=OMAR, thread="a",
                 date=f"2024-0{5 + n // 28}-{n % 28 + 1:02d}T10:00:00Z")
     conn = indexdb.open_mail(mb.build())

@@ -447,6 +447,8 @@ def _lookup_functions(three: bool = False) -> tuple:
            {"query": query, "group_by": {"type": ["string", "null"], "enum": [*GROUPS, None]},
             "then_by": {"type": ["string", "null"], "enum": [*SERIES, None]}}, ["query"]),
         fn("read", "Open emails by their #ids: full text and attachments.", {"ids": many}, ["ids"]),
+        fn("thread", "The whole conversation of one email (#id), oldest first: every email of it, each with its own words.",
+           {"id": one, "page": page}, ["id"]) if three else
         fn("thread", "The conversation of one email (#id), oldest first.", {"id": one}, ["id"]),
         fn("files", "Attachments of the emails a query finds, by kind.",
            {"query": query, "kind": {"type": ["string", "null"], "enum": [*FILE_KINDS, None]}, "page": page},
@@ -803,6 +805,8 @@ _MIN_FILE_CHARS = 700
 OWN_LOOK = 200              # of the newest emails, how many are looked through for the words in their own text
 OWN_CHARS = 6_000           # … and how much of each
 KEPT_BODIES = 60            # emails' texts kept at hand
+THREAD_WHOLE = 40           # a longer conversation is shown one line an email, every email of it
+THREAD_LINES = 120          # ... this many a page
 SPREAD = 200                # of the most relevant emails, how many are spread over their conversations
 SUBJECT_CHARS = 14_000      # the subjects of a whole list, under its first page
 LIKE_CHARS = 3_000          # of the subjects that say it in another form, under a list
@@ -1835,7 +1839,9 @@ class Mailbox:
             elif not near or _required_terms(query) == 1:   # one word: its other forms are searched with OR too
                 self._none_found(query)
             return self._mark(self._matched(0, query, "{n} emails match") + ("\n" + near if near else ""))
-        per = self._brief_rows() if brief else self.size.rows
+        # a page in date order on a paid plan: twice the emails, each with what it says itself (_dated_lines)
+        dated = order != "best" and not brief and self.size.steps > _FREE_STEPS
+        per = self._brief_rows() if brief else self.size.rows * 2 if dated else self.size.rows
         last = -(-total // per)
         if page > last:
             return f"{total:,} emails match, {per} a page: page {page} is past the last one ({last})."
@@ -1889,6 +1895,8 @@ class Mailbox:
                 if total > per:
                     text += self._by_subject(where, args, total)
                 text += self._subjects_like(query, where, args)
+        elif dated:
+            text = self._fit_rows(first_line, *self._dated_lines(rows, parsed), ids)
         else:
             recips, atts = self._recipients(ids), self._att_list(ids)
             text = self._fit_rows(first_line, [self._line(r, recips, atts) for r in rows],
@@ -1907,6 +1915,49 @@ class Mailbox:
         near = self._closest(query, tuple(ids), FEW + 2) if few else ""
         held = self._sheet_rows(query) if page == 1 and words and not brief else ""
         return self._mark("\n".join(x for x in (text, near, held, note) if x))
+
+    def _dated_lines(self, rows, parsed=None, chars: int = 260) -> tuple[list[str], list[str]]:
+        """Emails in date order, one line each: who, what about, and what the email says itself, without the thread it carries, its
+        signature and its notices. A row like the search's was half addresses, showed 25 of 128 emails and of most only the table they
+        quote: the one that says the money came stood on page 3. The conversation is named once, a reminder sent again says so."""
+        ids = [r["id"] for r in rows]
+        recips, atts = self._recipients(ids), self._att_list(ids)
+        conv = dict(self.conn.execute("SELECT item_id, conv FROM ix.item_flags WHERE item_id IN (SELECT value FROM json_each(?))",
+                                      (json.dumps(ids),)).fetchall()) if self.has_ix else {}
+        words = re.findall(r'"([^"]+)"', parsed.match) if parsed is not None and parsed.match else []
+        lines, snips = [], []
+        at: dict = {}                   # conversation -> the row that named it
+        for r in rows:
+            i, c = r["id"], conv.get(r["id"])
+            who = _person(r["sender_name"], r["sender_email"])
+            ours = (r["sender_email"] or "").rpartition("@")[2].lower() in self._own_domains()
+            to = recips.get(i, {}).get("to", [])
+            subject = textutil.norm_subject(r["subject"] or "")
+            parts = [f"#{i}", self._day(r["date"]), f"From: {who}" + (" (our side)" if ours else "")]
+            if c is not None and at.get(c, (0, ""))[1] == subject and subject:
+                parts.append(f"same conversation as #{at[c][0]}")
+            else:
+                parts += [f"To: {_few(to, 1)}" if to else "To: (none)", f"Subject: {self.mask(r['subject'] or '')[:140]}"]
+                at[c] = (i, subject)
+            if r["item_type"] in ("appointment", "meeting") and r["start_at"]:
+                parts.append(self._event(r))
+            if atts.get(i):
+                parts.append("Att: " + ", ".join(atts[i][:3]) + (" …" if len(atts[i]) > 3 else ""))
+            lines.append(" | ".join(parts))
+            snips.append(self._own_piece(r, words, chars))
+        return lines, _said_once(snips, ids)
+
+    def _own_piece(self, r, words: list[str], chars: int) -> str:
+        """What an email says itself: around the first of the words its own text holds, else its start."""
+        own = textutil.split_quoted(self._start(r)[:OWN_CHARS])[0]
+        sign = textutil.signature_lines(own)
+        if sign and (at := own.rfind(sign[0])) > 0:
+            own = own[:at]
+        own = textutil.strip_boilerplate(own)
+        if not own.strip():
+            return "(no words of its own: a forward, or only what it quotes)"
+        hit = next((w for w in words if re.search(r"(?<!\w)" + re.escape(w), own[chars:], re.I)), "") if len(own) > chars else ""
+        return self._piece(own, hit, chars)
 
     def _by_subject(self, where: str, args: list, total: int) -> str:
         """Under a list's first page: every subject of the WHOLE result once (replies and forwards with their first
@@ -2089,9 +2140,9 @@ class Mailbox:
         own = self._own_words(rows, parsed, 5)
         shown += [r["id"] for r in own]
         if own:
-            self.app.append("Most emails of this page hold the words only in older text they quote: they are about something "
-                            "else by now. For the latest on what was asked, open the newest that say it themselves (listed "
-                            "after the page).")
+            self.app.append("Most emails of this page hold the words only in older text they quote. Each row shows what the email itself "
+                            "says: one that answers an older one without naming it again may still settle the matter, and many are about "
+                            "something else by now. The newest that name it themselves are listed after the page.")
         return self._more_rows("The newest that say it themselves, not only in the older text they quote:", own, parsed,
                                {r["id"] for r in own})
 
@@ -2626,7 +2677,27 @@ class Mailbox:
                             "later email may have changed it, open those too.")
         return out
 
-    def thread(self, ids: list[int]) -> str:
+    def _long_thread(self, members: list[int], page: int = 1) -> str:
+        """A conversation too long to show whole: every email of it, one line each with its own words. Its first and its newest emails
+        alone were shown before, and the one that settled the matter stands in the middle."""
+        per = THREAD_LINES
+        last = -(-len(members) // per)
+        page = min(max(1, page), last)
+        picked = members[(page - 1) * per:page * per]
+        got = {r["id"]: r for r in self._rows(picked)}
+        rows = [got[i] for i in picked if i in got]
+        chars = max(140, min(700, (self.room() - 400) // max(1, len(rows)) - 90))
+        lines, snips = self._dated_lines(rows, None, chars)
+        first = f"This conversation has {len(members)} emails, oldest first, each with its own words only (read opens one whole)" + (
+            f": page {page} of {last}" if last > 1 else "")
+        self.ids.update(picked)
+        self.app.append("Every email of the conversation is here: go through all of them for what settles the matter (a payment received, a "
+                        "decision, a correction), not only the newest, which may be about something else by now. Open the ones you answer from.")
+        room = self.room() - 160 - len(first)
+        share = max(60, (room - sum(len(x) + 6 for x in lines)) // max(1, len(lines)))
+        return self._mark("\n".join([first + ".", *(f"{a} | “{_cut(s, share)}”" if s else a for a, s in zip(lines, snips))]))
+
+    def thread(self, ids: list[int], page: int = 1) -> str:
         """The conversation an email belongs to (emails attached inside its emails too), oldest first. When it is
         too long for the room, its first email and its newest are shown and those in between named."""
         ids = [i for i in ids if i in self.ids][:1]
@@ -2642,6 +2713,8 @@ class Mailbox:
                     WHERE f.conv = ? AND {indexdb.eligible_sql('i')} ORDER BY i.date, i.id""", (conv,))]
         else:
             members = ids
+        if self.size.steps > _FREE_STEPS and len(members) > THREAD_WHOLE:
+            return self._long_thread(members, page)
         picked = members if len(members) <= 40 else members[:1] + members[-39:]
         rows = {r["id"]: r for r in self._rows(picked)}
         recips, atts = self._recipients(picked), self._att_list(picked)
@@ -2651,6 +2724,8 @@ class Mailbox:
                                           found, first_line=first, middle=True)
         out = f"{first}\n\n{text}"
         left = [i for i in members if i not in shown]
+        if left and self.size.steps > _FREE_STEPS:
+            return self._long_thread(members, page)
         if left:
             self.ids.update(left)           # named: read can open them
             out += f"\n\n[{len(left)} emails in between are left out here: {_ids(left)}: read them by id]"
@@ -3048,7 +3123,7 @@ class Mailbox:
                     action["ids"] = list(self.took)
                 return out
             if tool == "thread":
-                return self.thread(_ints(action.get("ids")))
+                return self.thread(_ints(action.get("ids")), _number(action.get("page")))
             if tool == "files":
                 return self.files(query, _kind(action.get("kind")), _number(action.get("page")))
             if tool == "read_file":
@@ -8969,7 +9044,7 @@ def _same(a: dict) -> str:
     order = (a.get("order") or "best") if tool == "search" else None
     group = (a.get("group_by") or None) if tool == "count" else None
     kind = (a.get("kind") or None) if tool == "files" else None
-    page = a.get("part") if tool == "read_file" else a.get("page") if tool in ("search", "files") else None
+    page = a.get("part") if tool == "read_file" else a.get("page") if tool in ("search", "files", "thread") else None
     page = page if isinstance(page, int) and page > 1 else 1       # page 1 is the same call written without it
     key = [tool, query, order, group, kind, page, sorted(set(_ints(a.get("ids"))))]
     # a count by a second key, a brief page: another call (a call stored before has neither: its key as it was)

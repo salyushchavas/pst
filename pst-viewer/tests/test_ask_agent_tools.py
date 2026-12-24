@@ -437,10 +437,13 @@ def test_a_conversation_of_more_than_forty_keeps_the_newest(indexed_small, sessi
                "ORDER BY item_id LIMIT 45)")
     ix.commit()
     ix.close()
-    box = _box(s, paid=True)
-    members = [r[0] for r in box.conn.execute(
+    whole = _box(s, paid=True)                  # a paid plan: every one of them, one line each (test_ask_threads)
+    members = [r[0] for r in whole.conn.execute(
         "SELECT i.id FROM ix.item_flags f JOIN items i ON i.id = f.item_id WHERE f.conv = 'big' "
         "AND i.dup_of IS NULL ORDER BY i.date, i.id")]
+    whole.ids.add(members[0])
+    assert _shown(whole.run(_act("thread", ids=[members[0]]))) == members
+    box = _box(s)
     box.ids.add(members[0])
     out = box.run(_act("thread", ids=[members[0]]))
     shown = _shown(out)
