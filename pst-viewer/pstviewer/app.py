@@ -1600,6 +1600,8 @@ def _answer(st: askstore.AskStore) -> dict | None:
                        estimate=raw.get("estimate") if isinstance(raw.get("estimate"), dict) else None)
             if isinstance(raw.get("brief"), dict):
                 out["brief"] = raw["brief"]     # "Do you want this?" (askbrief): no answer yet, so no files of it
+            if isinstance(raw.get("rules"), dict):
+                out["rules"] = raw["rules"]     # what the user told Ask to go by: their browser keeps it (askrules)
             if isinstance(raw.get("checks"), dict) and raw["checks"]:
                 out["checks"] = raw["checks"]   # the quiet prose check: numbers in no RESULT (for review)
         # the AI's reply alone: no line of the app's under it ("Answered from 4 of the 28 emails that match.")
@@ -1814,7 +1816,7 @@ async def create_ask(request: Request, sid: str):
         aid, state = manager.start_ask(sid, s.owner, text, k, tz_min=tz, shown=shown, depth=depth,
                                        earlier=from_aid if from_n is not None else None, plan=looked_up,
                                        # the page can ask the user back when a list is not clear (askbrief)
-                                       ask_first=body.get("ask_first") is True)
+                                       ask_first=body.get("ask_first") is True, rules=body.get("rules"))
         if given is not None and k in askstore.STATIC_KINDS:
             with _ask_lock(aid), _ask_store(sid, aid) as b:
                 b.save_plan(given)

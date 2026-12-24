@@ -158,7 +158,7 @@ def csv_cell(value) -> str:
 
 
 def _item_ids(db: sqlite3.Connection, params: dict, *, has_index: bool = False) -> list[int]:
-    q = search.build(params, has_index=has_index)
+    q = search.build(params, has_index=has_index, db=db)
     where, args = search._where(q)
     search.day_function(db)         # the user's days, as the list read them
     return [r[0] for r in db.execute(f"SELECT i.id FROM items i WHERE {where} ORDER BY i.folder_id, i.date DESC", args)]

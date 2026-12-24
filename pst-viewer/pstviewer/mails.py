@@ -240,13 +240,13 @@ def mail_rows(conn, plan: Plan, *, tz_min: int = 0, within: list[int] | None = N
             # shared inbox of ours, as the owner's own address is): the emails we received addressed to it, said
             # so, never "none we sent" ("did we email marcus", a colleague we write to: the ones we sent)
             own_to = plan.direction == "sent" and not namesakes and _at_own_domain(conn, who) and \
-                not _count(conn, *_conditions(plan, pids, "", sent, 0, bare=True))
+                not _count(conn, *_conditions(conn, plan, pids, "", sent, 0, bare=True))
     _day_function(conn)
     found: list[sqlite3.Row] = []
     count = 0
     addresses: list[tuple[str, int]] = []
     if not_found is None or as_word:
-        where, args = _conditions(plan, pids, as_word, sent, tz_min, to_email=to_email,
+        where, args = _conditions(conn, plan, pids, as_word, sent, tz_min, to_email=to_email,
                                   way="received" if own_to else None)
         if within is not None:
             where.append("i.id IN (SELECT value FROM json_each(?))")
@@ -258,7 +258,7 @@ def mail_rows(conn, plan: Plan, *, tz_min: int = 0, within: list[int] | None = N
                 groups = [(who, sorted(set(pids) - {p for o in namesakes for p in o["pids"]}))]
                 groups += [(o, o["pids"]) for o in namesakes]
                 namesakes = [{"name": (g.get("name") or ""), "email": (g.get("email") or ""),
-                              "count": _count(conn, *_conditions(plan, gp, as_word, sent, tz_min))}
+                              "count": _count(conn, *_conditions(conn, plan, gp, as_word, sent, tz_min))}
                              for g, gp in groups]
             elif pids and not exact and (who or {}).get("email"):
                 addresses = _address_counts(conn, plan, pids, as_word, sent, tz_min, (who or {}).get("email"))
@@ -293,7 +293,7 @@ def mail_rows(conn, plan: Plan, *, tz_min: int = 0, within: list[int] | None = N
             "group": [{"name": g["name"], "email": g["email"]} for g in group]}
 
 
-def _conditions(plan: Plan, pids: list[int], as_word: str, sent: str, tz_min: int, *, to_email: str = "",
+def _conditions(conn, plan: Plan, pids: list[int], as_word: str, sent: str, tz_min: int, *, to_email: str = "",
                 way: str | None = None, bare: bool = False) -> tuple[list[str], list]:
     """The WHERE of a mail list: who, which way, the user's days (each email's own day, in SQL), the words.
     to_email: only emails with that address among the recipients. way: which way, when it is not the plan's
@@ -333,7 +333,7 @@ def _conditions(plan: Plan, pids: list[int], as_word: str, sent: str, tz_min: in
     if getattr(plan, "search", ""):
         # the AI's search-box query for the question, run as the search box runs it
         try:
-            clause, more = search.ask_clause(plan.search, has_index=True)
+            clause, more = search.ask_clause(plan.search, has_index=True, db=conn)
         except search.SearchError:
             clause, more = "", []
         if clause:
@@ -395,7 +395,7 @@ def _address_counts(conn, plan: Plan, pids: list[int], as_word: str, sent: str, 
             by_email.setdefault(email, []).append(pid)
     if len(by_email) < 2 or len(by_email) > 6:
         return []
-    out = [(e, _count(conn, *_conditions(plan, ps, as_word, sent, tz_min))) for e, ps in by_email.items()]
+    out = [(e, _count(conn, *_conditions(conn, plan, ps, as_word, sent, tz_min))) for e, ps in by_email.items()]
     first = (first or "").lower()
     out.sort(key=lambda x: (x[0] != first, -x[1], x[0]))
     return out if sum(1 for _e, n in out if n) > 1 else []

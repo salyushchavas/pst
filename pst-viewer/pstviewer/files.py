@@ -185,7 +185,7 @@ def file_rows(conn, plan: Plan, *, tz_min: int = 0, typo: bool = True) -> dict:
             if exact:
                 only = [pid for pid, email in mails._emails_of(conn, pids) if email == exact]
                 pids = only or pids
-    where, args = mails._conditions(view, pids, "", sent, tz_min, bare=False)
+    where, args = mails._conditions(conn, view, pids, "", sent, tz_min, bare=False)
     where.append("a.inline = 0")
     kinds = [k for k in (getattr(plan, "file_kinds", None) or []) if k in KINDS]
     ksql, kargs = _kind_sql(kinds)

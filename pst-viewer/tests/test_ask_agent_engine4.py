@@ -400,6 +400,8 @@ def test_a_snippet_from_a_replys_quoted_original_says_it_is_quoted(indexed_small
     reply = box.conn.execute("SELECT id FROM items WHERE subject LIKE 'RE: Submission - Nikhil Varmaan%' AND "
                              "body_text LIKE 'Hi Dana,%Interview scheduled for Nikhil Varmaan%'").fetchone()[0]
     out = box.run(_act("search", query='C2C "Nikhil Varmaan"'))
+    out, near = out.split("Closest emails", 1)          # beside so few, what is near them: each lacks a part
+    assert all("[differs: lacks " in ln for ln in near.split("\n") if ln.startswith("#"))
     rows = {int(m.group(1)): m.group(0) for m in re.finditer(r"^#(\d+) \|.*$", out, re.M)}
     assert len(rows) == 3 and reply in rows
     assert "“[quoted earlier text] …" in rows[reply] and "$68/hr C2C" in rows[reply]

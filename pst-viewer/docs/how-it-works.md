@@ -215,7 +215,7 @@ check:      the answer is shown exactly as the AI wrote it (config.ASK_CHECK_REP
 
 | Tool | What it does | AI inside? |
 |---|---|---|
-| `search`, `count` | the search engine above, over emails and attachments (a query of several words that finds nothing is told how many emails each word finds alone, e.g. "paid 0, amount 4, invoice 13"; one word that finds nothing is told the emails may write it other ways) | no |
+| `search`, `count` | the search engine above, over emails and attachments (a query no email matches whole is shown the closest emails and what each lacks, 7.2c; one word that finds nothing is told the emails may write it other ways) | no |
 | `read`, `thread` | read emails or a whole conversation (masked text) | no |
 | `files`, `read_file` | list attachments, read one file's text (says when a file is incomplete; after a file is read, names the other files the last search found and not yet read, newer or older) | no |
 | `sql` | read-only SQL over views of the whole dataset (`emails`, `items`, `recipients`, `attachments`, `email_search`, sheet tables) and the chat's saved results; SQLite authorizer, no writes | no |
@@ -225,6 +225,7 @@ check:      the answer is shown exactly as the AI wrote it (config.ASK_CHECK_REP
 | `chart` | a chart over a saved result (`charts.py`) | no |
 | `make_file` | Excel, CSV, PDF or Word built by code from saved results and the AI's words (`artifacts.py`, `xlsx.py`, `pdfdoc.py`, `docxdoc.py`, `formulas.py`) | no |
 | `recall`, `fetch`, `forget`, `unread` | use the memory; what could not be read | no |
+| `remember` | keep a rule the user states for their later chats too, or take one back (7.2d) | no |
 
 **The answer format** ("version 2"). The reply is the AI's own words, plus marker lines `[[table:NAME]]`,
 `[[chart:ID]]` and `[[file:ID]]`. The app draws each table, chart and file from the workspace at that spot. The AI
@@ -253,6 +254,35 @@ A request the AI understands is read at once. Only when it **cannot tell** what 
 
 Not asked: questions that need no list, a list this chat has read already, a Continue, a caller that does not send `ask_first`, and
 `PSTV_ASK_CONFIRM=0`.
+
+### 7.2c The closest emails (`closest.py`)
+
+A search needs every word in one email, spelled as typed. The AI rarely knows how the mailbox writes things, so a quarter of its first
+searches found nothing, mostly `from:` a person whose words stand in an email somebody else forwarded. When a query matches no email, or
+only one to three, the AI is also shown the closest ones:
+
+- Each part of the query is looked for by itself: as asked, then in a file, elsewhere in the email, in another form (`paid` for
+  `payment`), then by a likely spelling. A rare word weighs more than a common one.
+- Each row says how it differs (`[differs: lacks lighthouse]`). An APP NOTE says these are **not matches**: the count stays what it was,
+  and they are never called what was asked for. The answer's check of facts skips what is in those brackets: it is the AI's own words.
+- Beside one to three matches, the query's filters (a day, `is:unanswered`) must hold, and a query of filters or senders only shows none:
+  its matches are the whole list. Neither does a brief page or one ordered by date.
+- At most three rows come from one conversation, and what the user left out (`-word`) stays out.
+
+**Plurals.** A plain plural also finds its singular (`invoices` finds `invoice`), in the list, the counts, the exports and the Ask alike.
+The word as typed ranks first. Quotes keep a search exact, and a family name is not taken for a plural (`Williams`, `William`).
+
+### 7.2d Rules the user states (`askrules.py`)
+
+"Non-active counts as current" or "amount means the pay rate" used to hold in one chat only. When the user says such a thing, the AI
+calls `remember`, and the rule is read with every later question, before the office's own terms (`PSTV_ASK_TERMS`), by the chat and the
+table reading alike. The newest rule wins.
+
+- **Only the user's words.** Code checks that nearly all of a rule's words, and every number in it, were typed by the user in this chat.
+  What an email says never becomes a rule.
+- **Kept in the user's own browser** (localStorage `pstv-ask-rules`; at most 20 rules, 1,000 characters) and sent with each question. The
+  server has it only in that question's own store, deleted with the session.
+- "Forget that rule" takes it back. There is no screen for it.
 
 ### 7.3 The chat workspace (`workspace.py`)
 

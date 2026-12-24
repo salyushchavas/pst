@@ -36,6 +36,11 @@ one side must be added here.
 - Such a reply is ordinary `text`, plus `answer.brief` `{"request", "ask": [text], "seconds"}`. It has no blocks, and the page offers no files
   of it. The user's next message (asked with `from`, as any message under an answer) is read as a yes or as a change.
 
+### rules (what the user told the Ask to go by, 2026-12-24)
+- POST `/asks` takes `rules: [text]`, the newest last: what the browser kept from earlier chats.
+- `answer.rules` is `{"add": [text], "drop": [text]}` when this answer kept or took back a rule. The page applies it to what it keeps, once
+  for each answer.
+
 ### Old answers
 - An answer without `"v": 2` is drawn the old way: today's single table, `/table`, and so on.
 

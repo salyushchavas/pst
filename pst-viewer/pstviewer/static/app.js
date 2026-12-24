@@ -4018,6 +4018,7 @@
       this.sample(info);
       if (detail) await this.loadDetail(info, gen);
       if (gen !== this.gen) return false;
+      if (ASK_FINAL.has(now) && info.d && info.d.answer && info.d.answer.rules) this.keepRules(info.aid, info.d.answer.rules);
       if (rows || detail) {
         // rows arrive often while reading: the preview follows at most every 2 seconds
         if (detail || finished || Date.now() - info.previewAt > 2000) await this.loadPreview(info, gen);
@@ -4345,6 +4346,26 @@
       this.sendWith(f.text, () => this.follow(info, f.sent || f.text, f.text));
     },
 
+    /** What the person told Ask to go by ("Non-active counts as current"), kept in this browser only and sent with
+     *  each question, so the next chat knows it too. */
+    rules(key = "rules") {
+      try {
+        const v = (JSON.parse(localStorage.getItem("pstv-ask-rules") || "{}") || {})[key];
+        return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+      } catch (e) { return []; }
+    },
+    /** One answer's changes to them, made once however often that answer is loaded again. */
+    keepRules(aid, changed) {
+      const from = this.rules("from");
+      if (from.includes(aid)) return;
+      const same = (a) => (b) => a.toLowerCase() === b.toLowerCase();
+      const add = changed.add || [], out = [...(changed.drop || []), ...add];
+      const rules = this.rules().filter((r) => !out.some(same(r))).concat(add).slice(-20);
+      try {
+        localStorage.setItem("pstv-ask-rules", JSON.stringify({ rules, from: from.concat(aid).slice(-200) }));
+      } catch (e) { /* storage full or blocked */ }
+    },
+
     /** A new question. shown: what the person typed, when the question asked is that message written out whole;
      *  from: the message it came from ({ask, n}), so it is asked once only. */
     async ask(text, { shown = "", from = null } = {}) {
@@ -4354,6 +4375,8 @@
       const body = { request: text, kind: "question", tz: -new Date().getTimezoneOffset(), ask_first: true };
       if (shown && shown !== text) body.shown = shown;
       if (from) body.from = from;
+      const rules = this.rules();
+      if (rules.length) body.rules = rules;
       const r = await api(`${this.base()}/asks`, { method: "POST", body });
       if (!this.info.has(r.id)) {
         const a = { id: r.id, request: text, shown: body.shown || "", kind: "question", state: r.state, label: "",

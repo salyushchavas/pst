@@ -306,7 +306,82 @@ class LinkNotes:
         sink.append((f" {picture}" if not words else "") + f" ({shown})")
 
 
-class _TextExtractor(HTMLParser):
+# The tags, comments and Outlook marks nearly every email is made of, written regularly
+_START = re.compile(r"""<([a-zA-Z][a-zA-Z0-9:_-]*)((?:\s+[^\s"'=<>/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*(/?)>""")
+_END = re.compile(r"</([a-zA-Z][a-zA-Z0-9:_-]*)\s*>")
+_COMMENT = re.compile(r"<!--(?!-?>)(?:(?!--!?>).)*--!?>", re.S)
+_MARK = re.compile(r"<!\[(?:end)?if[^\]<>]*\]>|<!doctype[^<>\[\]]*>", re.I)
+_ATTR = re.compile(r"""([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
+_OWN_RULES = frozenset({"textarea", "xmp", "iframe", "noembed", "noframes", "plaintext"})  # whose text is not HTML
+
+
+class QuickParser(HTMLParser):
+    """HTMLParser, three times as fast on the HTML emails are made of: a long thread took a fifth of a second to read, and
+    one search shows 25 emails. What is written regularly is read here; at the first thing that is not, the standard
+    parser takes over from that point, so the text is the same either way. Reads a whole document in one feed(), and
+    gives a tag's attributes only for the tags in ATTRS."""
+
+    ATTRS: tuple[str, ...] = ("a", "img")
+
+    def feed(self, data: str) -> None:
+        if self.rawdata or self.cdata_elem:
+            super().feed(data)
+            return
+        i, n, find = 0, len(data), data.find
+        start, end_tag, text = self.handle_starttag, self.handle_endtag, self.handle_data
+        while i < n:
+            j = find("<", i)
+            if j < 0:
+                break                       # the text after the last tag: the standard parser's own rules
+            if j > i:
+                piece = data[i:j]
+                text(html.unescape(piece) if "&" in piece else piece)
+                i = j
+            nxt = data[i + 1:i + 2]
+            if nxt == "/":
+                m = _END.match(data, i)
+                if m is None:
+                    break
+                end_tag(m.group(1).lower())
+                i = m.end()
+            elif nxt == "!":
+                m = _MARK.match(data, i) or _COMMENT.match(data, i)
+                if m is None:
+                    break
+                i = m.end()
+            else:
+                m = _START.match(data, i)
+                if m is None:
+                    break
+                tag = m.group(1).lower()
+                if tag in _OWN_RULES:
+                    break
+                attrs = []
+                if tag in self.ATTRS:
+                    for a in _ATTR.finditer(m.group(2)):
+                        v = next((x for x in a.groups()[1:] if x is not None), None)
+                        attrs.append((a.group(1).lower(), html.unescape(v) if v else v))
+                if tag in ("script", "style", "title"):
+                    # its text runs to its own end tag, whatever stands in it
+                    close = re.compile(rf"</{tag}\s*>", re.I).search(data, m.end())
+                    if close is None or m.group(3):
+                        break
+                    start(tag, attrs)
+                    piece = data[m.end():close.start()]
+                    if piece:
+                        text(html.unescape(piece) if tag == "title" else piece)
+                    end_tag(tag)
+                    i = close.end()
+                    continue
+                start(tag, attrs)
+                if m.group(3):
+                    end_tag(tag)
+                i = m.end()
+        if i < n:
+            super().feed(data[i:])
+
+
+class _TextExtractor(QuickParser):
     _BLOCK = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "pre", "hr"}
     _SKIP = {"script", "style", "head", "title", "noscript", "template"}
 

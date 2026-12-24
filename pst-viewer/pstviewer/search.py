@@ -47,6 +47,8 @@ FIELD_COLUMNS = {
     "location": "extra_text", "company": "extra_text", "phone": "extra_text",
 }
 
+_PEOPLE_FIELDS = ("sender_text", "recipients_text")     # where a word is a name, never a plural
+
 SORTS = {
     "newest": "i.date DESC, i.id DESC",
     "oldest": "i.date ASC, i.id ASC",
@@ -208,6 +210,42 @@ def _fts_term(text: str, phrase: bool) -> str | None:
     return quoted
 
 
+# Words ending in s whose other word means something else, or that have none
+_NO_SINGULAR = frozenset({"news", "goods", "means", "customs", "series", "species", "lens", "does", "goes", "always",
+                          "perhaps", "sometimes", "besides", "towards", "regards", "thanks"})
+
+
+def _used_as_name(db: sqlite3.Connection, word: str) -> bool:
+    """Whether the mailbox writes the word as a person's name: a word of a known person's name, and in a third or more
+    of its emails it stands in who sent or received them ("William"). "Invoice" of a sender called "Invoice Desk" is
+    in hundreds of emails that are about invoices."""
+    if not _name_words(db, [word]):
+        return False
+    q = _fts_term(word, True)
+    n, people = (db.execute("SELECT COUNT(*) FROM fts WHERE fts MATCH ?", (m,)).fetchone()[0]
+                 for m in (q, f"{_PEOPLE_COLS} : {q}"))
+    return 3 * people >= n
+
+
+def singular(db: sqlite3.Connection, word: str, *, has_index: bool) -> list[str]:
+    """The singular a plural word is also searched as ("resumes": resume), so both find the same emails: a word already
+    finds the longer words it starts, and without this "resumes" found 16 emails of a mailbox where "resume" finds
+    1,049. Never where that would find another person: "Williams" is no plural of William, nor is a capitalised word
+    of somebody's name (Banks)."""
+    w = word.lower()
+    if len(w) < 4 or not w.isalpha() or not w.endswith("s") or w.endswith(("ss", "us", "is")) or w in _NO_SINGULAR:
+        return []
+    ones = [w[:-1]]
+    if w.endswith("ies") and len(w) > 4:
+        ones = [w[:-3] + "y", w[:-1]]
+    elif w.endswith(("ses", "xes", "zes", "ches", "shes")):
+        ones = [w[:-1], w[:-2]]
+    ones = [o for o in ones if len(o) >= 3]
+    if has_index and (any(_used_as_name(db, o) for o in ones) or (word[0].isupper() and _used_as_name(db, w))):
+        return []
+    return ones
+
+
 PREPARING = "Skill and attachment search are still being prepared for this mailbox."
 _ATTACHMENT_WORDS = ("attachments", "attachment")
 # Items with an attachment whose text (or file name) matches an FTS expression in the question index.
@@ -272,13 +310,15 @@ _ATT_ROLE = ("i.id IN (SELECT a.item_id FROM attachments a JOIN ix.att_text t ON
              "WHERE a.inline = 0 AND t.{col} = 1)")
 
 
-def parse_search(q: str, query: Query, *, has_index: bool = False, zone: str | None = None) -> None:
+def parse_search(q: str, query: Query, *, has_index: bool = False, zone: str | None = None,
+                 db: sqlite3.Connection | None = None) -> None:
     """Turn the search box text into an FTS5 MATCH expression plus SQL filters.
 
     With the question index attached (has_index): skill:<name> finds emails tagged with that skill;
     in:attachments searches the plain words in attachment text; a plain C#, C++, .NET or Node.js is searched
     as that skill (the plain index cannot see the symbols); and "java" no longer matches "javascript".
-    zone (zone_of): after:, before: and year: are the user's days (box_day must be on the connection)."""
+    zone (zone_of): after:, before: and year: are the user's days (box_day must be on the connection).
+    db: the mailbox, so that a plural finds its singular too (singular)."""
     tokens = []
     for m in _TOKEN.finditer(q or ""):
         neg, fld, phrase, word = m.group(1), (m.group(2) or "").lower(), m.group(3), m.group(4)
@@ -386,9 +426,14 @@ def parse_search(q: str, query: Query, *, has_index: bool = False, zone: str | N
         if term is None:
             continue
         col = FIELD_COLUMNS.get(fld)
+        one = singular(db, value, has_index=has_index) if db is not None and not neg and term.endswith("*") \
+            and col not in _PEOPLE_FIELDS else []
+        if one:
+            term = "(" + " OR ".join([term, *(_fts_term(o, True) for o in one)]) + ")"
         expr = f"{col} : {term}" if col else term
         # the same term as a whole word, for "best match" only: "ben" before Bench and Benhamou (ben* finds all)
-        whole = None if not term.endswith("*") else f"{col} : {term[:-1]}" if col else term[:-1]
+        bare = _fts_term(value, True) if one or term.endswith("*") else None
+        whole = None if bare is None else f"{col} : {bare}" if col else bare
         # In attachment mode the plain words search attachment text; field terms (from:, subject:) still
         # search the email. An OR only joins two terms that search the same place.
         target_pos, target_neg = (att_positives, att_negatives) if att_mode and not fld else (positives, negatives)
@@ -424,7 +469,7 @@ def parse_search(q: str, query: Query, *, has_index: bool = False, zone: str | N
         query.params.append(" OR ".join(att_negatives))
 
 
-def build(params: dict, *, has_index: bool = False) -> Query:
+def build(params: dict, *, has_index: bool = False, db: sqlite3.Connection | None = None) -> Query:
     """Build WHERE clauses from request parameters (all optional). has_index: the question index is
     attached to the connection as "ix" (indexdb.attach). With the user's time zone (tzname, tz) the dates are their
     own days: run the SQL on a connection with day_function."""
@@ -492,7 +537,7 @@ def build(params: dict, *, has_index: bool = False) -> Query:
         query.params.append(params["thread"])
 
     if params.get("q"):
-        parse_search(fitted_query(params["q"]), query, has_index=has_index, zone=zone)
+        parse_search(fitted_query(params["q"]), query, has_index=has_index, zone=zone, db=db)
         # Words also find an attached email (as its own result); filters alone ("year:2024", "is:unread") list
         # what the same filters chosen in the sidebar list, so the two counts agree
         if not (query.match or query.searched):
@@ -525,11 +570,11 @@ def _where(query: Query, include_match: bool = True) -> tuple[str, list]:
     return " AND ".join(clauses) or "1=1", params
 
 
-def ask_clause(q: str, *, has_index: bool) -> tuple[str, list]:
+def ask_clause(q: str, *, has_index: bool, db: sqlite3.Connection | None = None) -> tuple[str, list]:
     """SQL "i.id IN (...)" for the emails the search box finds for `q`, run exactly as the search box runs it
     (an Ask's search, written by the AI from the question). Raises SearchError for a query it cannot read."""
     query = Query()
-    parse_search(fitted_query(q), query, has_index=has_index)
+    parse_search(fitted_query(q), query, has_index=has_index, db=db)
     where, args = _where(query)
     return f"i.id IN (SELECT i.id FROM items i WHERE i.parent_item_id IS NULL AND {where})", args
 
@@ -606,7 +651,7 @@ def rank_sql(db: sqlite3.Connection, query: Query, *, has_index: bool = False) -
 
 def list_items(db: sqlite3.Connection, params: dict, offset: int = 0, limit: int = 100) -> dict:
     has_index = indexdb.has_index(db)
-    query = build(params, has_index=has_index)
+    query = build(params, has_index=has_index, db=db)
     day_function(db)
     where, args = _where(query)
     sort = params.get("sort") or ("relevance" if query.match else "newest")
@@ -660,7 +705,7 @@ def facets(db: sqlite3.Connection, params: dict) -> dict:
     """The counts beside the filters. Each is the number of items the list shows when that filter is chosen too
     (the same rules, the user's days for the years)."""
     has_index = indexdb.has_index(db)
-    query = build(params, has_index=has_index)
+    query = build(params, has_index=has_index, db=db)
     day_function(db)
     zone = zone_of(params)
     where, args = _where(query)

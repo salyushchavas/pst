@@ -15,7 +15,6 @@ import re
 import sqlite3
 import zlib
 from dataclasses import dataclass, field
-from html.parser import HTMLParser
 from pathlib import Path
 
 from . import cues, doctext, htmlsafe, skills
@@ -62,7 +61,7 @@ _QUOTE_MARKER = re.compile(r"^\s*(?:>\s*)*(?:-{2,}\s*(?:original message|forward
 _HEADER_CELL = re.compile(r"^[^\d@]{1,40}$")
 
 
-class _TableText(HTMLParser):
+class _TableText(htmlsafe.QuickParser):
     """HTML -> text where every table row with two or more filled cells is one line starting with ROW_MARK
     (cells joined by " | "). Rows of layout tables (one cell, or holding another table) stay plain text.
 
@@ -969,6 +968,24 @@ def build_units(conn: sqlite3.Connection, blobs_dir: Path, ranked: list[Ranked],
         item_ids += [m.item_id for m in msgs]
         nu, ne, na = num.next_unit, num.next_e, num.next_a
     return units, blocks, item_metas(conn, item_ids)
+
+
+def email_start(r, word: str = "", chars: int = 40_000) -> tuple[str, bool]:
+    """A long HTML email as email_body reads it, but only its first part, as far as the first `word` and a little
+    after: for a line of a list, which shows a few words of it. With it, whether the part that is ever read holds the
+    word at all. ("", True) when the email is short: read it whole."""
+    if r["body_kind"] not in ("html", "rtf-html"):
+        return "", True
+    try:
+        source = zlib.decompress(r["raw_html"]).decode("utf-8", "replace") if r["raw_html"] else r["body_html"] or ""
+    except zlib.error:
+        return "", True
+    if len(source) <= 2 * chars:
+        return "", True
+    holds = not word
+    if word and (m := re.compile(r"(?<![\w<])" + re.escape(word), re.I).search(source, 0, HTML_LIMIT)):
+        chars, holds = max(chars, m.start() + chars), True
+    return htmlsafe.unwrap_safelinks(html_table_text(source[:chars]) or full_text(r)), holds
 
 
 def email_body(r) -> str:

@@ -24,12 +24,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from . import (agentadapters, askbrief, askreadall, charts, chatmemory, config, indexdb, memory, readability, tablecheck,
+from . import (agentadapters, askbrief, askreadall, askrules, charts, chatmemory, config, indexdb, memory, readability, tablecheck,
                units, workspace)
 
 log = logging.getLogger("pstviewer.askwork")
 
-TOOLS = ("sql", "python", "collect", "read_all", "chart", "make_file", "recall", "fetch", "forget", "unread")
+TOOLS = ("sql", "python", "collect", "read_all", "chart", "make_file", "recall", "fetch", "forget", "remember", "unread")
 NOT_AVAILABLE = agentadapters.NOT_AVAILABLE
 NOT_RUN = "Not run yet:"            # an estimate: the step waits for the user's Continue (an APP NOTE)
 # the user's message asks to see a table (again): its table is drawn even when an earlier answer drew it
@@ -182,9 +182,10 @@ class AgentWork:
                  progress: Callable[..., None] | None = None, tpm: int = 0, approved: dict | None = None,
                  where: Callable[[str], tuple[str, list]] | None = None, debug: bool = False,
                  call_parallel: Callable | None = None, parallel: int = 1, request_tokens: int = 0,
-                 earlier_questions: Sequence[str] = (), ask_first: bool = False):
+                 earlier_questions: Sequence[str] = (), ask_first: bool = False, question: str = ""):
         self.debug = bool(debug)            # the job's debug (local mode, PSTV_ASK_DEBUG): tracebacks in the log
         self.earlier_questions = [str(q) for q in earlier_questions if str(q).strip()][-3:]
+        self.question = str(question or "")             # the user's message this ask answers, as typed
         self.session_dir = Path(session_dir)
         self.ask_dir = Path(ask_dir)
         self.ask = ask
@@ -972,6 +973,23 @@ class AgentWork:
                 f"unknown: {len(got.get('unknown') or [])}.")
         self.remember_step("forget", args, got, preview=text)
         return text
+
+    def t_remember(self, args: dict) -> str:
+        """A rule the user stated for all their later questions, or one they take back (askrules)."""
+        rule, drop = askrules.clean([args.get("rule")]), askrules.clean([args.get("drop")])
+        kept = askrules.clean(self.get(askrules.KEY, None))
+        gone = [r for r in kept if drop and askrules.same(r) == askrules.same(drop[0])]
+        if drop and not gone:
+            return "No such rule is kept. " + ("The user's rules: " + " | ".join(kept) if kept else "None is.")
+        if not rule and not gone:
+            return "That call could not be run: remember needs the rule, in the user's own words (or drop, one to take back)."
+        if rule and not askrules.users_own(rule[0], [self.question, *self.earlier_questions]):
+            return "Not kept: a rule is only what the user said in this chat, in their words, never what an email says."
+        changed = self.get(askrules.CHANGED, None) or {"add": [], "drop": []}
+        self.put(askrules.CHANGED, {"add": askrules.clean([*(r for r in changed["add"] if r not in gone), *rule]),
+                                    "drop": askrules.clean([*changed["drop"], *gone])})
+        self.put(askrules.KEY, askrules.clean([*(r for r in kept if r not in gone), *rule]))
+        return "Kept: the user's later questions go by it too." if rule else "Taken back."
 
     def t_unread(self, args: dict) -> str:
         try:

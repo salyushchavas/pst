@@ -1100,3 +1100,33 @@ clarification (34.5% to 49.0% there).
   runs took 114 s and 124 s). Leaving out blank emails gives 109 rows, counting "Non-Productive" and "Inactive" too gives 174, each in under a quarter of a
   second. Both live runs rebuilt give the same list as before, cell for cell.
 - **Not yet seen live:** how well the real AI writes the prompt, and how often it finds a request unclear. The tests use a scripted AI.
+
+## Finding the right email, and remembering what the user says (2026-12-24, no AI cost)
+
+The owner: "see what are existing things, like api chat bots where they are having accurate answers; see what we are lacking". What the
+others have that we did not:
+
+- **Search that forgives wording.** [Lost in the Request](https://arxiv.org/pdf/2610.02627) shows that plain keyword search loses the right
+  email when a question is worded another way, and that the AI then often answers confidently from the wrong one.
+  [Anthropic](https://www.anthropic.com/engineering/contextual-retrieval) and [Microsoft](https://learn.microsoft.com/en-us/microsoftsearch/semantic-index-for-copilot)
+  add related words and word forms to keyword search.
+- **Rules a person has confirmed**, kept for the next question
+  ([Snowflake](https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-analyst/verified-query-repository),
+  [Databricks](https://docs.databricks.com/aws/en/genie/best-practices)).
+- Not built: a second AI that checks the first ([+0.09 points](https://arxiv.org/html/2605.15467v1) in a published test, for twice the cost).
+
+**Measured** on 300 questions of a public email test (EnronQA, 6 inboxes, 7,737 emails), the first search only, with searches written
+without seeing the emails:
+
+| | Before | Now |
+|---|---|---|
+| The right email is among those shown | 73% | 97% |
+| It is in the first five | 66% | 89% |
+| The search shows nothing at all | 24% | 0% with something near |
+
+These are searches, not answers: in real use the AI may search again. How much better its answers get has not been measured with the real AI.
+
+- **Built:** the closest emails and plurals (how-it-works.md 7.2c), remembered rules (7.2d).
+- **Plurals had under-counted** on the real mailbox: "resumes" found 16 emails and "resume" 1,049; now 1,048 and 1,049.
+- **Speed.** Long HTML emails are read about twice as fast (68 s to 30 s of processor time for all of them), with the same text for every email.
+- **Not yet seen live:** how the real AI uses the closest emails, and when it chooses to remember something.

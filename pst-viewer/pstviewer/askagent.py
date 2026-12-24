@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
-from . import askbrief, askwork, classify, config, doctext, funnel, indexdb, llm, mails, prompts, search, textutil, units
+from . import askbrief, askwork, classify, closest, config, doctext, funnel, indexdb, llm, mails, prompts, search, textutil, units
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
 from .files import _EXTS as _FILE_EXTS
 from .llm import estimate_tokens
@@ -65,6 +65,7 @@ LABELS = {
     "read_all": "Reading everything in scope…", "chart": "Drawing a chart…", "make_file": "Making the file…",
     "recall": "Looking in this chat's memory…", "fetch": "Looking in this chat's memory…",
     "forget": "Forgetting…", "unread": "Checking what could not be read…",
+    "remember": "Remembering that…",
 }
 
 
@@ -210,6 +211,8 @@ Tools (you decide which, in any order, as the request needs):
 - Follow-ups reuse what is saved (Memory in the request lists it): "add a column", "only 2024", "as Excel" work on
   the saved result with sql, chart or make_file, without reading everything again. recall searches this chat's
   memory; fetch gives a record exactly; forget removes records by id when the user asks.
+- The user corrects you, or says what a word means or what counts, in a way that holds for later questions too:
+  remember it, then answer by it.
 - unread lists what could not be read (scanned, locked, unsupported files): say it when it matters.
 - A step that would cost a lot returns an estimate instead of running: tell the user, and that Continue runs it.
 
@@ -369,6 +372,11 @@ def _work_functions() -> tuple:
             {"query": text}, ["query"]),
         _fn("fetch", "Memory records by id (fact:1, result:name, turn:2 ...), exactly.", {"ids": names}, ["ids"]),
         _fn("forget", "Forget memory records by id (only when the user asks).", {"ids": names}, ["ids"]),
+        _fn("remember", "Keep a rule for all the user's later questions, in later chats too: when they say what a word or "
+                        "column means here, what counts or does not, or correct you in a way that holds beyond this one "
+                        "question. rule: one plain sentence in their words (\"Non-active counts as current\"); drop: a kept "
+                        "rule they take back, as OFFICE TERMS shows it. Then answer; say in a few words that you will "
+                        "remember it.", {"rule": text, "drop": text}, []),
         _fn("unread", "What in the dataset could not be read, and why (counts, file types, email ids).", {}, []),
     )
 
@@ -674,6 +682,7 @@ class BadCall(ValueError):
 
 # Filters read before the search box reads the rest of a query (Mailbox._filters)
 _TERM = re.compile(r'(-?)(?:([A-Za-z][A-Za-z_]*):)?(?:"([^"]*)"|(\S+))')
+FEW = 3         # a search that finds no more than this also shows the emails closest to it
 _DAY_FIELDS = ("after", "since", "newer", "before", "older", "until", "on", "date", "day", "month", "year",
                "newer_than", "older_than")
 _NOT_FILTERS = ("week", "larger", "smaller", "size", "around", "list", "deliveredto", "rfc822msgid")
@@ -1002,7 +1011,7 @@ class Mailbox:
         if not rest:
             return base, args, None
         parsed = search.Query()
-        search.parse_search(rest, parsed, has_index=self.has_ix)       # SearchError: told to the AI
+        search.parse_search(rest, parsed, has_index=self.has_ix, db=self.conn)       # SearchError: told to the AI
         if not (parsed.match or parsed.exclude_match or parsed.where):
             if conds:
                 return base, args, None
@@ -1145,7 +1154,7 @@ class Mailbox:
     def _sql_of(self, text: str) -> tuple[str, list]:
         """A piece of a query, as the search box reads it, as one SQL condition."""
         parsed = search.Query()
-        search.parse_search(text, parsed, has_index=self.has_ix)
+        search.parse_search(text, parsed, has_index=self.has_ix, db=self.conn)
         if not (parsed.match or parsed.exclude_match or parsed.where):
             raise search.SearchError("a part of it has no word or filter the search box can use")
         return search._where(parsed)
@@ -1274,8 +1283,13 @@ class Mailbox:
         quoted original (or a forward's) is the email it replies to, never what this one says: a snippet from it,
         where the word is found only there (or the email has no text of its own), starts "[quoted earlier text]",
         as read shows it."""
-        own, quoted = textutil.split_quoted(_body(r))
+        # a long thread is read only as far as the piece needs, when its start shows where its own text ends
+        start, holds = units.email_start(r, hit)
+        hit = hit if holds else ""
         found = (lambda t: bool(hit) and re.search(r"(?<!\w)" + re.escape(hit), t, re.I) is not None)
+        own, quoted = textutil.split_quoted(start)
+        if not own.strip() or not quoted.strip() or not (not hit or found(own) or found(quoted[:-900])):
+            own, quoted = textutil.split_quoted(_body(r))
         if quoted.strip() and (not own.strip() or (found(quoted) and not found(own))):
             piece = self._piece(quoted, hit, chars - 22)
             return f"[quoted earlier text] {piece}" if piece else ""
@@ -1456,6 +1470,95 @@ class Mailbox:
             self.app.append("No email holds that word. The emails may say it other ways (another form or words "
                             "near it in meaning): search those joined with OR before answering that there is none.")
 
+    def _query_parts(self, query: str) -> tuple[list[closest.Part], str, list]:
+        """A query as its parts, each looked for by itself (closest.py), and the emails they are looked for in: the
+        list every exact count uses, less what the query leaves out (-word)."""
+        words = closest.Words(self.conn, self.has_ix)
+        parts: list[closest.Part] = []
+        base, args = [mails._BASE], []
+        q = re.sub(r"(^|\s)(-?)\(+", r"\1\2", search.fitted_query(_plain_query(query, self.named)))
+        q = re.sub(r"[),;]+(?=\s|$)", "", q)
+        groups: list[list[re.Match]] = []
+        joined = False
+        for m in _TERM.finditer(q):
+            if m.group(0) == "OR" and groups:
+                joined = True
+            elif joined:
+                groups[-1].append(m)
+                joined = False
+            else:
+                groups.append([m])
+        for group in groups:
+            raw = " OR ".join(m.group(0) for m in group)
+            if not any(m.group(1) for m in group) and all(
+                    (m.group(2) or "").lower() in ("", *search.FIELD_COLUMNS) and
+                    (m.group(2) or self._words_only(m.group(0))) for m in group):
+                part = closest.word_part(raw, [
+                    (m.group(3) if m.group(3) is not None else m.group(4) or "", m.group(3) is not None,
+                     search.FIELD_COLUMNS.get((m.group(2) or "").lower(), "")) for m in group], words)
+                if part is not None:
+                    parts.append(part)
+                continue
+            conds, more, rest, _wide = self._filters(raw)
+            if rest:
+                cond, extra = self._sql_of(rest)
+                conds, more = [*conds, cond], [*more, *extra]
+            if group[0].group(1):
+                base += conds
+                args += more
+            else:
+                parts.append(closest.Part(raw, sql=(" AND ".join(f"({c})" for c in conds), more)))
+        return parts, " AND ".join(base), args
+
+    def _closest(self, query: str, leave: tuple = (), limit: int = 10) -> str:
+        """The emails that hold the most of a query no email matches whole, each with what it lacks or holds another
+        way: rows for the RESULT, and an APP NOTE that they are no matches. "" when there is nothing near.
+        leave: the few emails that do match, listed already. Beside them a filter of the query (a day, is:unanswered)
+        must hold: an answered email is nothing near an unanswered one."""
+        try:
+            parts, base, args = self._query_parts(query)
+            if leave and all(p.sql or re.match(r"\w+:", p.said) for p in parts):
+                return ""               # who and which side only: a list, and the matches are all of it
+            for p in [p for p in parts if leave and p.sql]:
+                parts.remove(p)
+                base, args = f"{base} AND ({p.sql[0]})", [*args, *p.sql[1]]
+            found = closest.find(self.conn, parts, base, args, files=self.has_ix, leave=frozenset(leave),
+                                 limit=max(3, min(limit, self.size.rows // 2)))
+        except (sqlite3.Error, search.SearchError) as e:
+            log.info("closest emails not looked for (%s)", type(e).__name__)
+            return ""
+        if not found:
+            return ""
+        ids = [f.id for f in found]
+        rows = {r["id"]: r for r in self.conn.execute(
+            "SELECT i.id, i.date, i.item_type, i.start_at, i.end_at, i.location, i.sender_name, i.sender_email, "
+            "i.subject, i.body_text, i.body_full, i.body_kind, i.raw_html, i.body_html FROM items i WHERE i.id IN "
+            "(SELECT value FROM json_each(?))", (json.dumps(ids),))}
+        recips, atts = self._recipients(ids), self._att_list(ids)
+        lines, snips = [], []
+        for f in found:
+            r = rows[f.id]
+            why = self.mask("; ".join([*(f"lacks {x}" for x in f.lacks), *f.but]))[:160].translate(_NO_BRACKETS)
+            lines.append(self._line(r, recips, atts) + (f" | [differs: {why}]" if why else ""))
+            snips.append(self._snippet(r, self._first_held(parts, f, r)))
+        self.app.append(("" if leave else "No email holds all of it: each plain word must be in the email. ")
+                        + "The emails listed as closest are not matches: never count them or call them what was asked for. "
+                        "Read those that may hold the answer (a person's words often stand in an email somebody else "
+                        "sent: a reply or a forward), or search again with what they write, or fewer words, or words "
+                        "joined with OR.")
+        return self._fit_rows(lambda n: "Closest emails, none holds all of it:", lines, snips, ids)
+
+    @staticmethod
+    def _first_held(parts: list, found, row) -> str:
+        """The word a closest email's snippet is cut around: of the parts it holds, the rarest its text writes."""
+        text = _body(row)
+        for p in sorted((p for p in parts if p.ways and p.said not in found.lacks), key=lambda p: -p.weight):
+            for _worth, _how, expr in p.ways:
+                for w in re.findall(r'"([^"]+)"', expr):
+                    if re.search(r"(?<!\w)" + re.escape(w), text, re.I):
+                        return w
+        return ""
+
     # ---- tools
     def search(self, query: str, order: str = "best", page: int = 1, brief: bool = False) -> str:
         """One page of the emails a query finds. brief: a list's page, three times the rows or more, each its id,
@@ -1468,8 +1571,10 @@ class Mailbox:
         self._short_period(query)
         self._in_attachments_only(query, parsed)
         if not total:
-            self._none_found(query)
-            return self._matched(0, query, "{n} emails match")
+            near = self._closest(query)
+            if not near or _required_terms(query) == 1:     # one word: its other forms are searched with OR too
+                self._none_found(query)
+            return self._mark(self._matched(0, query, "{n} emails match") + ("\n" + near if near else ""))
         per = self._brief_rows() if brief else self.size.rows
         last = -(-total // per)
         if page > last:
@@ -1481,6 +1586,8 @@ class Mailbox:
         # every match on one page: by date (relevance adds nothing to a whole set, and its first row would be read
         # as the latest); a brief list by date too
         best = order == "best" and words and total > per and not brief
+        # a few matches: what is near them is shown too (a brief or dated page is a list, and says all there is)
+        few = total <= FEW and page == 1 and words and order == "best" and not brief
         how = "the oldest" if order == "oldest" else "the most relevant" if best else "the newest"
         matched = self._matched(total, query, "{n} emails match")
         kind = "; brief rows: who and subject (To: on an email we sent)" if brief else ""
@@ -1514,7 +1621,8 @@ class Mailbox:
             text = self._fit_rows(first_line, [self._line(r, recips, atts) for r in rows],
                                   [self._snippet(r, _hit(r["hit"])) for r in rows], ids)
         note = self._namesakes(query)
-        return self._mark(text + ("\n" + note if note else ""))
+        near = self._closest(query, tuple(ids), FEW + 2) if few else ""
+        return self._mark("\n".join(x for x in (text, near, note) if x))
 
     def _brief_rows(self) -> int:
         """The rows of a brief page: as many as the result's room holds at about 90 characters a row (27 on the
@@ -2968,6 +3076,11 @@ _SPAN_SAID = re.compile(r"(?m)^((?:Total: [\d,]+ emails?|[\d,]+ emails? match))(
                         r"(?:(?:from|up to) )?\d{4}-\d\d-\d\d(?: to \d{4}-\d\d-\d\d)?(?=[.,;]|$)")
 
 
+# what a closest email lacks of the query, or writes another way (Mailbox._closest): the AI's own words, no evidence
+_DIFFERS = re.compile(r"(?m)^(#\d+ \|.*) \| \[differs: [^\]\n]*\]")
+_NO_BRACKETS = str.maketrans("[]\n", "() ")
+
+
 def _series_sums(text: str) -> set[float]:
     """Totals of whole calendar spans of a count RESULT's days, weeks, months or years, said with no key ("that
     week", "that quarter", "both years"): days by week (Monday to Sunday) and by month, weeks by the month their
@@ -4046,7 +4159,7 @@ class Check:
         """A RESULT (or, asked=True, the question or head(): its program facts are evidence, the rest is what the
         user typed, and the earlier answer's checked lines are evidence again). query: the lookup's own query,
         whose date filters bound a period it may be said of (Check._take_counts)."""
-        text = plain_chars(text)
+        text = plain_chars(text) if asked else _DIFFERS.sub(r"\1", plain_chars(text))
         if asked:
             keyed: set[float] = set()
             facts, typed, earlier = _head_parts(text, keyed)

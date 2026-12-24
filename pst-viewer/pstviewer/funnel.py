@@ -718,7 +718,7 @@ def search_convs(conn: sqlite3.Connection, plan: Plan) -> list[str] | None:
     if not q:
         return None
     try:
-        clause, args = search_mod.ask_clause(q, has_index=True)
+        clause, args = search_mod.ask_clause(q, has_index=True, db=conn)
         rows = conn.execute(f"""SELECT f.conv, max(i.date) FROM ix.item_flags f JOIN items i ON i.id = f.item_id
                                 WHERE {clause} GROUP BY f.conv ORDER BY max(i.date) DESC, f.conv""", args).fetchall()
     except (search_mod.SearchError, sqlite3.OperationalError):

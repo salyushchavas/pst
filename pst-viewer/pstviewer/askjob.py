@@ -24,7 +24,7 @@ from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from . import (askagent, askbrief, askchat, askplan, askread, askwork, config, files, funnel, indexdb, llm, mails, people,
+from . import (askagent, askbrief, askchat, askplan, askread, askrules, askwork, config, files, funnel, indexdb, llm, mails, people,
                prompts, refine, search, skills, table, textutil, units, verify, workspace)
 from .aitypes import (AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated, ProviderUnavailable,
                       QuotaExhausted, Refused, RequestTooLarge, Stopped, TlsFailed)
@@ -952,7 +952,8 @@ class _Job:
             request_tokens=min(size.request_tokens, tpm) if tpm else size.request_tokens,
             approved=approved, where=lambda q: box._where(q)[:2], debug=self.debug,
             earlier_questions=self.earlier_questions(),
-            ask_first=bool(config.ASK_CONFIRM and self.store.get("ask_first")))
+            ask_first=bool(config.ASK_CONFIRM and self.store.get("ask_first")),
+            question=str(self.store.get("shown") or self.store.get("request") or ""))
 
     def earlier_questions(self, most: int = 3) -> list[str]:
         """The user's own earlier questions in this chat, oldest first (at most `most`, the latest ones): a
@@ -1180,6 +1181,8 @@ class _Job:
                 answer["failed"] = False
             if final.brief:
                 answer["brief"] = final.brief       # the request waits for the user's yes: nothing was read yet
+            if changed := self.store.get(askrules.CHANGED):
+                answer["rules"] = changed           # what the user's browser keeps for their later questions
             if not final.estimate:
                 self.store.put(askwork.PENDING_KEY, None)
         work = getattr(self, "_work", None)
@@ -3574,7 +3577,11 @@ def run(ask_dir: Path, session_dir: Path, *, provider, ledger_path: Path, deadli
         if ask_dir.is_dir():         # a deleted ask has nowhere to say so, and nobody to tell
             AskStore.write_state(ask_dir, state="failed", label=LABEL_INTERNAL, error="internal")
         return EXIT_DONE
+    terms = config.ASK_TERMS
     try:
+        # this process answers this one question: the user's own rules are read wherever the office's terms are
+        config.ASK_TERMS = askrules.with_rules(terms, askrules.clean(job.store.get(askrules.KEY)))
         return job.run()
     finally:
+        config.ASK_TERMS = terms
         job.close()
