@@ -98,7 +98,8 @@ def test_compare_is_a_tool_that_saves_its_list(built, conn, tmp_path):
     out = work.run("compare", {"left": a, "right": b, "by": "Worker Name"})
     assert "Lena Moreau" in out and "state them as they are" in work.app[0]
     rows = [r.values for r in work.ws.iter_rows("compared")]
-    assert ["Lena Moreau", f"only in {b} Payroll_April.xlsx"] in rows and ["Ravi Kumar", "in both"] in rows and len(rows) == 6
+    assert ["Lena Moreau", f"only in {b} Payroll_April.xlsx", None] in [[*r[:2], r[2] or None] for r in rows] and len(rows) == 6
+    assert ["Ravi Kumar", "in both", "Bill No: RK_11 -> RK_12; Hours: 160 -> 168"] in rows
     assert all(r.src for r in work.ws.iter_rows("compared"))
     assert "None" not in out and work.run("compare", {"left": "compared", "right": b, "by": "Worker Name"}).startswith("Compared by")
     assert "find the two files first" in work.run("compare", {"left": "the march one", "right": b})

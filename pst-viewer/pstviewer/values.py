@@ -27,7 +27,9 @@ import re
 import signal
 import threading
 import time
+import unicodedata
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from functools import lru_cache
 
 from . import textutil
@@ -374,6 +376,90 @@ def name_key(v) -> str | None:
         return None
     key = textutil.name_key(str(v)[:300])
     return key or None
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Two written values compared
+
+ERRORS = frozenset({"#ref!", "#n/a", "#value!", "#name?", "#div/0!", "#num!", "#null!", "#getting_data", "#spill!", "#calc!"})
+_DOLLARS = frozenset({"USD", "CAD", "AUD", "NZD", "SGD", "HKD"})
+_WITH_UNIT = re.compile(r"^(?P<n>.*\d\)?)\s?(?P<unit>[^\W\d_][^\d]{0,24})$")
+_LEGAL_FORMS = frozenset({"inc", "incorporated", "llc", "ltd", "limited", "corp", "corporation", "co", "company", "pvt", "private", "plc", "gmbh", "llp",
+                         "lp", "pllc", "pte", "ag", "bv", "sa", "srl", "pty"})
+_EXACT_DIGITS = 15              # more digits than a float (and Excel) holds exactly: a number that names something, compared as it is written
+
+
+def _amount(s: str) -> tuple[Decimal, str | None, str | None, bool] | None:
+    """(number, currency, unit, is_percent) of a written amount; None for text, and for a number that names something: one with a
+    leading zero or more than 15 digits."""
+    digits = re.sub(r"\D", "", s)
+    if not digits or len(digits) > _EXACT_DIGITS or re.search(r"(?<![\d.,])0\d", s):
+        return None
+    unit, parts = per(s), None
+    if unit:
+        s_ = _PER_RE.sub(" ", s, count=1)
+        parts = _number_parts(" ".join(s_.split()))
+    if parts is None:
+        unit, parts = None, _number_parts(s)
+    if parts is None and (m := _WITH_UNIT.match(s)):
+        word = " ".join(m.group("unit").casefold().rstrip(".").split())
+        unit, parts = _PERIOD_OF.get(word, word), _number_parts(m.group("n"))
+    if parts is None:
+        return None
+    return Decimal(repr(parts[0])) if isinstance(parts[0], float) else Decimal(parts[0]), parts[1], unit, parts[2]
+
+
+def _said_alike(a: str | None, b: str | None) -> bool | None:
+    """Two currencies or units: the same, None when only one of them is written, False when they differ."""
+    if a == b:
+        return True
+    if a is None or b is None:
+        return None
+    return True if {a, b} - {"$"} <= _DOLLARS and "$" in (a, b) else False
+
+
+def is_error(v) -> bool:
+    """A cell that holds the error of a formula, not a value ("#REF!")."""
+    return str(v or "").strip().casefold() in ERRORS
+
+
+def compare(a, b) -> str:
+    """Two written values: "same" (one value, however it is written: 60 and 60.00, 03/04/2024 and 2024-03-04), "form" (one value of
+    which only one writing says all: $30 and 30, $75/hr and $75, "Kumar, Ravi" and "Ravi Kumar"), else "other". A number that names
+    something is compared as written: 00123 is not 123, and two 17-digit numbers that differ in their last digit differ. A currency, a
+    unit, a sign and a percent are part of the value. Never "same" for being alike: Active and Inactive are 86% the same letters."""
+    x, y = (" ".join(unicodedata.normalize("NFKC", str(v if v is not None else "")).split()) for v in (a, b))
+    if x.casefold() == y.casefold():
+        return "same"
+    if not x or not y or is_error(x) or is_error(y):
+        return "other"
+    p, q = _amount(x), _amount(y)
+    if p and q:
+        if p[3] != q[3]:                # "5%" and "0.05"; never "5%" and "5"
+            pct, other = (p, q) if p[3] else (q, p)
+            return "form" if pct[0] / 100 == other[0] and other[1] is None and other[2] is None else "other"
+        if p[0] != q[0]:
+            return "other"
+        said = {_said_alike(p[1], q[1]), _said_alike(p[2], q[2])}
+        return "other" if False in said else "form" if None in said else "same"
+    if p or q:
+        return "other"
+    if re.search(r"\d", x) and re.search(r"\d", y):
+        dx, dy = to_datetime(x), to_datetime(y)
+        if dx and dy:
+            return "same" if dx == dy else "form" if dx[:10] == dy[:10] and (dx.endswith("00:00:00") or dy.endswith("00:00:00")) else "other"
+    if re.search(r"\d", x + y):
+        return "other"
+    # words: a comma, a dot or an apostrophe is no part of them; "+", "#", "/" and a dash at an end are ("A+", "C#")
+    bare = [" ".join(re.sub(r"[.,;:'\"’`´]+", " ", t.casefold()).split()) for t in (x, y)]
+    if bare[0] == bare[1] or bare[0].replace(" ", "") == bare[1].replace(" ", ""):
+        return "same"
+    if "," in x + y and sorted(bare[0].split()) == sorted(bare[1].split()):
+        return "form"                   # "Kumar, Ravi"
+    short, long = sorted((t.split() for t in bare), key=len)
+    if short and long[:len(short)] == short and set(long[len(short):]) <= _LEGAL_FORMS:
+        return "form"                   # "Contoso" and "Contoso Inc."; never "Contoso Inc." and "Contoso LLC"
+    return "other"
 
 
 def norm(v) -> str | None:

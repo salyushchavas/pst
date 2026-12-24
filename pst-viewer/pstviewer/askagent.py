@@ -2003,16 +2003,18 @@ class Mailbox:
             other, lacking = (self.mask("; ".join(f"{a}: {b[:80]} (@{r.att} sheet {r.tab[:40]}, in #{r.item})" for a, b, r in x[:6]))
                               for x in (told.others, told.lacking))
             lacking = f"\nAsked too and not in that row, as other rows give it: {lacking}." if lacking else ""
+            older = self.mask("; ".join(f"{a}: {b[:80]} (@{r.att}, {r.date[:10]})" for a, b, r in told.older[:6]))
+            older = f"\nBefore, in an older version of the same list: {older}." if older else ""
             if told.settled:
                 head = f"The columns the question names, read by the app from the row that holds most of them: {taken} {one}." + (
-                    f" Elsewhere: {other}." if other else "") + lacking + "\n"
+                    f" Elsewhere: {other}." if other else "") + older + lacking + "\n"
                 self.app.append("Where the question asks for them, answer with the values the app read out (the RESULT's first line), as they "
                                 "stand; what else is asked, from the rows under it, the emails or the files." + (
                     " What it says stands elsewhere: add it in a few words, with where." if other else ""))
                 if self.read_out is None:
                     self.read_out = told
             else:
-                head = f"The columns the question names hold more than one value: {taken} {one}; {other}.{lacking}\n"
+                head = f"The columns the question names hold more than one value: {taken} {one}; {other}.{older}{lacking}\n"
                 self.app.append("The rows give more than one value for what was asked, and nothing in them settles which is right: unless "
                                 "the office's terms or the question do, give each value with the sheet it is from, never one alone.")
         if differ and told is None:
@@ -3970,6 +3972,11 @@ def dates_not_in(text: str, seen: list[str]) -> list[str]:
 def other_than_read(text: str, told: rowfind.ReadOut | None) -> list[str]:
     """Where an answer gives a value of another row in place of the one the app read out for what was asked, and does not name that
     one at all: "Billing Rate: 60, not 9 (which stands in @7 sheet Shares)". Both given, or neither, is the AI's own answer."""
+    return [f"{name}: {right[:80]}, not {v[:80]} (that stands in @{r.att} sheet {r.tab[:40]})" for name, right, v, r in _others_given(text, told)]
+
+
+def _others_given(text: str, told: rowfind.ReadOut | None) -> list[tuple[str, str, str, rowfind.Row]]:
+    """(the column, the value read out for it, the other row's value the answer gives instead, that row)."""
     if told is None or not told.settled:
         return []
     said = plain_chars(text)
@@ -3983,9 +3990,27 @@ def other_than_read(text: str, told: rowfind.ReadOut | None) -> list[str]:
         return float(n.group(1).replace(",", "")) in nums if n else v.casefold() in said.casefold()
     taken, out = dict(told.taken), []
     for name, v, r in told.others:
-        if name in taken and says(v) and not says(taken[name]):
-            out.append(f"{name}: {taken[name][:80]}, not {v[:80]} (that stands in @{r.att} sheet {r.tab[:40]})")
+        if name in taken and says(v) and not says(taken[name]) and not rowfind.longer(taken[name], v):
+            out.append((name, taken[name], v, r))
     return out
+
+
+def unsettled(text: str, seen: list[str], told: rowfind.ReadOut | None) -> list[str]:
+    """What an answer still says after it was sent back that the data does not: in plain words for the user, under the answer, with what
+    the data has and where. The AI's words are left as it wrote them; a value known to be doubtful is never shown as if it were checked."""
+    out = [f"{name}: the row that holds most of what you asked says {right[:80]} ({told.row.file[:80]}, sheet {told.row.tab[:40]}). The answer's "
+           f"{v[:80]} stands in {'sheet ' + r.tab[:40] if r.att == told.row.att else r.file[:80] + ', sheet ' + r.tab[:40]}."
+           for name, right, v, r in _others_given(text, told)]
+    return out + [f"{d}: this date stands in nothing Ask read for this answer." for d in dates_not_in(text, seen)][:6]
+
+
+def _facts_lost(before: str, after: str, wrong: list[str]) -> bool:
+    """Has a corrected answer dropped or changed a number, a date or a cite the first one had, other than the wrong ones?"""
+    def facts(t: str) -> set:
+        t = plain_chars(t)
+        return {d[1:] if not d[0] else d for d in _dates(t)} | {_number_key(m.group(0)) for m in _PROSE_NUMBER.finditer(_blank_dates(t))}
+    bad = set().union(*(facts(w) for w in wrong)) if wrong else set()
+    return bool(facts(before) - bad - facts(after))
 
 
 def _date_in(d: tuple, dates: set) -> bool:
@@ -4172,6 +4197,7 @@ UNCHECKED = "(not checked against the emails)"
 # an earlier answer (version 2) whose words write numbers its RESULTs never held (prose_numbers): said where the next
 # question reads it, so a number it worked out or got wrong is never taken as what the data says
 UNPROVED = "(not confirmed: these numbers in it are in nothing it read: {})"
+UNSETTLED = "(not confirmed, the app's check of it: {})"
 EDITED = "(edited by you)"
 MERGED = "(merged by you)"
 # ... and where it cut a text to fit (askjob._cut_words): the words before it may end in half a value. Nothing else
@@ -8573,6 +8599,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
     asked = False           # an answer given before any lookup was sent back once
     checked = False         # an answer read off a line of a list: what it cites was opened by the app, once
     dated = False           # an answer with a date nothing holds was sent back once
+    mended: list[str] = []  # the values it was sent back for
     mend = False            # the next reply is that answer with its date put right: no lookup, nothing else changed
     note = ""               # an APP NOTE for the next request only: in its tail, never stored (the cache holds)
     queued: list[tuple] = []    # the further calls of one reply (and as it wrote each), each run as its own step
@@ -8631,6 +8658,16 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         # never answers from nothing, nor starts a list of thousands for what one row says
         take(_normal({"step": "search", "query": known}))
 
+    def doubts(text: str) -> list[str]:
+        """What the sent-back answer still has wrong (only asked of one that was sent back)."""
+        return unsettled(text, [*(str(s.get("result") or "") for s in steps), head_text], box.read_out) if dated else []
+
+    def ending(action: dict) -> Final:
+        out = finish(action, box, check, steps=len(steps), fix=old)
+        if still := doubts(str(action.get("answer") or "")):
+            out.checks = {**out.checks, "unsettled": still}
+        return out
+
     def give_up(reason: str) -> Final:
         """The loop cannot go on: what the AI wrote of its answer before a continuation failed is the answer, whole
         as far as it got; else the draft the check sent back (the old path), when there is one."""
@@ -8639,7 +8676,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             return finish({"tool": "answer", "answer": so_far}, box, check, steps=len(steps), fix=old)
         if best is not None:
             log.info("lookup %s: the checked draft is the answer", reason)
-            return finish(best, box, check, steps=len(steps), fix=old)
+            return ending(best)
         raise Stop(reason)
 
     while True:
@@ -8861,7 +8898,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
                 # only that value: asked for more, it looked again and changed a rate that was right. The answer as it is
                 # stays when no corrected one comes
                 dated = mend = True
-                best = action
+                best, mended = action, [*off, *(v for _n, _right, v, _r in _others_given(draft_, box.read_out))]
                 note = (f"Your answer:\n<<<\n{prompts.fenced_text(draft_, 6000)}\n>>>\n" + (
                     f"No RESULT holds this date: {prompts._plain('; '.join(off[:8]), 300)}. Read it again in the RESULT it is from and "
                     "write the date as it stands there; one you worked out yourself stays. " if off else "") + (
@@ -8874,6 +8911,9 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             asked = True            # an answer from nothing looked up: sent back once
             note = _look_first(head_text)
             continue
+        if mend and best is not None and tool == "answer" and _facts_lost(
+                str(best.get("answer") or ""), str(action.get("answer") or ""), mended):
+            action = best           # it was to change one value and dropped or changed others: the answer as it was, with what is wrong said
         bad = []
         if old:
             label(LABELS["check"])
@@ -8891,11 +8931,11 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             q = _counted(steps, str(action.get("answer") or ""))
             if q:
                 action = {**action, "emails_query": q}
-        final = finish(action, box, check, steps=len(steps), fix=old)
+        final = ending(action)
         if not old:
             if final.v == 2 and final.text:
                 shown = [str(s_.get("result") or "") for s_ in steps if isinstance(s_, dict)] + [_given_words(head_text)]
-                final.checks = prose_numbers(final.text, shown)
+                final.checks = {**final.checks, **prose_numbers(final.text, shown)}
                 unseen = links_not_in_results(final.text, shown)
                 if unseen:
                     final.checks = {**final.checks, "links_not_in_results": unseen}

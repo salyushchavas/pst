@@ -2857,6 +2857,9 @@ def earlier_answer(store: AskStore) -> tuple[str, list[str], list[int]]:
     unproved = [str(x) for x in (checks.get("examples") or []) if str(x).strip()][:5]
     if answer.get("v") == 2 and int(checks.get("numbers_not_in_results") or 0) > 0 and unproved:
         text = f"{askagent.UNPROVED.format(', '.join(unproved))} {text}"
+    doubt = [str(x)[:300] for x in (checks.get("unsettled") or []) if str(x).strip()][:5]
+    if doubt:
+        text = f"{askagent.UNSETTLED.format(' '.join(doubt))} {text}"
     items = [i for i in (answer.get("items") or []) if isinstance(i, int) and not isinstance(i, bool)]
 
     def cite(m: re.Match) -> str:

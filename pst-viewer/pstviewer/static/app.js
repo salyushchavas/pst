@@ -2931,6 +2931,12 @@
       `Check before you use it: ${n === 1 ? "1 number" : `${num(n)} numbers`} in this answer ${ex.length ? `(${ex.join(", ")}${n > ex.length ? ", …" : ""}) ` : ""}`
       + `${n === 1 ? "is" : "are"} not in what Ask read. The AI may have worked ${n === 1 ? "it" : "them"} out, or got ${n === 1 ? "it" : "them"} wrong.`);
   }
+  /** What a sent-back answer still says that the data does not (askagent.unsettled): what the data has and where, said
+   *  under the answer, its words left as written. */
+  function askUnsettledNotes(ans) {
+    const said = ans && ans.checks && Array.isArray(ans.checks.unsettled) ? ans.checks.unsettled : [];
+    return said.slice(0, 8).map((t) => h("p", { class: "chat-stats chat-check" }, `Check before you use it. ${String(t)}`));
+  }
   function askLink(words, href, ans) {
     const unseen = ans && ans.checks && Array.isArray(ans.checks.links_not_in_results) ? ans.checks.links_not_in_results : [];
     if (/^https?:/i.test(href) && unseen.some((u) => askLinkKey(u) === askLinkKey(href))) {
@@ -5023,6 +5029,7 @@
       for (const k of [...views.keys()]) if (!kept.has(k)) views.delete(k);
       const unproved = askNumbersNote(ans);
       if (unproved && ASK_FINAL.has(state)) out.push(unproved);
+      if (ASK_FINAL.has(state)) out.push(...askUnsettledNotes(ans));
       // the AI answered because it had used every lookup this question allows (askagent: out_of_steps)
       if (ans.checks && ans.checks.out_of_steps && ASK_FINAL.has(state)) {
         out.push(h("p", { class: "chat-stats chat-check" }, "Ask used every lookup it has for one question, so this answer may leave something out. "

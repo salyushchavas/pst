@@ -419,7 +419,7 @@ class AgentWork:
         """One of two lists to compare: a saved result by its name, or a spreadsheet by its @id or name."""
         info = self.ws.info(ref) if ref else None
         if info is not None:
-            return comparing.side_of_result(info.name, list(info.columns), (
+            return comparing.side_of_result(info.name, list(info.columns), lambda: (
                 (r.values, next(iter(r.src), "")) for r in self.ws.iter_rows(info.name)))
         side = comparing.side_of_file(self.conn, ref) if ref and indexdb.has_index(self.conn) else None
         if side is None:

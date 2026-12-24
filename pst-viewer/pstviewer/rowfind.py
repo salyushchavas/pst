@@ -6,7 +6,6 @@ from the one email that wrote the name instead. Here the rows themselves are fou
 their columns' names: of each kind of table the newest file's row, however often the file was sent."""
 from __future__ import annotations
 
-import difflib
 import json
 import math
 import re
@@ -17,6 +16,7 @@ from typing import Callable
 
 from .collect import shown_columns
 from .mask import column_token, mask_value
+from .values import compare, to_date
 
 MAX_KINDS = 7           # kinds of table shown, one row of each
 MAX_WORDS = 8
@@ -25,6 +25,7 @@ MAX_ROW = 520
 SCAN_ROWS = 60_000      # a mailbox with no more rows is read whole; a larger one by the files its text index names
 MAX_HELD = 120          # different rows a search may hold before they are too many to show a few of
 NAME_ROWS = 40          # a word that names a record stands in no more different cells
+MAX_STATES = 4          # other states of one record told
 HELD = 0.6              # the least share of the query's weight a row (with its columns' names) holds
 
 
@@ -47,6 +48,9 @@ class Row:
     older: int = 0          # rows of the same kind of table, in other files or sheets, that hold it as well
     beside: int = 0         # other rows of the same table that hold it as well: a company's people, not one record
     kind: tuple = field(default_factory=tuple)
+    # the same record in other files or sheets of this kind where they say something else, the newest first: (row, its "version" (an
+    # older state of the list) or "entry" (a date of its own differs: another month, another order))
+    before: list[tuple["Row", str]] = field(default_factory=list)
 
 
 def _like(word: str) -> str:
@@ -112,6 +116,7 @@ def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS, ask
     table = Counter((r["blob"], r["tab"], r["seg"]) for r in {(r["blob"], r["tab"], r["seg"], r["row_no"]): r
                                                                for _s, r, _h, _c in kept}.values())
     seen: dict[tuple, int] = Counter()
+    each: dict[tuple, list[tuple[tuple, Row]]] = {}
     for score, r, header, cells in kept:
         a = sent.get(r["blob"])
         if a is None:
@@ -121,6 +126,7 @@ def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS, ask
                   str(r["tab_name"] or ""), int(r["row_no"]), header, cells, kind=kind,
                   beside=table[(r["blob"], r["tab"], r["seg"])] - 1)
         seen[kind] += 1
+        each.setdefault(kind, []).append(((r["blob"], r["tab"], r["seg"]), row))
         old = kinds.get(kind)
         if old is None:
             kinds[kind] = row
@@ -128,11 +134,39 @@ def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS, ask
             kinds[kind] = max(old, row, key=lambda x: (x.score, x.date, x.row_no))
     for kind, row in kinds.items():
         row.older = seen[kind] - 1 - row.beside
+        row.before = _other_states(row, each[kind], table)
     ends = {w for w in map(str.casefold, asked) if len(w) >= 3} - set(known)
 
     def fits(x: Row) -> int:
         return len(set().union(*(words for _n, _v, words in _asked_columns(x, ends))))
     return sorted(kinds.values(), key=lambda x: (-x.score, -fits(x), [-ord(c) for c in x.date[:10]]))[:limit]
+
+
+def _other_states(row: Row, each: list[tuple[tuple, Row]], table: Counter) -> list[tuple[Row, str]]:
+    """What other files and sheets with the same headings say of this record, where it is something else: one of each, the newest first.
+    Two lists with the same headings were taken for one list sent again, and an older rate, a corrected date or another month's hours
+    went with it unsaid. Only where each of them holds one row for these words: more rows are other records."""
+    if row.beside:
+        return []
+    out: list[tuple[Row, str]] = []
+    said = [row]
+    for at, r in sorted(each, key=lambda x: (x[1].date, x[1].att, x[1].tab), reverse=True):
+        if r is row or r.score < row.score or table[at] > 1:
+            continue
+        if any(all(_same(a, b) for _h, a, b in _pairs(r, s)) for s in said):
+            continue
+        said.append(r)
+        own = any(a and b and (d := to_date(a)) and (e := to_date(b)) and d != e for _h, a, b in _pairs(row, r))
+        out.append((r, "entry" if own else "version"))
+    return out[:MAX_STATES]
+
+
+def _pairs(a: Row, b: Row) -> list[tuple[str, str, str]]:
+    """The cells of two rows with the same headings side by side, without a row's own number in its list."""
+    names = [str(h or "") for h in a.header]
+    n = len(names)
+    x, y = ([" ".join(v.split()) for v in [*r.cells, *[""] * n][:n]] for r in (a, b))
+    return [(h, v, w) for h, v, w in zip(names, x, y) if _column(h) not in _COUNTER]
 
 
 def _asked_columns(x: Row, ends: set[str]) -> list[tuple[str, str, frozenset]]:
@@ -157,6 +191,7 @@ class ReadOut:
     others: list[tuple[str, str, Row]]
     settled: bool
     lacking: list[tuple[str, str, Row]] = field(default_factory=list)
+    older: list[tuple[str, str, Row]] = field(default_factory=list)     # a column's value in an older version of the same list
 
 
 def read_out(found: list[Row], words: list[str], asked: list[str]) -> ReadOut | None:
@@ -178,16 +213,21 @@ def read_out(found: list[Row], words: list[str], asked: list[str]) -> ReadOut | 
     n = len(set().union(*(g[2] for g in got)))
     if len(got) < 2 and 2 * n <= len(ends) and len(ends) > 1:
         return None
-    others, settled = [], True
+    others, settled, older = [], True, []
     for name, value, _said in got:
         key = _column(name)
+        for r, how in found[0].before:
+            for h, _now, v in _pairs(found[0], r):
+                if v and _column(h) == key and not _same(value, v) and not any(o[0] == name and _same(o[1], v) for o in [*others, *older]):
+                    (older if how == "version" else others).append((name, v, r))
+                    settled = settled and how == "version"
         for r in found[1:]:
             for h, v in zip(r.header, r.cells):
                 v = " ".join(v.split())
                 if v and _column(h) == key and not _same(value, v) and not any(
                         o[0] == name and _same(o[1], v) for o in others):
                     others.append((name, v, r))
-                    if len(set().union(*(g[2] for g in _asked_columns(r, ends)))) >= n:
+                    if len(set().union(*(g[2] for g in _asked_columns(r, ends)))) >= n and not longer(value, v):
                         settled = False
     held, lacking = set().union(*(g[2] for g in got)), []
     for r in sorted(found[1:], key=lambda r: -len(set().union(*(g[2] for g in _asked_columns(r, ends))))):
@@ -195,7 +235,7 @@ def read_out(found: list[Row], words: list[str], asked: list[str]) -> ReadOut | 
             if said - held and mask_value(column_token(name), v) == v and not any(
                     _column(o[0]) == _column(name) and _same(o[1], v) for o in lacking):
                 lacking.append((name, v, r))
-    return ReadOut(found[0], [(a, b) for a, b, _ in got], others, settled, lacking)
+    return ReadOut(found[0], [(a, b) for a, b, _ in got], others, settled, lacking, older)
 
 
 _PERIOD = re.compile(r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|"
@@ -299,37 +339,47 @@ def ordinary(conn: sqlite3.Connection, w: str) -> bool:
 
 
 def differences(found: list[Row], mask: Callable[[str], str]) -> list[str]:
-    """What the rows of one record do not agree on: each column name that several of them have with different values, and
-    where each value stands. The newest sheet's "rate" was somebody's share of it; the rate itself stood in four others."""
+    """What the rows of one record do not agree on: each column name that several of them have with different values, and where and of
+    when each value stands. The newest sheet's "rate" was somebody's share of it; the rate itself stood in four others."""
     got: dict[str, dict[str, list]] = {}
     names: dict[str, str] = {}
-    for r in found:
-        twice = Counter(re.sub(r"[\W_]+", "", str(h).casefold()) for h in r.header)
+    for r, how in [(r, "") for r in found] + [x for r in found for x in r.before]:
+        twice = Counter(_column(h) for h in r.header)
         for name, v in zip(map(str, r.header), r.cells):
-            key, v = re.sub(r"[\W_]+", "", name.casefold()), " ".join(v.split())
+            key, v = _column(name), " ".join(v.split())
             if len(key) < 3 or not v or key in _COUNTER or twice[key] > 1 or mask_value(column_token(name), v) != v:
                 continue
             names.setdefault(key, " ".join(name.split())[:40])
             same = next((k for k in got.setdefault(key, {}) if _same(k, v)), v)
-            got[key].setdefault(same, []).append(r)
+            got[key].setdefault(same, []).append((r, how))
+    where = {"": "", "version": ", an older version of that list", "entry": ", another entry of that kind of list"}
     out = []
     for key, by in got.items():
         if len(by) > 1:
             out.append(f"- {mask(names[key])}: " + "; ".join(
-                f"{mask(v)[:60]} (" + ", ".join(dict.fromkeys(f"@{r.att} sheet {mask(r.tab)[:30]}" for r in rs[:3])) + ")"
-                for v, rs in sorted(by.items(), key=lambda x: -len(x[1]))[:4]))
-    return ["What is not the same in every row:", *out[:8]] if out else []
+                f"{mask(v)[:60]} (" + ", ".join(dict.fromkeys(f"@{r.att} sheet {mask(r.tab)[:30]}, {r.date[:10]}{where[how]}" for r, how in rs[:3])) + ")"
+                for v, rs in sorted(by.items(), key=lambda x: (min(h != "" for _r, h in x[1]), -len(x[1])))[:4]) + (
+                    f"; … {len(by) - 4} more values" if len(by) > 4 else ""))
+    return ["What is not the same in every row:", *out[:8], *([f"- and {len(out) - 8} more columns"] if len(out) > 8 else [])] if out else []
 
 
 _COUNTER = {"sno", "slno", "srno", "serialno", "serialnumber", "row", "rowno"}      # a row's own number in its list
 
 
 def _same(a: str, b: str) -> bool:
-    """One value written two ways: "61.5" and "$61.50/hr", "Ravi Kumar" and "Kumar, Ravi", "Java" and "Java Developer"."""
-    x, y = (re.findall(r"\d+(?:\.\d+)?", t.replace(",", "")) for t in (a, b))
-    if x and y and len(x) == len(y) and not re.search(r"[^\W\d_]{4}", a + b):
-        return [float(n) for n in x] == [float(n) for n in y]
-    p, q = (set(re.findall(r"[^\W_]+", t.casefold())) for t in (a, b))
-    if len(a) > 4 and difflib.SequenceMatcher(None, a.casefold(), b.casefold()).ratio() > 0.85 and not (x or y):
-        return True                         # "Acive", "Active"
-    return p <= q or q <= p or "".join(sorted(p)) == "".join(sorted(q))
+    """One value written two ways: "61.5" and "61.50", "Ravi Kumar" and "Kumar, Ravi", "Contoso" and "Contoso Inc." (values.compare),
+    or a word with a letter left out inside it ("Acive", "Active"). Never two values that only look alike: Active and Inactive, Paid
+    and Not Paid, $75/hr and $75/yr were once taken for one, and what the rows do not agree on went unsaid."""
+    if not a or not b:
+        return a == b
+    if compare(a, b) != "other":
+        return True
+    s, l = sorted((a.casefold(), b.casefold()), key=len)
+    return len(s) >= 5 and len(l) == len(s) + 1 and l.isalpha() and s.isalpha() and s[0] == l[0] and s[-1] == l[-1] and \
+        any(l[:i] + l[i + 1:] == s for i in range(1, len(l) - 1))
+
+
+def longer(a: str, b: str) -> bool:
+    """One is the other with more words after it ("ICS", "ICS Global Soft"): told, but no other value to choose between."""
+    p, q = sorted((re.findall(r"[^\W_]+", t.casefold()) for t in (a, b)), key=len)
+    return bool(p) and q[:len(p)] == p and not re.search(r"\d", a + b)

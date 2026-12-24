@@ -219,7 +219,7 @@ def test_a_value_the_sheets_do_not_agree_on_is_said_with_each_place(tmp_path):
 
 
 @pytest.mark.parametrize("a, b, same", [("61.5", "$61.50/hr", True), ("Ravi Kumar", "Kumar, Ravi", True), ("60", "9", False),
-                                        ("Acive", "Active", True), ("Java", "Java Developer", True),
+                                        ("Acive", "Active", True), ("Java", "Java Developer", False),
                                         ("2024-07-01", "2024-11-17", False), ("Austin", "Boston", False)])
 def test_one_value_written_two_ways_is_no_difference(a, b, same):
     assert rowfind._same(a, b) is same
