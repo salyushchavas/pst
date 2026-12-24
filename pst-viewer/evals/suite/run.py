@@ -1,0 +1,264 @@
+"""Asks the questions of a task file the way the site does (pstviewer.askjob, its production settings) and grades the whole answers.
+
+    cd pst-viewer
+    PYTHONPATH=.:tests .venv/bin/python evals/suite/run.py --tasks evals/suite/tasks_dev.json --evidence                    # no AI, free
+    PYTHONPATH=.:tests .venv/bin/python evals/suite/run.py --tasks evals/suite/tasks_dev.json --label dev1 --limit 0.10     # real AI
+
+--evidence   how much of the truth stands in the FIRST request already, before the AI chose any tool (no AI is asked).
+--limit USD  the most all runs with this ledger may spend together; a request that could pass it is never sent. No limit, no AI.
+--each USD   the most one question may cost.  --ids a,b  --groups fact,total  --n 20 (a fixed sample, --seed)  --repeat 3
+--effort     low | medium | high, else the site's own setting.
+--factory    module:function that returns (provider, Price) for another service or model; the default reads the site's own key and model
+             from the environment. A provider is anything with name, model and chat(ChatRequest) -> ChatResult.
+
+Answers go to <work>/<label>.jsonl as they come, so a run that stops goes on where it was. The mailboxes are made up (worlds.py)."""
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import os
+import random
+import secrets
+import statistics
+import sys
+import threading
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parents[1]), str(HERE.parents[1] / "tests")]
+WORK = HERE.parents[1] / "build" / "evalsuite"
+
+from grade import grade, lines_of  # noqa: E402
+from spend import GPT_OSS_120B_GROQ, Metered, Purse  # noqa: E402
+
+
+def tasks(path: str) -> list[dict]:
+    got = json.loads(Path(path).read_text())
+    return got if isinstance(got, list) else got["tasks"]
+
+
+def world(name: str, work: Path) -> Path:
+    """A made-up mailbox, built once and kept."""
+    root = work / "worlds" / name
+    if not (root / "index" / "index.db").exists():
+        import worlds
+        root.parent.mkdir(parents=True, exist_ok=True)
+        worlds.WORLDS[name](root)
+    return root
+
+
+def production() -> dict:
+    """The settings the site runs with; a run under others is refused, so its numbers are never taken for the site's."""
+    from pstviewer import config
+    want = {"ASK_AI_FIRST": True, "ASK_AGENT": True, "ASK_DEPTH_CHOICE": False, "ASK_CHECK_REPAIR": False, "ASK_CONFIRM": True, "ASK_TURNS": True}
+    off = {k: getattr(config, k) for k, v in want.items() if bool(getattr(config, k)) != v}
+    if off:
+        raise SystemExit(f"not the site's settings: {off}")
+    return {**{k: bool(getattr(config, k)) for k in want}, "effort": config.ASK_EFFORT, "model": config.GROQ_MODEL}
+
+
+def groq():
+    from pstviewer import config, llm
+    key = os.environ.get("GROQ_API_KEY") or config.GROQ_API_KEY
+    if not key:
+        raise SystemExit("no GROQ_API_KEY in the environment")
+    return llm.GroqProvider(key, config.GROQ_MODEL, config.GROQ_BASE_URL, 120.0), GPT_OSS_120B_GROQ
+
+
+class First:
+    """Keeps the first request and ends the question: what the AI would have had in front of it before its first step."""
+    name, model, send_turns = "none", "none", True
+
+    def __init__(self):
+        self.seen = ""
+
+    def chat(self, req):
+        from pstviewer.aitypes import ChatResult, QuotaExhausted, RateHeaders
+        if len(req.user or "") < 20:            # the small request that asks which limits the plan has: the site's paid plan
+            return ChatResult({"ok": True}, model=self.model, headers=RateHeaders(500_000, 499_999, 60.0, 250_000, 249_000, 1.0, at=time.time()))
+        self.seen = self.seen or (req.user or "")
+        raise QuotaExhausted("only the first request was wanted")
+
+
+def ask(root: Path, q: str, today: str, provider, earlier: str | None, seconds: float = 300) -> tuple[Path, str]:
+    """One question put as the site puts it (sessions._create_store, then askjob.run until it is done)."""
+    from pstviewer import askjob, askplan, workspace
+    from pstviewer.askstore import AskStore
+    asks, aid = root / "asks", ("e" + secrets.token_hex(8))[:16]
+    d, err = asks / aid, ""
+    with AskStore(d, create=True) as st:
+        st.put("request", q)
+        st.put("ask_first", True)
+        st.save_plan(askplan.answer_plan(q))
+        if earlier:
+            st.put("earlier_ask", earlier)
+        st.put("chat", workspace.chat_for_new(asks, aid, earlier))
+        st.put("kind", "question")
+        st.put("created", time.time())
+        st.add_version(0, "First answer", [], "start")
+    try:
+        for _ in range(6):
+            if askjob.run(d, root, provider=provider, ledger_path=root / "limits.json", deadline=time.time() + seconds, today=date.fromisoformat(today)) == askjob.EXIT_DONE:
+                break
+    except Exception as e:  # noqa: BLE001 - told with the answer
+        err = f"{type(e).__name__}: {e}"[:200]
+    return d, err
+
+
+def answer_of(d: Path, root: Path) -> dict:
+    """What the user sees: the words, the rows of every table drawn, the files made."""
+    from pstviewer import askagent, workspace
+    from pstviewer.askstore import AskStore
+    with AskStore(d) as st:
+        ans, steps, chat = st.get("answer") or {}, st.get("agent_steps") or [], st.get("chat")
+    blocks, tables, files = ans.get("blocks") or {}, [], []
+    if blocks.get("tables"):
+        ws = workspace.Workspace.open(root, chat, create=False)
+        try:
+            for name, b in blocks["tables"].items():
+                info = ws.info(b.get("name") or name)
+                if info is not None:
+                    tables.append({"name": info.name, "columns": list(info.columns), "rows": [list(r.values) for r in ws.iter_rows(info.name)]})
+        finally:
+            ws.close()
+    for f in (blocks.get("files") or {}).values():
+        p = next((x for x in d.rglob("*") if x.is_file() and x.stat().st_size == f.get("size") and x.suffix != ".db"), None)
+        ext, text = (f.get("name") or "").rsplit(".", 1)[-1].lower(), ""
+        if p is not None:
+            from check_tasks import file_rows, file_text
+            try:
+                text = "\n".join(" | ".join(map(str, r)) for r in file_rows(f["name"], p.read_bytes())) if ext in ("xlsx", "csv") else file_text(f["name"], p.read_bytes()) or ""
+            except Exception as e:  # noqa: BLE001
+                text = f"(not opened: {type(e).__name__})"
+        files.append({"name": f.get("name"), "ext": ext, "text": text})
+    text = askagent.plain_chars(ans.get("text") or "")
+    return {"text": text, "tables": tables, "files": files, "charts": list(blocks.get("charts") or {}), "finished": bool(text) and not ans.get("stopped"),
+            "steps": [{k: v for k, v in (s.get("action") or {}).items() if v not in (None, "", [], {})} for s in steps]}
+
+
+def one(task: dict, k: int, args, purse: Purse | None, provider_of) -> list[dict]:
+    root, rows, earlier = world(task["world"], args.work), [], None
+    for n, turn in enumerate(task["turns"], 1):
+        t0 = time.time()
+        base = {"id": task["id"], "turn": n, "try": k, "group": task["group"], "same_as": task.get("same_as"), "q": turn["q"]}
+        if purse is None:
+            p = First()
+            ask(root, turn["q"], task["today"], p, earlier)
+            seen = p.seen.replace(turn["q"], " ")
+            got = grade({**turn["gold"], "absent": False, "file": None, "either": None, "must_not": []}, {"text": seen, "finished": bool(seen)})
+            rows.append({**base, "in_first_request": got["fields"], "chars": len(seen)})
+            break                                       # a follow-up needs the answer before it
+        inner, price = provider_of()
+        m = Metered(inner, price, purse, args.label, args.each)
+        d, err = ask(root, turn["q"], task["today"], m, earlier)
+        a = answer_of(d, root)
+        a["finished"] = a["finished"] and not err
+        rows.append({**base, "text": a["text"], "tables": [{**t, "rows": t["rows"][:400]} for t in a["tables"]], "files": [{**f, "text": f["text"][:4000]} for f in a["files"]],
+                     "charts": a["charts"], "finished": a["finished"], "held_back": m.stopped, "err": err, "steps": a["steps"], "usd": round(m.spent, 6), "requests": m.n, "failed": m.failed, **m.tokens,
+                     "biggest": m.biggest, "s": round(time.time() - t0, 1), "grade": grade(turn["gold"], a), "ask": str(d)})
+        earlier = d.name
+        if not a["finished"]:
+            break
+    return rows
+
+
+def summary(rows: list[dict]) -> str:
+    out = []
+    by = defaultdict(list)
+    for r in rows:
+        by[r["group"]].append(r)
+    if rows and "in_first_request" in rows[0]:
+        asked = [r for r in rows if r["in_first_request"][1]]
+        full = sum(r["in_first_request"][0] == r["in_first_request"][1] for r in asked)
+        out.append(f"All the values of the truth in the first request, before any tool: {full} of {len(asked)} questions; "
+                   f"{sum(r['in_first_request'][0] for r in asked)} of {sum(r['in_first_request'][1] for r in asked)} values.")
+        for g, rs in sorted(by.items()):
+            rs = [r for r in rs if r["in_first_request"][1]]
+            if rs:
+                out.append(f"  {g:14} {sum(r['in_first_request'][0] == r['in_first_request'][1] for r in rs)} of {len(rs)}")
+        return "\n".join(out)
+    count = lambda rs, v: sum(r["grade"]["verdict"] == v for r in rs)       # noqa: E731
+    line = lambda rs: f"right {count(rs, 'right')}, to be read by a person {count(rs, 'look')}, wrong {count(rs, 'wrong')}, unfinished {count(rs, 'unfinished')} of {len(rs)}"      # noqa: E731
+    out.append("Whole answers, by code: " + line(rows))
+    out += [f"  {g:14} {line(rs)}" for g, rs in sorted(by.items())]
+    rec = [r["grade"]["records"] for r in rows if r["grade"].get("records")]
+    if rec:
+        out.append(f"Records: {sum(x['found'] for x in rec)} of {sum(x['wanted'] for x in rec)} right, {sum(x['extra'] for x in rec)} the truth does not have")
+    out.append(f"Cost ${sum(r['usd'] for r in rows):.4f}, median ${statistics.median(r['usd'] for r in rows):.4f} a question; requests median {statistics.median(r['requests'] for r in rows)}; "
+               f"input {sum(r['prompt'] for r in rows):,} ({sum(r['cached'] for r in rows):,} cached), output {sum(r['completion'] for r in rows):,}; seconds median {statistics.median(r['s'] for r in rows)}")
+    return "\n".join(out)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--tasks", required=True)
+    ap.add_argument("--evidence", action="store_true")
+    ap.add_argument("--label", default="run")
+    ap.add_argument("--limit", type=float, default=0.0)
+    ap.add_argument("--each", type=float, default=0.03)
+    ap.add_argument("--ids", default="")
+    ap.add_argument("--groups", default="")
+    ap.add_argument("--n", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--par", type=int, default=3)
+    ap.add_argument("--effort", default="")
+    ap.add_argument("--factory", default="")
+    ap.add_argument("--spend-group", default="suite")
+    ap.add_argument("--ledger", type=Path, default=None)
+    ap.add_argument("--work", type=Path, default=WORK)
+    args = ap.parse_args()
+    if args.effort:
+        os.environ["PSTV_ASK_EFFORT"] = args.effort
+    args.work.mkdir(parents=True, exist_ok=True)
+    how = production()
+    todo = tasks(args.tasks)
+    if args.ids:
+        todo = [t for t in todo if t["id"] in args.ids.split(",")]
+    if args.groups:
+        todo = [t for t in todo if t["group"] in args.groups.split(",")]
+    if args.n and args.n < len(todo):
+        todo = random.Random(args.seed).sample(todo, args.n)
+    purse, provider_of = None, None
+    if not args.evidence:
+        if args.limit <= 0:
+            raise SystemExit("--limit USD is needed to ask the AI")
+        purse = Purse(args.ledger or args.work / "ledger.jsonl", args.limit, args.spend_group)
+        make = groq
+        if args.factory:
+            mod, _, fn = args.factory.partition(":")
+            make = getattr(importlib.import_module(mod), fn)
+        provider_of = make
+    for name in dict.fromkeys(t["world"] for t in todo):
+        world(name, args.work)
+    out = args.work / f"{args.label}.jsonl"
+    before = [json.loads(x) for x in out.read_text().splitlines()] if out.exists() and purse else []
+    done = {(r["id"], r["try"]) for r in before}
+    lock, rows = threading.Lock(), list(before)
+    jobs = [(t, k) for k in range(1, args.repeat + 1) for t in todo if (t["id"], k) not in done]
+
+    def run(job) -> None:
+        got = one(job[0], job[1], args, purse, provider_of)
+        with lock:
+            rows.extend(got)
+            if purse:
+                with out.open("a") as f:
+                    f.writelines(json.dumps(r) + "\n" for r in got)
+                for r in got:
+                    print(f"{r['id']}.{r['turn']} {r['grade']['verdict']:10} ${r['usd']:.4f} {r['requests']} req {r['s']}s  {'; '.join(r['grade']['why'])[:160]}", flush=True)
+    with ThreadPoolExecutor(max(1, args.par)) as pool:
+        list(pool.map(run, jobs))
+    print(json.dumps(how))
+    print(summary(rows))
+    if purse:
+        print(f"Spent by this ledger's group so far: ${purse.spent():.4f} of ${args.limit:.2f}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

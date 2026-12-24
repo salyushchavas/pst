@@ -1,0 +1,103 @@
+"""A hard spending limit around a provider: a request that could pass the limit is never sent, a failed one is counted at the most it
+can have cost, and every request goes into a ledger file, so several runs share one limit.
+
+Any provider with chat(ChatRequest) -> ChatResult fits (pstviewer.llm.Provider), so another service or model is measured by the same
+runner: give its prices. Prices are per million tokens."""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from pstviewer.aitypes import QuotaExhausted
+
+
+@dataclass(frozen=True)
+class Price:
+    fresh: float                # input tokens not in the cache
+    cached: float
+    out: float                  # the answer and the hidden reasoning
+
+    def of(self, prompt: int, cached: int, completion: int) -> float:
+        return ((prompt - cached) * self.fresh + cached * self.cached + completion * self.out) / 1e6
+
+
+GPT_OSS_120B_GROQ = Price(0.33, 0.17, 0.71)         # console.groq.com/docs/models, read 2026-12-24
+
+
+@dataclass
+class Purse:
+    """What may be spent, over every run that names the same ledger."""
+    ledger: Path
+    limit: float                # for this label's group, all runs together
+    group: str
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    held: float = 0.0           # the most the requests out now can cost
+
+    def spent(self) -> float:
+        if not self.ledger.exists():
+            return 0.0
+        return sum(r["usd"] for r in map(json.loads, filter(None, self.ledger.read_text().splitlines())) if r.get("group") == self.group)
+
+    def write(self, row: dict) -> None:
+        with self.ledger.open("a") as f:
+            f.write(json.dumps({"group": self.group, **row}) + "\n")
+
+
+class Metered:
+    """The provider one question uses. each: the most this question may cost."""
+
+    def __init__(self, provider, price: Price, purse: Purse, label: str, each: float = 1.0):
+        self.p, self.price, self.purse, self.label, self.each = provider, price, purse, label, each
+        self.name, self.model = provider.name, provider.model
+        self.spent, self.n, self.failed = 0.0, 0, 0
+        self.tokens = {"prompt": 0, "cached": 0, "completion": 0}
+        self.biggest = 0
+        self.stopped = False                # a request was held back by the limit: the question is unfinished, not wrong
+
+    def chat(self, req):
+        size = len(req.system or "") + len(req.user or "") + len(json.dumps(req.schema or {})) + len(json.dumps(req.tools or ()))
+        worst = self.price.of(int(size / 3.0), 0, int(req.max_output_tokens or 0))
+        with self.purse.lock:
+            if self.purse.spent() + self.purse.held + worst > self.purse.limit or self.spent + worst > self.each:
+                self.stopped = True
+                raise QuotaExhausted("the evaluation's spending limit is reached")
+            self.purse.held += worst
+        t0 = time.time()
+        try:
+            r = self.p.chat(req)
+        except Exception as e:
+            u = getattr(e, "usage", None)
+            sure = u is not None and (u.prompt or u.completion)
+            # refused before it ran (busy, no such key) costs nothing; an answer that came back broken does
+            cost = self.price.of(u.prompt, u.cached, u.completion) if sure else worst if getattr(e, "code", "") in ("truncated", "bad_output") else 0.0
+            with self.purse.lock:
+                self.purse.held -= worst
+                self.failed += 1
+                self.spent += cost
+                self.purse.write({"label": self.label, "schema": req.schema_name, "failed": getattr(e, "code", type(e).__name__), "sure": bool(sure), "usd": round(cost, 6)})
+            raise
+        u = r.usage
+        cost = self.price.of(u.prompt, u.cached, u.completion)
+        with self.purse.lock:
+            self.purse.held -= worst
+            self.spent += cost
+            self.n += 1
+            self.biggest = max(self.biggest, u.prompt)
+            for k in self.tokens:
+                self.tokens[k] += getattr(u, k)
+            self.purse.write({"label": self.label, "schema": req.schema_name, "prompt": u.prompt, "cached": u.cached, "completion": u.completion,
+                              "usd": round(cost, 6), "ms": int((time.time() - t0) * 1000)})
+        return r
+
+    __call__ = chat
+
+    @property
+    def send_turns(self):
+        return self.p.send_turns
+
+    @send_turns.setter
+    def send_turns(self, v):
+        self.p.send_turns = v
