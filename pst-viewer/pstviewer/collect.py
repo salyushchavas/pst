@@ -130,6 +130,7 @@ MAP_OUT_BASE = 200                    # allowed output of a mapping request unde
 MAP_OUT_PER_SIG = 120                 # ... plus this and MAP_OUT_PER_FIELD for each field, per table kind
 MAP_OUT_PER_FIELD = 12
 MIN_OUTPUT = 512                      # the least answer room an extraction request is given under a size cap
+SHORT_PARA = 25                       # a quoted paragraph shorter than this says nothing by itself
 QUOTE_CHARS = 4_000                   # quoted (replied-to) text kept per email when its original is not read
 ATT_CHARS = 400_000                   # attachment text sent per file (the index holds at most this much anyway)
 MAX_PARTS = 400                       # parts one very long source is split into (more is cut and said)
@@ -857,8 +858,24 @@ class Email:
     conv: str
     parent: int | None
     sender: str
-    chars: int                        # exact text size of its own fields and body (the index's sizes)
+    chars: int                        # the size of what is sent of it: its fields, its own words, what it quotes for the first time
     mass: bool = False
+
+
+_QUOTE_MARK = re.compile(r"^[ \t]*(?:-{3,}[ \t]*(?:original|forwarded)\b|_{10,}[ \t]*$|>|on\b.{5,200}\bwrote:|\*?from:.{0,300}\n(?:.{0,300}\n){0,3}?[ \t]*\*?"
+                         r"(?:sent|date|to|subject):)", re.I | re.M)
+QUOTED_AGAIN = 0.12                     # of what a later email of a conversation quotes, the share no email before it said
+
+
+def _sent_chars(text: str, later: bool) -> int:
+    """About how much of an email's text is sent (Composer): its own words, and of the thread it carries what was not said before.
+    Counted whole, 1,371 emails were 9.2 million tokens of which 0.6 million are ever sent: a list of everyone stopped after 89 of
+    them for the cost of the rest."""
+    m = _QUOTE_MARK.search(text)
+    if m is None:
+        return len(text)
+    quoted = min(len(text) - m.start(), QUOTE_CHARS)
+    return m.start() + (int(quoted * QUOTED_AGAIN) if later else quoted)
 
 
 def _date_key(d: str | None) -> int:
@@ -990,20 +1007,22 @@ class Universe:
                     mass.add(int(item))
         rows = self.conn.execute(
             f"SELECT i.id, COALESCE(i.date, ''), COALESCE(i.thread_key, ''), i.parent_item_id, "
-            f"lower(COALESCE(i.sender_email, '')), length(i.body_text), i.body_full, "
+            f"lower(COALESCE(i.sender_email, '')), i.body_text, i.body_full, "
             f"length(i.subject) + length(i.sender_name) + length(i.sender_email) + min(length(i.to_text), 300) "
-            f"FROM items i WHERE {self._eligible}" + (f" AND i.id IN ({','.join(map(str, sorted(only)))})" if only else ""))
-        for item, d, thread, parent, sender, n_body, full, n_head in rows:
-            chars = int(n_body or 0)
+            f"FROM items i WHERE {self._eligible}" + (f" AND i.id IN ({','.join(map(str, sorted(only)))})" if only else "") + " ORDER BY i.date, i.id")
+        started: set[str] = set()
+        for item, d, thread, parent, sender, body, full, n_head in rows:
+            text = body or ""
             if full is not None:
                 try:
-                    chars = len(zlib.decompress(full))
+                    text = zlib.decompress(full).decode("utf-8", "replace")
                 except zlib.error:
                     pass
             item = int(item)
-            self.emails[item] = Email(item, d, conv_of.get(item) or thread or f"i:{item}",
-                                      int(parent) if parent is not None else None, sender, chars + int(n_head or 0),
-                                      item in mass)
+            conv = conv_of.get(item) or thread or f"i:{item}"
+            self.emails[item] = Email(item, d, conv, int(parent) if parent is not None else None, sender,
+                                      _sent_chars(text, conv in started) + int(n_head or 0), item in mass)
+            started.add(conv)
         # what each file adds to the text of the email it is sent with (once per run): attachment text, or the text
         # parts of a spreadsheet (its tables are read by code)
         if self.has_ix:
@@ -1872,6 +1891,29 @@ class Composer:
         self.u = run.universe
         self.masker = run.masker
         self._own_paras: dict[int, set[str]] = {}
+        self._quoted_in: dict[int, int] = {}            # a quoted paragraph (hashed) -> the email of this run it was sent with
+
+    def _first_said(self, item: int, quoted: list[str], seen: set[str]) -> list[str]:
+        """The quoted paragraphs no email of this run has sent: every reply carries its whole thread again. A short one ("Thanks",
+        "$9,600") goes with the paragraph before or after it, as it may stand in another passage by chance."""
+        folded = [_fold(p) for p in quoted]
+        kept = [p not in seen and self._quoted_in.setdefault(hash(p), item) == item for p in folded]
+        long = [k for k, p in enumerate(folded) if len(p) >= SHORT_PARA]
+        out, room = [], QUOTE_CHARS
+        for k, p in enumerate(quoted):
+            if len(folded[k]) < SHORT_PARA and long:
+                near = [j for j in (max((j for j in long if j < k), default=None), min((j for j in long if j > k), default=None)) if j is not None]
+                if folded[k] in seen or not any(kept[j] for j in near):
+                    continue
+            elif not kept[k]:
+                continue
+            if room <= 0 and out:                   # no room for it here: not sent, so the next email that quotes it carries it
+                if kept[k]:
+                    self._quoted_in.pop(hash(folded[k]), None)
+                continue
+            out.append(p)
+            room -= len(p) + 2
+        return out
 
     def _row(self, item: int):
         prev = self.conn.row_factory
@@ -1929,11 +1971,11 @@ class Composer:
             seen: set[str] = set()
             for p in peers:
                 seen |= self.own_paras(p)
-            kept = [p for p in _paras(quoted) if _fold(p) not in seen]
+            kept = self._first_said(item, _paras(quoted), seen)
             if kept:
                 text = "\n\n".join(kept)
-                if len(text) > QUOTE_CHARS:
-                    text = text[:QUOTE_CHARS] + " […]"
+                if len(text) > 2 * QUOTE_CHARS:         # one paragraph longer than all the room
+                    text = text[:2 * QUOTE_CHARS] + " […]"
                 lines.append(Line("(quoted earlier message:)", eref))
                 lines += _lines(mask(text), eref)
         for blob, fname, ext, emb in self.u.item_blobs.get(item, ()):
