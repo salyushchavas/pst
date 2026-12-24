@@ -32,7 +32,7 @@ one side must be added here.
 - There is no depth toggle anywhere.
 
 ### brief ("Do you want this?", 2026-12-24)
-- POST `/asks` takes `ask_first: true`: a list is said back to the user before it is read.
+- POST `/asks` takes `ask_first: true`: the AI may ask back, before reading, when it cannot tell what list is wanted.
 - Such a reply is ordinary `text`, plus `answer.brief` `{"request", "ask": [text], "seconds"}`. It has no blocks, and the page offers no files
   of it. The user's next message (asked with `from`, as any message under an answer) is read as a yes or as a change.
 

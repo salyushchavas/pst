@@ -237,17 +237,17 @@ plan (Groq's headers say so), requests can hold the full rules (`SYSTEM_FULL`), 
 
 ### 7.2b "Do you want this?" (`askbrief.py`)
 
-A list is the expensive kind of answer, so the request is said back in the chat before the mailbox is read for it:
+A request the AI understands is read at once. Only when it **cannot tell** what list is wanted does it ask, before the expensive reading:
 
-1. The AI's first step for a list is a `collect` call. With it the AI writes the whole request as a clear prompt (`request`) and at most two
-   short questions about what is open (`ask`, such as whether people with a missing amount stay). `askwork._confirm_first` **holds**
-   the call: nothing is read yet.
+1. The AI's first step for a list is a `collect` call. When two readings of the user's words would give different lists, the AI adds its
+   question (`ask`) and the whole request as a clear prompt (`request`). `askwork._ask_back` then **holds** the call: nothing is read
+   yet. Without a question nothing is held. Whether rows with a missing detail stay is never asked: they stay.
 2. The reply is plain chat text: "Do you want this?", the prompt, the questions, and about how long it takes. What the office's terms say
    a column means is added when the AI did not write it.
 3. The user answers by typing. One tiny AI request (`askjob.read_reply`, about 300 tokens) says whether that is a yes, in any language; no
    list of words in the code decides it. **A yes** runs the held call exactly as shown, and the approved prompt becomes the question (for the
-   sheets, the written answer and the files' names). **Anything else** goes to the AI as a normal message: it corrects the prompt,
-   and it is shown again.
+   sheets, the written answer and the files' names). **Anything else** goes to the AI as a normal message: it now knows what was
+   meant and reads the list. It never asks back twice.
 4. What the user says about a list that needs no new reading ("leave out the ones with no email", "the Non-Productive ones count too") comes
    as `must_have` and `include` on the same call. `askbrief.choose` applies it by code to the saved sets, which are never changed.
 

@@ -14,10 +14,8 @@ from collect_mailbox import Mailbox, sheet, xlsx
 from pstviewer import app as app_module
 from pstviewer import askjob
 from pstviewer.sessions import manager
-from test_ask_brief import CALL, FIELDS, GOOD, KEEP, ROWS, _statuses
+from test_ask_brief import CALL, DOUBT, FIELDS, GOOD, ROWS, _statuses
 from test_collect_map_v2 import _Says
-
-BETTER = GOOD.replace("at a school", "at Northwind")
 
 
 class Ai:
@@ -32,10 +30,9 @@ class Ai:
             return self.collect_ai(req)
         if req.schema_name == "approve":
             return fake_ai.chat_result({"approves": req.user.rstrip().endswith("<<<yes>>>")}, req)
-        if "The user said yes" in req.user:
+        if "[[table:" in req.user:
             return fake_ai.chat_result({"content": "Here are the pupils who were enrolled."}, req)
-        fixed = "only northwind" in req.user
-        return fake_ai.chat_result({**CALL, "request": BETTER if fixed else GOOD, "ask": [] if fixed else [KEEP]}, req)
+        return fake_ai.chat_result(CALL if "every pupil" in req.user else {**CALL, "request": GOOD, "ask": [DOUBT]}, req)
 
 
 def main() -> None:

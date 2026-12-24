@@ -1813,7 +1813,7 @@ async def create_ask(request: Request, sid: str):
             looked_up = None
         aid, state = manager.start_ask(sid, s.owner, text, k, tz_min=tz, shown=shown, depth=depth,
                                        earlier=from_aid if from_n is not None else None, plan=looked_up,
-                                       # the page can say a list's request back to the user before it is read (askbrief)
+                                       # the page can ask the user back when a list is not clear (askbrief)
                                        ask_first=body.get("ask_first") is True)
         if given is not None and k in askstore.STATIC_KINDS:
             with _ask_lock(aid), _ask_store(sid, aid) as b:

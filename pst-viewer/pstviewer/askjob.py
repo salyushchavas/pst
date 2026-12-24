@@ -783,7 +783,8 @@ class _Job:
     def read_reply(self) -> None:
         """A message under "Do you want this?": the AI says whether it is a yes (no list of words decides it). A yes makes
         the shown request this question's own, and its held call runs with no other AI request to decide it. Anything
-        else goes on as any message: the AI has the shown request before it, corrects it, and it is shown again."""
+        else goes on as any message: the AI has the shown request before it, and reads the list as it was corrected. It
+        is not asked back a second time."""
         if not self.store.get("ask_first") or self.store.get("agent_steps"):
             return
         card = self.shown_request()
@@ -801,6 +802,8 @@ class _Job:
             log.info("ask %s reply not read (%s)", self.tag, type(e).__name__)
             return
         if not isinstance(data, dict) or data.get("approves") is not True:
+            if isinstance(data, dict) and data.get("approves") is False:
+                self.store.put("ask_first", False)      # the user has said what they mean
             return
         self.store.put(askbrief.CALL_KEY, card["call"])
         self.store.put(askbrief.READ_AS_KEY, askbrief.judged_by(card["request"], card["question"]))

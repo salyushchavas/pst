@@ -1090,11 +1090,13 @@ clarification (34.5% to 49.0% there).
 
 - **A first version was a card** with options, tick boxes, a list of ready requests and saved requests. The owner rejected it the same day ("wtf the
   tables and check boxes", "i want like gpt styles"). All of it was removed. What is left is chat text and typed answers.
-- **Built** (`askbrief.py`; how-it-works.md 7.2b): the request said back, the reply read by the AI, corrections shown again, and what is said about a
-  finished list applied by code with no new reading.
+- **Then it asked every time**, and the owner: "u should not ask every time, only when the ai cant understand the input". Now only a list the AI cannot
+  tell is asked about, once; a clear request is read at once, and rows with something missing are kept without asking.
+- **Built** (`askbrief.py`; how-it-works.md 7.2b): the request said back when it is unclear, the reply read by the AI, and what is said about a finished
+  list applied by code with no new reading.
 - **Cost.** Writing the prompt is the request that decided the list before, so it is no extra one (about $0.002). Reading a "yes" is about $0.0002. The other
-  $0.13 to $0.14 is spent only after the yes. A correction costs about $0.002.
+  $0.13 to $0.14 is spent at once for a clear request, and only after the answer for an unclear one.
 - **Checked on the real mailbox data, free:** the reply says "Amount means bill rate. Date means project start date." and about 2 minutes (the two live
   runs took 114 s and 124 s). Leaving out blank emails gives 109 rows, counting "Non-Productive" and "Inactive" too gives 174, each in under a quarter of a
   second. Both live runs rebuilt give the same list as before, cell for cell.
-- **Not yet seen live:** how well the real AI writes the prompt. The tests use a scripted AI.
+- **Not yet seen live:** how well the real AI writes the prompt, and how often it finds a request unclear. The tests use a scripted AI.

@@ -1,9 +1,10 @@
-"""A list's request, said back to the user before the mailbox is read for it, as a person would: "Do you want this?".
+"""When the AI cannot tell what list the user wants, it asks, as a person would: "Do you want this?".
 
-Working out what the user wants takes the AI one small request; reading a whole mailbox for it takes many. So the first
-`collect` of a question is held (askwork.t_collect): the reply is the whole request written out by the AI, and what it is
-not sure of, in plain chat text. The user answers in the chat. The AI reads that answer (approves): a yes runs the held
-request exactly as it was shown; anything else goes back to the AI, which shows the corrected request again.
+Only then: a request it understands is read at once. Working out what the user wants takes the AI one small request;
+reading a whole mailbox for the wrong thing takes many. So a `collect` that comes with a question for the user is held
+(askwork.t_collect): the reply is the whole request written out by the AI, and what it cannot tell, in plain chat text.
+The user answers in the chat. The AI reads that answer: a yes runs the held request exactly as it was shown; anything
+else goes back to the AI, which now knows what was meant and reads the list.
 
 Also here: what a user says about a finished list that needs no new reading (whom to leave out for a missing detail, which
 of the records kept apart count after all). Code applies it to the saved sets, which stay as collect made them."""
@@ -50,6 +51,16 @@ def _lines(v: Any, most: int) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ the request, said back
+# not worth stopping for: rows with a gap are kept, and "leave those out" can be said afterwards for nothing
+_NO_DOUBT = re.compile(r"(?i)\b(?:blanks?|missing|empty|incomplete|duplicates?)\b")
+
+
+def doubts(ask: Any) -> list[str]:
+    """What the AI cannot tell from the user's words. Empty: nothing is asked and the list is read at once."""
+    qs = (_line(q, 300) for q in (ask if isinstance(ask, list) else []))
+    return [q for q in qs if q and not _NO_DOUBT.search(q)][:MAX_ASK]
+
+
 def _written(spec: "collect.Spec") -> str:
     """The request in words when the AI wrote none: from its call alone."""
     what = re.sub(r"(?i)^(?:an?|the|every|all|each)\s+", "", spec.what.strip()).rstrip(".")
@@ -82,12 +93,11 @@ def shown(args: dict, *, request: Any = None, ask: Any = None, conn: sqlite3.Con
     # what the office means by a column, when the AI's words do not say it: the usual place of a wrong list
     said = [f"{f} means {m}." for f, w in collect.said_fields(config.ASK_TERMS, spec.fields).items()
             if (m := " ".join(w)).casefold() not in text.casefold()]
-    qs = [x for x in (_line(q, 300) for q in (ask if isinstance(ask, list) else [])) if x][:MAX_ASK]
-    return {"request": " ".join([text, *said])[:MAX_REQUEST], "ask": qs, "seconds": seconds(conn, spec) if conn is not None else 0}
+    return {"request": " ".join([text, *said])[:MAX_REQUEST], "ask": doubts(ask), "seconds": seconds(conn, spec) if conn is not None else 0}
 
 
 def words(c: dict) -> str:
-    """The reply: the request as a quote, what the AI is not sure of, and how to answer."""
+    """The reply: the request as a quote, what the AI cannot tell, and how to answer."""
     secs = int(c.get("seconds") or 0)
     took = "" if secs <= 0 else " It takes less than a minute." if secs < 60 else \
         f" It takes about {round(secs / 60)} minute{'s' if round(secs / 60) != 1 else ''}."

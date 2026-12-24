@@ -214,9 +214,9 @@ as our own local implementation.
   refuses. Any output format is available, including PDF. The AI-usage bar stays, and history is kept.
 - Tables have S.No first. Clicking a row opens only that row's own email, in a new tab. There is no "Sources"
   list under answers and no "Temporary" badge. There is no explainer text.
-- Before a list is read, the AI says the request back as a clear prompt and asks "do you want this?" in the chat, with what it is not sure of
-  (such as whether people with missing details stay). A yes sends it; anything else is a correction, and it asks again (owner, 2026-12-24).
-  Plain chat text like ChatGPT: no cards, forms, tick boxes or lists of ready requests ("i want like gpt styles").
+- When the AI cannot tell what the user wants, and only then ("u should not ask everytime", owner, 2026-12-24), it says the request back as a
+  clear prompt and asks "do you want this?" in the chat. A yes sends it; anything else is the correction. A clear request is answered at once. Plain
+  chat text like ChatGPT: no cards, forms, tick boxes or lists of ready requests ("i want like gpt styles").
 
 ## 6. Limits on the build
 

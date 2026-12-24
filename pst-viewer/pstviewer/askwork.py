@@ -173,7 +173,7 @@ class AgentWork:
     """The tools of one ask, over the chat's workspace and the session's memory."""
 
     brief: dict | None = None       # the request shown to the user for a yes (askbrief.shown): the ask ends with it
-    confirm_list = False            # the first list of this question is said back to the user before it is read
+    confirm_list = False            # the page can ask the user what an unclear list should be (askbrief)
 
     def __init__(self, *, session_dir: Path, ask_dir: Path, ask: str, chat: str, conn, masker,
                  call: Callable | None, cpt: float, tz_min: int, today, room_tokens: int, result_chars: int,
@@ -652,7 +652,7 @@ class AgentWork:
         args = dict(args)
         written, open_ = args.pop("request", None), args.pop("ask", None)
         said = {k: args.pop(k) for k in ("must_have", "include") if k in args}      # about the list, not its reading
-        if self._confirm_first(args):
+        if self._ask_back(args, open_):
             held = askbrief.shown(args, request=written, ask=open_, conn=self.conn)
             if held is not None:            # (a call collect cannot run is told to the AI below, never shown)
                 self.brief = held
@@ -747,10 +747,10 @@ class AgentWork:
         self.remember_step("collect", args, {"text": text, "result": name, "coverage": cov}, preview=text)
         return text
 
-    def _confirm_first(self, args: dict) -> bool:
-        """Whether this list is said back to the user before it is read: the first one of a question, not one this chat
-        has read already (the same call again costs nothing)."""
-        if not self.confirm_list or args.get("continue") is True:
+    def _ask_back(self, args: dict, ask: Any) -> bool:
+        """Whether the user is asked before this list is read: only when the AI cannot tell what they want, and never
+        about a list this chat has read already (the same call again costs nothing)."""
+        if not self.confirm_list or args.get("continue") is True or not askbrief.doubts(ask):
             return False
         try:
             return not agentadapters.load_collect().read_before(self.session_dir, self.chat, args)

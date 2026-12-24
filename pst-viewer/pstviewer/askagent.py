@@ -337,14 +337,13 @@ def _work_functions() -> tuple:
                        "event is also saved one row each; continue: true resumes the same spec where it stopped; "
                        "scope: read only spreadsheets or only emails; must_have: fields a row must have to be listed "
                        "and include: keys of kept-apart records that count too (both only when the user says so). "
-                       "Before a list is read the app shows the user request and ask and waits for their yes, so never "
-                       "ask in words yourself. request: their whole request as the clear prompt they would have liked to "
-                       "write, in their language: which records count, every column and what it means, one row per what, "
-                       "the file they want; add no condition they did not set. ask: at most 2 short questions about "
-                       "what their words, the OFFICE TERMS and this chat leave open, each with what you will do if they "
-                       "just say yes; whether rows with something missing stay is one of them, unless they said so. "
-                       "When your last reply was such a request and they change something in it, call collect again "
-                       "with the whole corrected request.",
+                       "ask: leave it out, and the list is read at once: do that whenever their words, the OFFICE TERMS "
+                       "or this chat tell you what they want, or one reading is clearly the likely one (typos, short or "
+                       "rough words are no reason to ask; rows with something missing are kept, never ask that). Only "
+                       "when you cannot tell what they want, because two readings would give different lists: ask is "
+                       "that one question (at most 2), with what you will do if they just say yes, and request is their "
+                       "whole request as the clear prompt they would have liked to write, in their language. The app then "
+                       "shows both and waits for their answer; once they have answered, do not ask again.",
             {"what": text, "fields": names, "query": text, "match_on": names, "one_per": text, "event_on": names,
              "request": text, "ask": names, "must_have": names, "include": names,
              "contact": {"type": "object", "properties": {"name": text, "email": text, "phone": text}},

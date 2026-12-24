@@ -875,8 +875,8 @@ class Manager:
         answered by, already decided (no PLAN call; kept before it is queued). A directory ask returned in state
         "searching" is built by the caller with build_directory (the index is ready). `tz_min` is the user's time
         zone (minutes east of UTC): email dates in the answer are days of that zone. `depth` "deep" reads every
-        conversation of the mailbox, not only those the search finds ("moderate"). `ask_first`: a list this question
-        needs is said back to the user before it is read (askbrief)."""
+        conversation of the mailbox, not only those the search finds ("moderate"). `ask_first`: the user can be
+        asked what an unclear list should be before it is read (askbrief)."""
         if kind != "question" and kind not in askstore.STATIC_KINDS:
             raise SessionError("Unknown kind of question.", 400)
         request = (request or "").strip()

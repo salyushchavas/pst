@@ -51,9 +51,10 @@ def visit(page, base: str, shots: Path | None, key: str) -> dict:
         res[f"boxes{n + 1}"] = turn.locator("input, fieldset, select, textarea, details:not(.chat-more-fmt)").count()
         res[f"files{n + 1}"] = turn.locator("a[download]").count()
 
-    say(0, "list every pupil who was enrolled, name email school fee", "Do you want this?")
-    say(1, "no only northwind", "at Northwind")
-    say(2, "yes", "Omar Haddad")
+    say(0, "pupils list", "Do you want this?")
+    say(1, "yes", "Omar Haddad")
+    page.click(".chat-composer .chat-new")
+    say(2, "list every pupil who was enrolled, name email school fee", "Omar Haddad")
     res["overflow"] = page.evaluate("() => { const s = document.querySelector('.chat-scroll'); return s.scrollWidth - s.clientWidth; }")
     return res
 

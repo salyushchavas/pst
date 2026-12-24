@@ -50,13 +50,13 @@ def found():
             server.wait(5)
 
 
-def test_the_chat_asks_is_corrected_and_runs_on_a_yes(found):
+def test_the_chat_asks_only_what_is_unclear_and_runs_on_a_yes(found):
     assert found["errors"] == []
     for key in ("light1440", "dark375"):
         r = found[key]
         assert r["start"] == "What do you need from this mailbox?"                       # nothing else on the empty chat
         assert "Do you want this?" in r["turn1"] and "at a school" in r["turn1"]
-        assert "Do you want this?" in r["turn2"] and "at Northwind" in r["turn2"]
-        assert "Here are the pupils" in r["turn3"] and "Omar Haddad" in r["turn3"]
+        for turn in (r["turn2"], r["turn3"]):                                          # after a yes; and a clear request, at once
+            assert "Here are the pupils" in turn and "Omar Haddad" in turn and "Do you want this?" not in turn
         assert [r["boxes1"], r["boxes2"], r["boxes3"]] == [0, 0, 0]                       # plain chat: no form in it
-        assert [r["files1"], r["files2"]] == [0, 0] and r["files3"] > 0 and r["overflow"] == 0
+        assert r["files1"] == 0 and r["files2"] > 0 and r["files3"] > 0 and r["overflow"] == 0

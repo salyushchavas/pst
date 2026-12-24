@@ -1,5 +1,5 @@
-"""A list's request is said back to the user before the mailbox is read ("Do you want this?"), as a person would in a chat:
-a yes runs it as shown, anything else is corrected and shown again (askbrief). Through the real routes and Manager, over
+"""When the AI cannot tell what list is wanted it asks in the chat before reading ("Do you want this?"): a yes runs it as
+shown, anything else is taken as the correction and runs. A request it understands is never asked back (askbrief). Through the real routes and Manager, over
 a made-up mailbox, with a scripted AI: no cost."""
 import secrets
 import shutil
@@ -24,8 +24,8 @@ FIELDS = ["Name", "Email", "School", "Fee"]
 CALL = {"step": "collect", "what": "a pupil who was enrolled", "fields": FIELDS, "query": "", "match_on": ["Name"],
         "one_per": "Name", "scope": {"sheets": True, "emails": False}}
 GOOD = "List every pupil who was enrolled at a school. Show Name, Email, School and Fee, one row for each pupil."
-KEEP = "Should pupils with no email or fee stay in the list? I will keep them."
-ASKED = {"request": GOOD, "ask": [KEEP]}
+DOUBT = "Do pupils who only took a trial lesson count? I will leave them out."
+ASKED = {"request": GOOD, "ask": [DOUBT]}
 YES, NO = {"approves": True}, {"approves": False}
 WORDS = {"content": "Here are the pupils."}
 ROWS = [["Dana Whitfield", "dana@example.com", "Northwind", "50", "Active"],
@@ -90,10 +90,19 @@ def _tables(a):
 
 
 # ------------------------------------------------------------------------------------------------ the chat
-def test_the_good_prompt_is_said_back_and_a_yes_runs_it(chat):
+def test_a_request_the_ai_understands_is_never_asked_back(chat):
+    c = chat(CALL, WORDS)
+    a = c.say(Q)
+    assert a["answer"]["text"] == "Here are the pupils." and c.rows(a) == EVERYONE and len(c.agent.requests) == 2
+    # whether rows with gaps stay is no doubt: they stay, and can be left out afterwards for nothing
+    c = chat({**CALL, "request": GOOD, "ask": ["Should pupils with a missing fee stay? I will keep them.", " "]}, WORDS)
+    assert c.rows(c.say(Q)) == EVERYONE
+
+
+def test_when_it_cannot_tell_it_shows_the_good_prompt_and_a_yes_runs_it(chat):
     c = chat({**CALL, **ASKED}, YES, WORDS)
     a = c.say(Q)
-    assert a["answer"]["text"] == f"**Do you want this?**\n\n> {GOOD}\n\n{KEEP}\n\nSay yes and I will get it, or tell me what to change. " \
+    assert a["answer"]["text"] == f"**Do you want this?**\n\n> {GOOD}\n\n{DOUBT}\n\nSay yes and I will get it, or tell me what to change. " \
         "It takes less than a minute."
     assert a["state"] == "done" and a["answer"]["brief"]["request"] == GOOD and not _tables(a) and c.ai.requests == [] and len(c.agent.requests) == 1      # nothing read yet
 
@@ -110,22 +119,20 @@ def test_the_good_prompt_is_said_back_and_a_yes_runs_it(chat):
     assert "List every pupil who was enrolled at a school" in r.text and "haan" not in r.text
 
 
-def test_a_correction_is_written_into_the_prompt_and_asked_again(chat):
-    better = "List every pupil who was enrolled at Northwind. Show Name, Email, School and Fee, one row for each pupil."
-    c = chat({**CALL, **ASKED}, NO, {**CALL, "what": "a pupil enrolled at Northwind", "request": better, "ask": []}, YES, WORDS)
+def test_a_correction_runs_and_is_not_asked_about_again(chat):
+    # (the AI brings a question again: the user has answered once, so it is not asked)
+    c = chat({**CALL, **ASKED}, NO, {**CALL, "what": "a pupil enrolled at Northwind", **ASKED}, WORDS)
     c.say(Q)
     a = c.say("no only northwind")
-    assert better in a["answer"]["text"] and "Do you want this?" in a["answer"]["text"] and not _tables(a) and c.ai.requests == []
     assert GOOD in c.agent.requests[2].user and "no only northwind" in c.agent.requests[2].user        # it corrects what it showed
-    a = c.say("ok")
-    assert _tables(a) and "a pupil enrolled at Northwind" in c.ai.requests[0].user and better in c.ai.requests[0].user
+    assert _tables(a) and a["answer"]["text"] == "Here are the pupils."
+    assert "a pupil enrolled at Northwind" in c.ai.requests[0].user and "no only northwind" in c.ai.requests[0].user
 
 
 def test_who_to_leave_out_is_said_in_the_chat_and_done_by_code(chat):
-    c = chat({**CALL, **ASKED}, NO, {**CALL, **ASKED, "must_have": ["Email", "fee"]}, YES, WORDS,
+    c = chat({**CALL, **ASKED, "must_have": ["Email", "fee"]}, YES, WORDS,
              {**CALL, "include": ["is:not paying", "nonsense"]}, {"content": "Added."})
-    c.say(Q)
-    c.say("leave out the ones with no email or fee")
+    c.say(Q + ", leave out the ones with no email or fee")
     a = c.say("yes")
     assert c.rows(a) == ["Dana Whitfield"]                                       # "N/A" is no fee
     main = next(iter(_tables(a)))
@@ -145,14 +152,14 @@ def test_a_new_question_under_it_is_simply_answered(chat):
 
 
 def test_what_needs_no_list_is_never_asked_back(chat, monkeypatch):
-    c = chat({"content": "Hello."}, CALL, WORDS)
+    c = chat({"content": "Hello."}, {**CALL, **ASKED}, WORDS)
     assert c.say("hi")["answer"]["text"] == "Hello."
     monkeypatch.setattr(config, "ASK_CONFIRM", False)
     assert _tables(c.say(Q))                                                       # turned off: read at once, as before
 
 
 def test_a_page_that_does_not_ask_first_reads_at_once(chat):
-    c = chat(CALL, WORDS)
+    c = chat({**CALL, **ASKED}, WORDS)
     assert _tables(c.say(Q, ask_first=False))
 
 

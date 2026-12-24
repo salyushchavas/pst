@@ -4350,7 +4350,7 @@
     async ask(text, { shown = "", from = null } = {}) {
       // The time zone lets email dates show the day the user's calendar shows (an evening email is not tomorrow).
       // There is no depth choice: the AI decides how much to read, and a big step shows its cost first.
-      // ask_first: before a list is read, the AI says the request back ("Do you want this?") and waits for a yes.
+      // ask_first: when the AI cannot tell what list is wanted, it asks ("Do you want this?") before reading for it.
       const body = { request: text, kind: "question", tz: -new Date().getTimezoneOffset(), ask_first: true };
       if (shown && shown !== text) body.shown = shown;
       if (from) body.from = from;
