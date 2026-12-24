@@ -96,6 +96,7 @@ FTS_CHARS = 20_000                   # text of one fact / entity / note put in t
 FTS_QUOTES = 3                       # evidence quotes of a fact indexed with it
 
 BRIEF_TOKENS = 1_500                 # default token budget of memory_brief
+NO_PROOF = "'s own earlier words, to be looked up again"      # beside an earlier answer: it proves nothing it says
 MIN_BRIEF_TOKENS = 120
 BRIEF_LINE = 360                     # characters of one brief line
 RECALL_LIMIT = 20
@@ -1728,8 +1729,9 @@ def source_hashes(session_dir: Path, refs: Iterable[str], *, chat: str = "") -> 
                 if ix is not None:
                     _, blob, tab, seg, row = ref.split(":")
                     try:
-                        r = ix.execute("SELECT cells FROM sheet_rows WHERE blob=? AND tab=? AND seg=? AND row_no=?",
-                                       (blob, int(tab), int(seg), int(row))).fetchone()
+                        # a newer index may cut a sheet into its tables elsewhere: the row's own number stays
+                        r = ix.execute("SELECT cells FROM sheet_rows WHERE blob=? AND tab=? AND row_no=? ORDER BY seg=? DESC LIMIT 1",
+                                       (blob, int(tab), int(row), int(seg))).fetchone()
                     except sqlite3.Error:
                         r = None
                     if r is not None:
@@ -2040,7 +2042,7 @@ class Memory:
                 return None
             refs = [f"result:{x}" for x in t.refs.get("results", [])] + [
                 f"{k}:{x}" for k, v in t.refs.items() if k != "results" for x in v]
-            return Hit("turn", t.ref, score, _clip(f"{t.role} (ask {t.ask}): {snippet or t.text}", BRIEF_LINE),
+            return Hit("turn", t.ref, score, _clip(f"{t.role}{NO_PROOF if t.role == 'assistant' else ''} (ask {t.ask}): {snippet or t.text}", BRIEF_LINE),
                        refs[:10], chat or "")
         if layer == "result":
             r = cm.conn.execute("SELECT name, title, columns, n_rows FROM results WHERE id=? AND state IN "
@@ -2167,7 +2169,7 @@ class Memory:
         if recent:
             if add("Recent in this chat:"):
                 for t in recent:
-                    if add(f"- [{t.ref}] {t.role}: {_clip(t.text, 200)}", t.ref):
+                    if add(f"- [{t.ref}] {t.role}{NO_PROOF if t.role == 'assistant' else ''}: {_clip(t.text, 200)}", t.ref):
                         shown.add(t.ref)
         relevant = [h for h in hits if h.id not in shown]
         if relevant and add("Relevant to this message:"):

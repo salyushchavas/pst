@@ -5018,6 +5018,9 @@
         if (view.restore) requestAnimationFrame(() => view.restore());
         return view.node;
       };
+      // a list whose reading ended early says so by itself, before anything the AI wrote of it (askwork._unfinished)
+      const short = Object.values(blocks.tables || {}).map((b) => b && b.unfinished).filter(Boolean);
+      if (short.length && ASK_FINAL.has(state)) out.push(...[...new Set(short)].map((t) => h("p", { class: "chat-stats chat-check" }, String(t))));
       for (const part of askV2Parts(ans.text)) {
         if (part.text === undefined) out.push(ASK_V2_KINDS[part.type] ? block(part.type, part.id) : null);
         else if (part.text.trim()) out.push(...askAgentNodes(Object.assign({}, ans, { text: part.text, sources: ans.sources || [] }), this.base()));
@@ -5030,6 +5033,9 @@
       const unproved = askNumbersNote(ans);
       if (unproved && ASK_FINAL.has(state)) out.push(unproved);
       if (ASK_FINAL.has(state)) out.push(...askUnsettledNotes(ans));
+      if (ans.checks && Array.isArray(ans.checks.signs_not_in_results) && ans.checks.signs_not_in_results.length && ASK_FINAL.has(state)) {
+        out.push(h("p", { class: "chat-stats chat-check" }, `Nothing Ask read gives a currency for ${ans.checks.signs_not_in_results.join(", ")}: check the source.`));
+      }
       // the AI answered because it had used every lookup this question allows (askagent: out_of_steps)
       if (ans.checks && ans.checks.out_of_steps && ASK_FINAL.has(state)) {
         out.push(h("p", { class: "chat-stats chat-check" }, "Ask used every lookup it has for one question, so this answer may leave something out. "

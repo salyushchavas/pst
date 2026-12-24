@@ -137,7 +137,7 @@ def test_who_to_leave_out_is_said_in_the_chat_and_done_by_code(chat):
     assert c.rows(a) == ["Dana Whitfield"]                                       # "N/A" is no fee
     main = next(iter(_tables(a)))
     assert "2 left out for having no Email or no Fee" in _tables(a)[main]["note"]
-    assert "2 left out" in c.agent.requests[-1].user and 'marked "Non-Paying", "Un-Paying" = is:not paying' in c.agent.requests[-1].user
+    assert "2 left out" in c.agent.requests[-1].user and "\"marked 'Non-Paying', 'Un-Paying'\" = is:not paying" in c.agent.requests[-1].user
     # later in the chat: the same list with others counted too. Nothing is read again, so nothing is asked first
     n = len(c.ai.requests)
     a = c.say("the non paying ones count too")

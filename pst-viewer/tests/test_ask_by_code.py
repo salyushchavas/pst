@@ -167,10 +167,10 @@ def _loop(conn, *answers):
 
 
 def test_the_ai_is_told_once_and_only_the_value_is_put_right(conn):
-    wrong, right = "Contoso, $8, 02/19/2024 [#].", "Contoso, $75, 02/19/2024 [#]."
+    wrong, right = "Contoso, 8 an hour, 02/19/2024 [#].", "Contoso, 75 an hour, 02/19/2024 [#]."      # the sheet gives no currency
     final, reqs = _loop(conn, wrong, right)
     said = reqs[-1].turns[-1]["content"] if reqs[-1].turns else reqs[-1].user
-    assert "$75" in final.text and "Bill Rate: 75, not 8" in said and "change nothing else" in said and reqs[-1].tool_choice == "none"
-    assert "$8" in _loop(conn, wrong, wrong)[0].text        # what it keeps to is its answer
+    assert "75 an hour" in final.text and "Bill Rate: 75, not 8" in said and "change nothing else" in said and reqs[-1].tool_choice == "none"
+    assert ", 8 an hour" in _loop(conn, wrong, wrong)[0].text        # what it keeps to is its answer
     n = len(reqs)
     assert len(_loop(conn, right)[1]) == n - 1              # a right answer costs nothing more

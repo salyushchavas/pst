@@ -404,15 +404,15 @@ def test_a_snippet_from_a_replys_quoted_original_says_it_is_quoted(indexed_small
     assert all("[differs: lacks " in ln for ln in near.split("\n") if ln.startswith("#"))
     rows = {int(m.group(1)): m.group(0) for m in re.finditer(r"^#(\d+) \|.*$", out, re.M)}
     assert len(rows) == 3 and reply in rows
-    assert "“[quoted earlier text] …" in rows[reply] and "$68/hr C2C" in rows[reply]
+    assert re.search(r"“\[quoted earlier text, of 2024-02-\d\d\] …", rows[reply]) and "$68/hr C2C" in rows[reply]
     # the submission itself, and the reply whose own text says C2C ("Billing … at $68/hr C2C"): no mark
     for i, ln in rows.items():
         if i != reply:
-            assert "[quoted earlier text]" not in ln and "$68/hr C2C" in ln, ln
+            assert "[quoted earlier text" not in ln and "$68/hr C2C" in ln, ln
     # the same reply found by a word of its own: its own text, no mark
     own = box.run(_act("search", query='interview "Nikhil Varmaan"'))
     line = next(ln for ln in own.split("\n") if ln.startswith(f"#{reply} |"))
-    assert "Interview scheduled" in line and "[quoted earlier text]" not in line
+    assert "Interview scheduled" in line and "[quoted earlier text" not in line
 
 
 def test_every_snippet_says_when_it_is_quoted(indexed_small):
@@ -425,7 +425,7 @@ def test_every_snippet_says_when_it_is_quoted(indexed_small):
         own, quoted = textutil.split_quoted(askagent._body(r))
         for hit in ("C2C", "Rate", "Hi", ""):
             snip = box._snippet(r, hit)
-            if snip.startswith("[quoted earlier text]"):
+            if snip.startswith("[quoted earlier text"):
                 marked += 1
                 assert quoted.strip()
             elif own.strip():
@@ -548,7 +548,7 @@ def test_which_candidates_we_submitted_is_whole_in_two_steps_on_the_free_plan(in
 def test_brief_is_a_search_argument_and_said_in_system(indexed_small):
     fns = {f["function"]["name"]: f["function"]["parameters"]["properties"] for f in askagent.functions()}
     assert fns["search"]["brief"] == {"type": "boolean"}
-    assert "A list of what subject lines name (submissions, requirements): search with brief true." in _system()
+    assert "A list of what subject lines name (orders, requests): search with brief true." in _system()
     box = _box(indexed_small, paid=True)
     out = box.run(_act("search", query="submission year:2024 -is:reply", brief="true"))
     assert out.startswith("34 emails match, 2024-01-01 to 2024-12-31, the newest first; brief rows")

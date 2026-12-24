@@ -205,9 +205,9 @@ def test_requirement_emails_are_counted_as_emails_without_their_replies(indexed_
     """r2-ai-pov-9: SYSTEM forbade count for requirements outright; an email count by sender, originals only
     (-is:reply), is the ranking, said as emails."""
     s = " ".join(askagent.SYSTEM.split())
-    assert 'say "N requirement emails"' in s and "-is:reply" in s
-    # r3-ai-pov-5 (updated): a submission is one email too, said as "N submission emails"
-    assert "People and placements run over several emails: read and count the different ones" in s
+    # (updated: the rule is said without one trade's words, and holds for orders, requests and submissions alike)
+    assert "A thing sent in one email each" in s and 'say "N order emails"' in s and "-is:reply" in s
+    assert "People and projects run over several emails: read and count the different ones" in s
     box = _box(indexed_small)
     # r3-ai-pov-13 (updated): is:reply is RE: only; a forward (FW:, Fwd:) is is:forward, so -is:reply keeps it
     replies = box.conn.execute(

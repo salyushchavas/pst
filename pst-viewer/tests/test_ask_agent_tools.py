@@ -5,6 +5,7 @@ it can act on, never an ask that fails. Synthetic mailbox only (owner dana@acmet
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from datetime import date
@@ -113,7 +114,8 @@ def test_every_search_snippet_holds_only_what_the_masked_email_holds(indexed_sma
             if not m or m.group(2).startswith("(the same words as #"):
                 continue
             masked = Masker().mask(textutil.clean_text(units.email_body(rows[int(m.group(1))])))
-            assert set(re.findall(r"\d+", m.group(2))) <= set(re.findall(r"\d+", masked)), line
+            said = re.sub(r"\[quoted earlier text, of \d{4}-\d\d-\d\d\]", "", m.group(2))      # the app's mark, with that text's day
+            assert set(re.findall(r"\d+", said)) <= set(re.findall(r"\d+", masked)), line
 
 
 # ---------------------------------------------------------------------------------------------- attached emails
@@ -379,7 +381,7 @@ def test_the_head_total_is_counts_total_and_names_our_company(indexed_small):
     assert stats["n_items"] == _total(box, "")
     text = askagent.head("which vendor sent the most?", TODAY, "dana@acmetalent.test", stats)
     assert f"Mailbox: {_total(box, ''):,} emails from " in text
-    assert "Our company: acmetalent.test (its people are colleagues, never a vendor or client)." in text
+    assert "Our company: acmetalent.test (its people are colleagues, never an outside party)." in text
     assert "(our company)" in box.run(_act("count", query="is:received", group_by="sender_domain"))
 
 
@@ -558,21 +560,27 @@ def test_count_is_said_to_count_emails_never_people_or_events():
     # r2-ai-pov-9: emails about a thing sent once each (a requirement) are counted as emails and said so; people,
     # placements and submissions are read and counted
     # r3-ai-pov-5 (updated): a submission is one email, counted and said as "N submission emails"
-    assert "exact numbers of EMAILS" in s and "People and placements run over several emails" in s
-    assert '"N submission emails"' in s
-    assert 'say "N requirement emails"' in s and "-is:reply" in s
+    # 2026-12-24: the same rule in words of no business (the app is for any mailbox)
+    assert "exact numbers of EMAILS" in s and "People and projects run over several emails" in s
+    assert 'say "N order emails"' in s and "-is:reply" in s
     assert "ask the next page; else say what it covers" in s
 
 
-def test_the_syntax_lines_say_the_words_and_days_staff_use():
-    """ai-pov-21: no staffing vocabulary and no rule for "this week", so "placed year:2024" found 0 emails."""
+def test_the_syntax_lines_say_to_join_words_and_the_days_staff_use():
+    """ai-pov-21: no rule for joining the words a thing is said in and none for "this week", so "placed year:2024" found 0 emails."""
     s = " ".join(askagent.SYSTEM.split())
-    # r3-ai-pov-5 (updated): the words staffing emails use ("start date confirmed", "accepted the offer"), and
-    # "req" as that word only (req* finds requests, required)
-    assert "placed OR onboard OR joined OR joining OR start OR" in s and 'requirement OR "req"' in s
+    assert 'Join the words a thing is said in with OR: invoice OR bill OR "amount due"' in s
     assert "Today, this week, last month: from Today" in s
     for f in ("to:x (any recipient)", "cc:x (Cc only)", "has:resume", "is:unanswered", "type:calendar"):
         assert f in s
+
+
+@pytest.mark.parametrize("paid", [True, False])
+def test_the_ai_is_told_of_no_business(paid):
+    """The app answers for any office's mailbox: an office's own words come from its owner's terms, never from the prompt or the tools."""
+    size = askagent.sizes(paid, 250_000 if paid else 8_000, 8_000)
+    said = askagent.system(size) + json.dumps(askagent.functions(size))
+    assert not re.findall(r"(?i)\b(?:staffing|vendor|placement|submission|recruiter|consultant|bill rate|pay rate|payroll|requirement)s?\b", said)
 
 
 def test_the_functions_take_the_new_arguments_and_stay_the_same_bytes():

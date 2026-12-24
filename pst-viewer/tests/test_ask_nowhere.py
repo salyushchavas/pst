@@ -100,7 +100,7 @@ def test_our_company_is_named_as_its_people_sign(conn, monkeypatch):
     monkeypatch.setattr(box, "_own", ["northwind.test"])
     assert box._own_names() == ["Northwind Traders LLC"]
     said = askagent.head("q", __import__("datetime").date(2024, 4, 1), "", {"own_domains": ["northwind.test"], "own_names": box._own_names()})
-    assert "Our company: Northwind Traders LLC, northwind.test" in said and "never the vendor" in said
+    assert 'Our company: "Northwind Traders LLC", northwind.test' in said and "never the company the email speaks of" in said
     monkeypatch.setattr(box, "_own", ["nw.test"])
     assert box._own_names() == []               # too short to be told from other words
     assert "that name under an email" not in askagent.head("q", __import__("datetime").date(2024, 4, 1), "", {"own_domains": ["nw.test"]})

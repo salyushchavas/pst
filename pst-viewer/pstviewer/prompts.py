@@ -431,6 +431,16 @@ def _plain(text: str, limit: int, *, one_line: bool = True) -> str:
     return text.strip()[:limit]
 
 
+def quoted(value: object, limit: int = 60) -> str:
+    """A name or value from the mailbox or a file for one of the app's own notes, which stand outside the DATA fence: in quotes, on
+    one line, short, with nothing that could close a fence or pass for a note. Whoever sends an email chooses those words."""
+    text = _INVISIBLE.sub("", str(value if value is not None else ""))
+    text = re.sub(r"[\x00-\x1f<>\[\]{}`\uff1c\uff1e]", " ", text)
+    text = re.sub(_letters("app") + r"[\s_.:-]*" + _letters("note"), "app-note", text)
+    text = " ".join(text.split())
+    return '"' + (text[:limit - 1] + "…" if len(text) > limit else text).replace('"', "'") + '"'
+
+
 def fenced_text(text: str, limit: int) -> str:
     """What the user typed (or the chat before it), for inside a "<<<" … ">>>" block of a prompt: every character
     as typed (a pasted ">>> print(1)", "a >>> b", "<<<"), except a line that is only a fence's own mark, which would

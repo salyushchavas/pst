@@ -16,17 +16,20 @@ fetch, the memory brief, collect's and read_all's text. Logs carry counts and id
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from . import (agentadapters, askbrief, askreadall, askrules, charts, chatmemory, comparing, config, indexdb, memory, readability, tablecheck,
+from . import (agentadapters, askbrief, askreadall, askrules, charts, chatmemory, comparing, config, indexdb, memory, prompts, readability, tablecheck,
                units, workspace)
 from .aitypes import AuthFailed, ProviderUnavailable, QuotaExhausted, Stopped, TlsFailed
+from .values import plain_number
 
 log = logging.getLogger("pstviewer.askwork")
 
@@ -55,6 +58,8 @@ MAX_FILE_BYTES = 512 * 1024 * 1024
 BRIEF_TOKENS = 1500
 FETCH_CHARS = 6000
 BLOCKS_KEY = "agent_blocks"
+PAUSED = "Paused so that another question can be answered: it goes on from where it is."
+APPROVED_SHARE = 1.25               # a reading the user agreed to may use this much of the tokens it was said to take, then it stops and says so
 AUTO_SPENT_KEY = "agent_auto_tokens"     # the question's running total past which read_all and collect ask first
 PENDING_KEY = "agent_pending"
 SEQ_KEY = "agent_mem_seq"
@@ -179,7 +184,7 @@ class AgentWork:
     def __init__(self, *, session_dir: Path, ask_dir: Path, ask: str, chat: str, conn, masker,
                  call: Callable | None, cpt: float, tz_min: int, today, room_tokens: int, result_chars: int,
                  get: Callable[[str, Any], Any], put: Callable[[str, Any], None],
-                 should_stop: Callable[[], bool] = lambda: False,
+                 should_stop: Callable[[], bool] = lambda: False, should_pause: Callable[[], bool] = lambda: False,
                  progress: Callable[..., None] | None = None, tpm: int = 0, approved: dict | None = None,
                  where: Callable[[str], tuple[str, list]] | None = None, debug: bool = False,
                  call_parallel: Callable | None = None, parallel: int = 1, request_tokens: int = 0,
@@ -205,10 +210,12 @@ class AgentWork:
         self.result_chars = max(2000, int(result_chars))
         self.get, self.put = get, put
         self.should_stop = should_stop
+        self.should_pause = should_pause    # another question waits its turn: a long read ends after its batch and goes on later
         self.progress = progress
         self.tpm = int(tpm or 0)
         self.request_tokens = max(0, int(request_tokens or 0))   # the per-request limit collect sizes to (0: none)
         self.approved = approved            # the pending call the user pressed Continue for (run past the budget)
+        self.approved_left: int | None = None       # what is left of it when it paused for another question
         self.where = where
         self.nowhere: Callable[[str], str] | None = None    # Mailbox._nowhere: which words the mailbox writes nowhere
         self.app: list[str] = []            # APP NOTE lines for the last step (what to do with its RESULT)
@@ -338,6 +345,9 @@ class AgentWork:
                 f"${self.estimate['cost_usd']:.2f}, {mins} min). Tell the user this estimate and that Continue runs "
                 "it; answer now with what you have, and do not call it again.")
 
+    def _halted(self) -> bool:
+        return self.should_stop() or self.should_pause()
+
     def _auto_spent(self) -> int:
         """The tokens this question's read_all and collect steps spent without a Continue (one running total per
         ask, kept across its resumes): the automatic budget is per question, never per call."""
@@ -376,7 +386,7 @@ class AgentWork:
         title = _text_arg(args, "title", limit=200)
         cm = self.cm()
         inputs = self._inputs(query)
-        params = {"name": save_as, "title": title}
+        params = {"name": save_as, "title": title, **self._when_run(query)}
         if cm is not None:
             try:
                 calc = cm.find_calc("sql", query, inputs, params)
@@ -384,8 +394,9 @@ class AgentWork:
                 calc = None
             if calc is not None and calc.outputs:
                 name = str(calc.outputs[0].get("name") or "")
-                if self.ws.info(name) is not None:
+                if (info := self.ws.info(name)) is not None:
                     self._show_table_note(name)
+                    self.app += [str(n) for n in (info.stats or {}).get("notes") or []]     # what was to be said of it holds as before
                     checks = self._table_checks(name)
                     stdout = calc.stdout + ("\n" + checks if checks else "")
                     self.remember_step("sql", args, {"reused": calc.ref, "result": name}, preview=stdout)
@@ -408,14 +419,24 @@ class AgentWork:
         if name:
             self._show_table_note(name)
             self._label("Running a query…", rows=int(res.info.n_rows))
-        for note in getattr(res, "notes", None) or []:
-            self.app.append(note)               # the app's own notes on the data read (outside DATA)
-        if gone := self._literals_nowhere(query, res.info):
-            self.app.append(gone)
+        # the app's own notes on the data read (outside DATA), kept with the result for when it is used again
+        notes = [n for n in [*(getattr(res, "notes", None) or []), self._literals_nowhere(query, res.info), self._named_for_the_month(query),
+                             self._not_complete(name)] if n]
+        self.app += notes
+        if notes and name:
+            self.ws.mark(name, notes=notes)
         checks = self._table_checks(name) if name else ""
         text = res.text + ("\n" + checks if checks else "")
         self.remember_step("sql", args, {"text": text, "result": name}, preview=text)
         return text
+
+    def _when_run(self, code: str) -> dict:
+        """What else a query's or a program's result depends on: the user's time zone, and today when it asks for it."""
+        return {"tz": self.tz_min, **({"day": str(self.today)} if re.search(r"\bnow\b|\bcurrent_(?:date|time)|\btoday\b", code, re.I) else {})}
+
+    def _not_complete(self, name: str) -> str:
+        part = self.ws.unfinished(name) if name else ""
+        return f"It is made from a list that is not complete ({part}): never call its rows or totals all, and say so with any number." if part else ""
 
     def _literals_nowhere(self, query: str, info) -> str:
         """An APP NOTE for a query that keeps nothing (no row, or one row of empty values: what a SUM over no rows gives) while it
@@ -430,6 +451,38 @@ class AgentWork:
         named = {m.replace("''", "'") for m in re.findall(r"\bcell\s*\([^,()]+,[^,()]+,\s*'((?:[^']|'')+)'", query, re.I)}
         words = " ".join(re.sub(r"\\\w|[%_*?|()\[\]^$.+\\]", " ", x) for x in said if x not in named)
         return self.nowhere(words) if words.strip() else ""
+
+    def _named_for_the_month(self, query: str) -> str:
+        """An APP NOTE for a query that takes a month from file_date while files named for that month were emailed on other days: a
+        payroll of April came in September, the query kept nothing, and the AI said nobody was new in April."""
+        if not re.search(r"\bfile_date\b", query, re.I) or not indexdb.has_index(self.conn):
+            return ""
+        months = {(int(y), int(m)) for y, m in re.findall(r"(?<![<>])(?:=|\blike|\bin\s*\(|,)\s*'%?(20\d\d)-(0[1-9]|1[0-2])(?:-\d\d)?%?'", query, re.I)}
+        low = re.search(r"(?:>=?|\bbetween)\s*'(20\d\d)-(0[1-9]|1[0-2])", query, re.I)
+        high = re.search(r"(?:<=?|\band)\s*'(20\d\d)-(0[1-9]|1[0-2])(-01)?", query, re.I)
+        if low and high:                    # "since a day" alone is about when it came: no period of the data
+            a, b = (int(x.group(1)) * 12 + int(x.group(2)) - 1 for x in (low, high))
+            b -= bool(high.group(3)) and high.group(0).startswith("<") and not high.group(0).startswith("<=")
+            months |= {(k // 12, k % 12 + 1) for k in range(a, min(b, a + 24) + 1)}
+        if not months:
+            return ""
+        try:
+            files = self.conn.execute("SELECT max(a.id) AS id, a.filename AS name, min(i.date) AS sent, (SELECT group_concat(t.name, ' ; ') FROM "
+                                      "ix.sheet_tabs t WHERE t.blob = a.blob) AS tabs FROM attachments a JOIN items i ON i.id = a.item_id "
+                                      "WHERE a.blob IN (SELECT blob FROM ix.sheet_tabs) GROUP BY a.blob LIMIT 20000").fetchall()
+        except sqlite3.Error:
+            return ""
+        found = []
+        for f in files:
+            named = _months_named(f"{f['name'] or ''} ; {f['tabs'] or ''}") & months
+            if named and (int(f["sent"][:4]), int(f["sent"][5:7])) not in named:
+                found.append(f"@{f['id']} {prompts.quoted(self.mask(str(f['name'] or '')), 80)} (emailed {f['sent'][:10]})")
+        if not found:
+            return ""
+        return ("file_date is the day a file first came by email, not the period it is about. Files whose name or sheet is of the period asked, "
+                f"but emailed on other days, so not in these rows: {'; '.join(found[:8])}"
+                + (f"; and {len(found) - 8:,} more" if len(found) > 8 else "") + ". Ask again by file_name or sheet, or give two such files "
+                "to compare.")
 
     # ------------------------------------------------------------------------------------------ compare
     def _side(self, ref: str) -> comparing.Side:
@@ -636,13 +689,14 @@ class AgentWork:
         cm = self.cm()
         if cm is not None:
             try:
-                calc = cm.find_calc("python", code, inputs)
+                calc = cm.find_calc("python", code, inputs, self._when_run(code))
             except (memory.MemoryStoreError, memory.MemoryBusy):
                 calc = None
             if calc is not None:
                 names = [str(o["name"]) for o in calc.outputs if o.get("name")]
                 for n in names:
                     self._show_table_note(n)
+                self.app += list(dict.fromkeys(x for n in [*inputs, *names] if (x := self._not_complete(n))))
                 # the charts it made are made again for this ask (their specs are kept with the calculation)
                 kept = (calc.value or {}).get("charts") if isinstance(calc.value, dict) else None
                 lines = ["(The same code over the same inputs was run before: its output is reused.)\n" + calc.stdout]
@@ -654,6 +708,8 @@ class AgentWork:
         started = time.monotonic()
         out = agentadapters.run_python(self.ws, code, inputs, mask=self.mask, ask=self.ask, tz_min=self.tz_min,
                                        seconds=float(args.get("seconds") or 60), should_stop=self.should_stop)
+        if getattr(out, "note", ""):
+            self.app.append(out.note)
         lines = [self.mask(out.text)]          # masked whole again here, like every other tool's result
         names = [getattr(i, "name", "") for i in out.results if getattr(i, "name", "")]
         for n in names:
@@ -661,13 +717,14 @@ class AgentWork:
             checks = self._table_checks(n)
             if checks:
                 lines.append(f"Checks of {n}:\n{checks}")
+        self.app += list(dict.fromkeys(x for n in [*inputs, *names] if (x := self._not_complete(n))))
         specs = [dict(c) for c in out.charts if isinstance(c, dict)]
         lines += self._charts_of(specs, names)
         if not out.trusted:
             log.warning("python run %s: status channel lost; output not saved", self.ask[:6])
         if cm is not None and out.ok:
             try:
-                cm.log_calc("python", code, inputs, outputs=names, stdout=out.text, ask=self.ask,
+                cm.log_calc("python", code, inputs, outputs=names, stdout=out.text, ask=self.ask, params=self._when_run(code),
                             value={"charts": specs} if specs else None, seconds=round(time.monotonic() - started, 3))
             except (memory.MemoryStoreError, memory.MemoryBusy, memory.MemoryFull) as e:
                 log.info("calculation not logged: %s", type(e).__name__)
@@ -717,9 +774,11 @@ class AgentWork:
                 return f"{askbrief.HELD} the user is asked whether they want this first."
         approved = self._approved_for("collect", args)
         auto = int(getattr(config, "COLLECT_AUTO_TOKENS", config.AGENT_AUTO_TOKENS))
-        if approved:
+        if approved and self.approved_left:
+            budget = self.approved_left
+        elif approved:
             est = (self.get(PENDING_KEY, None) or {}).get("estimate") or {}
-            budget = max(auto, int(est.get("tokens") or 0) * 2)
+            budget = max(auto, int(int(est.get("tokens") or 0) * APPROVED_SHARE))
         else:
             # what is left of the question's automatic budget (read_all and earlier collects spent the rest)
             budget = max(1, auto - self._auto_spent())
@@ -732,7 +791,7 @@ class AgentWork:
         out = agentadapters.run_collect(args, session_dir=self.session_dir, chat=self.chat, ask=self.ask,
                                         call=self.call_parallel if par > 1 else self.call, masker=self.masker,
                                         cpt=self.cpt, today=self.today, tz_min=self.tz_min,
-                                        should_stop=self.should_stop, progress=progress, budget_tokens=budget,
+                                        should_stop=self._halted, progress=progress, budget_tokens=budget,
                                         parallel=par, call_thread_safe=par > 1,
                                         request_tokens=self.request_tokens or None,
                                         question=self._question_for_collect())
@@ -744,9 +803,14 @@ class AgentWork:
             self.remember_step("collect", args, {"error": error}, state="error")
             return f"That call could not be run: {self.mask(error)}"
         cov = dict(getattr(out, "coverage", {}) or {})
+        used = cov.get("tokens") if isinstance(cov.get("tokens"), dict) else {}
+        spent = int(used.get("in") or 0) + int(used.get("out") or 0)
         if not approved:
-            used = cov.get("tokens") if isinstance(cov.get("tokens"), dict) else {}
-            self._spend(int(used.get("in") or 0) + int(used.get("out") or 0))
+            self._spend(spent)
+        if cov.get("stopped") == "stopped" and not self.should_stop():
+            # another question's turn: what was read is kept, and this one goes on from there (askjob runs it again first)
+            self.partial, self.approved_left = "stopped", max(1, budget - spent) if approved else None
+            return PAUSED
         text = self.mask(str(getattr(out, "result_text", "") or ""))
         # a Continue (or a call again) makes a new set that replaces this run's older ones: those are no longer
         # shown, so no record appears twice in the answer or its downloads
@@ -757,6 +821,8 @@ class AgentWork:
         if self.blocks["tables"]:
             self._save_blocks()
         if name:
+            if unread_part := _unfinished(cov):
+                self.ws.mark(name, unfinished=unread_part)
             self._add_table(name, coverage=_coverage_label(cov), auto=True, note=_collect_note(out, cov, error))
             if error:
                 # one of collect's own checks failed: the set is saved and shown, and the AI is told what failed
@@ -784,7 +850,7 @@ class AgentWork:
         unread = [str(x) for x in (getattr(out, "unread_files", None) or [])]
         if unread:
             self.app.append(f"{len(unread):,} spreadsheet(s) in scope could not be read, so their rows are in no result: "
-                            f"say so in the answer, naming them ({self.mask('; '.join(unread[:5]))}"
+                            f"say so in the answer, naming them ({'; '.join(prompts.quoted(self.mask(x), 90) for x in unread[:5])}"
                             + (f"; and {len(unread) - 5:,} more" if len(unread) > 5 else "") + ").")
         left = int(getattr(out, "left", 0) or 0)
         if left and not approved:
@@ -835,11 +901,21 @@ class AgentWork:
                             f"{askbrief.told(e['must'], e['add'], c)} Give the shown number, and what was left out or added; use "
                             f"{drawn} in sql, chart and make_file.")
         if apart:
-            self.app.append(self.mask("Kept apart, by why: " + "; ".join(f"{g['n']:,} {g['label']} = {g['key']}" for g in apart[:8]) + ". If "
+            self.app.append(self.mask("Kept apart, by why: " + "; ".join(f"{g['n']:,} {prompts.quoted(g['label'], 80)} = {g['key']}" for g in apart[:8]) + ". If "
                             "the user later says some of them count, or that rows with no X go, call collect with the same what, fields and "
                             "query plus include (those keys) or must_have (those fields): it reads nothing again."))
 
     # ------------------------------------------------------------------------------------------ read_all
+    def _read_rate(self, args: dict) -> float:
+        """The characters a token this read is packed by: the one it began with, else the learned one down to its half (another
+        question's read of the same emails then mostly packs alike too)."""
+        rates = self.get("read_rates", None) or {}
+        key = hashlib.sha256(json.dumps([args.get(k) for k in ("instruction", "what", "query", "order", "attachments")], default=str).encode()).hexdigest()[:16]
+        if not isinstance(rates.get(key), (int, float)):
+            rates = {**rates, key: max(1.0, math.floor(self.cpt * 2) / 2)}
+            self.put("read_rates", rates)
+        return float(rates[key])
+
     def t_read_all(self, args: dict) -> str:
         instruction = _text_arg(args, "instruction", "what", limit=4000)
         if not instruction:
@@ -852,9 +928,11 @@ class AgentWork:
         except Exception as e:              # noqa: BLE001 - the search box's own message
             return f"The search box could not read that query ({self.mask(str(e))}). Write it another way."
         attachments = args.get("attachments") is not False
-        # packed the same way every time (no attachment left out because another read sent it): a resumed or
-        # repeated read finds each finished batch's saved note and sends only the rest
-        sc = askreadall.scope(self.conn, where, wargs, attachments=attachments, cpt=self.cpt,
+        # packed the same way every time (no attachment left out because another read sent it, and by one rate of characters a
+        # token: the learned one moves with every request): a resumed or repeated read finds each finished batch's saved note and
+        # sends only the rest
+        cpt = self._read_rate(args)
+        sc = askreadall.scope(self.conn, where, wargs, attachments=attachments, cpt=cpt,
                               room_tokens=self.room_tokens, order="newest" if args.get("order") == "newest" else "oldest")
         if not sc.units:
             from . import askagent      # askagent imports this module: read it when it is needed
@@ -871,7 +949,7 @@ class AgentWork:
         if est["tokens"] > config.AGENT_AUTO_TOKENS:
             # what is left to read: batches read before (a stopped read, the same instruction earlier) cost nothing
             done = askreadall.saved_batches(sc, instruction=instruction, session_dir=self.session_dir,
-                                            room_tokens=self.room_tokens, cpt=self.cpt)
+                                            room_tokens=self.room_tokens, cpt=cpt)
             if done:
                 est = askreadall.estimate(sc, tpm=self.tpm, done=done)
         approved = self._approved_for("read_all", args)
@@ -884,9 +962,9 @@ class AgentWork:
             return NOT_AVAILABLE
         self._label("Reading everything in scope…", emails_done=0, emails_total=len(sc.units), step="Reading emails")
         out = askreadall.run(self.conn, sc, instruction=instruction, call=self.call, mask=self.mask,
-                             session_dir=self.session_dir, chat=self.chat, ask=self.ask, cpt=self.cpt,
+                             session_dir=self.session_dir, chat=self.chat, ask=self.ask, cpt=cpt,
                              room_tokens=self.room_tokens, result_chars=self.result_chars, progress=self._label,
-                             should_stop=self.should_stop)
+                             should_stop=self._halted)
         if not approved:
             self._spend(int(out.tokens_in or 0) + int(out.tokens_out or 0))
         text = read_all_head(out, read_all_recall(self.conn, sc, query)) + "\n" + out.text
@@ -1011,7 +1089,7 @@ class AgentWork:
         if not ids:
             return "That call could not be run: fetch needs ids from the memory brief or recall."
         with memory.Memory(self.session_dir) as mem:
-            recs = mem.fetch(ids, chat=self.chat, include_forgotten=bool(args.get("include_forgotten")))
+            recs = mem.fetch(ids, chat=self.chat)
         text = self.mask(json.dumps(recs, ensure_ascii=False, default=str))
         if len(text) > min(self.result_chars, FETCH_CHARS * 4):
             text = text[:min(self.result_chars, FETCH_CHARS * 4)] + " […]"
@@ -1106,6 +1184,9 @@ class AgentWork:
                                        "flags": {k: int(flags.get(k) or 0) for k in ("by_name", "conflict",
                                                                                      "unverified")},
                                        "coverage": coverage or None, "auto": bool(auto)}
+        # said by the page and by every download; a table made from such a list is no more whole than it
+        if unfinished := self.ws.unfinished(name):
+            self.blocks["tables"][name]["unfinished"] = unfinished
         if skip:
             self.blocks["tables"][name]["skip"] = 1     # the AI's own 1, 2, 3 column: the chat's S.No stands for it
         if hide:
@@ -1355,6 +1436,34 @@ def _collect_note(out, cov: dict, error: str) -> str:
     return ("Recall: " + "; ".join(bits) + ".") if bits else ""
 
 
+def _unfinished(cov: dict) -> str:
+    """The app's own line over a list whose reading ended before everything chosen for it was read; "" for a whole one. The AI is told
+    the same, and wrote "Here are all the people" over 12 names from 10 of 733 emails."""
+    e, t = cov.get("emails") or {}, cov.get("tabs") or cov.get("tables") or {}
+    left = [int(e.get("unprocessed") or 0) + int(e.get("failed") or 0), int(t.get("unprocessed") or 0)]
+    if not any(left):
+        return ""
+    parts = [f"{int(e.get('processed') or 0):,} of the {int(e.get('processed') or 0) + left[0]:,} emails chosen for it were read"] if left[0] else []
+    if left[1]:
+        parts.append(f"{left[1]:,} spreadsheet table{'s were' if left[1] != 1 else ' was'} not read")
+    return f"This list is not complete: {' and '.join(parts)}."
+
+
+_MONTH_NAMED = re.compile(r"(?<![a-z])(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|"
+                          r"nov(?:ember)?|dec(?:ember)?)[\W_]{0,3}(20\d\d|\d\d)(?!\d)|(?<!\d)(20\d\d)[-_. ](0[1-9]|1[0-2])(?!\d)|"
+                          r"(?<!\d)(0[1-9]|1[0-2])[-_. ](20\d\d)(?!\d)", re.I)
+
+
+def _months_named(text: str) -> set[tuple[int, int]]:
+    """The months a file's or sheet's name gives: "Payroll_April'2026", "Apr-26", "2026-04", "04_2026"."""
+    out = set()
+    for word, y1, y2, m2, m3, y3 in _MONTH_NAMED.findall(text):
+        year = int(y1 or y2 or y3)
+        month = "jan feb mar apr may jun jul aug sep oct nov dec".split().index(word[:3].lower()) + 1 if word else int(m2 or m3)
+        out.add((year + 2000 if year < 100 else year, month))
+    return out
+
+
 def _coverage_label(cov: dict) -> str:
     """collect's coverage as one line ("Read 1,640 rows in 21 spreadsheet tables and 185 of 185 matching emails"):
     its own label when it gives one; never "complete"."""
@@ -1379,7 +1488,7 @@ def _cell(v: Any) -> str:
     if isinstance(v, bool):
         return "TRUE" if v else "FALSE"
     if isinstance(v, float):
-        return str(int(v)) if v.is_integer() and abs(v) < 1e15 else repr(v)
+        return str(int(v)) if v.is_integer() and abs(v) < 1e15 else plain_number(v)
     if isinstance(v, (bytes, bytearray)):
         return f"[{len(v):,} bytes]"
     return str(v)

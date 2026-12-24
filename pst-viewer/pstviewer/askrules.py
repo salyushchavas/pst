@@ -23,8 +23,11 @@ CHANGED = "rules_changed"       # {"add": [...], "drop": [...]}: what this ask's
 # Sentences of their own: the terms are read sentence by sentence, and a field's first explanation is the one used
 # (collect.standing_rules, collect.said_fields), so the newest rule stands first and the office's terms last.
 HEAD = "The user's own rules, the newest first (where two lines differ, the upper one holds)."
-_GLUE = frozenset("the and are was for that this these those with from not never only always mean means count counts "
-                  "counted when who what which will should must does don its into also any all here our their".split())
+_GLUE = frozenset("the and are was for that this these those with from mean means count counts counted "
+                  "when who what which will should must does don its into also any all here our their".split())
+# words that turn a rule round: the user must have typed one of the same kind ("leave out Northwind" for "Northwind never counts")
+_TURNS = (re.compile(r"\b(?:not|never|no|none|without|except|exclud\w*|omit\w*|ignor\w*|skip\w*|leav\w*|drop\w*|remov\w*|cannot|\w+n['’]?t)\b", re.I),
+          re.compile(r"\b(?:only|just|always|every|all|must|nothing but)\b", re.I))
 _OWN_WORDS = 0.75               # the least share of a rule's words the user must have typed
 
 
@@ -70,8 +73,11 @@ def _typed(word: str, typed: set[str]) -> bool:
 
 
 def users_own(rule: str, said: Iterable[str]) -> bool:
-    """Whether a rule is made of what the user typed in this chat: nearly all its words, and every number."""
-    typed, words = _words(" ".join(said)), _words(rule)
+    """Whether a rule is made of what the user typed in this chat: nearly all its words, every number, and a "not" or an "only"
+    where it has one ("show me the unpaid invoices from Northwind" is no "never show unpaid invoices from Northwind")."""
+    if any(turn.search(rule) and not turn.search(" ".join(said)) for turn in _TURNS):
+        return False
+    typed, words = _words(" ".join(said)), _words(_TURNS[1].sub(" ", _TURNS[0].sub(" ", rule)))
     held = {w for w in words if _typed(w, typed)}
     return bool(words) and len(held) >= _OWN_WORDS * len(words) and not any(
         any(c.isdigit() for c in w) for w in words - held)

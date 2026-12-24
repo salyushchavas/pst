@@ -61,7 +61,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from . import config, filerows, indexdb, textutil, values
+from . import config, filerows, indexdb, prompts, textutil, values
 from .mask import column_token, mask_row
 
 log = logging.getLogger("pstviewer.workspace")
@@ -623,6 +623,21 @@ class Workspace:
         return [_info(r) for r in self.conn.execute(
             f"SELECT {_INFO_COLS} FROM results WHERE state IN ('ok','truncated') ORDER BY id")]
 
+    def mark(self, name: str, **facts) -> None:
+        """Adds facts to what a saved result knows of itself (its stats)."""
+        info = self.info(name)
+        if info is not None:
+            with self.conn:
+                self.conn.execute("UPDATE results SET stats=? WHERE id=?", (json.dumps({**(info.stats or {}), **facts}, default=str), info.id))
+
+    def unfinished(self, name: str, depth: int = 6) -> str:
+        """The line of a list whose reading ended early, also for a result made from it; "" for whole ones."""
+        info = self.info(name)
+        if info is None or depth <= 0:
+            return ""
+        own = (info.stats or {}).get("unfinished")
+        return str(own) if own else next((x for p in info.parents if (x := self.unfinished(p, depth - 1))), "")
+
     def info(self, name: str) -> ResultInfo | None:
         r = self.conn.execute(f"SELECT {_INFO_COLS} FROM results WHERE name=? AND state IN ('ok','truncated')",
                               (str(name or "").lower(),)).fetchone()
@@ -993,7 +1008,7 @@ class ResultWriter:
                 self.counts["rows_too_wide"] = self.counts.get("rows_too_wide", 0) + 1
                 self.counts["values_cut"] = self.counts.get("values_cut", 0) + lost
             row = row[:self._width]
-        vals = [v if type(v) in _PLAIN or (type(v) is int and -_BIG <= v < _BIG) else _storable(v) for v in row]
+        vals = [_quiet(v) if type(v) is float else v if type(v) in _PLAIN or (type(v) is int and -_BIG <= v < _BIG) else _storable(v) for v in row]
         if len(vals) < self._width:
             vals += [None] * (self._width - len(vals))
         if src is None:
@@ -1129,6 +1144,13 @@ _PLAIN = frozenset((str, float, type(None), bytes))     # stored as they are (in
 _BIG = 2 ** 63
 
 
+def _quiet(v: float) -> float:
+    """A worked-out number without a float's noise, once, as it is saved: 27.189999999999998 (a sum of cents) is 27.19 in the chat, in
+    the next query and in every file. A number written with that many digits, and an endless fraction, stay."""
+    w = float(f"{v:.13g}")
+    return w if len(repr(v)) - len(repr(w)) >= 5 else v
+
+
 def _storable(v: Any) -> Any:
     if v is None or isinstance(v, (int, float, str, bytes)):
         if isinstance(v, bool):
@@ -1166,13 +1188,14 @@ class ResultSource:
 # ------------------------------------------------------------------------------------------------ dataset views
 _ELIGIBLE = indexdb.eligible_sql("i")
 
-# every data row of every table, with how many files hold it and which of them is the newest (pick = 1)
-_EACH_ROW = """WITH f AS (SELECT a.blob AS blob, max(i.date) AS newest FROM mail.attachments a
+# every data row of every table, with how many files hold it and which of them is the newest (pick = 1): the one that FIRST came last,
+# so an old list somebody forwards again never stands above the newer one
+_EACH_ROW = """WITH f AS (SELECT a.blob AS blob, min(i.date) AS newest FROM mail.attachments a
                                     JOIN mail.items i ON i.id = a.item_id
                                     WHERE a.blob IN (SELECT blob FROM ix.sheet_tabs) GROUP BY a.blob),
                          d AS (SELECT r.blob, r.tab, r.seg, r.row_no, r.cells, r.row_hash, t.header, t.title,
-                                      row_number() OVER (PARTITION BY r.blob, r.tab, r.seg, r.row_hash
-                                                         ORDER BY r.row_no) AS k
+                                      row_number() OVER (PARTITION BY r.blob, t.header, r.row_hash
+                                                         ORDER BY r.tab, r.seg, r.row_no) AS k
                                FROM ix.sheet_rows r JOIN ix.sheet_tables t
                                     ON t.blob = r.blob AND t.tab = r.tab AND t.seg = r.seg
                                WHERE t.kind = 'table' AND r.role = 'data'),
@@ -1260,9 +1283,10 @@ DATASET_VIEWS: dict[str, tuple[str, str, str]] = {
                       JOIN ix.sheet_tabs b ON b.blob = r.blob AND b.tab = r.tab
                       LEFT JOIN ix.att_text x ON x.blob = r.blob"""),
     "sheet_records": ("sheets", "file_id, file_name, tab, sheet, table_id, row_no, cells, header, title, row_hash, "
-                      "copies, file_date: each data row of every table once across the files that repeat it (the "
+                      "copies, file_date (the day the file first came by email, never the period it is about: that is in its name, "
+                      "its sheet or its rows): each data row of every table once across the files that repeat it (the "
                       "same header and cells in two versions of a file are one record, kept from the newest file; "
-                      "copies = how many files hold it). A row twice in one table stays twice (two events, or a "
+                      "copies = how many files hold it). A row twice in one file stays twice (two events, or a "
                       "copy: compare its cells). Count and sum records of the whole dataset here",
                       _EACH_ROW + " WHERE p.pick = 1"),
     "file_records": ("sheets", "the same columns: every data row of each file as that file holds it, also rows a newer file "
@@ -1322,7 +1346,7 @@ _HELPERS = [
     ("excel_date(n)", "an Excel day number as a day"),
     ("days_between(a, b)", "days from a to b"),
     ("email_day(date)", "an email's UTC date as the user's day"),
-    ("name_key(x)", "the same key for 'Ravi Kumar' and 'KUMAR, RAVI'"),
+    ("name_key(x)", "the same key for 'Ravi Kumar', 'Ravi K. Kumar' and 'KUMAR, RAVI'; two people can share one: compare what else the rows say"),
     ("norm(x)", "lowercased, accents and extra spaces removed"),
     ("loose(x)", "norm() without punctuation or spaces"),
     ("email_of(x) / domain_of(x)", "the first address in text / its domain"),
@@ -1335,7 +1359,7 @@ _HELPERS = [
 _FUNCTION_NAMES = frozenset(("num", "find_num", "percent", "currency", "per", "iso_date", "iso_datetime", "iso_month",
                              "iso_year", "excel_date", "days_between", "email_day", "name_key", "norm", "loose",
                              "email_of", "domain_of", "phone_key", "regexp", "regex_find", "regex_count", "cell",
-                             "src_union", "ws_day", "ws_body"))
+                             "src_union", "ws_day", "ws_body", "ws_period"))
 _RAW_TABLE_NAMES = _raw_tables()
 
 
@@ -1344,8 +1368,9 @@ _RAW_TABLE_NAMES = _raw_tables()
 # examples: arxiv.org/abs/2507.14372.) Each is run by a test.
 SQL_EXAMPLES = (
     ("a total for each in one file, amounts written as text",
-     "SELECT cell(cells, header, 'Name') AS name, SUM(num(cell(cells, header, 'Amount'))) AS total, COUNT(*) AS n, "
-     "src_union(_src) AS _src FROM file_records WHERE file_id = 1234 AND cell(cells, header, 'Name') <> '' GROUP BY name_key(name)"),
+     "SELECT group_concat(DISTINCT cell(cells, header, 'Name')) AS name, SUM(num(cell(cells, header, 'Amount'))) AS total, COUNT(*) AS n, "
+     "src_union(_src) AS _src FROM file_records WHERE file_id = 1234 AND cell(cells, header, 'Name') <> '' "
+     "GROUP BY name_key(cell(cells, header, 'Name'))"),
     ("the newest row of each",
      "SELECT name, status, file_date, _src FROM (SELECT cell(cells, header, 'Name') AS name, cell(cells, header, "
      "'Status') AS status, file_date, _src, row_number() OVER (PARTITION BY name_key(cell(cells, header, 'Name')) "
@@ -1578,7 +1603,7 @@ def _register(conn: sqlite3.Connection, guard: _Guard, tz_min: int) -> str:
         ("phone_key", 1, values.phone_key), ("regexp", 2, regexp), ("regexp", 3, regexp),
         ("regex_find", 2, regex_find), ("regex_find", 3, regex_find), ("regex_find", 4, regex_find),
         ("regex_count", 2, regex_count), ("regex_count", 3, regex_count), ("cell", 3, values.cell),
-        ("email_day", 1, day), ("ws_day", 1, day),
+        ("email_day", 1, day), ("ws_day", 1, day), ("ws_period", 3, _period_named),
     ]:
         conn.create_function(name, n, safe(fn), **det)
     body_fn = "ws_body_" + os.urandom(8).hex()        # unknown to the query: only the views can call it
@@ -1613,7 +1638,7 @@ def open_query_connection(ws: Workspace, guard: _Guard, tz_min: int = 0) -> tupl
     """A connection for one query (see the module notes): the sources attached read-only, the dataset views and
     one view per result set, helpers, limits, then the authorizer and the time limit. Returns (conn, views)."""
     # URI mode: the databases are attached by read-only URIs (a plain connection would take "file:..." as a name)
-    conn = sqlite3.connect("file::memory:", uri=True, check_same_thread=False, isolation_level=None)
+    conn = sqlite3.connect("file::memory:", uri=True, check_same_thread=False, isolation_level=None, factory=_Conn)
     try:
         if hasattr(conn, "enable_load_extension"):
             conn.enable_load_extension(False)
@@ -1629,6 +1654,7 @@ def open_query_connection(ws: Workspace, guard: _Guard, tz_min: int = 0) -> tupl
         n += 1
         if indexdb.readable(ws.session_dir):
             conn.execute("ATTACH DATABASE ? AS ix", (indexdb.ro_uri(indexdb.db_path(ws.session_dir)),))
+            conn.index_path = str(indexdb.db_path(ws.session_dir))
             n += 1
         conn.execute("ATTACH DATABASE ? AS ws", (indexdb.ro_uri(ws.path),))
         n += 1
@@ -1805,7 +1831,7 @@ def _preview_row(columns: Sequence[str], vals: Sequence[Any], mask: Callable[[st
     cells of sheet_rows' JSON lists under an ID header and sheet_cells' values of an ID column (mask.mask_row)."""
     if mask is None:
         return [_clip(v) for v in vals]
-    texts = [v if v is None or isinstance(v, bytes) else str(v)[:PREVIEW_CELL * 4 + 2000] for v in vals]
+    texts = [v if v is None or isinstance(v, bytes) else values.plain_number(v)[:PREVIEW_CELL * 4 + 2000] for v in vals]
     return [_clip(v) for v in mask_row(list(columns), texts, mask)]
 
 
@@ -2025,19 +2051,23 @@ _NOTE_CACHE: dict = {}
 NOTE_SCAN_ROWS = 50_000             # rows read at most to tell a column's periods or a table's versions
 
 
-def _quoted_name(name: object) -> str:
-    """A file or column name from the dataset, for one of the app's notes: one line, short, in quotes."""
-    text = " ".join(re.sub(r"[\x00-\x1f<>\[\]{}`]", " ", str(name or "")).split())[:60]
-    return '"' + text.replace('"', "'") + '"'
+_quoted_name = prompts.quoted       # a file, sheet or column name, or a cell, in one of the app's notes
+
+
+class _Conn(sqlite3.Connection):
+    """A query's connection, which knows its index file: its guard refuses the PRAGMA that names it."""
+    index_path: str = ""
 
 
 def _index_key(conn: sqlite3.Connection) -> tuple | None:
     """What the dataset's notes depend on: the index file and when it last changed (None when not known)."""
     try:
-        for _seq, db, path in conn.execute("PRAGMA database_list"):
-            if db == "ix" and path:
-                st = os.stat(path)
-                return (path, st.st_mtime_ns, st.st_size)
+        path = getattr(conn, "index_path", "")
+        if not path:
+            path = next((p for _seq, db, p in conn.execute("PRAGMA database_list") if db == "ix" and p), None)
+        if path:
+            st = os.stat(path)
+            return (str(path), st.st_mtime_ns, st.st_size)
     except (sqlite3.Error, OSError):
         return None
     return None
@@ -2084,7 +2114,7 @@ def _versions(conn: sqlite3.Connection) -> list[tuple[list, list[tuple[str, str]
             if not changed:
                 continue
             files = conn.execute(
-                "SELECT COALESCE(x.filename, ''), substr(max(i.date), 1, 10) AS d FROM ix.sheet_tables t "
+                "SELECT COALESCE(x.filename, ''), substr(min(i.date), 1, 10) AS d FROM ix.sheet_tables t "
                 "LEFT JOIN ix.att_text x ON x.blob = t.blob LEFT JOIN mail.attachments a ON a.blob = t.blob "
                 "LEFT JOIN mail.items i ON i.id = a.item_id WHERE t.header = ? GROUP BY t.blob ORDER BY d LIMIT 4",
                 (header,)).fetchall()
@@ -2279,6 +2309,21 @@ def _filter_values_note(conn: sqlite3.Connection, query: str) -> str:
             "ones the answer leaves out.")
 
 
+NOTES_SECONDS = 10.0
+NOTES_CUT = ("The app's own checks of this result (copies of a file, periods, currencies, rows joined twice) did not end in time: say in "
+             "the answer that a total from it was not checked, or ask for less in one query.")
+
+
+def _checked(make: Callable[..., str], conn: sqlite3.Connection, *query: str) -> str:
+    """A note on a query's result; one that cannot be made leaves the result as it is."""
+    try:
+        note = make(conn, *query)
+    except Exception as e:  # noqa: BLE001
+        log.info("sql note not made: %s", type(e).__name__)
+        return ""
+    return note + "." if note and not note.endswith(".") else note
+
+
 def _sheet_notes(conn: sqlite3.Connection, query: str) -> list[str]:
     """The app's notes on a query over the spreadsheets (versions of a record, mixed periods, files not read)."""
     out = []
@@ -2401,6 +2446,12 @@ def _summed_note(conn: sqlite3.Connection, query: str) -> str:
         except (sqlite3.Error, sqlite3.Warning):
             continue
         rows, none = sum(r[2] for r in got), sum(r[3] or 0 for r in got)
+        if adds and not re.search(r"\b[cd]r\b", query, re.I):          # a ledger's credits and debits, both read as the amount written
+            cr, dr = conn.execute(f"{before}SELECT coalesce(sum(rtrim({x}, ' .') LIKE '% cr'), 0), "
+                                  f"coalesce(sum(rtrim({x}, ' .') LIKE '% dr'), 0) FROM {rest}").fetchone()
+            if cr and dr:
+                said.append(f"It adds {cr:,} amounts marked CR and {dr:,} marked DR as if they were alike: that is no total. Take one kind "
+                            "off the other, or give a total for each")
         for k, helper, what in ((0, "currency", "in different currencies"), (1, "per", "per different periods")):
             by: dict[str, list] = {}
             for r in got:
@@ -2428,6 +2479,225 @@ def _summed_note(conn: sqlite3.Connection, query: str) -> str:
     return ". ".join(said) + "." if said else ""
 
 
+def _of_select(query: str) -> tuple[str, str, str, str] | None:
+    """The last top-level SELECT of a query in its parts: (what stands before it, its columns, its FROM and WHERE, the rest);
+    None for one that cannot be told."""
+    flat = filerows.top_level(query)
+    starts = [m.start() for m in re.finditer(r"\bselect\b", flat, re.I)]
+    if not starts or filerows._SET.search(flat):
+        return None
+    at = starts[-1]
+    m = re.match(r"select\b(?P<cols>.*?)\bfrom\b(?P<rest>.*?)(?P<tail>\b(?:group\s+by|having|order\s+by|limit|window)\b.*|;.*|\Z)", flat[at:], re.I | re.S)
+    if not m:
+        return None
+    return query[:at], *(query[at + m.start(k):at + m.end(k)] for k in ("cols", "rest", "tail"))
+
+
+_PERIOD_WORD = re.compile(
+    r"(?<![A-Za-z])(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?![A-Za-z])"
+    r"(?:['\u2019 _-]{0,2}(?:20)?(\d\d)(?!\d))?|(?<![A-Za-z0-9])(?:q([1-4])|(?:week|wk|w)[ _-]?(\d{1,2}))(?![A-Za-z0-9])|(?<!\d)((?:19|20)\d\d)(?!\d)|(?<![\dvV.])(\d{1,2})[-._/](\d{1,2})(?:[-._/](\d{2,4}))?(?!\d)", re.I)
+
+
+def _period_named(*texts) -> str:
+    """The period a file's, a sheet's or a table's name gives, in one form ("" when none does): April's payroll and May's are of two,
+    a list sent again under its own name is of none."""
+    found = set()
+    for text in texts:
+        for word, short, quarter, week, year, a, b, c in _PERIOD_WORD.findall(str(text or "")):
+            found |= {f"20{short}"} if short else set()
+            found.add(word[:3].lower() if word else f"q{quarter}" if quarter else f"w{int(week)}" if week else year or f"{int(a)}.{int(b)}.{c[-2:]}")
+    return " ".join(sorted(found))
+
+
+def _other_periods(conn: sqlite3.Connection) -> list[str]:
+    """Two files, named for different periods, that hold an equal row (with the same columns): [] when there are none."""
+    named = {}
+    for blob, name, tabs in conn.execute("SELECT b.blob, x.filename, group_concat(b.name, ' ; ') FROM ix.sheet_tabs b LEFT JOIN ix.att_text x "
+                                         "ON x.blob = b.blob GROUP BY b.blob"):
+        if p := _period_named(name, tabs):
+            named[blob] = (p, str(name or ""))
+    if len({p for p, _n in named.values()}) < 2:
+        return []
+    for (blobs,) in conn.execute("SELECT group_concat(DISTINCT r.blob) FROM ix.sheet_rows r JOIN ix.sheet_tables t ON t.blob = r.blob AND t.tab = r.tab "
+                                 "AND t.seg = r.seg WHERE r.role = 'data' AND t.kind = 'table' GROUP BY r.row_hash, t.header HAVING count(DISTINCT r.blob) > 1"):
+        of = {}
+        for b in blobs.split(","):
+            if b in named:
+                of.setdefault(*named[b])
+        if len(of) > 1:
+            return list(of.values())[:2]
+    return []
+
+
+def _each_period_note(conn: sqlite3.Connection, query: str, ran: str) -> str:
+    """For a query over rows that also stand, equal, in a file of another period: what it gives when each period's row counts. A row is
+    kept once among files, right for a list sent again and wrong for what was paid each month (April's 18,000 and the same 18,000 of
+    May were one, without a word)."""
+    if not re.search(r"\bsheet_records\b", query, re.I) or not (files := _cached(conn, ("periods apart",), lambda: _other_periods(conn))):
+        return ""
+    apart, _ = filerows.read_whole(conn, query, each_period=True)
+    if apart == ran or "ws_period" not in apart:
+        return ""
+
+    def give(q: str) -> tuple[list[str], list[tuple]]:
+        cur = conn.execute(q)
+        keep = [i for i, d in enumerate(cur.description) if d[0].lower() not in RESERVED_COLUMNS]
+        return [cur.description[i][0] for i in keep], [tuple(r[i] for i in keep) for r in cur.fetchmany(5000)]
+    cols, one = give(ran)
+    _, each = give(apart)
+    if one == each:
+        return ""
+    numbers = (int, float)
+
+    def n(v) -> str:
+        return f"{round(v, 2):,}"
+    if len(one) == len(each) == 1:
+        other = [f"{_quoted_name(c)} {n(b)} (here {n(a)})" for c, a, b in zip(cols, one[0], each[0])
+                 if isinstance(b, numbers) and isinstance(a, numbers) and a != b]
+        if not other:
+            return ""
+        said = "With each period's row counted: " + ", ".join(other[:4])
+    elif len(one) == len(each):
+        changed = [(a, b) for a, b in zip(one, each) if a != b]
+        said = f"{len(changed):,} of its {len(one):,} rows give other numbers when each period's row counts"
+        at = next(((a, b, k) for a, b in changed for k in range(len(cols)) if a[k] != b[k] and isinstance(b[k], numbers) and isinstance(a[k], numbers)
+                   and all(a[j] == b[j] for j in range(k))), None)
+        if at:
+            a, b, k = at
+            said += f" ({_quoted_name(cols[k])} of {_quoted_name(a[0])}: {n(b[k])}, here {n(a[k])})"
+    else:
+        said = f"With each period's row kept: {len(each):,}{'+' if len(each) == 5000 else ''} rows (here {len(one):,}{'+' if len(one) == 5000 else ''})"
+    return (f"Equal rows stand in files of different periods ({', '.join(_quoted_name(f, 80) for f in files)}) and sheet_records keeps such a row once. "
+            f"{said}. Right for money, hours or events of each period: the numbers with each period's row (file_records holds every "
+            "file's rows). Right for people or things on a list that is sent again: once. Say which you gave")
+
+
+def _text_math_note(conn: sqlite3.Connection, query: str) -> str:
+    """Amounts written as text and added, compared or put in order as they are: SQLite adds "$1,200" as 0 and puts "$900" above "$1,200"."""
+    parts = _of_select(query)
+    if parts is None:
+        return ""
+    before, cols, rest, tail = parts
+    bare = filerows._bare(cols)
+    asked: list[tuple[str, str]] = []
+    for m in re.finditer(r"\b(sum|total|avg|min|max)\s*\(", bare, re.I):
+        asked.append((m.group(1).lower(), re.sub(r"^\s*distinct\b", "", cols[m.end():_inside(bare, m.end())], flags=re.I).strip()))
+    order = re.search(r"\border\s+by\b(.*?)(?=\blimit\b|;|\Z)", filerows.top_level(tail), re.I | re.S)
+    if order and not re.search(r"\bgroup\s+by\b", tail, re.I):
+        lo, hi = order.span(1)
+        first = _first_item(filerows._bare(tail)[lo:hi])
+        x = re.sub(r"\s+(?:asc|desc)\b.*$|\s+nulls\s+(?:first|last)\s*$", "", tail[lo:lo + first], flags=re.I | re.S).strip()
+        named = re.search(rf"(?:^|,)([^,]*(?:\([^()]*(?:\([^()]*\)[^()]*)*\)[^,]*)?)\bas\s+{re.escape(x)}\s*(?=,|$)", cols, re.I) if re.fullmatch(r"[A-Za-z_]\w*", x) else None
+        asked.append(("order by", named.group(1).strip() if named else x))
+    said = []
+    for how, x in list(dict.fromkeys(asked))[:6]:
+        if not x or re.fullmatch(r"[\d\s*.]+", x) or re.search(r"\b(?:num|find_num|percent|iso_\w+|days_between|length|count|round|cast|date|julianday)\s*\(", x, re.I):
+            continue
+        try:
+            filled, wrong, days, one = conn.execute(
+                f"{before}SELECT count(v), sum(typeof(v) = 'text' AND num(v) IS NOT NULL AND (CAST(v AS REAL) <> num(v) OR ?1)), "
+                f"sum(typeof(v) = 'text' AND iso_date(v) IS NOT NULL AND v NOT GLOB '[12][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]*'), min(v) FROM "
+                f"(SELECT nullif(trim({x}), '') AS v, typeof({x}) AS t FROM {rest}) WHERE t = 'text'", (how in ("min", "max", "order by"),)).fetchone()
+        except (sqlite3.Error, sqlite3.Warning):
+            continue
+        if not filled:
+            continue
+        shown = x if len(x) <= 80 else x[:79] + "…"
+        if days and days * 2 > filled:
+            if how in ("min", "max", "order by"):
+                said.append(f"{shown} holds days written as text, and {how.upper()} compares them letter by letter: use iso_date({shown})")
+        elif wrong and wrong * 2 > filled or wrong and how in ("sum", "total", "avg"):
+            said.append(f"{shown} holds amounts written as text: " + (
+                f"{how.upper()} compares them letter by letter ('$900' comes after '$1,200')" if how in ("min", "max", "order by") else
+                f"{how.upper()} takes such a text as 0 or as its first digits") + f". This result is wrong: use num({shown})")
+    return ". ".join(dict.fromkeys(said))
+
+
+def _first_item(bare: str) -> int:
+    """Where the first of a list of expressions ends (its comma, or the end)."""
+    depth = 0
+    for i, c in enumerate(bare):
+        depth += {"(": 1, ")": -1}.get(c, 0)
+        if c == "," and depth == 0:
+            return i
+    return len(bare)
+
+
+_FROM_TABLE = re.compile(r"(?:^|\bjoin\b|,)\s*([A-Za-z_]\w*)(?:\s+(?:as\s+)?(?!(?:where|join|left|right|inner|cross|full|natural|on|using|as)\b)([A-Za-z_]\w*))?", re.I)
+
+
+def _twice_joined_note(conn: sqlite3.Connection, query: str) -> str:
+    """A sum over joined tables whose rows the join repeats: one invoice joined to three emails of its sender was added three times."""
+    parts = _of_select(query)
+    if parts is None:
+        return ""
+    before, cols, rest, _tail = parts
+    bare, flat = filerows._bare(cols), filerows.top_level(rest)
+    while (inner := re.sub(r"\([^()]*\)", lambda m: "\x01" * len(m.group(0)), flat)) != flat:
+        flat = inner                        # commas inside brackets part no tables
+    of = [(m.group(1), m.group(2) or m.group(1)) for m in _FROM_TABLE.finditer(re.split(r"\bwhere\b", flat, maxsplit=1, flags=re.I)[0])]
+    if len(of) < 2:
+        return ""
+    for m in re.finditer(r"\b(?:sum|total|avg)\s*\(", bare, re.I):
+        x = cols[m.end():_inside(bare, m.end())]
+        if re.match(r"\s*distinct\b", x, re.I) or not re.search(r"[A-Za-z_]", x):
+            continue
+        owners = [a for _t, a in of if re.search(rf"\b{re.escape(a)}\s*\.", x, re.I)]
+        if not owners:
+            for _t, a in of:
+                try:                    # an unqualified column: the one table that has it
+                    conn.execute(f"{before}SELECT {re.sub(r'(?<![.\w])(cells|header|[A-Za-z_]\w*)(?=\s*[,)]|\s*$)', lambda c, a=a: f'{a}.{c.group(1)}', x)} FROM {rest} LIMIT 0")
+                    owners.append(a)
+                except (sqlite3.Error, sqlite3.Warning):
+                    pass
+        if len(owners) != 1:
+            continue
+        a = owners[0]
+        for key in ("_row", "_src"):
+            try:
+                rows, own, used = conn.execute(f"{before}SELECT count(*), count(DISTINCT {a}.{key}), count({a}.{key}) FROM {rest}").fetchone()
+            except (sqlite3.Error, sqlite3.Warning):
+                continue
+            if own and used > own:
+                return (f"The join repeats rows of {a}: {own:,} rows of it became {used:,}, and the sum adds each amount as many times as its row "
+                        f"matched. This total is wrong unless that is meant: add up {a} alone, or join it to a list that has each key once "
+                        "(SELECT DISTINCT)")
+            break
+    return ""
+
+
+def _names_put_together_note(conn: sqlite3.Connection, query: str) -> str:
+    """Rows grouped by name_key whose names are written with different initials: "Ravi A. Kumar" and "Ravi B. Kumar" were one total."""
+    m = re.search(r"\b(?:group|partition)\s+by\b", query, re.I)
+    parts = _of_select(query)
+    if not m or parts is None:
+        return ""
+    before, _cols, rest, _tail = parts
+    bare = filerows._bare(query)
+    for g in re.finditer(r"\bname_key\s*\(", bare[m.end():], re.I):
+        lo = m.end() + g.end()
+        x = query[lo:_inside(bare, lo)].strip()
+        if re.fullmatch(r"[A-Za-z_]\w*", x):               # an alias of the columns
+            named = re.search(rf"((?:cell\s*\([^()]*\))|[\w.]+)\s+as\s+{re.escape(x)}\b", query, re.I)
+            x = named.group(1) if named else x
+        found = []
+        try:
+            for (written,) in conn.execute(f"{before}SELECT group_concat(v, char(31)) FROM (SELECT DISTINCT trim({x}) AS v, name_key({x}) AS k FROM {rest}) "
+                                           "GROUP BY k HAVING count(DISTINCT norm(v)) > 1 LIMIT 500"):
+                marks: dict[frozenset, str] = {}
+                for n in str(written or "").split("\x1f"):
+                    if own := frozenset(c.lower() for c in re.findall(r"(?<!\w)([^\W\d_])(?!\w)", n)):
+                        marks.setdefault(own, n)
+                if len(marks) > 1:
+                    found.append(" and ".join(_quoted_name(n, 40) for n in list(marks.values())[:3]))
+        except (sqlite3.Error, sqlite3.Warning):
+            continue
+        if found:
+            return (f"name_key puts together names written with different initials ({'; '.join(found[:4])}{'; and more' if len(found) > 4 else ''}): they may "
+                    "be different people. Compare what else their rows say (an address, a company); to keep them apart group by norm(name)")
+    return ""
+
+
 def _money_beside(conn: sqlite3.Connection, before: str, x: str, rest: str) -> dict[str, list]:
     """The currencies written in a column of their own beside the amounts a sum adds: {currency: [rows, sum]}."""
     try:
@@ -2439,10 +2709,14 @@ def _money_beside(conn: sqlite3.Connection, before: str, x: str, rest: str) -> d
     if col is None:
         return {}
     out: dict[str, list] = {}
+
+    def called(c: str) -> str:
+        c = _SAME_MONEY.get(c, c)
+        return c if re.fullmatch(r"[A-Z]{3}|[^\w\s]", c) else _quoted_name(c, 24)      # a cell's own words, whoever wrote them
     try:
         for c, n, v in conn.execute(f"{before}SELECT upper(trim({col})), count(num({x})), sum(num({x})) FROM {rest} GROUP BY 1 LIMIT 40"):
             if c and n:
-                b = out.setdefault(_SAME_MONEY.get(c, c), [0, 0.0])
+                b = out.setdefault(called(c), [0, 0.0])
                 b[0], b[1] = b[0] + n, b[1] + (v or 0)
     except (sqlite3.Error, sqlite3.Warning):
         return {}
@@ -2562,7 +2836,7 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
     try:
         clock.__enter__()
         try:
-            query = _file_numbers(ws, query)
+            query = written = _file_numbers(ws, query)
             try:
                 query, whole = filerows.read_whole(conn, query)
             except sqlite3.Error:           # an index without sheets
@@ -2637,11 +2911,16 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
             # an ID column's (SSN, DOB ...) smallest and largest values are its values: not shown
             summaries = {c: {k: v for k, v in s.items() if k not in ("numbers", "dates")}
                          if column_token(c) else s for c, s in summaries.items()}
+        # the checks of the result have a time of their own: a query that ended just within its limit lost its warnings without a word
+        guard.deadline = clock.deadline = max(guard.deadline, time.monotonic() + NOTES_SECONDS)
         added = _added_up(conn, query) if info.n_rows else ""
         text = hide(_ai_text(info, preview, summaries, took, prov, capped) + _repeat_warning(conn, query) +
                     _column_hint(conn, query) + added)
-        notes = [hide(n) for n in [whole, _summed_note(conn, query) if info.n_rows else "", *_sheet_notes(conn, query),
-                                   _empty_note(conn, query, info), ADDED_NOTE if added else ""] if n]
+        notes = [hide(n) for n in [whole, *(_checked(make, conn, *what) if info.n_rows else "" for make, *what in (
+            (_summed_note, query), (_text_math_note, query), (_twice_joined_note, query), (_names_put_together_note, query),
+            (_each_period_note, written, query))), *_sheet_notes(conn, query),
+                                   _empty_note(conn, query, info), ADDED_NOTE if added else "",
+                                   NOTES_CUT if guard.timed_out or guard.stopped else ""] if n]
         log.info("workspace %s: sql saved result %d (%d rows) in %.2f s", ws.chat_id[:6], info.id, info.n_rows, took)
         return SqlResult(ok=True, text=text, info=info, columns=list(info.columns), preview=preview,
                          summaries=summaries, seconds=took, capped=capped, provenance=prov, notes=notes)

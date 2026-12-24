@@ -29,9 +29,10 @@ _WORD = re.compile(r"'((?:[^']|'')*)'")
 _FILE_COLUMN = re.compile(r"\bfile_(?:id|name|date)\b", re.I)
 
 
-def read_whole(conn: sqlite3.Connection, query: str) -> tuple[str, str]:
+def read_whole(conn: sqlite3.Connection, query: str, each_period: bool = False) -> tuple[str, str]:
     """The query with each sheet_records that stands for named files read from those files, and what to tell the AI of it
-    ("" when nothing was changed). What cannot be made out is left as it is written."""
+    ("" when nothing was changed). What cannot be made out is left as it is written. each_period: a row that stands in
+    files or sheets named for different periods (April's payroll and May's) is there once for each."""
     if not re.search(r"\bsheet_records\b", query, re.I):
         return query, ""
     bare = _bare(query)
@@ -46,11 +47,13 @@ def read_whole(conn: sqlite3.Connection, query: str) -> tuple[str, str]:
         if grouped and _FILE_COLUMN.search(grouped.group(1)) or files is ANY_ONE:
             new = "file_records"
         elif not files:
-            continue
+            if not each_period:
+                continue
+            new = _once_among(files, True)
         elif len(files) == 1 or (each and _FILE_COLUMN.search(re.split(r"(?i)\bfrom\b", flat, maxsplit=1)[0])):
             new = "file_records"
         else:
-            new = _once_among(files)
+            new = _once_among(files, each_period)
         if not m.group(3):
             new += " AS sheet_records"      # its columns may be written sheet_records.cells
         puts.append((m.start(1), new))
@@ -71,10 +74,10 @@ def rows_of_one_file(conn: sqlite3.Connection, query: str) -> bool:
 ANY_ONE = frozenset({"?"})          # file_id = (SELECT …): one file, whichever it is
 
 
-def _once_among(files: frozenset[str]) -> str:
+def _once_among(files: frozenset[str], each_period: bool = False) -> str:
     ids = ", ".join("'" + f.replace("'", "''") + "'" for f in sorted(files))
-    return ("(SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY header, row_hash, nth ORDER BY file_date DESC, "
-            f"file_id, tab, table_id) AS pick FROM file_records WHERE file_id IN ({ids})) WHERE pick = 1)")
+    return (f"(SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY header, row_hash, nth{', ws_period(file_name, sheet, title)' if each_period else ''} "
+            f"ORDER BY file_date DESC, file_id, tab, table_id) AS pick FROM file_records{f' WHERE file_id IN ({ids})' if files else ''}) WHERE pick = 1)")
 
 
 def _bare(query: str) -> str:

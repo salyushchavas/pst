@@ -50,4 +50,4 @@ def test_a_missing_library_is_told_with_what_to_use_instead(session):
     finally:
         ws.close()
     assert not out.ok
-    assert "pandas is not available here" in out.text and "standard library only" in out.text
+    assert "pandas is not available here" in out.note and "standard library only" in out.note and "APP NOTE" not in out.text

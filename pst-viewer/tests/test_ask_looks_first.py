@@ -69,8 +69,9 @@ def test_a_list_shows_every_subject_of_the_whole_result_once(box):
 
 def test_the_same_words_in_the_next_rows_are_said_once():
     long = "“" + "a reminder of the same old fee " * 4 + "”"
-    assert askagent._said_once([long, "“short”", long, "“short”"], [7, 8, 9, 10]) == \
+    assert askagent._said_once([long, "“short”", long, "“short”"], [7, 8, 9, 10], ["a", "b", "a", "b"]) == \
         [long, "“short”", "(the same words as #7)", "“short”"]
+    assert askagent._said_once([long, long], [7, 8], ["…the balance is 40", "…the balance is 0"]) == [long, long]      # it ends otherwise
 
 
 # ------------------------------------------------------------------------------------------------ around an opened email
@@ -334,13 +335,16 @@ def test_an_answer_that_names_its_file_and_cites_nothing_links_the_files_email(t
 def test_a_reminder_does_not_pass_for_the_latest_invoice(tmp_path):
     mb = Mailbox(tmp_path / "mb")
     first = mb.mail("New invoice", "See attached.", sender=RAVI, date="2024-03-01T10:00:00Z", files=[("Invoice_1041.pdf", "pdf", b"one")])
-    mb.mail("New invoice", "See attached.", sender=RAVI, date="2024-04-01T10:00:00Z", files=[("Invoice_1042.pdf", "pdf", b"two")])
-    mb.mail("Reminder: invoice", "Please pay.", sender=RAVI, date="2024-04-20T10:00:00Z", files=[("Invoice_1041.pdf", "pdf", b"one again")])
+    mb.mail("New invoice", "See attached.", sender=RAVI, date="2024-04-01T10:00:00Z", files=[("Invoice_1042.pdf", "pdf", b"%PDF-1.4 two")])
+    mb.mail("Reminder: invoice", "Please pay.", sender=RAVI, date="2024-04-20T10:00:00Z", files=[("Invoice_1041.pdf", "pdf", b"one")])
+    mb.mail("Reminder: scan", "Please pay.", sender=RAVI, date="2024-04-19T10:00:00Z", files=[("Invoice_1042.pdf", "pdf", b"%PDF-1.4 two, scanned again")])
     mb.mail("Rates", "New.", sender=RAVI, date="2024-03-02T10:00:00Z", files=[("Rates 2024.xlsx", "xlsx", b"a")])
     mb.mail("Rates", "Newer.", sender=RAVI, date="2024-04-21T10:00:00Z", files=[("Rates 2024.xlsx", "xlsx", b"b")])
     conn = indexdb.open_mail(mb.build())
     lines = _run(askagent.Mailbox(conn, askagent.sizes(True, 60_000, 6_000)), step="search", query="from:ravi").split("\n")
     marked = [ln for ln in lines if "not new" in ln]
+    named = [ln for ln in lines if "a file of this name first came 2024-04-01" in ln]         # no text to compare: only what is known is said
+    assert len(named) == 1 and "2024-04-19" in named[0]
     assert len(marked) == 1 and "2024-04-20" in marked[0] and f"it first came 2024-03-01 in #{first}" in marked[0]
     small = _run(askagent.Mailbox(conn, askagent.sizes(False, 8_000, 1_500)), step="search", query="from:ravi")
     assert "not new" not in small
@@ -364,7 +368,8 @@ def test_a_count_says_how_many_are_replies_and_how_many_are_ours(tmp_path):
 
 
 @pytest.mark.parametrize("text, said", [
-    ("Total | 84 |  | Total | 88.5", "84 + 88.5 = 172.5"), ("Total | 84", ""), ("Total | due | Total | 4", ""), ("", "")])
+    ("Total | 84 |  | Total | 88.5", "84 + 88.5 = 172.5"), ("Total | 1,250 |  | Total | $750.50", ""), ("Total | $1,250 |  | Total | $750.50", "= 2,000.5"),
+    ("Total | 84 | 1,200 | Total | 80 | 900", ""), ("Total | 40/hr |  | Total | 900/day", ""), ("Total | 84", ""), ("Total | due | Total | 4", ""), ("", "")])
 def test_the_totals_of_a_tables_parts_are_added_up(text, said):
     got = askagent._part_totals(text)
     assert said in got and bool(got) is bool(said)

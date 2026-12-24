@@ -142,12 +142,15 @@ def test_a_left_out_group_mixing_and_with_or_is_told_back_never_misread(indexed_
 
 # ---------------------------------------------------------------------------------------------- r3-ai-pov-5
 def _word_lists() -> list[str]:
-    s = _system()
-    lists = s.split("Join a thing's words with OR: ", 1)[1].split(". Dates are", 1)[0]
-    return [part.strip() for part in lists.split(";")]
+    """The words a business writes a thing in, joined with OR as the prompt says to. The prompt's own examples are of no business,
+    so what these prove is the search: these queries find such emails, and no others."""
+    s = " ".join(_system().split())
+    assert "Join the words a thing is said in with OR: " in s and not re.search(r"(?i)\b(?:placed|requirement|submission|vendor)s?\b", s)
+    return ['placed OR onboard OR joined OR joining OR start OR "offer accepted" OR "accepted the offer"', 'requirement OR "req"',
+            "submission OR submitted"]
 
 
-def test_systems_words_find_the_starts_and_accepted_offers_staffing_emails_write(indexed_small):
+def test_words_joined_find_the_starts_and_accepted_offers_staffing_emails_write(indexed_small):
     """r3-ai-pov-5: 'placed OR onboarded OR joined OR started' missed 'Start date confirmed' (the two newest
     starts) and 'Start dates confirmed', and every 'accepted the offer'."""
     placed, req, sub = _word_lists()
@@ -175,10 +178,10 @@ def test_req_is_that_word_only_and_profile_is_no_submission_word(indexed_small):
     assert set(subs) <= _ids(box, f"{sub} -is:reply")
 
 
-def test_system_says_requirement_and_submission_counts_as_emails():
+def test_system_says_a_count_of_emails_is_said_as_emails():
     """owner-3: a count of requirement or submission emails is said as emails, never as requirements."""
-    s = _system()
-    assert 'say "N requirement emails" / "N submission emails"' in s
+    s = " ".join(_system().split())
+    assert "A thing sent in one email each" in s and 'say "N order emails"' in s
     assert "with -is:reply" in s
 
 
