@@ -309,7 +309,9 @@ class _Box:
     ("the total [\u200b#52 \u2192 @816]", "the total [#52, @816]"), ("due May 6 [#816]", "due May 6 [@816]"),
     ("see email #52 for it", "see email [#52] for it"), ("emails #52, #40 and #700", "emails [#52, #40, #700]"),
     ("| #52, #40 |", "| [#52, #40] |"), ("75 from #52 (2024-05-06)", "75 from [#52] (2024-05-06)"),
-    ("in the sheet @816 (row 3)", "in the sheet [@816] (row 3)"), ("109 hours[#4].", "109 hours."),
+    ("in the sheet @816 (row 3)", "in the sheet [@816] (row 3)"), ("84 hours[#4].", "84 hours."), ("found none [#4], [#5].", "found none."),
+    ("[#52, #40, #700, #1]", "[#52, #40, #700]"), ("(e.g., #52 dated 2024-05-06)", "(e.g., [#52] dated 2024-05-06)"),
+    ("in email **#52**", "in email **[#52]**"),
     # what is no cite stays as it was written
     ("Check #4410 came", "Check #4410 came"), ("Invoice #52", "Invoice #52"), ("[#12, 13]", "[#12, 13]"), ("[#52]", "[#52]"),
     ("write to dana@39.test", "write to dana@39.test"), ("[1] and [2024]", "[1] and [2024]"),
@@ -326,3 +328,94 @@ def test_an_answer_that_names_its_file_and_cites_nothing_links_the_files_email(t
     assert askagent._cite_files("61, from **rates.xlsx** (row 2)", box) == f"61, from **rates.xlsx** [#{item}] (row 2)"
     assert askagent._cite_files("61, from another.xlsx", box) == "61, from another.xlsx"
     conn.close()
+
+
+# ------------------------------------------------------------------------- what made real answers wrong (2026-12-24)
+def test_a_reminder_does_not_pass_for_the_latest_invoice(tmp_path):
+    mb = Mailbox(tmp_path / "mb")
+    first = mb.mail("New invoice", "See attached.", sender=RAVI, date="2024-03-01T10:00:00Z", files=[("Invoice_1041.pdf", "pdf", b"one")])
+    mb.mail("New invoice", "See attached.", sender=RAVI, date="2024-04-01T10:00:00Z", files=[("Invoice_1042.pdf", "pdf", b"two")])
+    mb.mail("Reminder: invoice", "Please pay.", sender=RAVI, date="2024-04-20T10:00:00Z", files=[("Invoice_1041.pdf", "pdf", b"one again")])
+    mb.mail("Rates", "New.", sender=RAVI, date="2024-03-02T10:00:00Z", files=[("Rates 2024.xlsx", "xlsx", b"a")])
+    mb.mail("Rates", "Newer.", sender=RAVI, date="2024-04-21T10:00:00Z", files=[("Rates 2024.xlsx", "xlsx", b"b")])
+    conn = indexdb.open_mail(mb.build())
+    lines = _run(askagent.Mailbox(conn, askagent.sizes(True, 60_000, 6_000)), step="search", query="from:ravi").split("\n")
+    marked = [ln for ln in lines if "not new" in ln]
+    assert len(marked) == 1 and "2024-04-20" in marked[0] and f"it first came 2024-03-01 in #{first}" in marked[0]
+    small = _run(askagent.Mailbox(conn, askagent.sizes(False, 8_000, 1_500)), step="search", query="from:ravi")
+    assert "not new" not in small
+    conn.close()
+
+
+def test_a_count_says_how_many_are_replies_and_how_many_are_ours(tmp_path):
+    mb = Mailbox(tmp_path / "mb")
+    for n in range(4):
+        mb.mail(f"New payment request {n}", "Please pay.", sender=RAVI)
+    mb.mail("Re: New payment request 1", "A question.", sender=RAVI)
+    conn = indexdb.open_mail(mb.build())
+    count = lambda q: _run(askagent.Mailbox(conn, askagent.sizes(True, 60_000, 6_000)), step="count", query=q)  # noqa: E731
+    assert "Of these 5: 1 are replies or forwards" in count('subject:"payment request"') and "4 are neither" in count("subject:request")
+    assert "replies" not in count("subject:request 3")
+    assert "counts replies and forwards" in workspace._repeat_warning(conn, "SELECT count(*) FROM emails WHERE lower(subject) LIKE '%request%'")
+    assert workspace._repeat_warning(conn, "SELECT count(*) FROM emails WHERE sender_email = 'x'") == ""
+    conn.close()
+
+
+@pytest.mark.parametrize("text, said", [
+    ("Total | 84 |  | Total | 88.5", "84 + 88.5 = 172.5"), ("Total | 84", ""), ("Total | due | Total | 4", ""), ("", "")])
+def test_the_totals_of_a_tables_parts_are_added_up(text, said):
+    got = askagent._part_totals(text)
+    assert said in got and bool(got) is bool(said)
+
+
+def test_the_row_with_the_most_of_what_was_asked_comes_first(tmp_path):
+    mb = Mailbox(tmp_path / "mb")
+    full = [["Name", "Partner", "Bill Rate", "Start Date"], ["Ravi Kumar", "Northwind", "75", "2024-02-05"], ["Omar Haddad", "Contoso", "70", ""]]
+    thin = [["No", "Name", "Bill Rate"], ["1", "Ravi Kumar", "12"], ["2", "Lena Moreau", "11"]]
+    mb.mail("Placements", "Attached.", date="2024-02-02T10:00:00Z", files=[("people.xlsx", "xlsx", xlsx(sheet("People", full)))])
+    mb.mail("Shares", "Attached.", date="2024-06-02T10:00:00Z", files=[("shares.xlsx", "xlsx", xlsx(sheet("Shares", thin)))])
+    conn = indexdb.open_mail(mb.build())
+    assert [r.file for r in rowfind.find(conn, ["ravi", "kumar"])][0] == "shares.xlsx"          # the newest, when nothing is asked
+    assert rowfind.find(conn, ["ravi", "kumar"], asked=["partner", "started", "ravi"])[0].file == "people.xlsx"
+    conn.close()
+
+
+def test_what_an_answer_cites_but_never_opened_is_named_for_the_app_to_open(tmp_path):
+    conn = _staff(tmp_path)
+    box = askagent.Mailbox(conn, askagent.sizes(True, 60_000, 6_000))
+    out = _run(box, step="search", query="subject:note")
+    ids = [int(x) for x in askagent._SHOWN_ID.findall(out)]
+    steps = [{"action": {"tool": "search", "query": "note"}, "result": out}]
+    named = lambda said, st=steps: askagent._never_opened(st, box, said)  # noqa: E731
+    assert named(f"Lena does [#{ids[0]}].") == ids[:1]
+    assert named("Many do " + "".join(f"[#{i}]" for i in ids[:5])) == [] and named("Lena does.") == []
+    assert named(f"4 of them [#{ids[0]}]", [*steps, {"action": {"tool": "count"}, "result": "Total: 4"}]) == []
+    box.opened.append(ids[0])
+    assert named(f"Lena does [#{ids[0]}].") == []
+    conn.close()
+
+
+# ------------------------------------------------------------------------------------------------ the same, in other forms
+def test_a_list_names_the_subjects_that_say_it_in_another_form(tmp_path):
+    """The list of "Overdue invoices of" missed whoever stands under "Overdue Invoice of"."""
+    mb = Mailbox(tmp_path / "mb")
+    for n, (how, who) in enumerate((("Overdue invoices of", "Ravi Kumar"), ("RE: Overdue invoices of", "Ravi Kumar"),
+                                    ("Overdue Invoice of", "Priya Nair"), ("FW: Overdue Invoice of", "Priya Nair"),
+                                    ("Overdue fee, invoice for", "Kenji Sato"), ("Overdue work by", "Lena Moreau"),
+                                    ("Invoice received from", "Dana Whitfield"))):
+        mb.mail(f"{how} {who}", "Please see below.", sender=OMAR, date=f"2024-05-{n + 1:02d}T10:00:00Z")
+    conn = indexdb.open_mail(mb.build())
+    try:
+        box = askagent.Mailbox(conn, askagent.sizes(True, 60_000, 6_000))
+        got = _run(box, step="list_emails", query='"Overdue invoices of"')
+        here, more = got.split("Not in this list")
+        assert "Ravi Kumar" in here and "Priya Nair" not in here
+        assert "3 emails, 2 different subjects" in more and "Overdue Invoice of Priya Nair (2, newest #" in more
+        assert "Kenji Sato" in more and "Lena Moreau" not in more and "Dana" not in more and "Ravi" not in more
+        assert any("another form" in a for a in box.app)
+        # nothing to add: nothing is said; one word, a name or a filter alone asks for no such list
+        for q in ('overdue invoice', 'from:"omar haddad"', "invoice", "-overdue -invoice"):
+            assert "Not in this list" not in _run(box, step="list_emails", query=q), q
+        assert "Not in this list" in _run(box, step="list_emails", query='subject:"lunch menu" OR "overdue invoices"')
+    finally:
+        conn.close()

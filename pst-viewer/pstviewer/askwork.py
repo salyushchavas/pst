@@ -26,6 +26,7 @@ from typing import Any, Callable, Sequence
 
 from . import (agentadapters, askbrief, askreadall, askrules, charts, chatmemory, config, indexdb, memory, readability, tablecheck,
                units, workspace)
+from .aitypes import AuthFailed, ProviderUnavailable, QuotaExhausted, Stopped, TlsFailed
 
 log = logging.getLogger("pstviewer.askwork")
 
@@ -306,6 +307,10 @@ class AgentWork:
             out = f"That call could not be run: {self.mask(str(e))}"
         except (memory.MemoryStoreError, memory.MemoryBusy, memory.MemoryFull) as e:
             out = f"That call could not be run: {self.mask(str(e))}"
+        except (QuotaExhausted, ProviderUnavailable, AuthFailed, TlsFailed, Stopped):
+            # the AI service, not the call: the question pauses and goes on later, as for any other request (what a
+            # read finished is saved). Told "check its arguments", the AI gave up on reading everything.
+            raise
         except Exception as e:              # noqa: BLE001 - a tool fault is a RESULT the AI can act on, never a crash
             # the exception type only: its message or traceback may quote dataset values (as askjob, a traceback only when debugging)
             log.warning("tool %s failed: %s", tool if tool in TOOLS else "?", type(e).__name__,

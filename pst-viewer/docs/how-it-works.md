@@ -200,6 +200,13 @@ request 1:  SYSTEM (fixed rules) + functions + HEAD (question, today, mailbox ow
 program:    runs that tool here, with no AI, masked → RESULT
 request 2:  the same as request 1 + that step and its RESULT → the next tool call
 …           (each request is the one before plus the new step, so the prompt cache serves the old part)
+            on a paid plan each step goes as the conversation the model was trained on: its own call WITH what it
+            thought before it, then that call's RESULT (conversation(), PSTV_ASK_TURNS). Its makers call that
+            thinking "crucial for the performance of tool calling"; before, it was thrown away at every step. It is
+            kept with the ask's steps, never shown and never logged. A service that refuses the form gets one text.
+second      (PSTV_ASK_REVIEW, off until it is measured) a separate short request sees only the question, the answer and
+reader:     the emails it rests on, and lists mistakes with the exact words that show them (askreview.py). The program
+            drops every point whose quote is not in those texts, and the first AI corrects its answer once.
 last:       the AI writes the answer in its own words
 check:      the answer is shown exactly as the AI wrote it (config.ASK_CHECK_REPAIR is off on the site); the
             program checks its words against every RESULT it was shown, and shows what it finds under it:
@@ -301,9 +308,23 @@ An answer is only as good as what the AI was shown. These are done by code, on a
 - **An answer with nothing looked up goes back once.**
 - **Files.** A file sent again with every reminder is listed as the same file. A table printed in two halves next to each other is pointed
   out when it is read, and so is an SQL sum over such a sheet. SQL takes a file's number as the results write it (`file_id = 15684`).
+  A PDF an older email brought first says so ("not new: it first came … in #…"), so a reminder does not pass for the latest invoice.
+- **Subjects in other forms.** Under a `list_emails` stand the subjects that hold the same words in another form and are not in the list
+  (`closest.subject_match`): "Overdue invoices of" listed 12 of 35 people chased, and 32 with "Overdue Invoice of" beside it.
+- **Replies in a count.** `count` says how many of the emails are replies or forwards and how many our side sent.
+- **What it cites is opened.** An answer that cites an email the AI saw only as a line of a list is checked against the whole email: the
+  program opens it.
 - **Every way the AI cites an email becomes a link** (`_loose_cites`): `[#52 → @16]`, "email #52", a file's number, a file's name. Never a
   number that may be a check's or an invoice's. Of 45 saved real answers 30 have a link now, 17 before; most others are counts and "not found".
 - **`read_all` sends quoted text once.** 228 emails about late payments went from 3.5 million characters to 0.3 million.
+
+### 7.2g A file named in SQL is read whole (`filerows.py`)
+
+`sheet_records` holds each spreadsheet row once over the whole mailbox, under the newest file that has it. That is right for "how many
+records are there" and wrong for one file: a roster sent every month repeats most rows, so March's file showed only the people who had left
+and everyone in April's looked new. On one real mailbox 80 of 152 spreadsheets lost rows this way, 57 of them more than half. Now a SELECT
+over `sheet_records` that names its files is run over `file_records` (the same columns, every row of each file). When it adds several files
+up together, a row counts once among *those* files. The AI is told, and also given three worked queries (`workspace.SQL_EXAMPLES`).
 
 ### 7.2f Excel dates with day and month swapped (`sheetdates.py`)
 

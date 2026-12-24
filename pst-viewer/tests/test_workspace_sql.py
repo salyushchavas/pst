@@ -381,7 +381,7 @@ def test_a_join_of_two_results_keeps_both_cells(ws):
 def test_schema_text_of_a_workspace(ws):
     text = ws.schema_text()
     assert "- sheet_rows:" in text and "- emails:" in text and "cell(cells, header, 'Column')" in text
-    assert len(text) < 6_000
+    assert len(text) < 6_600           # with the worked examples (workspace.SQL_EXAMPLES)
 
 
 def test_a_query_cannot_fill_the_disk(ws):

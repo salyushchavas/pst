@@ -26,6 +26,7 @@ import fake_ai
 from conftest import TODAY
 from pstviewer import (agentadapters, askagent, askjob, askplan, askreadall, askwork, config, indexdb, memory,
                        workspace)
+from pstviewer.aitypes import QuotaExhausted
 from pstviewer.askstore import AskStore
 
 pytestmark = pytest.mark.agent
@@ -378,6 +379,32 @@ def test_a_read_all_within_the_budget_runs_at_once_and_each_attachment_goes_once
     calls["n"] = 0
     _, _, _, steps2 = _ask(session, "every rate anywhere, again", prov)
     assert len(sent_atts) == n_sent and "from notes saved before" in steps2[0]["result"]
+
+
+def test_a_read_all_the_service_stops_pauses_the_question_and_goes_on_later(session, monkeypatch):
+    """The AI was told "check its arguments" when the service's allowance ran out in the middle of a read, tried the same
+    again and gave up: the question pauses, as for any other request, and the same read runs when it goes on."""
+    monkeypatch.setattr(config, "AGENT_AUTO_TOKENS", 50_000_000)
+    left = {"stops": 1}
+
+    def chat(req):
+        if req.schema_name == "read_all":
+            if left["stops"]:
+                left["stops"] -= 1
+                raise QuotaExhausted(resume_at=time.time() - 1, source="groq")
+            return fake_ai.chat_result({"notes": []}, req)
+        read = any("read_all" in json.dumps(t) for t in req.turns if t["role"] == "assistant")
+        return fake_ai.chat_result({"content": "Nothing about rates."} if read else
+                                   {"step": "read_all", "query": "", "instruction": "list every rate"}, req)
+
+    prov = Script()
+    prov.chat = chat
+    code, ask_dir, answer, steps = _ask(session, "every rate anywhere", prov)
+    if code != askjob.EXIT_DONE:
+        assert not answer and not steps             # paused: nothing made up, no failed step shown to the AI
+        code, _dir, answer, steps = _ask(session, "every rate anywhere", prov, aid=ask_dir.name)
+    assert code == askjob.EXIT_DONE and left["stops"] == 0 and answer["text"].startswith("Nothing about rates")
+    assert [s["action"]["tool"] for s in steps] == ["read_all"] and steps[0]["result"].startswith("Read ")
 
 
 # ---------------------------------------------------------------------------------------------- prices, old answers

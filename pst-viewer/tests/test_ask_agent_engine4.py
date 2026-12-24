@@ -188,7 +188,7 @@ def test_a_left_out_date_bound_is_the_other_end(indexed_small, query, said):
 def test_days_left_out_inside_a_period_are_no_span_and_never_0(indexed_small):
     """A query that leaves days out inside its dates says no span, and a day left out is not shown as 0 emails."""
     box = _box(indexed_small, paid=True)
-    assert re.fullmatch(r"Total: \d+ emails\.", box.run(_act("count", query="year:2024 -month:2024-03")))
+    assert re.fullmatch(r"Total: \d+ emails\.", box.run(_act("count", query="year:2024 -month:2024-03")).split("\n")[0])
     days = box.run(_act("count", query="after:2024-03-01 before:2024-04-01", group_by="day"))
     gone = next(ln.split("  ")[1].split()[0] for ln in days.split("\n") if re.match(r"[1-9]\d*  2024-03-", ln))
     out = box.run(_act("count", query=f"after:2024-03-01 before:2024-04-01 -on:{gone}", group_by="day"))

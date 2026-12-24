@@ -140,6 +140,35 @@ class Words:
         return [t for d, _n, t in near if d == near[0][0]][:3]
 
 
+_IN_SUBJECT = re.compile(r'(-)?(?:([a-z]+):)?(?:"([^"]*)"|(\S+))', re.I)
+_SMALL = frozenset("about after again also and any are been being but can come could did does for from had has have her him his how "
+                   "into its just may more most not now off only our out over regarding same she should some than that the their them "
+                   "then there these they this those under until update was were what when where which who will with would you "
+                   "your".split())
+
+
+def subject_match(conn: sqlite3.Connection, query: str) -> str:
+    """The FTS expression of a query's words in a subject line, each in any form this mailbox writes ("Overdue invoices
+    of": overdue, with invoice or invoices); "" for one that asks for no words, or only one common to everything."""
+    words, ways = None, []
+    group: list[str] = []
+    for m in _IN_SUBJECT.finditer(query):
+        no, place, said = m.group(1), (m.group(2) or "").lower(), m.group(3) if m.group(3) is not None else m.group(4)
+        if said == "OR" and m.group(3) is None:
+            ways.append(group)
+            group = []
+            continue
+        if no or place not in ("", "subject"):
+            continue
+        for w in tokens(said):
+            if len(w) < 4 or not w.isalpha() or w.lower() in _SMALL:
+                continue
+            words = words or Words(conn)
+            group.append("(" + " OR ".join([_quoted(w.lower(), star=True)] + [_quoted(f) for f in words.forms(w)]) + ")")
+    ways = [" AND ".join(g) for g in (*ways, group) if len(g) > 1]
+    return "subject : (" + " OR ".join(f"({w})" for w in ways) + ")" if ways else ""
+
+
 def _apart(a: str, b: str, most: int) -> int:
     """Letters added, left out, changed or swapped between two words; more than `most` is not measured."""
     before: list[int] = []

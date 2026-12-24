@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
-from . import askbrief, askwork, classify, closest, config, doctext, funnel, indexdb, llm, mails, prompts, rowfind, search, sheetdates, textutil, units
+from . import askbrief, askreview, askwork, classify, closest, config, doctext, funnel, indexdb, llm, mails, prompts, rowfind, search, sheetdates, textutil, units
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
 from .files import _EXTS as _FILE_EXTS
 from .llm import estimate_tokens
@@ -208,7 +208,7 @@ Tools (you decide which, in any order, as the request needs):
   saved results) or python (code over saved results, in a sandbox). Never add up more than a few values by hand.
   Never invent an input; when the data does not hold a value, say so. Keep revenue, invoiced, paid, profit and
   projected amounts apart. A spreadsheet sent again repeats its rows: count and sum over sheet_records (each row
-  once), not sheet_rows.
+  once), not sheet_rows; one file, or one file against another: file_records.
 - Every record of a kind, in full (all X, every X with these fields, a list or sheet of them): collect, once,
   with what, fields, query, match_on and contact (and one_per: the field naming each one, when each is listed
   once), even when you have already found the files. what keeps the user's condition in their words ("a customer
@@ -574,14 +574,74 @@ def transcript(steps: list[dict]) -> str:
             continue
         n += 1
         out.append(f"STEP {n} {_action_text(s['action'])}")
-        if s.get("note"):
-            out.append("APP NOTE: " + prompts._plain(s.get("result"), 400))
-        else:
-            out += ["RESULT", "<<<DATA", _fenced(s.get("result")), "DATA>>>"]
-            if s.get("app"):            # the app's own words on that RESULT (Mailbox.app): never mailbox text
-                # room for every note of the step (a collect can add four): cut at 400, the later ones were lost
-                out.append("APP NOTE: " + prompts._plain(s["app"], APP_NOTE_CHARS))
+        out += _result_lines(s)
     return "\n".join(out)
+
+
+def _result_lines(s: dict) -> list[str]:
+    """What one step gave, as the AI is shown it."""
+    if s.get("note"):
+        return ["APP NOTE: " + prompts._plain(s.get("result"), 400)]
+    out = ["RESULT", "<<<DATA", _fenced(s.get("result")), "DATA>>>"]
+    if s.get("app"):            # the app's own words on that RESULT (Mailbox.app): never mailbox text
+        # room for every note of the step (a collect can add four): cut at 400, the later ones were lost
+        out.append("APP NOTE: " + prompts._plain(s["app"], APP_NOTE_CHARS))
+    return out
+
+
+WHY_CHARS = 6000        # of the model's own reasoning kept with a step
+
+
+def conversation(head_text: str, steps: list[dict], tail: str) -> tuple[dict, ...]:
+    """The same request as transcript() gives it, as the conversation the model was trained on: the question, then
+    each step as its own call (with what it thought before it) and that call's RESULT. The tail stands at the end of
+    the last message, so every request begins with the whole one before it (the prompt cache holds). () when a draft
+    was sent back (the old check path), which has no such form."""
+    if any(s.get("draft") for s in steps):
+        return ()
+    out: list[dict] = [{"role": "user", "content": head_text}]
+    for n, s in enumerate(steps, 1):
+        name, args = _as_call(s)
+        said: dict = {"role": "assistant"}
+        if s.get("why"):
+            said["reasoning"] = s["why"]
+        said["tool_calls"] = [{"id": f"call_{n}", "type": "function", "function": {
+            "name": name, "arguments": json.dumps(args, ensure_ascii=False, separators=(",", ":"))}}]
+        out += [said, {"role": "tool", "tool_call_id": f"call_{n}", "content": "\n".join(_result_lines(s))}]
+    out[-1] = {**out[-1], "content": f"{out[-1]['content']}\n{tail}"}
+    return tuple(out)
+
+
+def _as_call(step: dict) -> tuple[str, dict]:
+    """A step as the function call it was: as the model wrote it, else (a step the app took itself, or stored before
+    calls were kept) the call that does the same."""
+    call = step.get("call")
+    if isinstance(call, dict) and isinstance(call.get("name"), str) and isinstance(call.get("args"), dict):
+        return call["name"], call["args"]
+    a = step["action"]
+    tool = str(a.get("tool") or "search")
+    if tool in WORK_TOOLS:
+        return tool, a.get("args") if isinstance(a.get("args"), dict) else {}
+    args = {k: a[k] for k in ARGS if a.get(k) not in (None, [], "", {})}
+    if tool == "search" and args.pop("brief", None):
+        args.pop("order", None)
+        return "list_emails", args
+    if tool == "search" and args.get("order") in ("newest", "oldest"):
+        return "by_date", {"query": args.get("query", ""), "first": args["order"],
+                           **({"page": args["page"]} if args.get("page") else {})}
+    args.pop("order", None)
+    if tool in ("thread", "read_file") and args.get("ids"):
+        args["id"] = args.pop("ids")[0]
+    return tool, args
+
+
+def _call_made(data: dict, offered: tuple[str, ...]) -> dict | None:
+    """The call a reply made, as it wrote it: kept with its step and given back unchanged. None when it named no
+    function it was offered."""
+    name = _name_of(data)
+    if name not in offered:
+        return None
+    return {"name": name, "args": {k: v for k, v in data.items() if k not in ("step", "tool", "_more")}}
 
 
 def _fenced(text) -> str:
@@ -725,6 +785,7 @@ OWN_CHARS = 6_000           # … and how much of each
 KEPT_BODIES = 60            # emails' texts kept at hand
 SPREAD = 200                # of the most relevant emails, how many are spread over their conversations
 SUBJECT_CHARS = 14_000      # the subjects of a whole list, under its first page
+LIKE_CHARS = 3_000          # of the subjects that say it in another form, under a list
 SMALL_SEARCH = 8    # a search that finds no more: the ones not opened are named when one of them is read
 FEW = 3         # a search that finds no more than this also shows the emails closest to it
 _DAY_FIELDS = ("after", "since", "newer", "before", "older", "until", "on", "date", "day", "month", "year",
@@ -913,6 +974,7 @@ class Mailbox:
         self._rows_beside = 0
         self._names: dict[str, bool] = {}   # a word of the question or a search -> it names a record of the sheets
         self.said = ""                      # the user's own words of this question
+        self._row_items: set[int] = set()   # the emails whose files' rows were shown whole (_sheet_rows)
         self._bodies: dict[int, str] = {}   # emails' texts read a moment ago (_whole)
         self._own: list[str] | None = None
         self._last_found: list[int] = []    # the emails of the last search when it found only a few
@@ -1305,7 +1367,38 @@ class Mailbox:
             note = (" (attached email: read_file opens it)" if child else f" ({part})" if part else
                     "" if status in doctext.OK_STATUSES else (" (no text)" if status else ""))
             out.setdefault(item_id, []).append(f"@{att_id} {self.mask(name or 'file')[:80]}{note}")
+        if self.size.steps > _FREE_STEPS:
+            for lines in out.values():      # a line shows three files: never three logos before the invoice
+                lines.sort(key=lambda ln: ln.endswith(" (no text)"))
+            for att_id, came in self._came_before([i for ids in item_ids for i in self._att_ids.get(ids, [])]).items():
+                for lines in out.values():
+                    lines[:] = [f"{ln} (not new: it first came {came[0]} in #{came[1]})" if ln.startswith(f"@{att_id} ")
+                                else ln for ln in lines]
         return out
+
+    def _came_before(self, att_ids: list[int]) -> dict[int, tuple[str, int]]:
+        """Of these files, those named by a number of their own ("Invoice_2026_07_02.pdf") that an older email brought first:
+        when and in which email. The newest email of a sender is often a reminder of an older invoice, and "the latest
+        invoice" was read off it. A list that is sent again with new rows keeps its name: only a PDF or a picture counts."""
+        got: dict[int, tuple[str, int]] = {}
+        if not att_ids:
+            return got
+        rows = self.conn.execute(
+            "SELECT a.id, a.filename, i.date FROM attachments a JOIN items i ON i.id = a.item_id WHERE a.id IN "
+            "(SELECT value FROM json_each(?)) AND a.inline = 0 AND lower(a.ext) IN ('pdf', '.pdf')", (json.dumps(att_ids),)).fetchall()
+        rows = [r for r in rows if len(re.findall(r"\d", r[1] or "")) >= 3]
+        if not rows:
+            return got
+        first: dict[str, tuple[str, int]] = {}
+        for name, date_, item in self.conn.execute(
+                "SELECT a.filename, i.date, i.id FROM attachments a JOIN items i ON i.id = a.item_id WHERE a.filename IN "
+                "(SELECT value FROM json_each(?)) AND i.date <> '' ORDER BY i.date DESC, i.id DESC",
+                (json.dumps(sorted({r[1] for r in rows})),)):
+            first[name] = (str(date_), int(item))
+        for att, name, date_ in rows:
+            if name in first and self._day(first[name][0]) < self._day(date_):
+                got[int(att)] = (self._day(first[name][0]), first[name][1])
+        return got
 
     def _event(self, r) -> str:
         """When and where a meeting is (a calendar item's own date is when it was made)."""
@@ -1315,7 +1408,9 @@ class Mailbox:
     def _line(self, r, recips: dict, atts: dict, snippet: str = "") -> str:
         got = recips.get(r["id"], {})
         to, cc, bcc = got.get("to", []), got.get("cc", []), got.get("bcc", [])
-        parts = [f"#{r['id']}", self._day(r["date"]), f"From: {_person(r['sender_name'], r['sender_email'])}",
+        ours = self.size.steps > _FREE_STEPS and (r["sender_email"] or "").rpartition("@")[2].lower() in self._own_domains()
+        parts = [f"#{r['id']}", self._day(r["date"]),
+                 f"From: {_person(r['sender_name'], r['sender_email'])}" + (" (our side)" if ours else ""),
                  f"To: {_few(to, 2)}" if to else "To: (none)"]
         if cc:
             parts.append(f"Cc: {_few(cc, 2)}")
@@ -1720,8 +1815,10 @@ class Mailbox:
 
         if brief:
             text = self._fit_rows(first_line, self._brief_lines(rows, first_line), [""] * len(rows), ids)
-            if total > per and page == 1 and self.size.steps > _FREE_STEPS:
-                text += self._by_subject(where, args, total)
+            if page == 1 and self.size.steps > _FREE_STEPS:
+                if total > per:
+                    text += self._by_subject(where, args, total)
+                text += self._subjects_like(query, where, args)
         else:
             recips, atts = self._recipients(ids), self._att_list(ids)
             text = self._fit_rows(first_line, [self._line(r, recips, atts) for r in rows],
@@ -1771,6 +1868,38 @@ class Mailbox:
         return (f"\nEvery subject of all {total:,} emails ({len(got):,} different; how many emails, from when to when):\n"
                 + "\n".join(lines) + (f"\n… and {left:,} more subjects" if left else ""))
 
+    def _subjects_like(self, query: str, where: str, args: list) -> str:
+        """Under a list: the subjects that hold the same words in another form and are not in it. "Overdue invoices
+        of" listed 14 of the 35 people chased; the others stood under "Overdue Invoice of", and nothing said so."""
+        likes = closest.subject_match(self.conn, query)
+        if not likes:
+            return ""
+        got: dict[str, list] = {}
+        try:
+            for r in self.conn.execute(
+                    f"SELECT i.id, i.date, i.subject FROM fts JOIN items i ON i.id = fts.rowid WHERE fts MATCH ? AND "
+                    f"{mails._BASE} AND i.id NOT IN (SELECT i.id FROM items i WHERE {where}) "
+                    "ORDER BY i.date DESC, i.id DESC LIMIT 20000", [likes, *args]):
+                subject = " ".join(_RESENT.sub("", textutil.strip_subject_prefixes(r["subject"] or "")).split())
+                got.setdefault(textutil.norm_subject(subject), [subject, 0, r["id"]])[1] += 1
+        except sqlite3.Error:
+            return ""
+        lines, room = [], LIKE_CHARS
+        for subject, n, newest in got.values():
+            line = f"- {self.mask(subject)[:110]} ({n}, newest #{newest})"
+            room -= len(line) + 1
+            if room < 0:
+                break
+            self.ids.add(newest)
+            lines.append(line)
+        if not lines:
+            return ""
+        self.app.append("Other emails say the same in another form of the words (the RESULT's last list): what they name "
+                        "belongs to an answer about everyone or everything of this kind.")
+        left = len(got) - len(lines)
+        return (f"\nNot in this list, the same words in another form ({sum(g[1] for g in got.values()):,} emails, {len(got):,} "
+                "different subjects):\n" + "\n".join(lines) + (f"\n… and {left:,} more subjects" if left else ""))
+
     def _sheet_rows(self, query: str) -> str:
         """The spreadsheet rows that hold the query's plain words, one of each kind of table (rowfind): what a mailbox
         knows of a person or an order is often a row, which no search of emails shows."""
@@ -1782,7 +1911,7 @@ class Mailbox:
         if not self._named_in(words):           # "final notice vendor": every third row holds a word of it
             return ""
         try:
-            found = rowfind.find(self.conn, words)
+            found = rowfind.find(self.conn, words, asked=closest.tokens(self.said))
         except sqlite3.Error as e:
             log.info("spreadsheet rows not looked for (%s)", type(e).__name__)
             return ""
@@ -1790,6 +1919,7 @@ class Mailbox:
             return ""
         self.ids.update(r.item for r in found)
         self.atts.update(r.att for r in found)
+        self._row_items.update(r.item for r in found)
         self._rows_beside = max(r.beside for r in found)
         self.app.append("Spreadsheet rows are part of the data: use their values with their columns' names, and cite the "
                         "email of the file. They are whole rows: open a file only for what its row does not show; sql over "
@@ -1803,7 +1933,8 @@ class Mailbox:
                             "it stands.")
         low = " ".join(c for r in found for c in [*r.cells, *map(str, r.header)]).casefold()
         lacks = [w for w in dict.fromkeys(words) if len(w) >= 4 and w.casefold() not in low]
-        return "\n".join(["Spreadsheet rows that hold it (one of each kind of table, from its newest file)" +
+        return "\n".join(["Spreadsheet rows that hold it (one of each kind of table, from its newest file; the "
+                          "row that holds most of what was asked first)" +
                           (f"; none of them holds {', '.join(lacks[:6])}" if lacks else "") + ":",
                           *rowfind.lines(found, self.mask, self._when), *differ])
 
@@ -2022,6 +2153,22 @@ class Mailbox:
             return f"{said}." + (f" Days searched: {days}." if days else "")
         return f"{said}, {days}" if days else said
 
+    def _resent(self, where: str, args: list, total: int) -> str:
+        """How many of a count are replies or forwards, and how many we sent: "how many requests did they send" counted
+        our own reply to one."""
+        if self.size.steps <= _FREE_STEPS or not 1 < total <= 20_000:
+            return ""
+        ours = self._own_domains()
+        again = own = both = 0
+        for subject, sender in self.conn.execute(f"SELECT i.subject, i.sender_email FROM items i WHERE {where}", args):
+            a = _ANSWERED.match(subject or "") is not None
+            o = (sender or "").rpartition("@")[2].lower() in ours
+            again, own, both = again + a, own + o, both + (a and o)
+        if not again and not own or again == total:
+            return ""
+        return (f"Of these {total:,}: {again:,} are replies or forwards (Re:, Fw:), {own:,} were sent by our side; "
+                f"{total - again - own + both:,} are neither.")
+
     def count(self, query: str, group_by: str | None, then_by: str | None = None) -> str:
         query = _plain_query(query, self.named)
         group_by, then_by = _keys(group_by, then_by)
@@ -2040,6 +2187,9 @@ class Mailbox:
         if not group_by:
             # one name that is more than one person (the same full name at two companies): said, and whose emails
             # are whose when the query is of a sender, so "Owen Partridge sent 13" is never one person's
+            resent = self._resent(where, args, total)
+            if resent:
+                lines.append(resent)
             note = self._namesakes(query)
             if note:
                 lines.append(note)
@@ -2523,11 +2673,20 @@ class Mailbox:
             if part < len(chunks) else "\n[the rest of this file was not read: it is not in this text]" \
             if in_part else ""
         self.files_read.add(ids[0])
+        came = self._came_before([ids[0]]).get(ids[0]) if self.size.steps > _FREE_STEPS else None
+        if came:
+            in_part += f"[not new: this file first came {came[0]} in #{came[1]}]\n"
+            self.app.append("This file came before, in an older email: the email it hangs on only sends it again (a reminder). If the "
+                            "latest one is asked for, it is the one that FIRST came last: look at the files that are not marked "
+                            "\"not new\", and compare the documents' own dates.")
         twice = _side_by_side(chunks[part - 1]) if self.size.steps > _FREE_STEPS else ""
         if twice:
             self.app.append(f"In this file the columns {twice} stand more than once side by side: one table printed in "
                             "parts next to each other. A total under one part is only that part's: the whole is all the "
                             "parts together, or the one total the sheet states for all of it.")
+            sums = _part_totals(chunks[part - 1])
+            if sums:
+                tail += f"\n[{sums}]"
         unread = self._unread_matches(ids[0], r["blob"], int(r["item_id"]))
         return f"{head_}:\n{in_part}{chunks[part - 1]}{tail}" + (f"\n{unread}" if unread else "")
 
@@ -2724,6 +2883,9 @@ class Mailbox:
         return "Unknown tool."
 
 
+_ANSWERED = re.compile(r"(?i)\s*(?:\[[^\]]*\]\s*)*(?:re|fw|fwd|aw|wg|sv|tr)\s*(?:\[\d+\])?\s*:")
+
+
 def _side_by_side(text: str) -> str:
     """The columns a sheet's text has more than once in one heading row ("Date | Hours | … | Date | Hours": days 1-15 and
     16-31 next to each other), "" when there are none. The total under the first half was taken for the month's."""
@@ -2741,6 +2903,18 @@ def _side_by_side(text: str) -> str:
         # a heading's words do not stand again in the rows under it ("Yes | No | Yes | No" does)
         if len(below) >= 3 and not any(c.strip().casefold() in names for x in below for c in x.split(" | ")):
             return ", ".join(f'"{c}"' for c in names[:4])
+    return ""
+
+
+def _part_totals(text: str) -> str:
+    """The total row of a table printed in parts ("Total | 84 | … | Total | 84"), added up; "" when there is none."""
+    for line in text.split("\n"):
+        cells = [c.strip() for c in line.split(" | ")]
+        got = [cells[k + 1] for k, c in enumerate(cells[:-1]) if re.fullmatch(r"(?i)(?:sub|grand )?-?totals?:?", c)
+               and re.fullmatch(r"\d+(?:[.,]\d+)?", cells[k + 1])]
+        if len(got) > 1:
+            n = sum(float(x.replace(",", ".")) for x in got)
+            return f"each part has its own total: {' + '.join(got)} = {n:g} for the whole table"
     return ""
 
 
@@ -7500,10 +7674,10 @@ STEP_NUMBERS = 40           # a cite of no email with a number up to this one is
 _UNSEEN = re.compile("[\u200b\u2060\ufeff]")
 _IN_BRACKETS = re.compile(r"\[([^\[\]\n]{2,160})\](?!\()")
 _CITE_GLUE = re.compile(r"(?i)(?:[\s,;:/|&+>→–—-]|\b(?:and|in|from|via|file|files|email|emails|attached|attachment|to|of|the)\b)*")
-_EMAIL_IDS = re.compile(r"(?i)\b(emails?|messages?)(\s+)(#\d{1,12}(?:(?:\s*,\s*(?:and\s+)?|\s*&\s*|\s+and\s+)#\d{1,12})*)")
+_EMAIL_IDS = re.compile(r"(?i)\b(emails?|messages?)(\s+\**)(#\d{1,12}(?:(?:\s*,\s*(?:and\s+)?|\s*&\s*|\s+and\s+)#\d{1,12})*)")
 _FILE_ID = re.compile(r"(?<![\w.@\[])@(\d{2,12})(?![\w@\]]|\.\w)(?![^\[\]\n]*\])")
 _ID_LIST = re.compile(r"(?<![\w#\[])#\d{1,12}(?:\s*,\s*#\d{1,12})+(?![\w\]])")
-_ID_DAY = re.compile(r"(?<![\w#\[])#(\d{1,12})(?=\s*\((\d{4}-\d\d-\d\d)\))")
+_ID_DAY = re.compile(r"(?<![\w#\[])#(\d{1,12})(?=\s*(?:\(|dated |of |, )\s*(\d{4}-\d\d-\d\d)\b)")
 
 
 def _loose_cites(text: str, box: "Mailbox") -> str:
@@ -7525,8 +7699,19 @@ def _loose_cites(text: str, box: "Mailbox") -> str:
         got = list(dict.fromkeys(ids(m.group(1))))
         # "[#4]", the fourth RESULT's own number: no email the user can open
         known = [x for x in got if int(x[1:]) in (box.ids if x[0] == "#" else box.atts) or int(x[1:]) > STEP_NUMBERS]
-        return "[" + ", ".join(known) + "]" if known else ""
+        return "[" + ", ".join(known) + "]" if known else _GAP
 
+    text = _IN_BRACKETS.sub(bracket, _UNSEEN.sub("", text))
+    text = re.sub(rf"[ \t]*{_GAP}(?:[ \t]*,?[ \t]*{_GAP})*", "", text)
+    out, last = [], 0                       # what stands in brackets is a cite already
+    for m in _CITE.finditer(text):
+        out += [_bare_cites(text[last:m.start()], box, ids), m.group(0)]
+        last = m.end()
+    return "".join(out) + _bare_cites(text[last:], box, ids)
+
+
+def _bare_cites(text: str, box: "Mailbox", ids: Callable[[str], list[str]]) -> str:
+    """The emails and files named outside brackets, as cites (_loose_cites)."""
     def shown(found: str) -> bool:
         return all(int(n) in box.ids for n in re.findall(r"\d+", found))
 
@@ -7539,7 +7724,6 @@ def _loose_cites(text: str, box: "Mailbox") -> str:
         r = box.conn.execute("SELECT date FROM items WHERE id = ?", (int(m.group(1)),)).fetchone()
         return f"[#{m.group(1)}]" if r and box._when(r[0])[:10] == m.group(2) else m.group(0)
 
-    text = _IN_BRACKETS.sub(bracket, _UNSEEN.sub("", text))
     text = _EMAIL_IDS.sub(lambda m: m.group(1) + m.group(2) + "[" + ", ".join(ids(m.group(3))) + "]"
                           if shown(m.group(3)) else m.group(0), text)
     text = _FILE_ID.sub(lambda m: f"[@{m.group(1)}]" if int(m.group(1)) in box.atts else m.group(0), text)
@@ -8159,8 +8343,10 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
     forced = 0              # calls made when only an answer could be taken
     shrunk = 0              # compactions this round
     asked = False           # an answer given before any lookup was sent back once
+    checked = False         # an answer read off a line of a list: what it cites was opened by the app, once
+    reviewed = False        # a second reader compared the answer with the emails, once (askreview)
     note = ""               # an APP NOTE for the next request only: in its tail, never stored (the cache holds)
-    queued: list[dict] = []     # the further calls of one reply, each run as its own step
+    queued: list[tuple] = []    # the further calls of one reply (and as it wrote each), each run as its own step
     uncut: set[int] = set()     # emails made readable again after a compaction cut their text (once each)
     grow = False                # a reply stopped at the output limit: the next one gets more room (if it fits)
     room_cuts = 0               # a continuation refused as too large: asked again with less room for its answer
@@ -8169,10 +8355,15 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
     mid_line = False            # … stopped inside its last line (the next piece goes on in that line)
     pieces = 0                  # continuations asked for
 
-    def take(action: dict) -> None:
-        """One lookup, run here (or answered from the steps above), kept as a step with the ids it showed."""
+    turns = bool(config.ASK_TURNS) and not old and size.steps > _FREE_STEPS     # each step sent as its own messages
+
+    def take(action: dict, made: dict | None = None, why: str = "") -> None:
+        """One lookup, run here (or answered from the steps above), kept as a step with the ids it showed. made, why:
+        the model's own call and what it thought before it (conversation)."""
         tool = action["tool"]
         step: dict = {"action": _kept(action), "shown": [], "atts": [], "opened": [], "texts": []}
+        if turns:
+            step.update({k: v for k, v in (("call", made), ("why", why[:WHY_CHARS])) if v})
         same = _same(action)
         # a read of emails whose text a RESULT showed is done (not one a file came in, not one a compaction cut)
         again = [i for i in dict.fromkeys(_ints(action.get("ids"))) if i in box.texts] if tool == "read" else []
@@ -8228,7 +8419,8 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             return Final(text=askbrief.words(held), v=2, blocks=askwork.empty_blocks(), brief=held, steps=len(steps))
         checkpoint()
         body = transcript(steps)
-        used = fixed + (estimate_tokens(body, box.cpt) if body else 0)     # no step yet: nothing more is sent
+        thought = sum(len(s.get("why") or "") for s in steps) if turns else 0
+        used = fixed + (estimate_tokens(body, box.cpt) + int(thought / box.cpt) if body else 0)    # no step yet: nothing more
         ran = [s for s in steps if s["action"].get("tool") != "answer"]
         # a call that could not run, or that repeats one done above, uses up no lookup: two of them at most, so a
         # model that keeps repeating itself still runs out
@@ -8240,9 +8432,9 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         left = max(0, min(size.steps - looked, by_room))
         must_answer = left <= 0
         if queued:
-            nxt = queued.pop(0)
+            nxt, made = queued.pop(0)
             if not must_answer:
-                take(nxt)
+                take(nxt, made)
                 continue
             queued = []
         if so_far:
@@ -8265,7 +8457,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         if note:
             tail, note = f"APP NOTE: {note}\n{tail}", ""
         user = f"{head_text}\n{body}\n{tail}" if body else f"{head_text}\n{tail}"
-        est = estimate_tokens(sys_text + user + json.dumps(list(fns)), 3.2)
+        est = estimate_tokens(sys_text + user + json.dumps(list(fns)), 3.2) + int(thought / 3.2)
         # the room for its answer: more after a reply stopped at the output limit, sized from the same count of
         # the request the limiter makes (3.2 characters a token, never the learned rate, which counts it smaller),
         # so a continuation is never refused as larger than the minute allows
@@ -8277,10 +8469,13 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         req = ChatRequest(purpose="agent", system=sys_text, user=user, schema_name="agent", schema=sch,
                           max_output_tokens=max_out, tools=fns,
                           effort=config.ASK_EFFORT if size.steps > _FREE_STEPS else "low",
-                          tool_choice="none" if must_answer else "auto", est_input_tokens=est)
+                          tool_choice="none" if must_answer else "auto", est_input_tokens=est,
+                          turns=conversation(head_text, steps, tail) if turns else ())
         label(LABELS["answer"] if must_answer else LABELS["think"])
+        why = ""
         try:
-            data = call(req).data
+            got = call(req)
+            data, why = got.data, str(getattr(got, "reasoning", "") or "")
         except BadOutput as e:
             _log_bad(e)
             if isinstance(e.draft, dict) and _normal(e.draft).get("tool") in ALL_TOOLS:
@@ -8358,8 +8553,8 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
                       "file": action.get("file")}
             tool = "answer"
             so_far, mid_line = "", False
-        more = [m for m in (_normal(x, box.named) for x in (data.get("_more") or []) if isinstance(x, dict))
-                if m.get("tool") in STEPS]
+        more = [(m, _call_made(x, offered)) for x in (data.get("_more") or []) if isinstance(x, dict)
+                for m in (_normal(x, box.named),) if m.get("tool") in STEPS]
         if tool == "answer" and not str(action.get("answer") or "").strip() and not action.get("rows") \
                 and not action.get("emails_query"):
             tool = None             # an empty answer is no answer
@@ -8407,7 +8602,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             return Final(failed=True, sources=box.opened[:12], steps=len(steps))
         if tool in STEPS:
             grow, room_cuts = False, 0
-            take(action)
+            take(action, _call_made(data, offered), why)
             queued = more
             continue
         # the answer: sent back once when nothing was looked up for it, and once when it names no email it is from
@@ -8417,6 +8612,24 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             if again:
                 asked, note = True, again
                 continue
+            draft_ = str(action.get("answer") or "")
+            unopened = [] if checked else _never_opened(steps, box, draft_)
+            if unopened:
+                checked = True
+                take(_normal({"step": "read", "ids": unopened}))
+                note = (f"Your answer so far:\n<<<\n{prompts.fenced_text(draft_, 1500)}\n>>>\nIt was read off a line of a list, "
+                        "so the app opened what it cites (the last RESULT). Check it against the whole email: who wrote it "
+                        "and for which company, who does what to whom (a name may stand only in the older text under it), "
+                        "every number and date. Correct what is wrong, look further if it does not say it, then answer.")
+                continue
+            if config.ASK_REVIEW and not reviewed and not action.get("file") and askreview.worth(draft_, steps):
+                reviewed = True
+                label(LABELS["check"])
+                told = askreview.review(call, question, _loose_cites(draft_, box), steps, effort=config.ASK_EFFORT,
+                                        terms=f"{TERMS_HEAD}{config.ASK_TERMS}" if config.ASK_TERMS else "")
+                if told:
+                    note = told
+                    continue
         if old and not asked and not seen and left > 0 and best is None and \
                 not _no_lookup_needed(head_text, str(action.get("answer") or "")):
             asked = True            # an answer from nothing looked up: sent back once
@@ -8670,6 +8883,16 @@ _NAMES_A_SOURCE = re.compile(r"\[[^\]\n]{0,40}[#@]\s*\d+|\[\[\w+:")
 # steps whose RESULT is an answer's source by itself (a count, a sum, a saved list): no [#id] is asked for
 _OWN_SOURCES = frozenset({"count", "sql", "python", "collect", "read_all", "chart", "make_file", "recall", "fetch", "forget",
                           "remember"})
+
+
+def _never_opened(steps: list[dict], box: Mailbox, answer: str) -> list[int]:
+    """The emails an answer cites when it saw all of them only as a line of a list (three at most): the app opens them before
+    the answer stands. "The vendor keeps a share", from our own desk, was read off its line as us keeping it; told to open
+    it, the AI sent the same answer again."""
+    if "[[" in answer or any((s.get("action") or {}).get("tool") in _OWN_SOURCES for s in steps):
+        return []
+    cited = [i for i in _cite_ids(_loose_cites(answer, box)) if i in box.ids]
+    return cited if 0 < len(cited) <= 3 and not set(cited) & ({*box.opened} | box._row_items) else []
 
 
 def _look_first_or_again(steps: list[dict], box: Mailbox, answer: str, seen: bool, said: str = "") -> str:
@@ -9070,5 +9293,7 @@ def _compacted(steps: list[dict], hard: bool = False) -> list[dict]:
                 s = {**s, "result": s["result"][:room] + "\n[… cut to make room]", "cut": True}
             if s.get("draft") and len(s.get("answer") or "") > room:
                 s = {**s, "answer": s["answer"][:room] + " […]"}
+            if hard and s.get("why"):
+                s = {k: v for k, v in s.items() if k != "why"}      # its old reasoning goes before the newest RESULT
         out.append(s)
     return out

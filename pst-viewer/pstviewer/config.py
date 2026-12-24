@@ -182,6 +182,12 @@ ASK_TERMS = " ".join(os.environ.get("PSTV_ASK_TERMS", "").replace("<<<", "").rep
 ASK_EFFORT = os.environ.get("PSTV_ASK_EFFORT", "medium").strip().lower()
 if ASK_EFFORT not in ("low", "medium", "high"):
     ASK_EFFORT = "medium"
+# Each step of a question sent as the conversation the model was trained on (its own call and reasoning, then the
+# result), on a paid plan. 0: the steps as one text, its reasoning thrown away at every step (as before).
+ASK_TURNS = _int("PSTV_ASK_TURNS", 1) != 0
+# A second reader compares each answer of facts with the emails it rests on before the user sees it (askreview): one more
+# short request a question, on a paid plan.
+ASK_REVIEW = _int("PSTV_ASK_REVIEW", 0) != 0
 # When the AI cannot tell what list the user wants, it asks in the chat before the mailbox is read for it (askbrief).
 # 0: it never asks, and reads what it takes to be meant.
 ASK_CONFIRM = os.environ.get("PSTV_ASK_CONFIRM", "1").strip() not in ("0", "false", "no")

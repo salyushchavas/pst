@@ -58,7 +58,9 @@ def _held(word: str, text: str) -> bool:
     return re.search(r"(?<![^\W_])" + re.escape(word), text) is not None or (len(word) >= 6 and word in text)
 
 
-def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS) -> list[Row]:
+def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS, asked: list[str] = ()) -> list[Row]:
+    """The rows that hold these words, one of each kind of table. asked: the question's own words: of rows that hold the words
+    alike, the one with the most of the asked columns filled comes first ("vendor, rate and start date")."""
     words = [w for w in dict.fromkeys(w.casefold() for w in words) if len(w) > 1][:MAX_WORDS]
     if not words:
         return []
@@ -126,7 +128,12 @@ def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_KINDS) -> 
             kinds[kind] = max(old, row, key=lambda x: (x.score, x.date, x.row_no))
     for kind, row in kinds.items():
         row.older = seen[kind] - 1 - row.beside
-    return sorted(kinds.values(), key=lambda x: (-x.score, [-ord(c) for c in x.date[:10]]))[:limit]
+    ends = {w.casefold()[:4] for w in asked if len(w) >= 3} - {w[:4] for w in words}
+
+    def fits(x: Row) -> int:
+        names = " ".join(str(h or "") for h, v in zip(x.header, x.cells) if v.strip()).casefold()
+        return sum(re.search(r"(?<![^\W_])" + re.escape(w), names) is not None for w in ends)
+    return sorted(kinds.values(), key=lambda x: (-x.score, -fits(x), [-ord(c) for c in x.date[:10]]))[:limit]
 
 
 def lines(found: list[Row], mask: Callable[[str], str], day: Callable[[str], str]) -> list[str]:

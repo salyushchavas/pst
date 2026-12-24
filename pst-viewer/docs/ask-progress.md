@@ -1164,3 +1164,37 @@ busy computer), at most 494 MB of memory. A lookup takes 0.05 to 2.2 s. A spread
 **What others reach.** [Vals Finance Agent](https://www.vals.ai/benchmarks/finance_agent): about 70% for the best.
 [Anthropic's own data questions](https://claude.com/blog/how-anthropic-enables-self-service-data-analytics-with-claude): about 95%, after people wrote down
 what each term means. Nobody reports 100%.
+
+## All 30 questions again, and what others do that we did not (2026-12-24, $0.491 of AI)
+
+**The result, whole answers by the real AI: 24 of 30 finished, 17 right (71%).** The money cap stopped the other six. On the same 20
+questions finished in both runs: **11 right before, 13 now.** A small gain. Full sentences 7 of 12, short wording 10 of 12; seven needs are
+right in both wordings (4 of 13 before). These are questions the fixes were made for, on one mailbox: new questions may do worse.
+
+| Wrong | Why | What was built |
+|---|---|---|
+| The latest invoice (both wordings) | a reminder of an older invoice was the newest email | an attachment that first came earlier says so |
+| Reminders counted (both) | replies counted in | `count` says how many are replies |
+| Who takes a fee off a payment | read off a list line, the email never opened | the program opens what an answer cites |
+| A bill rate | two values given, none chosen | the row with the asked columns filled comes first |
+| The hours of a month | half of a table printed in two parts | the totals of the parts are added up |
+
+**None of these fixes has been asked of the real AI yet.** They show the right facts when looked at by hand.
+
+**Compared with about 30 products and teams** (email assistants, company search, legal search, "ask your data" tools, document readers) and the
+model's own documents. What we already had: keyword search with an AI that searches in steps (it beats vector search in the tests that
+compared both), exact counts by code, a quote for each value, office terms written down. What we lacked:
+
+| Missing here | Who does it, and what it gave | Now |
+|---|---|---|
+| The AI's own thinking kept between steps | [OpenAI's guide for this model](https://developers.openai.com/cookbook/articles/gpt-oss/handle-raw-cot): "crucial". How much it gives is open: on other models [Cursor](https://cursor.com/blog/codex-model-harness) lost 30% without it, OpenAI 3% | built, on |
+| One file read whole in SQL | our own check: 80 of 152 files lost rows | built, 152 of 152 right |
+| Worked queries for the AI | [LinkedIn](https://arxiv.org/html/2507.14372v1): 48% good answers with them, 24% without | built |
+| The same words in other forms, in lists | our own check: 12 of 35 people | built, 32 of 35 |
+| A second reader | [Anthropic](https://claude.com/blog/how-anthropic-enables-self-service-data-analytics-with-claude): +6% | built, off until measured |
+| A pause when the service's allowance ends in a big read | our own check: 2 of 2 such reads failed with a wrong message | built |
+| High thinking effort | [this model, one test](https://arxiv.org/html/2508.10925): 62.0 at medium, 67.8 at high | a setting; not measured here |
+| Facts of every email taken out when a mailbox is loaded | [one study](https://arxiv.org/html/2511.08505v1): 0.90 against 0.33 with fields designed by hand, but worse than plain search on another set with guessed ones | not built: it costs money for every mailbox |
+| Saved right answers used again | [Databricks](https://www.databricks.com/blog/genie-one-accuracy-why-curated-agents-need-governed-context) | not built |
+
+**Still weak:** "everyone we ..." from emails, one long payment thread, and different answers to different wordings.

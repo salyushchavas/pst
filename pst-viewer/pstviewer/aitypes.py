@@ -32,6 +32,11 @@ class ChatRequest:
     # With tools: "auto" (a call or text) when empty; "none" when only an answer can be taken (the functions stay
     # in the request, so the cached prefix holds, but the reply must be text).
     tool_choice: str = ""
+    # The same request as a conversation (OpenAI form, without the system message): the user's part, then each step
+    # as the call the model made, with its own reasoning, and that call's result. Sent instead of `user` where the
+    # service takes it. The model was trained to go on from its own reasoning until it has answered
+    # (developers.openai.com/cookbook/articles/gpt-oss/handle-raw-cot); as one text it starts cold at every step.
+    turns: tuple = ()
 
 
 @dataclass(slots=True)
@@ -75,6 +80,7 @@ class ChatResult:
     finish_reason: str = "stop"
     headers: RateHeaders = field(default_factory=RateHeaders)
     ms: int = 0
+    reasoning: str = ""         # what the model thought before this reply (only asked for with req.turns); never logged
 
 
 class AIError(Exception):

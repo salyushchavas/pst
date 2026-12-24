@@ -61,7 +61,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from . import config, indexdb, textutil, values
+from . import config, filerows, indexdb, textutil, values
 from .mask import column_token, mask_row
 
 log = logging.getLogger("pstviewer.workspace")
@@ -1166,6 +1166,29 @@ class ResultSource:
 # ------------------------------------------------------------------------------------------------ dataset views
 _ELIGIBLE = indexdb.eligible_sql("i")
 
+# every data row of every table, with how many files hold it and which of them is the newest (pick = 1)
+_EACH_ROW = """WITH f AS (SELECT a.blob AS blob, max(i.date) AS newest FROM mail.attachments a
+                                    JOIN mail.items i ON i.id = a.item_id
+                                    WHERE a.blob IN (SELECT blob FROM ix.sheet_tabs) GROUP BY a.blob),
+                         d AS (SELECT r.blob, r.tab, r.seg, r.row_no, r.cells, r.row_hash, t.header, t.title,
+                                      row_number() OVER (PARTITION BY r.blob, r.tab, r.seg, r.row_hash
+                                                         ORDER BY r.row_no) AS k
+                               FROM ix.sheet_rows r JOIN ix.sheet_tables t
+                                    ON t.blob = r.blob AND t.tab = r.tab AND t.seg = r.seg
+                               WHERE t.kind = 'table' AND r.role = 'data'),
+                         p AS (SELECT d.*, f.newest AS newest,
+                                      row_number() OVER (PARTITION BY d.header, d.row_hash, d.k
+                                                         ORDER BY f.newest DESC, d.blob, d.tab, d.seg) AS pick,
+                                      count(*) OVER (PARTITION BY d.header, d.row_hash, d.k) AS copies
+                               FROM d LEFT JOIN f ON f.blob = d.blob)
+                      SELECT p.blob AS file_id, x.filename AS file_name, p.tab AS tab, b.name AS sheet,
+                             p.seg AS table_id, p.row_no AS row_no, p.cells AS cells, p.header AS header,
+                             p.title AS title, p.row_hash AS row_hash, p.copies AS copies,
+                             substr(p.newest, 1, 10) AS file_date, p.k AS nth,
+                             's:' || p.blob || ':' || p.tab || ':' || p.seg || ':' || p.row_no AS _src
+                      FROM p JOIN ix.sheet_tabs b ON b.blob = p.blob AND b.tab = p.tab
+                      LEFT JOIN ix.att_text x ON x.blob = p.blob"""
+
 # name -> (needs, columns with a short meaning, SQL). needs: "" (mail.db), "ix" (any index), "sheets" (v4 index).
 DATASET_VIEWS: dict[str, tuple[str, str, str]] = {
     "emails": ("", "id, date (UTC ISO), day/month/year (user's time zone), sender_name, sender_email, to_text, "
@@ -1240,29 +1263,11 @@ DATASET_VIEWS: dict[str, tuple[str, str, str]] = {
                       "copies, file_date: each data row of every table once across the files that repeat it (the "
                       "same header and cells in two versions of a file are one record, kept from the newest file; "
                       "copies = how many files hold it). A row twice in one table stays twice (two events, or a "
-                      "copy: compare its cells). Count and sum records here",
-                      """WITH f AS (SELECT a.blob AS blob, max(i.date) AS newest FROM mail.attachments a
-                                    JOIN mail.items i ON i.id = a.item_id
-                                    WHERE a.blob IN (SELECT blob FROM ix.sheet_tabs) GROUP BY a.blob),
-                         d AS (SELECT r.blob, r.tab, r.seg, r.row_no, r.cells, r.row_hash, t.header, t.title,
-                                      row_number() OVER (PARTITION BY r.blob, r.tab, r.seg, r.row_hash
-                                                         ORDER BY r.row_no) AS k
-                               FROM ix.sheet_rows r JOIN ix.sheet_tables t
-                                    ON t.blob = r.blob AND t.tab = r.tab AND t.seg = r.seg
-                               WHERE t.kind = 'table' AND r.role = 'data'),
-                         p AS (SELECT d.*, f.newest AS newest,
-                                      row_number() OVER (PARTITION BY d.header, d.row_hash, d.k
-                                                         ORDER BY f.newest DESC, d.blob, d.tab, d.seg) AS pick,
-                                      count(*) OVER (PARTITION BY d.header, d.row_hash, d.k) AS copies
-                               FROM d LEFT JOIN f ON f.blob = d.blob)
-                      SELECT p.blob AS file_id, x.filename AS file_name, p.tab AS tab, b.name AS sheet,
-                             p.seg AS table_id, p.row_no AS row_no, p.cells AS cells, p.header AS header,
-                             p.title AS title, p.row_hash AS row_hash, p.copies AS copies,
-                             substr(p.newest, 1, 10) AS file_date,
-                             's:' || p.blob || ':' || p.tab || ':' || p.seg || ':' || p.row_no AS _src
-                      FROM p JOIN ix.sheet_tabs b ON b.blob = p.blob AND b.tab = p.tab
-                      LEFT JOIN ix.att_text x ON x.blob = p.blob
-                      WHERE p.pick = 1"""),
+                      "copy: compare its cells). Count and sum records of the whole dataset here",
+                      _EACH_ROW + " WHERE p.pick = 1"),
+    "file_records": ("sheets", "the same columns: every data row of each file as that file holds it, also rows a newer file "
+                     "repeats. For one file, or one file against another (who is in April's and not in March's)",
+                     _EACH_ROW),
     "sheet_cells": ("sheets", "file_id, tab, sheet, table_id, row_no, role, col (from 1), column_name (its "
                     "header name), value: one row per non-empty cell",
                     """SELECT r.blob AS file_id, r.tab AS tab, b.name AS sheet, r.seg AS table_id, r.row_no AS row_no,
@@ -1334,6 +1339,23 @@ _FUNCTION_NAMES = frozenset(("num", "find_num", "percent", "currency", "per", "i
 _RAW_TABLE_NAMES = _raw_tables()
 
 
+# Queries that work as they stand but for their column names: what questions most often need, and what a query written
+# from the column list alone most often gets wrong. (LinkedIn's data bot gave half as many good answers without its
+# examples: arxiv.org/abs/2507.14372.) Each is run by a test.
+SQL_EXAMPLES = (
+    ("in one file and not in another (0 rows is the answer \"none\"; ask it the other way round too)",
+     "SELECT cell(cells, header, 'Name') AS name FROM file_records WHERE file_id = 1234 EXCEPT "
+     "SELECT cell(cells, header, 'Name') FROM file_records WHERE file_id = 1200"),
+    ("a total for each, amounts written as text",
+     "SELECT cell(cells, header, 'Name') AS name, SUM(num(cell(cells, header, 'Amount'))) AS total, COUNT(*) AS n, "
+     "src_union(_src) AS _src FROM sheet_records WHERE cell(cells, header, 'Name') <> '' GROUP BY name_key(name)"),
+    ("the newest row of each",
+     "SELECT name, status, file_date, _src FROM (SELECT cell(cells, header, 'Name') AS name, cell(cells, header, "
+     "'Status') AS status, file_date, _src, row_number() OVER (PARTITION BY name_key(cell(cells, header, 'Name')) "
+     "ORDER BY file_date DESC, row_no DESC) AS k FROM sheet_records) WHERE k = 1 AND name <> ''"),
+)
+
+
 def available_views(conn: sqlite3.Connection) -> list[str]:
     """The dataset views a query connection has (it depends on the index: none, version 2, version 4)."""
     have_ix = indexdb.has_index(conn)
@@ -1359,6 +1381,9 @@ def schema_text(views: Sequence[str] | None = None) -> str:
     lines.append("Prefer JOIN or x [NOT] IN (SELECT ...) to correlated subqueries ([NOT] EXISTS (... WHERE "
                  "a.file_id = s.file_id)): the views have no indexes, so a correlated subquery rescans per row.")
     lines.append("One SELECT or WITH statement; the whole output is saved as a new result.")
+    if "file_records" in names:
+        lines.append("Examples (put the tables' own column names; a file's number as a RESULT writes it, @1234, is its id): "
+                     + "; ".join(f"{what}: {sql}" for what, sql in SQL_EXAMPLES))
     return "\n".join(lines)
 
 
@@ -2193,7 +2218,7 @@ def _empty_note(conn: sqlite3.Connection, query: str, info) -> str:
     """A note for a query over the spreadsheets that keeps no row (or only empty values) while it filters by a
     file or sheet named in quotes: the files and sheets there are, so a wrong name is not read as "no such
     records". "" otherwise."""
-    if info is None or not re.search(r"\bsheet_(?:records|rows|cells|tables)\b", query, re.I) \
+    if info is None or not re.search(r"\b(?:sheet_(?:records|rows|cells|tables)|file_records)\b", query, re.I) \
             or not re.search(r"\b(?:file_name|sheet)\s*(?:=|==|<>|!=|LIKE|IN|GLOB)\s*\(?\s*'", query, re.I):
         return ""
     stats = (info.stats or {}).get("columns") or {}
@@ -2278,12 +2303,18 @@ def _repeat_warning(conn: sqlite3.Connection, query: str) -> str:
         return ("\nWARNING: a sum over sheet_cells adds a sheet's own total cells to the values they total, and every copy "
                 "of a file that was sent again: it is too high. Read one file (read_file) and take the total it states, "
                 "or sum one column over sheet_records.")
+    if re.search(r"\bcount\s*\(", query, re.I) and re.search(r"\bsubject\b[^=<>]{0,12}\bLIKE\s*'%", query, re.I) and not \
+            re.search(r"'(?:re|fwd?):", query, re.I):
+        return ("\nWARNING: subject LIKE '%…%' counts replies and forwards of those emails too (Re:, Fw:), and our own: the count "
+                "tool with the same words says how many of them are.")
     halves = _column_twice(conn, query) if re.search(r"\b(?:sum|total|avg)\s*\(", query, re.I) else ""
     if halves:
         return halves
     if not (re.search(r"\bsheet_rows\b", query, re.I) and _AGGREGATE.search(query)):
         return ""
     try:
+        if filerows.rows_of_one_file(conn, query):
+            return ""
         hit = conn.execute(
             "SELECT 1 FROM ix.sheet_rows a JOIN ix.sheet_rows b ON b.row_hash = a.row_hash AND b.blob <> a.blob "
             "WHERE a.role = 'data' AND b.role = 'data' LIMIT 1").fetchone()
@@ -2293,7 +2324,7 @@ def _repeat_warning(conn: sqlite3.Connection, query: str) -> str:
         return ""
     return ("\nWARNING: some spreadsheet rows are in more than one file (a file sent again, or a newer version of "
             "it): a count or sum over sheet_rows counts each once per file. Count records over sheet_records (each "
-            "row once, from the newest file) unless every copy is wanted.")
+            "row once, from the newest file), or over file_records for one file, unless every copy is wanted.")
 
 
 _FILE_IS = re.compile(r"(\bfile_id\s*(?:==?|!=|<>)\s*)'?@?(\d{1,9})'?(?![\w.'])", re.I)
@@ -2410,6 +2441,10 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
         clock.__enter__()
         try:
             query = _file_numbers(ws, query)
+            try:
+                query, whole = filerows.read_whole(conn, query)
+            except sqlite3.Error:           # an index without sheets
+                whole = ""
             cur = conn.execute(query)
         except (sqlite3.Error, sqlite3.Warning) as exc:
             text = hide(_error_text(exc, guard, seconds))
@@ -2482,7 +2517,7 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
                          if column_token(c) else s for c, s in summaries.items()}
         text = hide(_ai_text(info, preview, summaries, took, prov, capped) + _repeat_warning(conn, query) +
                     _column_hint(conn, query))
-        notes = [hide(n) for n in _sheet_notes(conn, query) + [_empty_note(conn, query, info)] if n]
+        notes = [hide(n) for n in [whole, *_sheet_notes(conn, query), _empty_note(conn, query, info)] if n]
         log.info("workspace %s: sql saved result %d (%d rows) in %.2f s", ws.chat_id[:6], info.id, info.n_rows, took)
         return SqlResult(ok=True, text=text, info=info, columns=list(info.columns), preview=preview,
                          summaries=summaries, seconds=took, capped=capped, provenance=prov, notes=notes)

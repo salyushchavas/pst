@@ -150,8 +150,14 @@ def _check_request(req: ChatRequest) -> None:
 
 def _request_chars(req: ChatRequest) -> int:
     if req.tools:
-        return len(req.system) + len(req.user) + len(json.dumps(list(req.tools), separators=(",", ":")))
+        said = sum(_turn_chars(t) for t in req.turns) if req.turns else len(req.user)
+        return len(req.system) + said + len(json.dumps(list(req.tools), separators=(",", ":")))
     return len(req.system) + len(req.user) + len(json.dumps(req.schema, separators=(",", ":")))
+
+
+def _turn_chars(turn: dict) -> int:
+    calls = sum(len(c["function"]["name"]) + len(c["function"]["arguments"]) for c in turn.get("tool_calls") or ())
+    return len(turn.get("content") or "") + len(turn.get("reasoning") or "") + calls
 
 
 def _ssl_context() -> ssl.SSLContext:
@@ -204,6 +210,9 @@ class GroqProvider:
         self.timeout = float(timeout)
         # Cleared for this process if the service ever says it does not take include_reasoning (llm.call).
         self.send_include_reasoning = True
+        # Cleared for this process if the service ever refuses a request sent as a conversation (ChatRequest.turns):
+        # the same request goes as one text again.
+        self.send_turns = True
         # The most output tokens one request may ask for, set for this process when the service says a request
         # asked for more than the model's per-minute output allows (llm.call); None: no cap known.
         self.output_cap: int | None = None
@@ -217,9 +226,11 @@ class GroqProvider:
     def body(self, req: ChatRequest) -> dict:
         """The request body: exactly these keys (no stream, reasoning_format, logprobs, n, seed, user). A request
         with functions (req.tools) gets them in place of the strict JSON schema: the reply calls one, or is text."""
+        turns = [dict(t) for t in req.turns] if req.turns and self.send_turns else None
         body = {
             "model": self.model,
-            "messages": [{"role": "system", "content": req.system}, {"role": "user", "content": req.user}],
+            "messages": [{"role": "system", "content": req.system},
+                         *(turns or [{"role": "user", "content": req.user}])],
             "response_format": {"type": "json_schema",
                                 "json_schema": {"name": req.schema_name, "strict": True, "schema": req.schema}},
             "temperature": 0,
@@ -233,7 +244,7 @@ class GroqProvider:
             # the functions are still sent (the cached prefix holds), and a call is refused by the service
             body["tool_choice"] = req.tool_choice if req.tool_choice in ("auto", "none") else "auto"
         if self.send_include_reasoning:
-            body["include_reasoning"] = False
+            body["include_reasoning"] = turns is not None       # asked for only where it is given back at the next step
         return body
 
     def chat(self, req: ChatRequest) -> ChatResult:
@@ -265,7 +276,10 @@ class GroqProvider:
             raise _unavailable(type(e).__name__) from None
         except ValueError:
             raise Refused("The AI service address is not valid.") from None
-        return self._result(raw, headers, int((time.monotonic() - started) * 1000), tools=bool(req.tools))
+        out = self._result(raw, headers, int((time.monotonic() - started) * 1000), tools=bool(req.tools))
+        if not (req.turns and self.send_turns):
+            out.reasoning = ""          # kept only where it is given back
+        return out
 
     def _result(self, raw: bytes, headers: RateHeaders, ms: int, *, tools: bool = False) -> ChatResult:
         if len(raw) > MAX_BODY:
@@ -275,6 +289,7 @@ class GroqProvider:
             choice = payload["choices"][0]
             content = choice["message"].get("content")
             calls = choice["message"].get("tool_calls")
+            thought = choice["message"].get("reasoning")
             finish = str(choice.get("finish_reason") or "")
         except (ValueError, KeyError, IndexError, TypeError, AttributeError):
             raise BadOutput() from None
@@ -300,7 +315,8 @@ class GroqProvider:
         groq = payload.get("x_groq") if isinstance(payload.get("x_groq"), dict) else {}
         request_id = str(groq.get("id") or payload.get("id") or "")[:100]
         return ChatResult(data=data, usage=usage, model=str(payload.get("model") or self.model)[:100],
-                          request_id=request_id, finish_reason=finish or "stop", headers=headers, ms=ms)
+                          request_id=request_id, finish_reason=finish or "stop", headers=headers, ms=ms,
+                          reasoning=thought if isinstance(thought, str) else "")
 
     def _http_error(self, e: urllib.error.HTTPError) -> AIError:
         """Map an HTTP error to 5.5. The error message is read in memory only, to find a day signal, a
@@ -355,6 +371,8 @@ class GroqProvider:
                 return RequestTooLarge()
             if self.send_include_reasoning and "include_reasoning" in message:
                 return UnsupportedParam(param="include_reasoning")
+            if self.send_turns and _TURNS_REFUSED.search(message):
+                return UnsupportedParam(param="turns")
             return Refused()
         if status == 498 or status >= 500:
             return _unavailable(f"HTTP {status}")
@@ -368,6 +386,10 @@ _TOO_LARGE = re.compile(r"(?i)\brequest too large\b")
 _OUTPUT_LIMIT = re.compile(r"(?i)output tokens per minute\b[^:]*:\s*limit\s+(\d{2,7})")
 # A cap below this leaves too little room for any answer: the request fails as too large instead.
 MIN_OUTPUT_CAP = 512
+
+
+# a 400 about the messages of a conversation (a role, a call's id, the reasoning field), never about one sent as text
+_TURNS_REFUSED = re.compile(r"(?i)\breasoning\b|tool_call|messages?[.\[]\s*\d|\brole\b")
 
 
 def _called(calls) -> dict:
@@ -529,6 +551,10 @@ def _call(provider: Provider, limiter: Limiter, req: ChatRequest, chars: int, es
             if e.param == "include_reasoning" and getattr(provider, "send_include_reasoning", False):
                 provider.send_include_reasoning = False      # for this process; same attempt, sent again at once
                 log.info("ai %s: include_reasoning not accepted, sending without it", _purpose(req))
+                continue
+            if e.param == "turns" and getattr(provider, "send_turns", False):
+                provider.send_turns = False                  # the same request as one text, sent again at once
+                log.info("ai %s: a conversation was not accepted, sending one text", _purpose(req))
                 continue
             _log_failure(req, e)
             raise
