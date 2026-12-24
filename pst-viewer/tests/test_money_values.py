@@ -188,3 +188,13 @@ def test_digits_after_a_decimal_point_are_no_card():
     for card in ("4111111111111111", "card 4111 1111 1111 1111", "4111.1111.1111.1111", "4111111111111111.", "No.4111111111111111", "5,4111111111111111",
                  "1. 4111 1111 1111 1111"):
         assert "[CARD]" in m(card), card
+
+
+def test_a_total_said_of_someone_is_one_after_a_single_row_and_with_a_long_name():
+    """An aging report's "Total for <customer>:<project>" stands under one invoice as often as under five; read as a record, its amount
+    was added up twice."""
+    long = "Total for Northwind International Consulting Group Incorporated:Rhea Lakshmi Castellan"
+    t = values.TotalRows()
+    for amount, name in ((800, "Invoice"), (800, long), (300, "Invoice"), (200, "Invoice"), (500, "Total for Bluepeak Inc:Omar Haddad"), (1300, "TOTAL")):
+        t.add([amount], [name])
+    assert t.done() == {1: "total", 4: "total", 5: "total"}

@@ -684,7 +684,7 @@ _MEANS = frozenset("average avg mean median durchschnitt mittelwert moyenne prom
 _COUNTS = frozenset("count anzahl nombre recuento conteggio aantal".split())
 _PLAIN = frozenset("""grand sub final all for of the in on per to and incl excl including excluding with without before after tax taxes vat
     gst amount amounts paid unpaid open outstanding opening closing invoiced billed hours hrs days weeks months years minutes qty quantity
-    number no cost costs price prices value rate rows items records entries units this month week year date ytd mtd usd eur gbp inr
+    billable worked working regular overtime number no cost costs price prices value rate rows items records entries units this month week year date ytd mtd usd eur gbp inr
     cad aud chf jpy general geral generale betrag netto brutto stunden der die das und fur im aus ht ttc montant heures de du des la le les
     et pour a importe neto horas del el los las y para por importo ore di do e em q1 q2 q3 q4 h1 h2
     january february march april may june july august september october november december jan feb mar apr jun jul aug sep sept oct nov dec
@@ -710,10 +710,14 @@ def _is_number(c: str) -> bool:
     return bool(c) and _NUMBER.fullmatch(c) is not None
 
 
+_MONEY = re.compile(r"[-(]?\s*(?:[$€£₹¥]|(?:Rs|USD|EUR|GBP|INR)\b\.?)\s*\d[\d,.]*\)?", re.I)
+
+
 def _header_like(cells: list[str]) -> bool:
-    """Two or more cells, most of them column-name-like."""
+    """Two or more cells, most of them column-name-like, and no amount of money among them: "Lena Moreau | $34,000.00 | Lena Moreau" is
+    the first record of a list without a heading."""
     filled = [c for c in cells if c]
-    if len(filled) < 2:
+    if len(filled) < 2 or any(_MONEY.fullmatch(c) for c in filled):
         return False
     return sum(1 for c in filled if _label_like(c)) * 2 > len(filled)
 
@@ -800,10 +804,15 @@ def _header_at(rows: list[tuple[int, list[str]]]) -> int | None:
     column-name-like (or a heading of years, months or dates), with the most non-empty cells; near ties (within a quarter) go to
     the earliest, because a header with a blank cell has fewer cells than the full data rows under it. None: no row looks like one."""
     cands: list[tuple[int, int]] = []
+    records: list[frozenset[int]] = []              # rows with an amount of money: nothing under one, shaped like it, is a heading
     for k, (_, cells) in enumerate(rows[:HEADER_SCAN]):
         filled = [c for c in cells if c]
+        if len(filled) > 1 and any(_MONEY.fullmatch(c) for c in filled):
+            records.append(_filled(cells))
+            continue
         labels = sum(1 for c in filled if _label_like(c))
-        if filled and (labels * 2 > len(filled) or len(filled) > 1 and _period_heading(cells, rows[k + 1:k + 6])):
+        if filled and (labels * 2 > len(filled) and not any(len(r) > 2 and _jaccard(_filled(cells), r) >= 0.6 for r in records)
+                       or len(filled) > 1 and _period_heading(cells, rows[k + 1:k + 6])):
             cands.append((k, len(filled)))
     if not cands:
         return None
@@ -880,11 +889,11 @@ def _value_over_values(cells: list[str], below: list[tuple[int, list[str]]]) -> 
 @functools.lru_cache(maxsize=65536)
 def _total_words(c: str) -> tuple[str, str, str] | None:
     """(how sure, what it measures, whose) when a cell reads as a total's label: "total" (that word alone: "Total", "Sub-total",
-    "Grand total"), "of" (with plain words beside it: "Total hours", "Total for May"), "maybe" ("Balance", "Average", "Count": a
+    "Grand total"), "of" (with plain words beside it, or said of someone: "Total hours", "Total for May", "Total for Contoso"), "maybe" ("Balance", "Average", "Count": a
     record can be called that), or "named" (before or after other words: "Contoso Total", and "Total Quality Logistics"; whose =
     those words)."""
     low = fold(c)
-    if len(c) > 80 or not _ANY_TOTAL.search(low):
+    if len(c) > MAX_LABEL or not _ANY_TOTAL.search(low):
         return None
     words = re.findall(r"[^\W_]+", re.sub(r"\([^()]*\)", " ", low))
     said = set(words)
@@ -902,22 +911,29 @@ def _total_words(c: str) -> tuple[str, str, str] | None:
         rest = rest[:-1] if rest and rest[-1] in ("sub", "grand") else rest
     elif ends[0] == 0 or ends[0] == 1 and words[0] in ("sub", "grand"):
         rest = words[ends[0] + 1:]
-        rest = rest[1:] if len(rest) > 1 and rest[0] in ("for", "of", "de", "fur", "pour", "per", "di") else rest
+        if len(rest) > 1 and rest[0] in ("for", "of", "de", "fur", "pour", "per", "di"):
+            return "of", measure, ""                  # "Total for Lena Moreau" is nobody's name
     else:
         return None
     return "named", measure, " ".join(rest)
 
 
+MAX_LABEL = 160             # a total's label holds its group's name: "Total for <a customer>:<a project>"
+
+
 def _total_label(cells: list[str]) -> tuple[int, str, str, str] | None:
     """(its column, how sure, what it measures, whose) of the cell that reads as a total's label, in a row that holds a number: the
-    first word of the row, or one of the two after it when nothing but a total's words stands there ("Contoso | Total | 300")."""
+    first word of the row, or one of the two after it when nothing but a total's words stands there ("Contoso | Total | 300"). A word that
+    can be a record's own ("Net", "Balance") is one only as the first word of a row with at most one more: ".NET" is a skill."""
     if not _ANY_TOTAL.search(fold("\n".join(cells))):
         return None                       # nearly every row: one look at all of it
     seen = 0
     for i, c in enumerate(cells):
-        if not c or not _label_like(c.rstrip(" :.")):
+        if not c or not _label_like(c.rstrip(" :.")[:60]) or len(c) > MAX_LABEL:
             continue
         got = _total_words(c)
+        if got and got[0] == "maybe" and (seen or sum(1 for k, x in enumerate(cells) if k != i and x and _label_like(x)) > 1):
+            got = None
         if got and (got[0] != "named" or not seen):
             return (i, *got) if any(_amount(x) is not None for k, x in enumerate(cells) if k != i and x) else None
         seen += 1
@@ -1239,6 +1255,8 @@ class _Table:
         if not maybe:
             return
         cols = {i for k in maybe for i, c in enumerate(rows[k][1]) if c and _amount(c) is not None}
+        at_first = min((got[0] for got in maybe.values() if got and got[0] >= 0), default=0)
+        cols -= {i for i in cols if i < at_first and self._running_number(i)}
 
         def nums(cells: list[str]) -> dict[int, tuple[float, float]]:
             return {i: a for i in cols if i < len(cells) and (a := _amount(cells[i])) is not None}
@@ -1278,7 +1296,7 @@ class _Table:
                 bare = not any(c and i != at and _amount(c) is None and not ((_total_words(c) or ("",))[0] in ("total", "of") or (
                     i < at and i < len(above) and above[i] == c)) for i, c in enumerate(cells))
                 named = how == "named" and self._is_group(k, whose)
-                least = 1 if how in ("total", "of") or named else 2
+                least = 1 if how in ("total", "of") or named or how == "unnamed" and sums.last else 2
                 some = any(sums.says(i, x, measure, least, whole) for i, x in here.items())
                 if how == "named" and not named:
                     is_total = bare and bool(here) and all(sums.says(i, x, measure, least, whole) for i, x in here.items())
@@ -1307,6 +1325,12 @@ class _Table:
             elif open_:
                 settle(True)
             sums.total(here)
+
+    def _running_number(self, i: int) -> bool:
+        """Does column `i` number the rows (1, 2, 3...)? Its third number is the sum of the two above it, and no total."""
+        said = [cells[i] for _n, cells, role in self.rows if role in ("data", "summary") and i < len(cells) and cells[i]]
+        nums = [int(c) for c in said if c.isdigit() and len(c) < 7]
+        return len(nums) > 1 and len(nums) == len(said) and sum(b == a + 1 for a, b in zip(nums, nums[1:])) * 5 >= 4 * (len(nums) - 1)
 
     def _is_group(self, k: int, whose: str) -> bool:
         """Do the rows right above row `k` belong to the group a total names ("Contoso Total" under Contoso's rows)? A group's name may

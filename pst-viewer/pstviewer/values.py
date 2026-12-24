@@ -329,6 +329,8 @@ _TOTAL_WORDS = re.compile(r"(?i)\b(?:sub|grand)?[-\s]?tota(?:l|ls|al|le|is|les)\
 _TOTAL_HINTS = ("tota", "sum", "som", "overall", "average", "avg", "mean", "gesamt", "итого", "合计", "总计", "合計")     # any of its words holds one
 _ONLY_TOTAL = re.compile(r"(?i)\W*(?:(?:sub|grand)[-\s]?)?(?:totals?|sum|overall|average|avg|mean)\W*(?:\([^()]{0,20}\))?")
 
+_TOTAL_OF = re.compile(r"(?i)\W*(?:(?:sub|grand)[-\s]?)?totals?\s+(?:for|of|de|f[üu]r|pour|per|di)\s")
+
 
 class TotalRows:
     """Which rows of a table total its other rows ("Total", "Contoso Total", "Gesamt", a row with no name), so that no sum
@@ -361,9 +363,10 @@ class TotalRows:
         words = "\n".join(texts)
         low = words.lower()
         if any(h in low for h in _TOTAL_HINTS) and _TOTAL_WORDS.search(low):
-            cells = [t for t in texts if len(t) <= 60 and _TOTAL_WORDS.search(t)]
+            cells = [t for t in texts if len(t) <= 160 and _TOTAL_WORDS.search(t)]
             if cells:
-                least = 1 if self._only(texts) else 2     # "Total Logistics" after one row of its amount is a company
+                # "Total Logistics" after one row of its amount is a company, "Total for Contoso" is not
+                least = 1 if self._only(texts) or any(_TOTAL_OF.match(t) for t in cells) else 2
                 hit = next((p for p in (self._since, self._above(), self._subs) if self._sums(nums, p, least)), None)
                 self.names[at] = self._name(cells)
                 if hit is None:
