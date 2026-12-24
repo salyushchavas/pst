@@ -2355,6 +2355,100 @@ def _added_up(conn: sqlite3.Connection, query: str) -> str:
     return f"\nWhat this adds up: {rows[0][5]:,} rows of {rows[0][6]:,} sheet{'' if rows[0][6] == 1 else 's'}:\n" + "\n".join(lines) + more
 
 
+_AGG_OF = re.compile(r"\b(?:(sum|total|avg)|num)\s*\(", re.I)
+_SAME_MONEY = {"$": "USD"}
+
+
+def _inside(bare: str, at: int) -> int:
+    """Where the bracket opened just before `at` closes."""
+    depth = 1
+    for i in range(at, len(bare)):
+        depth += {"(": 1, ")": -1}.get(bare[i], 0)
+        if not depth:
+            return i
+    return len(bare)
+
+
+def _summed_note(conn: sqlite3.Connection, query: str) -> str:
+    """What a sum or average of written amounts must say or not do, read off the very rows it adds: amounts in different currencies
+    or per different periods in one total, rows with no amount in it, and a list of versions, where a corrected record stands twice.
+    $450 and 800 euros of six invoices were "3050", without a word."""
+    flat, bare = filerows.top_level(query), filerows._bare(query)
+    if filerows._SET.search(flat):
+        return ""
+    starts = [m.start() for m in re.finditer(r"\bselect\b", flat, re.I)]
+    m = re.match(r"select\b(?P<cols>.*?)\bfrom\b(?P<rest>.*?)(?=\b(?:group\s+by|having|order\s+by|limit|window)\b|;|\Z)",
+                 flat[starts[-1]:] if starts else "", re.I | re.S)
+    if not m:
+        return ""
+    at = starts[-1]
+    before, rest = query[:at], query[at + m.start("rest"):at + m.end("rest")]
+    said: list[str] = []
+    seen: set[str] = set()
+    for a in _AGG_OF.finditer(bare, at + m.start("cols"), at + m.end("cols")):
+        lo, hi = a.end(), _inside(bare, a.end())
+        adds = bool(a.group(1))
+        if n := re.search(r"\bnum\s*\(", bare[lo:hi], re.I):
+            lo += n.end()
+            hi = _inside(bare, lo)
+        x = re.sub(r"^\s*distinct\b", "", query[lo:hi], flags=re.I).strip()
+        if not x or x.lower() in seen or len(seen) > 3:
+            continue
+        seen.add(x.lower())
+        try:
+            got = conn.execute(f"{before}SELECT currency({x}), per({x}), count(*), sum(num({x}) IS NULL), sum(num({x})) FROM {rest} "
+                               "GROUP BY 1, 2 LIMIT 60").fetchall()
+        except (sqlite3.Error, sqlite3.Warning):
+            continue
+        rows, none = sum(r[2] for r in got), sum(r[3] or 0 for r in got)
+        for k, helper, what in ((0, "currency", "in different currencies"), (1, "per", "per different periods")):
+            by: dict[str, list] = {}
+            for r in got:
+                if r[k]:
+                    b = by.setdefault(_SAME_MONEY.get(r[k], r[k]), [0, 0.0])
+                    b[0], b[1] = b[0] + r[2], b[1] + (r[4] or 0)
+            if k == 0 and not by:
+                by = _money_beside(conn, before, x, rest)
+            if len(by) > 1 and not adds and not re.search(rf"\b{helper}\b", bare, re.I):
+                said.append(f"{x[:60]} holds amounts {what} ({', '.join(f'{c} {n:,}' for c, (n, _v) in by.items())}) and "
+                            f"num() drops which is which: add {helper}({x[:60]}) as a column of its own")
+            elif len(by) > 1 and not re.search(rf"\b{helper}\b", bare, re.I):
+                said.append(f"It adds amounts {what} (" + ", ".join(f"{c}: {n:,} row{'' if n == 1 else 's'}, {v:,.2f}" for c, (n, v) in sorted(
+                    by.items(), key=lambda b: -b[1][0])[:6]) + "): that is no total. Give one total for each, never one of both")
+        if none and none < rows and adds:
+            said.append(f"{none:,} of the {rows:,} rows it adds have no number there, so the total leaves them out: say so")
+    for name in dict.fromkeys(re.findall(r"\b([a-z]\w*)_events\b", rest, re.I)):
+        try:
+            one, each = (conn.execute(f"SELECT count(*) FROM {_qi(t)}").fetchone()[0] for t in (name, f"{name}_events"))
+        except (sqlite3.Error, sqlite3.Warning):
+            continue
+        if seen and each > one:
+            said.append(f"{name}_events holds a record once for each version of it ({each:,} rows of {one:,} records), so a corrected one is "
+                        f"added twice: for a total use {name}")
+    return ". ".join(said) + "." if said else ""
+
+
+def _money_beside(conn: sqlite3.Connection, before: str, x: str, rest: str) -> dict[str, list]:
+    """The currencies written in a column of their own beside the amounts a sum adds: {currency: [rows, sum]}."""
+    try:
+        names = [d[0] for d in conn.execute(f"{before}SELECT * FROM {rest} LIMIT 0").description]
+    except (sqlite3.Error, sqlite3.Warning):
+        return {}
+    own = next((n for n in names if re.fullmatch(r"(?i)(?:.*[ _])?(?:currency|ccy)", n)), None)
+    col = _qi(own) if own else "cell(cells, header, 'Currency')" if {"cells", "header"} <= set(names) else None
+    if col is None:
+        return {}
+    out: dict[str, list] = {}
+    try:
+        for c, n, v in conn.execute(f"{before}SELECT upper(trim({col})), count(num({x})), sum(num({x})) FROM {rest} GROUP BY 1 LIMIT 40"):
+            if c and n:
+                b = out.setdefault(_SAME_MONEY.get(c, c), [0, 0.0])
+                b[0], b[1] = b[0] + n, b[1] + (v or 0)
+    except (sqlite3.Error, sqlite3.Warning):
+        return {}
+    return out
+
+
 _FILE_IS = re.compile(r"(\bfile_id\s*(?:==?|!=|<>)\s*)'?@?(\d{1,9})'?(?![\w.'])", re.I)
 _FILE_IN = re.compile(r"(\bfile_id\s+(?:NOT\s+)?IN\s*\()((?:\s*'?@?\d{1,9}'?\s*,?)+)(\))", re.I)
 
@@ -2546,8 +2640,8 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
         added = _added_up(conn, query) if info.n_rows else ""
         text = hide(_ai_text(info, preview, summaries, took, prov, capped) + _repeat_warning(conn, query) +
                     _column_hint(conn, query) + added)
-        notes = [hide(n) for n in [whole, *_sheet_notes(conn, query), _empty_note(conn, query, info),
-                                   ADDED_NOTE if added else ""] if n]
+        notes = [hide(n) for n in [whole, _summed_note(conn, query) if info.n_rows else "", *_sheet_notes(conn, query),
+                                   _empty_note(conn, query, info), ADDED_NOTE if added else ""] if n]
         log.info("workspace %s: sql saved result %d (%d rows) in %.2f s", ws.chat_id[:6], info.id, info.n_rows, took)
         return SqlResult(ok=True, text=text, info=info, columns=list(info.columns), preview=preview,
                          summaries=summaries, seconds=took, capped=capped, provenance=prov, notes=notes)

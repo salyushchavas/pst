@@ -212,6 +212,12 @@ Tools (you decide which, in any order, as the request needs):
   Never invent an input; when the data does not hold a value, say so. Keep revenue, invoiced, paid, profit and
   projected amounts apart. A spreadsheet sent again repeats its rows: count and sum over sheet_records (each row
   once), not sheet_rows; one file: file_records.
+- A total or count of things that each come as a document of their own (invoices, orders, receipts, claims): first the
+  whole set (list_emails and files, in other words for them too), then each one once by its own number, with its date,
+  party, amount and currency: read them all in one call when they are few, else collect with match_on that number;
+  then add with sql. One sent again, forwarded or chased is still one; of a corrected one the newest version counts; a
+  credit is taken off; two currencies are two totals. Say how many it adds and name any with no amount or that could
+  not be read. A sheet's Amount column is about what that sheet lists: never take it for the documents.
 - Two files, sheets or lists against each other (who is new, who is gone, what changed): compare, with their two
   @ids (files finds them), never a query of your own.
 - Every record of a kind, in full (all X, every X with these fields, a list or sheet of them): collect, once,
@@ -3011,6 +3017,7 @@ class Mailbox:
                 return askwork.NOT_AVAILABLE
             if tool == "collect" and (told := self._one_record(action.get("args") or {})):
                 return told
+            self.work.nowhere = self._nowhere
             out = self.work.run(tool, action.get("args") or {})
             self.app = list(self.work.app)
             self._dates_note(out)

@@ -5813,9 +5813,10 @@ class _Run:
                    "missing_by_field": missing}
         try:
             from . import readability
-            unread = readability.unreadable(self.conn, max_ids=0)
+            unread = readability.unreadable(self.conn)
             files = {"attachments": unread["attachments"], "unread_attachments": unread["unread_attachments"],
-                     "by_reason": {r["reason"]: r["attachments"] for r in unread["reasons"]}}
+                     "by_reason": {r["reason"]: r["attachments"] for r in unread["reasons"]},
+                     "with_read": self._shut_files(unread["reasons"])}
         except Exception:
             files = {}
         cov = {"tables": tables, "emails": emails, "records": records, "files": files,
@@ -5918,6 +5919,21 @@ class _Run:
             "SELECT COUNT(*) FROM col_sources WHERE run=? AND kind='email' AND state='processed' AND missed=0 AND "
             "(records >= ? OR (est >= ? AND records >= 1))",
             (self.run, MISSED_MIN_RECORDS, LONG_SOURCE_TOKENS)).fetchone()[0])
+
+    def _shut_files(self, reasons: list[dict]) -> dict:
+        """The files that came with the emails this run read and whose text the app does not have (a scan, a locked or damaged file):
+        {"n", "kinds": {reason: n}, "names": the first few}. An invoice that is a scan was read as "8 of 8 emails" with its amount blank."""
+        read = {int(s[2:]) for s in self.sids("email", "processed") if s.startswith("e:")}
+        sheets_, kinds, names = set(self.universe.unreadable_files), Counter(), []
+        for r in reasons:
+            for item, blob, name in self.conn.execute(
+                    "SELECT item_id, blob, filename FROM attachments WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+                    (json.dumps(r["attachment_ids"]),)):
+                if item in read and blob not in sheets_:
+                    kinds[r["reason"]] += 1
+                    if len(names) < 5:
+                        names.append(f"{_plain(self.masker.mask(str(name or 'a file')), 60)} in #{item}")
+        return {"n": sum(kinds.values()), "kinds": dict(kinds), "names": names}
 
     def _unreadable_names(self) -> list[tuple[str, str]]:
         """(file name, why) of each spreadsheet in scope that could not be read, by name as its email shows it."""
@@ -6053,6 +6069,12 @@ class _Run:
             lines.append(f"Files not read: {len(bad):,} spreadsheet(s) in scope could not be read, so their rows are "
                          "not in this result: " + "; ".join(f"{n} ({why})" for n, why in bad[:10])
                          + (f"; and {len(bad) - 10:,} more" if len(bad) > 10 else "") + ". Tell the user.")
+        if shut := (cov.get("files") or {}).get("with_read") or {}:
+            if shut.get("n"):
+                from . import readability
+                lines.append(f"Files not read: {shut['n']:,} that came with these emails (" + "; ".join(
+                    f"{readability.REASONS.get(k, k)}: {n:,}" for k, n in shut["kinds"].items()) + "), such as " + "; ".join(shut["names"])
+                    + ". What only they say is blank or missing here.")
         if (rstats or {}).get("identity_changed"):
             lines.append(f"Records were joined by name: {rstats['identity_changed']}. Say so to the user.")
         uv = (rstats or {}).get("unclear_values") or []
@@ -6224,6 +6246,10 @@ class _Run:
             unread.append(f"all emails but the {e['forms']:,} written as a form of these fields")
         elif e.get("not_read") or e.get("unprocessed"):
             unread.append(f"{(e.get('not_read') or 0) + (e.get('unprocessed') or 0):,} emails")
+        shut = ((cov.get("files") or {}).get("with_read") or {}) if self.spec.emails else {}
+        if shut.get("n"):
+            unread.append(f"{shut['n']:,} file(s) that came with these emails (scans, pictures, locked or damaged ones)" + (
+                ": " + ", ".join(shut["names"]) if shut["n"] <= 3 else ""))
         if unread:
             out.append("Not read: " + "; ".join(unread) + ".")
         words: dict[str, str] = {}

@@ -129,7 +129,12 @@ class Words:
             return []
         most = 2 if len(w) >= 7 else 1
         near = []
-        for t, n in self.starting(w[0]):
+        known = dict(self.starting(w[0]))
+        if self.has_index:              # a company that stands only in a spreadsheet or a PDF
+            self.conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.file_words USING fts5vocab('ix', 'fts_att', 'row')")
+            for t, n in self.conn.execute("SELECT term, doc FROM temp.file_words WHERE term >= ? AND term < ?", (w[0], w[0] + "\U0010ffff")):
+                known[str(t)] = known.get(str(t), 0) + int(n)
+        for t, n in known.items():
             if abs(len(t) - len(w)) <= most and t.isalpha():
                 d = _apart(w, t, most)
                 if d <= most:

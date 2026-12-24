@@ -970,9 +970,9 @@ class _Stats:
         prep.long_cells, prep.broken_cells, prep.unshown_cells = self.long, self.broken, self.unshown
 
 
-def _rows_of(ts: _TableSpec, counter: list[int]) -> Iterator[list]:
+def _rows_of(ts: _TableSpec, counter: list[int], money: dict[int, dict] | None = None) -> Iterator[list]:
     """The source's rows its filters keep, as the file's rows with S.No and computed cells still empty; counter[0]
-    counts the rows read."""
+    counts the rows read, money the currencies written in each column that is kept as numbers."""
     prov = any(c.kind == "provenance" for c in ts.cols)
     it = ts.source.rows_with_source() if prov else ((r, None) for r in ts.source.rows())
     picks = [(c.src, c.fmt, c.kind == "provenance") for c in ts.cols]
@@ -984,7 +984,10 @@ def _rows_of(ts: _TableSpec, counter: list[int]) -> Iterator[list]:
         out = []
         for ci, fmt, is_prov in picks:
             if ci is not None:
-                out.append(_typed(row[ci] if ci < len(row) else None, fmt))
+                v = row[ci] if ci < len(row) else None
+                if money is not None and isinstance(fmt, NumberFormat) and isinstance(v, str):
+                    charts.money_in(v, money.setdefault(len(out), {}))
+                out.append(_typed(v, fmt))
             else:
                 out.append(("" if src is None else str(src)) if is_prov else None)
         yield out
@@ -1009,13 +1012,14 @@ def _prepare(ts: _TableSpec) -> _Prepared:
     stats = _Stats(ts)
     total_cols = [i for i, c in enumerate(ts.cols) if c.kind != "sno"] if (ts.totals or ts.auto_totals) else []
     counter = [0]
+    money: dict[int, dict] = {}
     if not ts.sort and ts.split is None and ts.subtotal is None:
         def view():
             for k, row in enumerate(_rows_of(ts, [0]), 1):
                 yield _finish(ts, row, k, order)
         accs = {i: _Acc() for i in total_cols}
         kept = 0
-        for k, row in enumerate(_rows_of(ts, counter), 1):
+        for k, row in enumerate(_rows_of(ts, counter, money), 1):
             _finish(ts, row, k, order)
             kept += 1
             stats.add(row)
@@ -1024,7 +1028,7 @@ def _prepare(ts: _TableSpec) -> _Prepared:
         prep.read, prep.kept = counter[0], kept
         prep.groups = [_Group(None, _View(view, kept), kept, accs=accs)]
     else:
-        rows = [_finish(ts, row, k, order) for k, row in enumerate(_rows_of(ts, counter), 1)]
+        rows = [_finish(ts, row, k, order) for k, row in enumerate(_rows_of(ts, counter, money), 1)]
         prep.read, prep.kept = counter[0], len(rows)
         rows = _sorted(rows, ts.sort)
         renumber = ts.cols[0].kind == "sno" and any(0 in computed[k].refs for k in order)
@@ -1056,6 +1060,11 @@ def _prepare(ts: _TableSpec) -> _Prepared:
                 for r in g.rows:
                     acc.add(r[i])
             prep.groups.append(g)
+    for i, seen in money.items():
+        if said := charts.one_money(ts.cols[i].fmt, seen, f"{ts.where}: column '{prep.columns[i]}'",
+                                    "Leave its number format and total out (the amounts then stay as written), or make one table for "
+                                    "each currency with sql first (currency(x) says which a value is in)."):
+            prep.notes.append(said)
     stats.done(prep)
     _totals(prep)
     return prep

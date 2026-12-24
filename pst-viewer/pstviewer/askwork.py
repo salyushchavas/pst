@@ -210,6 +210,7 @@ class AgentWork:
         self.request_tokens = max(0, int(request_tokens or 0))   # the per-request limit collect sizes to (0: none)
         self.approved = approved            # the pending call the user pressed Continue for (run past the budget)
         self.where = where
+        self.nowhere: Callable[[str], str] | None = None    # Mailbox._nowhere: which words the mailbox writes nowhere
         self.app: list[str] = []            # APP NOTE lines for the last step (what to do with its RESULT)
         # the last step did not read everything: "stopped" (Stop or the session's turn came first; a resumed ask
         # runs it again first) or "failed" (some batches could not be read); "" when it read all it was asked
@@ -409,10 +410,26 @@ class AgentWork:
             self._label("Running a query…", rows=int(res.info.n_rows))
         for note in getattr(res, "notes", None) or []:
             self.app.append(note)               # the app's own notes on the data read (outside DATA)
+        if gone := self._literals_nowhere(query, res.info):
+            self.app.append(gone)
         checks = self._table_checks(name) if name else ""
         text = res.text + ("\n" + checks if checks else "")
         self.remember_step("sql", args, {"text": text, "result": name}, preview=text)
         return text
+
+    def _literals_nowhere(self, query: str, info) -> str:
+        """An APP NOTE for a query that keeps nothing (no row, or one row of empty values: what a SUM over no rows gives) while it
+        looks for a word this mailbox writes nowhere. A misspelled company gave an empty total, and the AI read it as "no invoices"."""
+        if info is None or not self.nowhere:
+            return ""
+        columns = ((info.stats or {}).get("columns") or {}).values()
+        if int(info.n_rows) > 1 or int(info.n_rows) == 1 and any((c or {}).get("filled") and (
+                (c.get("numbers") or {}).get("max") or not c.get("numbers")) for c in columns):
+            return ""
+        said = [m.replace("''", "'") for m in re.findall(r"(?:=|\blike|\bin\s*\(|\bglob|\bregexp|,)\s*'((?:[^']|'')*)'", query, re.I)]
+        named = {m.replace("''", "'") for m in re.findall(r"\bcell\s*\([^,()]+,[^,()]+,\s*'((?:[^']|'')+)'", query, re.I)}
+        words = " ".join(re.sub(r"\\\w|[%_*?|()\[\]^$.+\\]", " ", x) for x in said if x not in named)
+        return self.nowhere(words) if words.strip() else ""
 
     # ------------------------------------------------------------------------------------------ compare
     def _side(self, ref: str) -> comparing.Side:

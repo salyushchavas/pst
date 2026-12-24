@@ -29,6 +29,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Iterable, Sequence
 
+from . import values
+
 
 def escape(data: str, entities: dict | None = None) -> str:
     """xml.sax.saxutils.escape, the same replacements in the same order. Kept here because importing xml.sax.saxutils
@@ -71,6 +73,7 @@ FORMATS = ("number", "currency", "percent", "date")
 CURRENCIES = {"USD": "$", "EUR": "€", "GBP": "£", "INR": "₹", "JPY": "¥", "CAD": "CA$", "AUD": "A$",
               "CHF": "CHF ",
               "CNY": "CN¥", "SGD": "S$", "AED": "AED "}
+_ONE_EACH = "Keep one currency with sql (currency(x) says which a value is in), or draw one chart for each."
 MAX_SERIES = 8                     # categorical slots; more series fold into "Other"
 MAX_SCATTER_SERIES = 3             # scatter: any two marks can sit side by side, so fewer hues
 MAX_PIE_PARTS = 6
@@ -322,6 +325,30 @@ def parse_format(spec, what: str = "format") -> NumberFormat | str | None:
 
 _ISO = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?")
 _NUM = re.compile(r"\s*[-+]?[$€£¥₹]?\s*(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?\s*%?\s*")
+
+
+def money_in(v, seen: dict) -> None:
+    """Counts the currency an amount is written in ("€800" -> EUR) in `seen`; a plain number says none."""
+    if isinstance(v, str) and not v.isdigit():
+        code = values.currency(v)
+        if code:
+            code = "USD" if code == "$" else code
+            seen[code] = seen.get(code, 0) + 1
+
+
+def one_money(fmt, seen: dict, what: str, instead: str) -> str:
+    """One column drawn or added up as numbers is of one currency: two raise SpecError (800 euros under a dollar sign, added to
+    dollars), one gives a currency format its own sign. What was changed, for the notes, or ""."""
+    if len(seen) > 1:
+        each = ", ".join(f"{c} {n:,}" for c, n in sorted(seen.items(), key=lambda x: (-x[1], x[0]))[:6])
+        raise SpecError(f"{what} holds amounts in different currencies ({each}): as numbers they lose which is which, and no total or "
+                        f"axis fits them all. {instead}")
+    code = next(iter(seen), None)
+    sign = CURRENCIES.get(code, f"{code} ") if code else None
+    if sign and isinstance(fmt, NumberFormat) and fmt.kind == "currency" and fmt.symbol != sign and code != "USD":
+        fmt.symbol = sign
+        return f"{what} is in {code}, so it is shown with that sign."
+    return ""
 
 
 def to_number(v):
@@ -618,6 +645,7 @@ def _categorical(chart: Chart, source, columns, xi, yis, si, x_fmt, sort, top, s
     cells: dict[tuple[int, int], list] = {}        # (x, series) -> [sum, count, seen]
     bad = blank = 0
     numeric: dict[int, int] = dict.fromkeys(yis, 0)  # y column -> its values that are numbers
+    money: dict[str, int] = {}
     n = 0
     for row in _rows(source):
         n += 1
@@ -655,6 +683,7 @@ def _categorical(chart: Chart, source, columns, xi, yis, si, x_fmt, sort, top, s
             cell[0] += num
             cell[1] += 1
             numeric[yc] += 1
+            money_in(v, money)
     chart.rows = n
     if not n:
         raise SpecError("The chart's table has no rows to draw.")
@@ -664,6 +693,8 @@ def _categorical(chart: Chart, source, columns, xi, yis, si, x_fmt, sort, top, s
         raise SpecError(f"Column{'s' if len(empty) > 1 else ''} {which} hold{'' if len(empty) > 1 else 's'} no "
                         "numbers, so there is nothing to plot; choose a number column for y, or use agg \"count\" "
                         "to count the rows of each x value.")
+    if said := one_money(chart.y_format, money, "The chart's value column", _ONE_EACH):
+        chart.notes.append(said)
     if si is None:
         snames = [columns[i] for i in yis] if yis else ["Count"]
     if agg == "none":
@@ -828,6 +859,7 @@ def _serial_of(d) -> float:
 
 def _scatter(chart: Chart, source, xi, yi, si, x_fmt, sort) -> Chart:
     pts: dict = {}
+    money: dict[str, int] = {}
     names: list[str] = []
     bad = 0
     n = 0
@@ -849,10 +881,13 @@ def _scatter(chart: Chart, source, xi, yi, si, x_fmt, sort) -> Chart:
             names.append(_label(row[si]) if si is not None and si < len(row) else chart.y_label)
         pts[key][0].append(xn)
         pts[key][1].append(yv)
+        money_in(row[yi], money)
     chart.rows = n
     total = sum(len(v[0]) for v in pts.values())
     if not total:
         raise SpecError("No row has a number (or a day) for both x and y; a scatter has nothing to plot.")
+    if said := one_money(chart.y_format, money, "The chart's value column", _ONE_EACH):
+        chart.notes.append(said)
     if total > MAX_SCATTER_POINTS:
         raise SpecError(f"The scatter has {total:,} points; at most {MAX_SCATTER_POINTS:,} can be drawn. Filter or "
                         "sample the rows first.")
