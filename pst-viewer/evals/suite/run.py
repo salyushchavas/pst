@@ -224,6 +224,16 @@ def summary(rows: list[dict]) -> str:
     return "\n".join(out)
 
 
+def unseen(todo: list[dict]) -> list[dict]:
+    """The tasks without those of seen.txt: held-out ones whose answers were read, so the product may have been changed for them.
+    Asked again they show whether a fix holds, never how good the product is: name them with --ids."""
+    used = set((HERE / "seen.txt").read_text().split())
+    left = [t for t in todo if t["id"] not in used]
+    if len(left) < len(todo):
+        print(f"left out, as they are no longer unseen: {len(todo) - len(left)}")
+    return left
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tasks", required=True)
@@ -253,6 +263,8 @@ def main() -> int:
     todo = tasks(args.tasks)
     if args.ids:
         todo = [t for t in todo if t["id"] in args.ids.split(",")]
+    else:
+        todo = unseen(todo)
     if args.groups:
         todo = [t for t in todo if t["group"] in args.groups.split(",")]
     if args.n and args.n < len(todo):

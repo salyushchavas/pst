@@ -67,6 +67,8 @@ chat from turn to turn, one saved mailbox. It never calls the model by itself.
   is never sent. Runs one after another with one ledger share the limit; a second run at the same time is refused. A broken reply, or
   one that did not come in time, counts at its highest possible cost.
   `--each` is soft: it stops a question once it has really spent that much.
+- **A held-out task is unseen only once.** After somebody read its answers, or changed the product because of it, its id goes into
+  `seen.txt`, and no sample draws it again (`--ids` still can, to see whether a fix holds).
 - **The unit is the whole answer.** One wrong value, one missing row, one currency nothing shown gives: wrong. Verdicts:
   `right`, `wrong`, `unfinished` (it gave up or ran out of steps), `look` (a person must read it: never counted as right by itself),
   `cut` and `timeout` (the evaluation's own limit or clock ended it: it says nothing about the app; the same label run again goes on

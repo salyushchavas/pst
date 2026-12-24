@@ -340,3 +340,9 @@ def test_only_one_run_spends_from_a_ledger(tmp_path):
 def test_a_list_the_evaluation_closed_early_is_no_wrong_answer(extra, verdict):
     """A list refused more money ends with the rows it has and counts as finished: 52 of 150 rows were "wrong"."""
     assert grade({**GOLD, "records": ROWS}, {"text": "- Ravi Kumar: 940", "finished": True, **extra})["verdict"] == verdict
+
+
+def test_a_held_out_task_whose_answers_were_read_is_drawn_no_more():
+    import run
+    seen = (Path(run.__file__).parent / "seen.txt").read_text().split()
+    assert seen and [t["id"] for t in run.unseen([{"id": seen[0]}, {"id": "new1"}])] == ["new1"]
