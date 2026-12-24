@@ -53,3 +53,34 @@ A turn: `q`, `gold`, `proof` (`[value, expression]` pairs for the checker, no us
 - `either`: the question fits two things: the answer tells both apart or asks back.
 - `file`: the kind, rows and columns of the file asked for. Tasks that ask for a chart have `file: null` and say so in `note`.
 - `sources`: subjects (with or without RE:/FW:) and file names where the truth stands. `note`: for the person who grades.
+
+## Asking and grading (`run.py`, `grade.py`, `spend.py`)
+
+`run.py` asks each question the way the site does: the same code (`pstviewer.askjob`), the site's own settings, the same
+chat from turn to turn, one saved mailbox. It never calls the model by itself.
+
+    PYTHONPATH=.:tests .venv/bin/python evals/suite/run.py --tasks evals/suite/tasks_dev.json --evidence               # free, no AI
+    PYTHONPATH=.:tests .venv/bin/python evals/suite/run.py --tasks evals/suite/tasks_heldout.json --label h1 \
+        --limit 1.50 --n 40 --seed 7 --par 2                                                                          # real AI
+
+- **The spending limit is hard.** Before a request is sent its highest possible cost is set aside; one that could pass `--limit`
+  is never sent. Runs one after another with one ledger share the limit; a second run at the same time is refused. A broken reply, or
+  one that did not come in time, counts at its highest possible cost.
+  `--each` is soft: it stops a question once it has really spent that much.
+- **The unit is the whole answer.** One wrong value, one missing row, one currency nothing shown gives: wrong. Verdicts:
+  `right`, `wrong`, `unfinished` (it gave up or ran out of steps), `look` (a person must read it: never counted as right by itself),
+  `cut` and `timeout` (the evaluation's own limit or clock ended it: it says nothing about the app; the same label run again goes on
+  from a cut one).
+- **`right` is no accuracy until a person has read those answers.** Code says it only when nothing is in doubt: the answer denies
+  nothing, gives no other number or date than the truth and the question have, and each record's values stand on their own line.
+  A reviewer's 30 invented wrong answers: the first grader called 23 of them right, this one 1 (two parties exchanged, which
+  code cannot see). Of 26 right ones it calls 1 wrong (it leaves out the two prices asked for); the rest are right or `look`.
+- A file that was asked for is graded by the rows in the file, not by what the words say about it.
+- `--evidence` measures how much of the truth stands in the first request already. That is no accuracy and must not be quoted as one.
+- `--repeat 3` for steadiness; tasks with `same_as` are other wordings of one question. Neither is a new question.
+- `--factory module:function` puts another model or service in its place (anything with `name`, `model` and `chat(ChatRequest)`).
+- Try a new command with a pretend AI first (a `--factory` that answers without a network): an evaluation that stops half-way
+  costs as much as one that ends.
+
+What the made-up mailboxes cannot show: they are clean and small (99 to 1,980 emails). A real office's mailbox is larger, its lists
+are messier and its owners use words of their own, so a score here is an upper bound for one.

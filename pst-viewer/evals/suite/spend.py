@@ -1,11 +1,13 @@
 """A hard spending limit around a provider: a request that could pass the limit is never sent, a failed one is counted at the most it
-can have cost, and every request goes into a ledger file, so several runs share one limit.
+can have cost, and every request goes into a ledger file, so runs one after another share one limit (only_run: never two at once, as the
+money a request may still cost is known only to the process that sent it).
 
 Any provider with chat(ChatRequest) -> ChatResult fits (pstviewer.llm.Provider), so another service or model is measured by the same
 runner: give its prices. Prices are per million tokens."""
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -33,7 +35,7 @@ class Purse:
     ledger: Path
     limit: float                # for this label's group, all runs together
     group: str
-    lock: threading.RLock = field(default_factory=threading.RLock)
+    lock: threading.Condition = field(default_factory=lambda: threading.Condition(threading.RLock()))
     held: float = 0.0           # the most the requests out now can cost
 
     def spent(self) -> float:
@@ -46,8 +48,29 @@ class Purse:
             f.write(json.dumps({"group": self.group, **row}) + "\n")
 
 
+def only_run(ledger: Path):
+    """Held while a run spends from this ledger; a second one is refused. Keep what it returns until the run ends."""
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    f = open(ledger.with_name(ledger.name + ".lock"), "a")       # noqa: SIM115 - open for the whole run
+    try:
+        import fcntl
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        pass
+    except OSError:
+        f.close()
+        raise SystemExit(f"another run (this is process {os.getpid()}) is spending from {ledger}: one at a time") from None
+    return f
+
+
+# an answer that came back broken was written, and one that nobody waited for may have been
+_MAY_HAVE_COST = {"truncated", "bad_output", "unavailable"}
+
+
 class Metered:
-    """The provider one question uses. each: the most this question may cost."""
+    """The provider one question uses. each: once it has cost this much it sends no more (its last request may pass it). Only the
+    purse's limit is held before a request at the most it can cost: held for each too, 8,000 answer tokens that are almost never
+    written stopped nine questions at 60% of what they were allowed."""
 
     def __init__(self, provider, price: Price, purse: Purse, label: str, each: float = 1.0):
         self.p, self.price, self.purse, self.label, self.each = provider, price, purse, label, each
@@ -55,13 +78,16 @@ class Metered:
         self.spent, self.n, self.failed = 0.0, 0, 0
         self.tokens = {"prompt": 0, "cached": 0, "completion": 0}
         self.biggest = 0
-        self.stopped = False                # a request was held back by the limit: the question is unfinished, not wrong
+        self.stopped = False                # a request was held back by the limit: the question was cut, no fault of the app's
 
     def chat(self, req):
-        size = len(req.system or "") + len(req.user or "") + len(json.dumps(req.schema or {})) + len(json.dumps(req.tools or ()))
+        size = len(req.system or "") + max(len(req.user or ""), len(json.dumps(req.turns or (), default=str))) + len(json.dumps(req.schema or {})) + len(json.dumps(req.tools or ()))
         worst = self.price.of(int(size / 3.0), 0, int(req.max_output_tokens or 0))
         with self.purse.lock:
-            if self.purse.spent() + self.purse.held + worst > self.purse.limit or self.spent + worst > self.each:
+            # money only held by requests that are out comes back, most of it: wait for it, a question is cut only when it is spent
+            while self.spent < self.each and self.purse.spent() + worst <= self.purse.limit < self.purse.spent() + self.purse.held + worst:
+                self.purse.lock.wait(5)
+            if self.purse.spent() + self.purse.held + worst > self.purse.limit or self.spent >= self.each:
                 self.stopped = True
                 raise QuotaExhausted("the evaluation's spending limit is reached")
             self.purse.held += worst
@@ -71,10 +97,12 @@ class Metered:
         except Exception as e:
             u = getattr(e, "usage", None)
             sure = u is not None and (u.prompt or u.completion)
-            # refused before it ran (busy, no such key) costs nothing; an answer that came back broken does
-            cost = self.price.of(u.prompt, u.cached, u.completion) if sure else worst if getattr(e, "code", "") in ("truncated", "bad_output") else 0.0
+            # refused before it ran (busy, no such key) costs nothing; an answer that came back broken, or not in time, may have cost all of it
+            ran = getattr(e, "code", "") in _MAY_HAVE_COST and getattr(e, "http_status", None) not in (429, 498, 503)
+            cost = self.price.of(u.prompt, u.cached, u.completion) if sure else worst if ran else 0.0
             with self.purse.lock:
                 self.purse.held -= worst
+                self.purse.lock.notify_all()
                 self.failed += 1
                 self.spent += cost
                 self.purse.write({"label": self.label, "schema": req.schema_name, "failed": getattr(e, "code", type(e).__name__), "sure": bool(sure), "usd": round(cost, 6)})
@@ -83,6 +111,7 @@ class Metered:
         cost = self.price.of(u.prompt, u.cached, u.completion)
         with self.purse.lock:
             self.purse.held -= worst
+            self.purse.lock.notify_all()
             self.spent += cost
             self.n += 1
             self.biggest = max(self.biggest, u.prompt)

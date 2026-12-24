@@ -11,12 +11,15 @@
 --factory    module:function that returns (provider, Price) for another service or model; the default reads the site's own key and model
              from the environment. A provider is anything with name, model and chat(ChatRequest) -> ChatResult.
 
-Answers go to <work>/<label>.jsonl as they come, so a run that stops goes on where it was. The mailboxes are made up (worlds.py)."""
+Answers go to <work>/<label>.jsonl as they come, so a run that stops goes on where it was. A question the spending limit cut is
+counted apart ("cut"), never as unfinished or wrong: run the same label again with room left and it goes on from its saved steps, the way the
+site goes on after a pause. The mailboxes are made up (worlds.py)."""
 from __future__ import annotations
 
 import argparse
 import importlib
 import json
+import logging
 import os
 import random
 import secrets
@@ -34,7 +37,7 @@ sys.path[:0] = [str(HERE), str(HERE.parents[1]), str(HERE.parents[1] / "tests")]
 WORK = HERE.parents[1] / "build" / "evalsuite"
 
 from grade import grade, lines_of  # noqa: E402
-from spend import GPT_OSS_120B_GROQ, Metered, Purse  # noqa: E402
+from spend import GPT_OSS_120B_GROQ, Metered, Purse, only_run  # noqa: E402
 
 
 def tasks(path: str) -> list[dict]:
@@ -64,10 +67,10 @@ def production() -> dict:
 
 def groq():
     from pstviewer import config, llm
-    key = os.environ.get("GROQ_API_KEY") or config.GROQ_API_KEY
+    key = config._GROQ_KEY              # read from GROQ_API_KEY, which config takes out of the environment
     if not key:
         raise SystemExit("no GROQ_API_KEY in the environment")
-    return llm.GroqProvider(key, config.GROQ_MODEL, config.GROQ_BASE_URL, 120.0), GPT_OSS_120B_GROQ
+    return llm.GroqProvider(key, config.GROQ_MODEL, config.GROQ_BASE_URL, float(config.AI_TIMEOUT_SECONDS)), GPT_OSS_120B_GROQ
 
 
 class First:
@@ -85,25 +88,28 @@ class First:
         raise QuotaExhausted("only the first request was wanted")
 
 
-def ask(root: Path, q: str, today: str, provider, earlier: str | None, seconds: float = 300) -> tuple[Path, str]:
-    """One question put as the site puts it (sessions._create_store, then askjob.run until it is done)."""
+def ask(root: Path, q: str, today: str, provider, earlier: str | None, seconds: float = 1800, again: str = "", limits: Path | None = None) -> tuple[Path, str]:
+    """One question put as the site puts it (sessions._create_store, then askjob.run until it is done). again: the folder of a question
+    that was cut, which goes on from its saved steps. limits: the file of what the key has used this minute, one for the whole run as the
+    site has one for all it does."""
     from pstviewer import askjob, askplan, workspace
     from pstviewer.askstore import AskStore
     asks, aid = root / "asks", ("e" + secrets.token_hex(8))[:16]
-    d, err = asks / aid, ""
-    with AskStore(d, create=True) as st:
-        st.put("request", q)
-        st.put("ask_first", True)
-        st.save_plan(askplan.answer_plan(q))
-        if earlier:
-            st.put("earlier_ask", earlier)
-        st.put("chat", workspace.chat_for_new(asks, aid, earlier))
-        st.put("kind", "question")
-        st.put("created", time.time())
-        st.add_version(0, "First answer", [], "start")
+    d, err = Path(again) if again else asks / aid, ""
+    if not again:
+        with AskStore(d, create=True) as st:
+            st.put("request", q)
+            st.put("ask_first", True)
+            st.save_plan(askplan.answer_plan(q))
+            if earlier:
+                st.put("earlier_ask", earlier)
+            st.put("chat", workspace.chat_for_new(asks, aid, earlier))
+            st.put("kind", "question")
+            st.put("created", time.time())
+            st.add_version(0, "First answer", [], "start")
     try:
         for _ in range(6):
-            if askjob.run(d, root, provider=provider, ledger_path=root / "limits.json", deadline=time.time() + seconds, today=date.fromisoformat(today)) == askjob.EXIT_DONE:
+            if askjob.run(d, root, provider=provider, ledger_path=limits or root / "limits.json", deadline=time.time() + seconds, today=date.fromisoformat(today)) == askjob.EXIT_DONE:
                 break
     except Exception as e:  # noqa: BLE001 - told with the answer
         err = f"{type(e).__name__}: {e}"[:200]
@@ -116,6 +122,7 @@ def answer_of(d: Path, root: Path) -> dict:
     from pstviewer.askstore import AskStore
     with AskStore(d) as st:
         ans, steps, chat = st.get("answer") or {}, st.get("agent_steps") or [], st.get("chat")
+        request = str(st.get("request") or "")
     blocks, tables, files = ans.get("blocks") or {}, [], []
     if blocks.get("tables"):
         ws = workspace.Workspace.open(root, chat, create=False)
@@ -136,14 +143,28 @@ def answer_of(d: Path, root: Path) -> dict:
             except Exception as e:  # noqa: BLE001
                 text = f"(not opened: {type(e).__name__})"
         files.append({"name": f.get("name"), "ext": ext, "text": text})
-    text = askagent.plain_chars(ans.get("text") or "")
-    return {"text": text, "tables": tables, "files": files, "charts": list(blocks.get("charts") or {}), "finished": bool(text) and not ans.get("stopped"),
+    said = [b["unfinished"] for b in (blocks.get("tables") or {}).values() if b.get("unfinished")]      # the page's own line over them
+    text = askagent.plain_chars("\n".join([*dict.fromkeys(said), ans.get("text") or ""]))
+    return {"text": text, "tables": tables, "files": files, "charts": list(blocks.get("charts") or {}), "finished": bool(text) and not ans.get("stopped") and not ans.get("failed"),
+            "shown": "\n".join([request, *(str(s.get("result") or "") for s in steps)]),
             "steps": [{k: v for k, v in (s.get("action") or {}).items() if v not in (None, "", [], {})} for s in steps]}
 
 
-def one(task: dict, k: int, args, purse: Purse | None, provider_of) -> list[dict]:
-    root, rows, earlier = world(task["world"], args.work), [], None
+COSTS = ("usd", "requests", "failed", "prompt", "cached", "completion", "s")
+
+
+def one(task: dict, k: int, args, purse: Purse | None, provider_of, before: list[dict] = ()) -> list[dict]:
+    """before: this task's rows of an earlier run that was cut in its last turn."""
+    root, rows, earlier = world(task["world"], args.work), list(before), None
+    cut = rows.pop() if rows and rows[-1]["grade"]["verdict"] == "cut" else None
+    shown: list[str] = []
+    for r in rows:
+        shown.append(f"{answer_of(Path(r['ask']), root)['shown']}\n{r['text']}")
+    if rows:
+        earlier = Path(rows[-1]["ask"]).name
     for n, turn in enumerate(task["turns"], 1):
+        if n <= len(rows):
+            continue
         t0 = time.time()
         base = {"id": task["id"], "turn": n, "try": k, "group": task["group"], "same_as": task.get("same_as"), "q": turn["q"]}
         if purse is None:
@@ -155,14 +176,23 @@ def one(task: dict, k: int, args, purse: Purse | None, provider_of) -> list[dict
             break                                       # a follow-up needs the answer before it
         inner, price = provider_of()
         m = Metered(inner, price, purse, args.label, args.each)
-        d, err = ask(root, turn["q"], task["today"], m, earlier)
+        # one that was cut goes on from its steps; a list that was closed early for want of money has its answer already: it is asked anew
+        d, err = ask(root, turn["q"], task["today"], m, earlier, args.seconds, again=cut["ask"] if cut and not cut.get("closed") else "",
+                     limits=args.work / "limits.json")
         a = answer_of(d, root)
         a["finished"] = a["finished"] and not err
+        a["cut"], a["timeout"] = m.stopped, time.time() - t0 >= args.seconds
+        # what the chat showed before counts as shown: "£349.40" of a follow-up may rest on the sheet the first question read
+        shown.append(f"{a['shown']}\n{a['text']}")
+        a["shown"], a["asked"] = "\n".join(shown), " ".join(t["q"] for t in task["turns"][:n])
         rows.append({**base, "text": a["text"], "tables": [{**t, "rows": t["rows"][:400]} for t in a["tables"]], "files": [{**f, "text": f["text"][:4000]} for f in a["files"]],
-                     "charts": a["charts"], "finished": a["finished"], "held_back": m.stopped, "err": err, "steps": a["steps"], "usd": round(m.spent, 6), "requests": m.n, "failed": m.failed, **m.tokens,
-                     "biggest": m.biggest, "s": round(time.time() - t0, 1), "grade": grade(turn["gold"], a), "ask": str(d)})
+                     "charts": a["charts"], "finished": a["finished"], "closed": m.stopped and a["finished"], "err": err, "steps": a["steps"], "usd": round(m.spent, 6), "requests": m.n, "failed": m.failed, **m.tokens,
+                     "biggest": m.biggest, "s": round(time.time() - t0, 1), "grade": grade(turn["gold"], a), "ask": str(d), "rounds": (cut or {}).get("rounds", 0) + 1})
+        if cut:
+            rows[-1].update({c: round(rows[-1][c] + cut[c], 6) for c in COSTS})
+            cut = None
         earlier = d.name
-        if not a["finished"]:
+        if not a["finished"] or a["cut"]:
             break
     return rows
 
@@ -183,8 +213,8 @@ def summary(rows: list[dict]) -> str:
                 out.append(f"  {g:14} {sum(r['in_first_request'][0] == r['in_first_request'][1] for r in rs)} of {len(rs)}")
         return "\n".join(out)
     count = lambda rs, v: sum(r["grade"]["verdict"] == v for r in rs)       # noqa: E731
-    line = lambda rs: f"right {count(rs, 'right')}, to be read by a person {count(rs, 'look')}, wrong {count(rs, 'wrong')}, unfinished {count(rs, 'unfinished')} of {len(rs)}"      # noqa: E731
-    out.append("Whole answers, by code: " + line(rows))
+    line = lambda rs: f"right {count(rs, 'right')}, to be read by a person {count(rs, 'look')}, wrong {count(rs, 'wrong')}, unfinished {count(rs, 'unfinished')}, out of time {count(rs, 'timeout')}, cut by the spending limit {count(rs, 'cut')} of {len(rs)}"      # noqa: E731
+    out.append("Whole answers, by code (\"right\" is no accuracy before a person has read them): " + line(rows))
     out += [f"  {g:14} {line(rs)}" for g, rs in sorted(by.items())]
     rec = [r["grade"]["records"] for r in rows if r["grade"].get("records")]
     if rec:
@@ -200,13 +230,14 @@ def main() -> int:
     ap.add_argument("--evidence", action="store_true")
     ap.add_argument("--label", default="run")
     ap.add_argument("--limit", type=float, default=0.0)
-    ap.add_argument("--each", type=float, default=0.03)
+    ap.add_argument("--each", type=float, default=0.05)
     ap.add_argument("--ids", default="")
     ap.add_argument("--groups", default="")
     ap.add_argument("--n", type=int, default=0)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--par", type=int, default=3)
+    ap.add_argument("--seconds", type=float, default=1800, help="the longest one question may take; the site allows a long list hours")
     ap.add_argument("--effort", default="")
     ap.add_argument("--factory", default="")
     ap.add_argument("--spend-group", default="suite")
@@ -216,6 +247,8 @@ def main() -> int:
     if args.effort:
         os.environ["PSTV_ASK_EFFORT"] = args.effort
     args.work.mkdir(parents=True, exist_ok=True)
+    # the app's own log (counts and fixed words, never text): why the service refused a reply stands nowhere else
+    logging.basicConfig(filename=args.work / f"{args.label}.log", level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     how = production()
     todo = tasks(args.tasks)
     if args.ids:
@@ -228,7 +261,9 @@ def main() -> int:
     if not args.evidence:
         if args.limit <= 0:
             raise SystemExit("--limit USD is needed to ask the AI")
-        purse = Purse(args.ledger or args.work / "ledger.jsonl", args.limit, args.spend_group)
+        ledger = args.ledger or args.work / "ledger.jsonl"
+        alone = only_run(ledger)            # noqa: F841 - held until the run ends
+        purse = Purse(ledger, args.limit, args.spend_group)
         make = groq
         if args.factory:
             mod, _, fn = args.factory.partition(":")
@@ -238,17 +273,21 @@ def main() -> int:
         world(name, args.work)
     out = args.work / f"{args.label}.jsonl"
     before = [json.loads(x) for x in out.read_text().splitlines()] if out.exists() and purse else []
-    done = {(r["id"], r["try"]) for r in before}
-    lock, rows = threading.Lock(), list(before)
+    of = defaultdict(list)
+    for r in before:                    # a later row of a turn stands for the earlier ones
+        of[r["id"], r["try"]] = [x for x in of[r["id"], r["try"]] if x["turn"] < r["turn"]] + [r]
+    done = {k for k, rs in of.items() if rs[-1]["grade"]["verdict"] != "cut"}
+    lock, rows = threading.Lock(), [r for k in done for r in of[k]]
     jobs = [(t, k) for k in range(1, args.repeat + 1) for t in todo if (t["id"], k) not in done]
 
     def run(job) -> None:
-        got = one(job[0], job[1], args, purse, provider_of)
+        old = of.get((job[0]["id"], job[1]), [])
+        got = one(job[0], job[1], args, purse, provider_of, old)
         with lock:
             rows.extend(got)
             if purse:
                 with out.open("a") as f:
-                    f.writelines(json.dumps(r) + "\n" for r in got)
+                    f.writelines(json.dumps(r) + "\n" for r in got if r not in old)
                 for r in got:
                     print(f"{r['id']}.{r['turn']} {r['grade']['verdict']:10} ${r['usd']:.4f} {r['requests']} req {r['s']}s  {'; '.join(r['grade']['why'])[:160]}", flush=True)
     with ThreadPoolExecutor(max(1, args.par)) as pool:
