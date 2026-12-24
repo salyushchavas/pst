@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from html import escape
 
-from . import askagent, askbrief, askjob, askwork, config, docxdoc, pdfdoc, table, textutil, workspace, xlsx
+from . import askagent, askbrief, askjob, askwork, config, docxdoc, pdfdoc, table, textutil, values, workspace, xlsx
 from .askstore import STATIC_KINDS, AskStore, is_static
 from .export import csv_cell
 from .pdfdoc import Grid, Para
@@ -964,6 +964,12 @@ def v2_rows(store: AskStore) -> int:
     return sum(int(b.get("total") or 0) for b in tables.values() if isinstance(b, dict))
 
 
+def _value_text(v) -> str:
+    """A saved value as the files show it, as the chat does; a computed decimal rounded once (27.189999999999998 is 27.19), so that a
+    column of averages is a column of numbers in a workbook (Excel keeps 15 digits: a longer one stayed words)."""
+    return values.plain_number(v) if isinstance(v, float) else askwork._cell(v)
+
+
 PAGE_ROWS = askwork.MAX_PAGE      # rows read from a saved result at a time
 
 
@@ -992,7 +998,7 @@ def _result_blocks(store: AskStore, bid: str, block: dict, limit: int | None) ->
             if not page.rows:
                 break
             for r in page.rows:
-                cells = [askwork._cell(x) for x in r.values]
+                cells = [_value_text(x) for x in r.values]
                 rows.append(cells)
                 for col, text in zip(page.columns, cells, strict=False):
                     entry = r.cells.get(col) if isinstance(r.cells, dict) else None
@@ -1012,7 +1018,7 @@ def _result_blocks(store: AskStore, bid: str, block: dict, limit: int | None) ->
     if t.total > len(t.rows):
         out.append(Block(f"The first {len(t.rows):,} of {t.total:,} rows are shown here; the Excel file has "
                          "every row.", "note"))
-    for line in (block.get("coverage"), block.get("note")):
+    for line in (block.get("unfinished"), block.get("coverage"), block.get("note")):
         if isinstance(line, str) and line.strip():
             out.append(Block(line.strip(), "note", md=_md_plain(line.strip())))
     if checks or counts:
@@ -1031,7 +1037,7 @@ def _cell_check(checks: list, counts: dict, row: int, col: str, text: str, entry
     check; counts: the flagged cells by flag."""
     flag = entry.get("flag")
     flag = flag if flag in FLAG_WORDS else ""
-    also = [askwork._cell(x) for x in entry.get("also") or [] if askwork._cell(x)]
+    also = [_value_text(x) for x in entry.get("also") or [] if _value_text(x)]
     note = " ".join(str(entry.get("note") or "").split())
     if not (flag or also or note):
         return
@@ -1069,11 +1075,11 @@ def _chart_blocks(cid: str, chart: dict) -> list:
     if chart.get("type") == "scatter":
         many = len(series) > 1
         columns = (["Series"] if many else []) + [x or "X", y or "Y"]
-        rows = [([str(s.get("name") or "")] if many else []) + [askwork._cell(a), askwork._cell(b)]
+        rows = [([str(s.get("name") or "")] if many else []) + [_value_text(a), _value_text(b)]
                 for s in series for a, b in (s.get("points") or [])]
     else:
         columns = [x or "Category"] + [str(s.get("name") or y or "Value") for s in series]
-        rows = [[askwork._cell(lab)] + [askwork._cell((s.get("values") or [])[i])
+        rows = [[_value_text(lab)] + [_value_text((s.get("values") or [])[i])
                                          if i < len(s.get("values") or []) else "" for s in series]
                 for i, lab in enumerate(labels)]
     if not rows:
@@ -1289,7 +1295,8 @@ def _uncite(text, sources: int):
 
 def _csv_value(value, kind: str, sources: int = 0):
     """A cell as a CSV holds it: a day as YYYY-MM-DD, a number with its digits as written and no thousands commas
-    ("4.50" keeps its zero, "1,250" is 1250), other words as written."""
+    ("4.50" keeps its zero, "1,250" is 1250), other words as written. Only words the AI wrote (Rich) cite emails and
+    lose their [1]: in a cell of data ("Server [1] down") it is part of the value."""
     if isinstance(value, Muted):
         return _plain_muted(value)
     if kind == "number" and as_number(value) is not None:
@@ -1297,7 +1304,7 @@ def _csv_value(value, kind: str, sources: int = 0):
     x = typed(value, kind)
     if isinstance(x, date):
         return x.isoformat()
-    return "" if x is None else _uncite(x, sources)
+    return "" if x is None else _uncite(x, sources) if isinstance(value, Rich) else x
 
 
 def build_csv(store: AskStore, v: int, tab: str = "answer") -> bytes:

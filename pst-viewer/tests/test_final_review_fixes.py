@@ -15,12 +15,18 @@ def _t(columns, rows):
 
 # ---------------------------------------------------------------------------------------------- F9 charts
 def test_a_chart_reads_every_common_way_of_writing_a_number_and_counts_the_rest():
-    rows = [["Jan", "(1,250)"], ["Feb", "USD 1,250"], ["Mar", "1,250 EUR"], ["Apr", "\u22125"], ["May", "n/a"],
-            ["Jun", ""]]
-    chart = build({"type": "column", "x": "Month", "y": "Amount", "agg": "none"}, _t(["Month", "Amount"], rows))
-    assert chart.series[0].values[:4] == [-1250, 1250, 1250, -5]
-    assert any("1 value that is not a number left out" in n for n in chart.notes)
-    assert any("1 row with no value: a gap" in n for n in chart.notes)
+    def rows(before: str, after: str) -> list:
+        return [["Jan", "(1,250)"], ["Feb", before], ["Mar", after], ["Apr", "\u22125"], ["May", "n/a"], ["Jun", ""]]
+
+    spec = {"type": "column", "x": "Month", "y": "Amount", "agg": "none"}
+    # one currency in one chart: the code is read before and after the amount for each
+    for code in ("USD", "EUR"):
+        chart = build(spec, _t(["Month", "Amount"], rows(f"{code} 1,250", f"1,250 {code}")))
+        assert chart.series[0].values[:4] == [-1250, 1250, 1250, -5]
+        assert any("1 value that is not a number left out" in n for n in chart.notes)
+        assert any("1 row with no value: a gap" in n for n in chart.notes)
+    with pytest.raises(charts.SpecError, match="different currencies"):
+        build(spec, _t(["Month", "Amount"], rows("USD 1,250", "1,250 EUR")))
     assert charts.to_number("12%") == 0.12 and charts.to_number("5 %") == 0.05
 
 

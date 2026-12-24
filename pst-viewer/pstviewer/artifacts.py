@@ -34,7 +34,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Iterable, Iterator, Protocol, Sequence, runtime_checkable
 
-from . import askexport, charts, docxdoc, formulas, pdfdoc, xlsx
+from . import askexport, charts, docxdoc, formulas, pdfdoc, values, xlsx
 from .charts import NumberFormat, SpecError
 from .export import csv_cell
 from .pdfdoc import Figure, Grid, Para
@@ -850,6 +850,7 @@ class _Group:
     foot: list = field(default_factory=list)
     parts: list = field(default_factory=list)      # subtotals: (start, stop, value) of each part of the data rows
     accs: dict = field(default_factory=dict)       # column -> _Acc over its data rows
+    skip: set = field(default_factory=set)         # body rows that total the others: in the file, in none of its totals
     hl_next: int = 0               # the next body row whose highlights are counted
     written: Any = None            # what wrote it: the workbook's table, the page's Grid, or a CSV's row count
 
@@ -1013,6 +1014,7 @@ def _prepare(ts: _TableSpec) -> _Prepared:
     total_cols = [i for i, c in enumerate(ts.cols) if c.kind != "sno"] if (ts.totals or ts.auto_totals) else []
     counter = [0]
     money: dict[int, dict] = {}
+    own, own_cols = values.TotalRows(), sorted(ts.totals) or total_cols
     if not ts.sort and ts.split is None and ts.subtotal is None:
         def view():
             for k, row in enumerate(_rows_of(ts, [0]), 1):
@@ -1025,11 +1027,20 @@ def _prepare(ts: _TableSpec) -> _Prepared:
             stats.add(row)
             for i, acc in accs.items():
                 acc.add(row[i])
+            if own_cols:
+                own.add([_plain(row[i]) for i in own_cols], _words(row))
         prep.read, prep.kept = counter[0], kept
-        prep.groups = [_Group(None, _View(view, kept), kept, accs=accs)]
+        found = own.done()
+        prep.groups = [_Group(None, _View(view, kept), kept, accs=accs, skip={k for k, how in found.items() if how == "total"})]
     else:
-        rows = [_finish(ts, row, k, order) for k, row in enumerate(_rows_of(ts, counter, money), 1)]
+        rows = []
+        for k, row in enumerate(_rows_of(ts, counter, money), 1):
+            rows.append(_finish(ts, row, k, order))
+            if own_cols:
+                own.add([_plain(row[i]) for i in own_cols], _words(row))
         prep.read, prep.kept = counter[0], len(rows)
+        found = own.done()
+        totals = {id(rows[k]) for k, how in found.items() if how == "total"}
         rows = _sorted(rows, ts.sort)
         renumber = ts.cols[0].kind == "sno" and any(0 in computed[k].refs for k in order)
         for col, what in ((ts.split, "split_by"), (ts.subtotal, "subtotal_by")):
@@ -1056,6 +1067,7 @@ def _prepare(ts: _TableSpec) -> _Prepared:
                         _finish(ts, r, k, order)
                 stats.add(r)
             g.accs = {i: _Acc() for i in total_cols}
+            g.skip = {k for k, r in enumerate(g.rows) if id(r) in totals}
             for i, acc in g.accs.items():
                 for r in g.rows:
                     acc.add(r[i])
@@ -1063,11 +1075,21 @@ def _prepare(ts: _TableSpec) -> _Prepared:
     for i, seen in money.items():
         if said := charts.one_money(ts.cols[i].fmt, seen, f"{ts.where}: column '{prep.columns[i]}'",
                                     "Leave its number format and total out (the amounts then stay as written), or make one table for "
-                                    "each currency with sql first (currency(x) says which a value is in)."):
+                                    "each with sql first (currency(x) and per(x) say which a value is)."):
             prep.notes.append(said)
+        name = charts.per_heading(prep.columns[i], seen)
+        if name != prep.columns[i] and _norm(name) not in {_norm(c) for c in prep.columns}:
+            prep.columns[i] = name
+            prep.notes.append(f"Its heading in the file is '{name}': the numbers alone do not say it.")
     stats.done(prep)
     _totals(prep)
+    prep.notes += charts.total_note({k: (how, own.names[k]) for k, how in found.items()}, "in the file, and left out of its totals")
     return prep
+
+
+def _words(row: list) -> list[str]:
+    """A row's words (its names, days and texts) for values.TotalRows; "" where a cell is blank or a number."""
+    return [(v if v.strip() else "") if isinstance(v, str) else _label_text(v) if isinstance(v, date) else "" for v in map(_plain, row)]
 
 
 def _merged(rows: list, col: int) -> int:
@@ -1116,45 +1138,83 @@ def _totals(prep: _Prepared) -> None:
         if ts.auto_totals:
             prep.notes.append("No column holds numbers, so there is no total row.")
         return
+    for g in prep.groups:
+        if g.skip:                     # the totals over the rows that are no totals themselves
+            g.accs = {k: _Acc() for k in funcs}
+            for at, r in enumerate(g.rows):
+                if at not in g.skip:
+                    for k, acc in g.accs.items():
+                        acc.add(r[k])
+    if _has_its_total(prep):
+        prep.funcs = {}
+        prep.notes.append("Its last row is already the total of the others, so no second total row is added.")
+        return
     label = ts.subtotal if ts.subtotal is not None and ts.subtotal not in funcs else next(
         (i for i, c in enumerate(ts.cols) if i not in funcs and c.kind != "sno"),
         0 if ts.cols[0].kind == "sno" else None)
     for g in prep.groups:
         if g.parts:
-            body, strong = [], set()
+            body, strong, skip = [], set(), set()
             for a, b, value in g.parts:
+                start = len(body)
+                skip |= {start + k - a for k in g.skip if a <= k < b}
                 body += g.rows[a:b]
+                if all(k in g.skip for k in range(a, b)):
+                    continue                    # only the data's own totals: no part of it
                 sub: list = [None] * len(ts.cols)
                 if label is not None:
                     sub[label] = f"{_label(value)} subtotal"
                 for k, fn in funcs.items():
                     acc = _Acc()
-                    for r in g.rows[a:b]:
-                        acc.add(r[k])
-                    sub[k] = _range_formula(f"SUBTOTAL({AGGREGATES[fn][1]},", k, len(body) - (b - a),
-                                            len(body) - 1, acc.result(fn))
+                    for at in range(a, b):
+                        if at not in g.skip:
+                            acc.add(g.rows[at][k])
+                    sub[k] = _range_formula(f"SUBTOTAL({AGGREGATES[fn][1]},", k, start, start + b - a - 1, acc.result(fn), skip)
                 strong.add(len(body))
                 body.append(sub)
-            g.rows, g.strong = body, strong
+            g.rows, g.strong, g.skip = body, strong, skip
         n = len(g.rows)
         tot: list = [None] * len(ts.cols)
         if label is not None:
             tot[label] = "Total"
         for k, fn in funcs.items():
             value = g.accs[k].result(fn)
-            if not g.data_rows:
+            if not g.data_rows or len(g.skip) >= g.data_rows:
                 tot[k] = value
             elif g.parts:
-                tot[k] = _range_formula(f"SUBTOTAL({AGGREGATES[fn][1]},", k, 0, n - 1, value)
+                tot[k] = _range_formula(f"SUBTOTAL({AGGREGATES[fn][1]},", k, 0, n - 1, value, g.skip)
             else:
-                tot[k] = _range_formula(f"{AGGREGATES[fn][0]}(", k, 0, n - 1, value)
+                tot[k] = _range_formula(f"{AGGREGATES[fn][0]}(", k, 0, n - 1, value, g.skip)
         g.foot = [tot]
 
 
-def _range_formula(head: str, col: int, first: int, last: int, value) -> xlsx.Formula:
-    """A formula over rows first to last of its table (counted from its first data row), in column col."""
+def _has_its_total(prep: _Prepared) -> bool:
+    """Is a table's last row already the total row asked for: one table, sums only, each of them in that row?"""
+    ts, g = prep.spec, prep.groups[0] if len(prep.groups) == 1 else None
+    if g is None or g.parts or len(g.rows) - 1 not in g.skip or any(fn != "sum" for fn in prep.funcs.values()):
+        return False
+    last = None
+    for last in g.rows:
+        pass
+    return ts.split is None and all(isinstance(x := _plain(last[k]), (int, float)) and not _is_error(s := g.accs[k].result("sum"))
+                                    and abs(x - s) <= max(0.0051 * g.data_rows, 1e-9 * abs(s)) for k in prep.funcs)
+
+
+MAX_RANGES = 200                # of one formula's ranges (Excel takes 255); past it a total is written as its number
+
+
+def _range_formula(head: str, col: int, first: int, last: int, value, skip: set = frozenset()):
+    """A formula over rows first to last of its table (counted from its first data row), in column col, but those in skip: a range
+    for each run between them ("SUM(D2:D3,D5:D6)")."""
     letter = formulas.col_letter(col)
-    return xlsx.Formula([f"{head}{letter}", ("first", first), f":{letter}", ("first", last), ")"], value)
+    gaps = sorted(k for k in skip if first <= k <= last)
+    runs = [(a, b) for a, b in zip([first, *(k + 1 for k in gaps)], [*(k - 1 for k in gaps), last], strict=True) if a <= b]
+    if len(runs) > MAX_RANGES:
+        return value
+    pieces: list = [head]
+    for a, b in runs:
+        pieces += [f"{',' if len(pieces) > 1 else ''}{letter}", ("first", a), f":{letter}", ("first", b)]
+    return xlsx.Formula([*pieces, ")"], value)
 
 
 def _fills(prep: _Prepared, row: list) -> dict[int, str] | None:
@@ -1214,7 +1274,7 @@ def _display(value, fmt, places: int, kind: str) -> str:
     if isinstance(value, (int, float)):
         if isinstance(fmt, NumberFormat):
             return fmt.text(value, places)
-        return value.text if isinstance(value, _Exact) else formulas.general(value)
+        return value.text if isinstance(value, _Exact) else values.plain_number(value)
     return str(value)
 
 
@@ -1277,7 +1337,7 @@ def make_file(spec: dict, sources: dict, words: str | dict | None = None) -> Mad
     except (SpecError, formulas.FormulaError) as e:
         return _failed(str(e))
     except Exception as e:          # a fault of ours, or a source that failed while it was read
-        log.warning("make_file failed: %s", type(e).__name__, exc_info=True)
+        log.warning("make_file failed: %s", type(e).__name__)      # never a traceback: it may quote the rows
         return _failed(f"an error while building it ({type(e).__name__}). Nothing was written; try a simpler spec.")
 
 

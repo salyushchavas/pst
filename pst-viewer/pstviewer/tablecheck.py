@@ -3,10 +3,11 @@ record).
 
 - ref_columns: the columns that hold only the app's own numbers for the row's source (an email's number, a file's
   id). People read "email_id 12" as a broken email address; the row itself opens its email in the chat, so the chat
-  and the table's files leave such a column out.
-- money_findings: a cell of a money column (amount, total, fee, rate, balance ...) whose number its own email shows
-  only as a plain or reference number ("Invoice Number: 2207"), never as money ("$900"): the AI took the wrong
-  number. A number its emails do not show at all may be worked out (a sum), so it is only counted.
+  and the table's files leave such a column out. A count that happens to equal such a number is never one.
+- money_findings: a cell of a money column (amount, total, fee, rate, balance ...) whose number its own email gives as
+  the number of something else ("Invoice Number: 2207", a row under "Phone") and never as money: the AI took the
+  wrong number. A bare number ("Contoso | 40 | 3600") is no such place: most sheets write their amounts so. A number its
+  emails do not show at all may be worked out (a sum), so it is only counted.
 - subject_key / similar / lookalikes: other emails whose subject reads like the subjects of a table's source emails
   (the same kind of message: another person's invoice reminder, a later reply) that are not in the table. The AI is
   told, so a list built from a narrow query does not leave records out unseen.
@@ -14,13 +15,19 @@ record).
 
 from __future__ import annotations
 
+import functools
 import re
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Sequence
 
 # ------------------------------------------------------------------------------------------------ id columns
 # a heading naming an item's own number: "email_id", "Email ID", "id", "item no", "#", "message number"
 _REF_HEAD = re.compile(r"(?i)^\s*(?:(?:e[-_ ]?mail|mail|item|message|msg|source|row)[-_ ]?)?(?:id|no\.?|num|number|#)\s*$")
+# one that says so itself: "Number", "No" and "#" may as well be a count's heading
+_ID_HEAD = re.compile(r"(?i)^\s*(?:(?:e[-_ ]?mail|mail|item|message|msg|source|row)[-_ ]?)?id\s*$|"
+                      r"^\s*(?:e[-_ ]?mail|mail|message|msg)[-_ ]?(?:no\.?|num|number|#)\s*$")
+_EMAIL_ID = re.compile(r"(?i)^\s*(?:e[-_ ]?mail|mail|message|msg)[-_ ]?id\s*$")
 
 
 def _whole(v) -> int | None:
@@ -36,14 +43,18 @@ def _whole(v) -> int | None:
 
 
 def ref_columns(columns: Sequence[str], rows: Iterable[tuple[list, list[str]]], exists: Callable[[int], bool]) -> list[int]:
-    """Indexes of the columns holding only the app's numbers for each row's own source: every value a whole number
-    that is one of the row's own email refs ("e:N"), or a file id one of its file refs names. A row without email
-    refs counts when the heading names an id ("email_id") and the number is an email of the mailbox. rows: (values,
-    refs). A column is never one with fewer than 3 values unless its heading names an id; never every column."""
+    """Indexes of the columns holding only the app's numbers for each row's own source: every value the number of the
+    one email its row is from ("e:N"), or a file id one of its file refs names. A row of several emails may be a group,
+    and its count one of their numbers by chance: there only a heading that names an id ("email_id") counts. A row
+    without email refs counts only under an email's id ("email_id") that is an email of the mailbox: "Number" over 5, 7
+    and 1 is a count. rows: (values, refs). A column is never one with fewer than 3 values (2 under "No" or "#") unless its
+    heading names an id; never every column."""
     cols = list(columns)
     ok = [True] * len(cols)
     seen = [0] * len(cols)
-    head_ok = [bool(_REF_HEAD.fullmatch(str(c or ""))) for c in cols]
+    named = [bool(_ID_HEAD.fullmatch(str(c or ""))) for c in cols]
+    mail_id = [bool(_EMAIL_ID.fullmatch(str(c or ""))) for c in cols]
+    least = [1 if named[k] else 2 if _REF_HEAD.fullmatch(str(c or "")) else 3 for k, c in enumerate(cols)]
     for values, refs in rows:
         emails = {r[2:] for r in refs if isinstance(r, str) and r.startswith("e:")}
         files = {r.split(":")[1] for r in refs if isinstance(r, str) and r[:2] in ("f:", "s:") and r.count(":") >= 1}
@@ -52,14 +63,14 @@ def ref_columns(columns: Sequence[str], rows: Iterable[tuple[list, list[str]]], 
                 continue
             seen[k] += 1
             n = _whole(v)
-            if n is not None and str(n) in emails:
+            if n is not None and str(n) in emails and (len(emails) == 1 or named[k]):
                 continue
             if isinstance(v, str) and v.strip() and v.strip() in files:
                 continue
-            if n is not None and not emails and head_ok[k] and exists(n):
+            if n is not None and not emails and mail_id[k] and exists(n):
                 continue
             ok[k] = False
-    out = [k for k in range(len(cols)) if ok[k] and seen[k] and (head_ok[k] or seen[k] >= 3)]
+    out = [k for k in range(len(cols)) if ok[k] and seen[k] >= least[k]]
     return out if len(out) < len(cols) else []
 
 
@@ -88,6 +99,12 @@ _BEFORE_WORD = re.compile(r"\b(?:amount|amt|total|fee|fees|rate|price|cost|balan
                           r"charges|sum|outstanding|billed|ctc|wage|value|refund)\b[^\n\d]{0,20}$", re.I)
 
 
+# words of a heading over numbers that name something ("Invoice No", "Phone", "PO number"); not "Number of hours", a count,
+# nor "Invoice" alone, which heads amounts too
+_NAMES_HEAD = {"no", "nos", "number", "num", "nr", "id", "ref", "reference", "code", "phone", "tel", "mobile", "zip", "postcode", "account", "acct",
+               "ext", "routing"}
+
+
 def _words(head: str) -> set[str]:
     spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", str(head or ""))
     return {w for w in re.split(r"[^A-Za-z]+", spaced.lower()) if w}
@@ -96,6 +113,11 @@ def _words(head: str) -> set[str]:
 def money_head(head: str) -> bool:
     words = _words(head)
     return bool(words & _MONEY_HEAD) and not (words & _NOT_MONEY_HEAD)
+
+
+def _names_head(head: str) -> bool:
+    words = _words(head)
+    return bool(words & _NAMES_HEAD) and "of" not in words and words != {"number"} and words != {"no"} and not money_head(head)
 
 
 def _number(v) -> float | None:
@@ -122,8 +144,40 @@ def _money_cells(values: list) -> bool:
     return marked * 2 > len(texts)
 
 
+@functools.lru_cache(maxsize=32)
+def _tables(text: str) -> tuple[list[int], list[tuple[int, list[str]]]]:
+    """The tables a text writes as rows of cells with " | " between them (a sheet's text): where each starts, and (where it
+    ends, its headings: its first row of two or more words, without a number)."""
+    starts, found = [], []
+    at, head, begun = 0, None, -1
+    for line in [*text.split("\n"), ""]:
+        cells = [c.strip() for c in line.split(" | ")] if " | " in line else []
+        if not cells and begun >= 0:
+            if head:
+                starts.append(begun)
+                found.append((at, head))
+            head, begun = None, -1
+        elif cells:
+            begun = at if begun < 0 else begun
+            if head is None and sum(1 for c in cells if c) > 1 and not any(ch.isdigit() for ch in line):
+                head = cells
+        at += len(line) + 1
+    return starts, found
+
+
+def _heading(text: str, at: int) -> str:
+    """The heading of the column a place of the text stands in; "" outside a table."""
+    starts, found = _tables(text)
+    k = bisect_right(starts, at) - 1
+    if k < 0 or at >= found[k][0]:
+        return ""
+    column = text.count(" | ", text.rfind("\n", 0, at) + 1, at)
+    return found[k][1][column] if column < len(found[k][1]) else ""
+
+
 def occurrences(text: str, value: float) -> list[tuple[str, str]]:
-    """Each place a text writes this number: (how: "money" | "ref" | "plain", the words around it)."""
+    """Each place a text writes this number: (how: "money" | "ref" | "plain", the words around it). "ref": it names something
+    there ("Invoice no. 2207", or a cell under such a heading); a number to the cent or with commas names nothing."""
     out = []
     for m in _NUMBER.finditer(text):
         try:
@@ -138,11 +192,12 @@ def occurrences(text: str, value: float) -> list[tuple[str, str]]:
         if _BEFORE_CUR.search(before_line) or _AFTER_CUR.search(after):
             how = "money"
         elif _BEFORE_REF.search(before_line):
-            how = "ref"
+            how = "plain" if re.search(r",|\.\d\d$", m.group(1)) else "ref"
         elif _BEFORE_WORD.search(before_line):
             how = "money"
         else:
-            how = "plain"
+            head = _heading(text, m.start())
+            how = "money" if money_head(head) else "ref" if _names_head(head) else "plain"
         around = " ".join((text[max(0, m.start() - 40):m.end() + 30]).split())
         out.append((how, around))
     return out
@@ -218,9 +273,10 @@ def money_findings(columns: Sequence[str], rows: Iterable[tuple[int, list, list[
             if not places:
                 out.absent += 1
                 continue
-            if any(how == "money" for _, how, _ in places):
+            named = next((p for p in places if p[1] == "ref"), None)
+            if named is None or any(how == "money" for _, how, _ in places):
                 continue
-            e, _, around = next((p for p in places if p[1] == "ref"), places[0])
+            e, _, around = named
             out.wrong.append(MoneyFinding(row=n, column=cols[k], value=str(v), email=e, around=around,
                                           amounts=money_amounts(text_of(e))))
     return out

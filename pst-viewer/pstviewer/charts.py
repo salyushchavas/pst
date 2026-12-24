@@ -73,7 +73,7 @@ FORMATS = ("number", "currency", "percent", "date")
 CURRENCIES = {"USD": "$", "EUR": "€", "GBP": "£", "INR": "₹", "JPY": "¥", "CAD": "CA$", "AUD": "A$",
               "CHF": "CHF ",
               "CNY": "CN¥", "SGD": "S$", "AED": "AED "}
-_ONE_EACH = "Keep one currency with sql (currency(x) says which a value is in), or draw one chart for each."
+_ONE_EACH = "Keep one kind with sql (currency(x), per(x) and num(x) read a value), or draw one chart for each."
 MAX_SERIES = 8                     # categorical slots; more series fold into "Other"
 MAX_SCATTER_SERIES = 3             # scatter: any two marks can sit side by side, so fewer hues
 MAX_PIE_PARTS = 6
@@ -324,26 +324,31 @@ def parse_format(spec, what: str = "format") -> NumberFormat | str | None:
 # ------------------------------------------------------------------------------------------------ values
 
 _ISO = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?")
-_NUM = re.compile(r"\s*[-+]?[$€£¥₹]?\s*(?:\d{1,3}(?:,\d{3})+|\d+)?(?:\.\d+)?\s*%?\s*")
-
-
 def money_in(v, seen: dict) -> None:
-    """Counts the currency an amount is written in ("€800" -> EUR) in `seen`; a plain number says none."""
-    if isinstance(v, str) and not v.isdigit():
-        code = values.currency(v)
-        if code:
-            code = "USD" if code == "$" else code
-            seen[code] = seen.get(code, 0) + 1
+    """Counts what an amount is written in, by kind, in `seen`: its currency ("€800" -> EUR), the period of a rate ("$90/hr" ->
+    hour) and a ledger's credit or debit mark; a plain number says none."""
+    if not isinstance(v, str) or v.isdigit():
+        return
+    code, period = values.currency(v), values.per(v)
+    if period and values.to_number(v) is None:
+        period = None                                       # "paid per month" is no rate
+    for kind, said in (("currency", "USD" if code == "$" else code), ("period", period), ("mark", values.ledger_mark(v))):
+        if said:
+            of = seen.setdefault(kind, {})
+            of[said] = of.get(said, 0) + 1
 
 
 def one_money(fmt, seen: dict, what: str, instead: str) -> str:
-    """One column drawn or added up as numbers is of one currency: two raise SpecError (800 euros under a dollar sign, added to
-    dollars), one gives a currency format its own sign. What was changed, for the notes, or ""."""
-    if len(seen) > 1:
-        each = ", ".join(f"{c} {n:,}" for c, n in sorted(seen.items(), key=lambda x: (-x[1], x[0]))[:6])
-        raise SpecError(f"{what} holds amounts in different currencies ({each}): as numbers they lose which is which, and no total or "
-                        f"axis fits them all. {instead}")
-    code = next(iter(seen), None)
+    """One column drawn or added up as numbers is of one currency and one period: two raise SpecError (800 euros under a dollar sign,
+    added to dollars; $90 an hour added to $120,000 a year), and so do credits with debits. One currency gives a currency format its
+    own sign. What was changed, for the notes, or ""."""
+    for kind, words in (("currency", "different currencies"), ("period", "rates per different periods"), ("mark", "credits and debits")):
+        of = seen.get(kind, {})
+        if len(of) > 1:
+            each = ", ".join(f"{c} {n:,}" for c, n in sorted(of.items(), key=lambda x: (-x[1], x[0]))[:6])
+            raise SpecError(f"{what} holds amounts in {words} ({each}): as numbers they lose which is which, and no total or "
+                            f"axis fits them all. {instead}")
+    code = next(iter(seen.get("currency", {})), None)
     sign = CURRENCIES.get(code, f"{code} ") if code else None
     if sign and isinstance(fmt, NumberFormat) and fmt.kind == "currency" and fmt.symbol != sign and code != "USD":
         fmt.symbol = sign
@@ -351,42 +356,23 @@ def one_money(fmt, seen: dict, what: str, instead: str) -> str:
     return ""
 
 
+def per_heading(name: str, seen: dict) -> str:
+    """A column's name with the one period its rates are per ("Rate (per hour)"), as numbers alone no longer say it; the name as it is when
+    it says so itself ("Hourly rate") or the rates name none."""
+    period = next(iter(seen.get("period", {})), None)
+    return name if period is None or values.per(name) == period else f"{name} (per {period})"
+
+
 def to_number(v):
-    """A value as a number for a chart or a total: numbers as they are, "1,250", "$1,250.50", "12%" (as 0.12)
-    read, and every other way values.to_number reads ("(1,250)", "USD 1,250", "1,250 EUR", "−5"); None when it is
-    not a number (a chart counts those in its note, never a silent gap)."""
-    n = _plain_number(v)
-    if n is not None or not isinstance(v, str):
-        return n
-    from . import values
+    """A value as a number for a chart or a total: a number as it is, text as values reads an amount ("1,250", "$1,250.50",
+    "(1,250)", "USD 1,250", "−5"), "12%" as 0.12; None when it is not a number (a chart counts those in its note, never
+    a silent gap)."""
+    if not isinstance(v, str):
+        return float(v) if isinstance(v, Decimal) else values.to_number(v)
     parts = values._number_parts(v)
     if parts is None:
         return None
-    x, _cur, pct = parts
-    return x / 100 if pct else x
-
-
-def _plain_number(v):
-    if v is None or isinstance(v, bool):
-        return None
-    if isinstance(v, (int, float)):
-        return v if not (isinstance(v, float) and not math.isfinite(v)) else None
-    if isinstance(v, Decimal):
-        return float(v)
-    if isinstance(v, str):
-        s = v.strip()
-        if not s or not _NUM.fullmatch(s) or not re.search(r"\d", s):
-            return None
-        pct = s.endswith("%")
-        t = re.sub(r"[\s,$€£¥₹%+]", "", s)
-        try:
-            x = float(t)
-        except ValueError:
-            return None
-        if pct:
-            x /= 100
-        return int(x) if x.is_integer() and "." not in t and not pct else x
-    return None
+    return parts[0] / 100 if parts[2] else parts[0]
 
 
 def to_date(v) -> date | None:
@@ -533,6 +519,52 @@ def _col(columns: Sequence[str], name, what: str) -> int:
     raise SpecError(f"The chart's {what} '{s}' is not a column of the table. Its columns: {_names(columns)}.")
 
 
+def _own_totals(source, xi: int, yis: list[int], si: int | None) -> dict[int, tuple[str, str]]:
+    """The rows of the table that total its other rows (values.TotalRows, within each series; and a series that totals the
+    others at an x value): {row number: (what was found, the row's name)}."""
+    def text(c) -> str:
+        return "" if c is None or isinstance(c, str) and not c.strip() else _label(c)
+
+    def numbers(row) -> list:
+        return [to_number(row[y]) if y < len(row) else None for y in yis]
+
+    def words(row) -> list[str]:
+        return [(c if c.strip() else "") if isinstance(c, str) else text(c) if i == xi or isinstance(c, date) else ""
+                for i, c in enumerate(row) if i not in yis and i != si]
+    if si is None:
+        t = values.TotalRows()
+        for row in _rows(source):
+            t.add(numbers(row), words(row))
+        return {k: (how, t.names[k]) for k, how in t.done().items()}
+    per_series: dict = {}
+    per_x: dict = {}
+    for n, row in enumerate(_rows(source)):
+        series = row[si] if si < len(row) else None
+        nums = numbers(row)
+        for to, key, said in ((per_series, _key(series), words(row)), (per_x, _key(row[xi] if xi < len(row) else None), [text(series)])):
+            t, at = to.setdefault(key, (values.TotalRows(), []))
+            t.add(nums, said)
+            at.append(n)
+    out = {at[k]: (how, t.names[k]) for t, at in per_series.values() for k, how in t.done().items()}
+    out.update({at[k]: (how, t.names[k]) for t, at in per_x.values() for k, how in t.done().items() if how == "total"})
+    return out
+
+
+def total_note(found: dict[int, tuple[str, str]], left: str) -> list[str]:
+    """What is said of the rows found to total the others; left: what was done with those that surely do."""
+    out = []
+    for how in ("total", "equal", "named"):
+        names = list(dict.fromkeys(f"'{name}'" for h, name in found.values() if h == how))
+        if not names:
+            continue
+        which = ", ".join(names[:6]) + (f" and {len(names) - 6:,} more" if len(names) > 6 else "")
+        many = len(names) > 1
+        out.append(f"{which} {'are totals' if many else 'is a total'} of the other rows: {left}." if how == "total" else
+                   f"{which} is exactly the sum of the others: if it is their total, it is counted twice here; leave it out." if how == "equal" else
+                   f"{which} {'read as totals but are' if many else 'reads as a total but is'} not the sum of the other rows: counted as a row like them.")
+    return out
+
+
 def _names(columns: Sequence[str]) -> str:
     shown = ", ".join(f"'{c}'" for c in list(columns)[:40])
     return shown + (", …" if len(columns) > 40 else "")
@@ -645,10 +677,14 @@ def _categorical(chart: Chart, source, columns, xi, yis, si, x_fmt, sort, top, s
     cells: dict[tuple[int, int], list] = {}        # (x, series) -> [sum, count, seen]
     bad = blank = 0
     numeric: dict[int, int] = dict.fromkeys(yis, 0)  # y column -> its values that are numbers
-    money: dict[str, int] = {}
+    money: dict[str, dict] = {}
+    found = _own_totals(source, xi, yis, si) if yis and agg != "count" else {}
+    totals = {k for k, (how, _name) in found.items() if how == "total"}
     n = 0
     for row in _rows(source):
         n += 1
+        if n - 1 in totals:
+            continue
         xv = row[xi] if xi < len(row) else None
         kx = _key(xv)
         if kx not in xkeys:
@@ -695,6 +731,8 @@ def _categorical(chart: Chart, source, columns, xi, yis, si, x_fmt, sort, top, s
                         "to count the rows of each x value.")
     if said := one_money(chart.y_format, money, "The chart's value column", _ONE_EACH):
         chart.notes.append(said)
+    chart.y_label = per_heading(chart.y_label, money)
+    chart.notes += total_note(found, "left out of the chart")
     if si is None:
         snames = [columns[i] for i in yis] if yis else ["Count"]
     if agg == "none":
@@ -859,7 +897,7 @@ def _serial_of(d) -> float:
 
 def _scatter(chart: Chart, source, xi, yi, si, x_fmt, sort) -> Chart:
     pts: dict = {}
-    money: dict[str, int] = {}
+    money: dict[str, dict] = {}
     names: list[str] = []
     bad = 0
     n = 0
@@ -888,6 +926,7 @@ def _scatter(chart: Chart, source, xi, yi, si, x_fmt, sort) -> Chart:
         raise SpecError("No row has a number (or a day) for both x and y; a scatter has nothing to plot.")
     if said := one_money(chart.y_format, money, "The chart's value column", _ONE_EACH):
         chart.notes.append(said)
+    chart.y_label = per_heading(chart.y_label, money)
     if total > MAX_SCATTER_POINTS:
         raise SpecError(f"The scatter has {total:,} points; at most {MAX_SCATTER_POINTS:,} can be drawn. Filter or "
                         "sample the rows first.")

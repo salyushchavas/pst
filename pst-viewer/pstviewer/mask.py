@@ -83,8 +83,9 @@ _RULES: tuple[tuple[str, re.Pattern], ...] = (
                        r"|\d{6,17}(?:\s*/\s*\d{4,17})?")),
 )
 
-# 13-19 digits in one run, or grouped like a card (4-4-4-x or Amex 4-6-5). Never right after "+" (a phone).
-_CARD = re.compile(rf"(?<![\d+\-])(?:\d{{13,19}}|\d{{4}}([ .\u00a0\-{_DASHES}])\d{{4}}\1\d{{4}}\1\d{{1,7}}"
+# 13-19 digits in one run, or grouped like a card (4-4-4-x or Amex 4-6-5). Never right after "+" (a phone), nor a run
+# right after a decimal point: the digits of 1.0515463917525774 are an average's, and one in ten passes the card check.
+_CARD = re.compile(rf"(?<![\d+\-])(?:(?<!\d\.)\d{{13,19}}|\d{{4}}([ .\u00a0\-{_DASHES}])\d{{4}}\1\d{{4}}\1\d{{1,7}}"
                    rf"|\d{{4}}([ .\u00a0\-{_DASHES}])\d{{6}}\2\d{{4,5}})(?![\d\-])")
 
 

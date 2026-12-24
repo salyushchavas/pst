@@ -6,8 +6,14 @@ iso_date() run over a million rows written by people, where most cells are clean
 
 Conventions (told to the AI in the schema text):
 - num("$1,234.50") -> 1234.5; "(1,200)" and "1,200-" are negative; "1.234,5" (comma decimal) -> 1234.5; "12%" -> 12
-  (the number as written; percent() gives 0.12); "120k" -> 120000, "2.5m"/"2.5 million" -> 2500000, "1bn" -> 1e9.
-  Text that is not a single number ("about 12 or 13") -> None; find_num() takes the first number in free text.
+  (the number as written; percent() gives 0.12); "120k" -> 120000, "2.5m"/"2.5 million" -> 2500000, "1bn" -> 1e9;
+  "40 hrs" -> 40. Text that is not a single number ("about 12 or 13") -> None; find_num() takes the first number in
+  free text.
+- A ledger's "1,200.00 CR" or "1,200.00 DR" is 1200, the amount as written: which of the two is negative is not
+  written, so no sign is guessed (ledger_mark() says which one it is). "cr" is crore only beside a rupee sign or code
+  ("Rs 1.2 cr"). What two readings fit is None, never a guess: "500 cr", "Rs 1,200.00 CR", "\u20ac 1.200" (1200 or 1.2).
+- currency("$1,500.00 CAD") -> "CAD": a code says more than a bare "$". "J$500" is a dollar this module does not know:
+  no number and no currency, never another country's dollars.
 - iso_date(text, order) -> "YYYY-MM-DD". A date needs its year. Numeric dates are month first ("03/11/2024" is
   March 11) unless the first part is over 12, the separator is a dot (11.03.2024: day first), or order is "dmy".
   Excel serial numbers are read only by excel_date(): a bare number is never guessed to be a date.
@@ -31,6 +37,7 @@ import unicodedata
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
+from typing import Sequence
 
 from . import textutil
 
@@ -43,36 +50,55 @@ MAX_VARIABLE_REPEATS = 12       # any repeat of variable length ("?", "{0,3}" to
 # ---------------------------------------------------------------------------------------------------------
 # Numbers and money
 
-_SYMBOLS = {"$": "$", "US$": "USD", "€": "EUR", "£": "GBP", "¥": "JPY", "₹": "INR", "RS": "INR", "RS.": "INR",
-            "C$": "CAD", "A$": "AUD", "₩": "KRW", "₽": "RUB", "₺": "TRY", "R$": "BRL", "CHF": "CHF"}
+_SYMBOLS = {"$": "$", "€": "EUR", "£": "GBP", "¥": "JPY", "₹": "INR", "RS": "INR", "RS.": "INR", "₩": "KRW", "₽": "RUB",
+            "₺": "TRY", "CHF": "CHF"}
 _CODES = frozenset(("USD", "EUR", "GBP", "JPY", "INR", "CAD", "AUD", "NZD", "CHF", "CNY", "RMB", "HKD", "SGD", "SEK",
                     "NOK", "DKK", "ZAR", "AED", "SAR", "MXN", "BRL", "KRW", "RUB", "TRY", "PLN", "ILS", "PHP", "MYR",
                     "THB", "IDR", "PKR", "BDT", "LKR", "NGN", "KES", "EGP", "QAR", "KWD", "CZK", "HUF", "TWD"))
+# a dollar sign with its country before it: "US$", "CA$", "A$" and so on, or the whole code ("CAD$", "CAD $")
+_DOLLAR_OF = {"US": "USD", "C": "CAD", "CA": "CAD", "A": "AUD", "AU": "AUD", "NZ": "NZD", "S": "SGD", "SG": "SGD", "HK": "HKD", "R": "BRL",
+              "MX": "MXN", "NT": "TWD", **{c: c for c in _CODES}}
+_SYMBOLS.update({k + sep + "$": code for k, code in _DOLLAR_OF.items() for sep in ("", " ")})
+# currencies whose countries group thousands with a dot: "1.200" with one of them is 1200 there and 1.2 elsewhere
+_DOT_GROUPS = frozenset(("EUR", "BRL", "TRY", "DKK", "IDR"))
 _MULT = {"k": 1_000, "thousand": 1_000, "m": 1_000_000, "mm": 1_000_000, "mn": 1_000_000, "mil": 1_000_000,
          "million": 1_000_000, "b": 1_000_000_000, "bn": 1_000_000_000, "billion": 1_000_000_000,
          "lakh": 100_000, "lakhs": 100_000, "crore": 10_000_000, "crores": 10_000_000, "cr": 10_000_000}
 _MINUS = "\\-\u2212\u2013\u2012"            # for a character class: the hyphen escaped
 # One number as people write it: optional sign or "(", an optional currency (symbol or code), the digits with
-# their separators, an optional multiplier word, an optional currency or %, an optional "/hr" or "per month" unit,
-# an optional trailing minus or ")". Anchored; each part is a single bounded step, so matching is linear.
-_CUR = r"(?:US\$|C\$|A\$|R\$|Rs\.?|[$€£¥₹₩₽₺]|[A-Za-z]{3}(?![A-Za-z]))"
+# their separators, an optional multiplier word, an optional "/-" (rupees, no paise), an optional currency or %, an
+# optional "/hr" or "per month" unit or a ledger's CR or DR mark (in the unit group, so that a key made of these parts
+# tells a credit from a debit), an optional trailing minus or ")". A bare "$" with a code after the amount is left out
+# of the pre group: the code names the currency. Anchored; each part is a single bounded step, so matching is linear.
+_CUR = r"(?:(?<![A-Za-z])[A-Za-z]{1,3}\s?\$|(?<![A-Za-z])Rs\.?|[$€£¥₹₩₽₺]|[A-Za-z]{3}(?![A-Za-z]))"
+_MULTS = r"thousand|million|billion|lakhs?|crores?|mil|mm|mn|bn|[kKmMbB](?![A-Za-z])"
+_RUPEE = r"(?:₹|(?:Rs|INR)(?![A-Za-z])\.?)"
+_CODE_LATER = rf"(?=[^A-Za-z]{{1,45}}(?=[A-Za-z])(?:{_MULTS})?\s?(?:{'|'.join(sorted(_CODES))})(?![A-Za-z]))"
 _ONE_NUMBER = re.compile(
-    rf"^(?P<open>\()?\s?(?P<sign>[+{_MINUS}])?\s?(?P<pre>{_CUR})?\s?(?P<sign2>[+{_MINUS}])?\s?"
+    rf"^(?P<open>\()?\s?(?P<sign>[+{_MINUS}])?\s?"
+    rf"(?:\${_CODE_LATER}|(?P<pre>(?P<rupees>{_RUPEE})|{_CUR})(?:\s?(?P<pre2>[$€£¥₹₩₽₺]))?)?\s?(?P<sign2>[+{_MINUS}(])?\s?"
     r"(?P<num>\d[\d,.'\u00a0\u202f ]{0,40}\d|\d|\.\d{1,20})"
     r"(?P<exp>[eE][+-]?\d{1,3})?"
-    r"\s?(?P<mult>thousand|million|billion|lakhs?|crores?|mil|mm|mn|bn|cr|[kKmMbB](?![A-Za-z]))?"
+    rf"\s?(?P<mult>{_MULTS}|cr(?=\s?{_RUPEE})|(?(rupees)cr(?![A-Za-z])|(?!)))?(?:/[-=])?(?P<shut>\))?"
     rf"\s?(?P<post>%|{_CUR})?"
-    r"\s?(?P<unit>(?:/|\bper\s|\ba\s|\ban\s)\s?[A-Za-z]{1,12}\.?)?"
+    r"\s?(?P<unit>(?:/|\bper\s|\ba\s|\ban\s)\s?[A-Za-z]{1,12}\.?|[cd]r\b\.?)?"
     rf"\s?(?P<sign3>[{_MINUS}])?\s?(?P<close>\))?$", re.I)
-_FIND_NUMBER = re.compile(rf"(?P<cur>{_CUR}\s?)?(?P<n>[{_MINUS}]?\d[\d,.]{{0,30}}(?:\s?(?:k|m|bn|million|billion)\b)?%?)",
-                          re.I)
+_FIND_NUMBER = re.compile(rf"(?P<sign>(?<![\w)\]])[{_MINUS}])?(?P<cur>{_CUR}\s?)?(?P<n>(?:(?<![\w)\]])[{_MINUS}])?(?P<digits>\d[\d,.]{{0,30}})"
+                          r"(?:\s?(?:k|m|bn|thousand|million|billion|lakhs?|crores?|cr)\b)?%?)", re.I)
+_MARKED = re.compile(r"(?i)\d\D{0,8}[cd]r\.?\W?$")
+_HOURS = re.compile(r"(?i)^(?P<n>[\d.,]+)\s?(?:h|hrs?|hours?)\.?$")
+_DIGIT = re.compile(r"\d")
+_CENTS = re.compile(r"[.,]\d{2}$")
+
+
+_LAKHS = re.compile(r"[1-9]\d?(?:,\d{2})*,\d{3}")
 
 
 def _digits(raw: str) -> str | None:
-    """"1,234.50" -> "1234.50", "1.234,5" -> "1234.5", "1 234" -> "1234"; None when the separators do not read as one
-    number ("1,2,3")."""
+    """"1,234.50" -> "1234.50", "1.234,5" -> "1234.5", "1 234" -> "1234", "1,20,000.50" -> "120000.50"; None when the
+    separators do not read as one number ("1,2,3"). No group of thousands starts with 0: "0,125" is a decimal comma."""
     if re.search(r"[\s'\u00a0\u202f]", raw):
-        if not re.fullmatch(r"\d{1,3}(?:[\s'\u00a0\u202f]\d{3})+(?:[.,]\d+)?", raw):
+        if not re.fullmatch(r"[1-9]\d{0,2}(?:[\s'\u00a0\u202f]\d{3})+(?:[.,]\d+)?", raw):
             return None                                   # "12 13" is two numbers, "1 234" is one
         raw = re.sub(r"[\s'\u00a0\u202f]", "", raw)
     s = raw
@@ -80,17 +106,18 @@ def _digits(raw: str) -> str | None:
         dec = "," if s.rfind(",") > s.rfind(".") else "."
         thou = "." if dec == "," else ","
         whole, _, frac = s.rpartition(dec)
-        if not re.fullmatch(r"\d{1,3}(?:" + re.escape(thou) + r"\d{3})*", whole) or not frac.isdigit():
+        if not frac.isdigit() or not (re.fullmatch(r"[1-9]\d{0,2}(?:" + re.escape(thou) + r"\d{3})+", whole)
+                                      or thou == "," and _LAKHS.fullmatch(whole)):
             return None
         return whole.replace(thou, "") + "." + frac
     if "," in s:
-        if re.fullmatch(r"\d{1,3}(?:,\d{3})+", s) or re.fullmatch(r"\d{1,2}(?:,\d{2})*,\d{3}", s):   # 1,234 / 12,34,567
+        if re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3})+", s) or _LAKHS.fullmatch(s):       # 1,234 / 12,34,567
             return s.replace(",", "")
         if s.count(",") == 1:
             return s.replace(",", ".")                    # 12,5: a decimal comma
         return None
     if s.count(".") > 1:
-        return s.replace(".", "") if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", s) else None
+        return s.replace(".", "") if re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3})+", s) else None
     return s
 
 
@@ -100,26 +127,32 @@ def _plain(v: float) -> int | float:
     return v
 
 
+def _code(written: str | None) -> str | None:
+    """The currency a sign or a code names ("CA$" -> "CAD", "eur" -> "EUR", "$" -> "$"); None for one not known."""
+    w = " ".join((written or "").split()).upper()
+    return _SYMBOLS.get(w) or (w if w in _CODES else None)
+
+
 def _number_parts(text: str) -> tuple[int | float, str | None, bool] | None:
     """(value, currency or None, is_percent) of one written number, or None."""
     s = " ".join(str(text).split())
-    if not s or len(s) > MAX_NUMBER_TEXT:
+    if len(s) > MAX_NUMBER_TEXT or not _DIGIT.search(s):
         return None
     m = _ONE_NUMBER.match(s)
     if not m:
         return None
     g = m.groupdict()
-    if bool(g["open"]) != bool(g["close"]):
+    if bool(g["open"]) + (g["sign2"] == "(") != bool(g["shut"]) + bool(g["close"]):
         return None
-    cur = None
-    for part in (g["pre"], g["post"]):
-        if part and part != "%":
-            code = _SYMBOLS.get(part.upper()) or (part.upper() if part.upper() in _CODES else None)
-            if code is None:
-                return None                     # three letters that are not a currency: a word, not a number
-            cur = cur or code
+    said = [_code(part) for part in (g["pre"], g["pre2"], g["post"]) if part and part != "%"]
+    if None in said:
+        return None                         # three letters that are not a currency: a word, not a number
+    named = {c for c in said if c != "$"}
+    if len(named) > 1:
+        return None                         # "US$500 CAD": which one it is in is not known
+    cur = next(iter(named), said[0] if said else None)
     digits = _digits(g["num"])
-    if digits is None:
+    if digits is None or not _one_reading(g, cur):
         return None
     try:
         value = float(digits + (g["exp"] or ""))
@@ -137,6 +170,33 @@ def _number_parts(text: str) -> tuple[int | float, str | None, bool] | None:
     return _plain(value), cur, g["post"] == "%"
 
 
+def _one_reading(g: dict, cur: str | None) -> bool:
+    """False for an amount that two readings fit, a thousand or ten million times apart: "€ 1.200", and "cr" where it
+    may be a credit mark or crore. A ledger writes its credits to the cent ("1,200.00 CR"), "500 cr" may be either, and
+    with rupees thousands ("Rs 1,200 CR") or hundreds to the paisa ("Rs 500.00 Cr") are either too."""
+    num, mult, mark = g["num"], (g["mult"] or "").lower(), (g["unit"] or "").lower().rstrip(".")
+    if cur in _DOT_GROUPS and not mult and re.fullmatch(r"[1-9]\d{0,2}\.\d{3}", num):
+        return False
+    if mult == "cr":
+        cents = bool(_CENTS.search(num))
+        return len(re.sub(r"\D", "", num)) < (5 if cents else 4) or "." in num and not cents
+    if mark in ("cr", "dr") and mult:
+        return False
+    return mark != "cr" or bool(_CENTS.search(num))
+
+
+def ledger_mark(v) -> str | None:
+    """"CR" or "DR" when an amount carries that mark of a ledger ("1,200.00 CR"), else None. to_number() reads both as the
+    amount written, so a column that holds both is no sum before the two are kept apart (one of them taken off)."""
+    if v is None or isinstance(v, (int, float, bytes)):
+        return None
+    s = " ".join(str(v).split())
+    if not _MARKED.search(s) or _number_parts(s) is None:
+        return None
+    unit = (_ONE_NUMBER.match(s).group("unit") or "").upper().rstrip(".")
+    return unit if unit in ("CR", "DR") else None
+
+
 def to_number(v) -> int | float | None:
     """One number written in any common way (see the module notes); a number stays itself; None otherwise."""
     if v is None or isinstance(v, bool):
@@ -145,9 +205,13 @@ def to_number(v) -> int | float | None:
         return v if not isinstance(v, float) or math.isfinite(v) else None
     if isinstance(v, bytes):
         return None
+    if not _DIGIT.search(str(v)):
+        return None                                            # most cells are words
     parts = _number_parts(str(v))
     if not parts and _TRAILING_PERIOD.search(str(v)):          # "$85 hourly", "4,000 monthly": the rate's word after it
         parts = _number_parts(_TRAILING_PERIOD.sub("", str(v)))
+    if not parts and (m := _HOURS.match(str(v).strip())):      # "40 hrs": the one unit people write into a number's cell
+        parts = _number_parts(m.group("n"))
     return parts[0] if parts else None
 
 
@@ -172,12 +236,20 @@ def currency(v) -> str | None:
     if parts is not None:
         return parts[1]
     for m in re.finditer(_CUR, s):
-        code = _SYMBOLS.get(m.group(0).upper()) or (m.group(0).upper() if m.group(0).upper() in _CODES else None)
+        code = _code(m.group(0))
+        if code is None and m.group(0).endswith("$"):
+            if not re.search(r"\s\$", m.group(0)):
+                return None                     # "J$500": a dollar this module does not know
+            code = "$"                          # "due $500": a word before the sign
+        after = _AMOUNT_CODE.match(s, m.end()) if code else None
+        if after and after.group(1) in _CODES and after.group(1) != code:
+            return after.group(1) if code == "$" else None          # "due $1,500.00 CAD"; "US$500 CAD" is not known
         if code:
             return code
     return None
 
 
+_AMOUNT_CODE = re.compile(rf"\s?\(?\d[\d,.]{{0,30}}\)?\s?(?:{_MULTS})?\s?([A-Z]{{3}})(?![A-Za-z]|\s?\d)")
 _PERIODS = {"hour": ("h", "hr", "hrs", "hour", "hours", "hourly"), "day": ("d", "day", "days", "daily"),
             "week": ("w", "wk", "wks", "week", "weeks", "weekly"), "fortnight": ("fortnight", "fortnightly"),
             "month": ("m", "mo", "mos", "mth", "month", "months", "monthly"),
@@ -209,17 +281,185 @@ def per(v) -> str | None:
 
 
 def find_number(v) -> int | float | None:
-    """The first number written anywhere in the text ("Total due: $4,200 by Friday" -> 4200)."""
+    """The first number written anywhere in the text ("Total due: $4,200 by Friday" -> 4200), with its minus ("refund
+    of -$40" -> -40; a dash inside a word, "INV-001", is none). Text that is one number is read as to_number reads it, so
+    "(1,200.00)" is negative; brackets inside a sentence may be only brackets."""
     if v is None or isinstance(v, bytes):
         return None
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
-        return to_number(v)
+    whole = to_number(v)
+    if whole is not None or isinstance(v, (int, float)) or not _DIGIT.search(str(v)):
+        return whole
     for m in _FIND_NUMBER.finditer(str(v)):            # the whole text: a number past any cut would be missed
-        for text in (m.group(0), m.group("n")):        # "due 4,200": the word is not a currency, the number is
+        sign = m.group("sign") or ""
+        # "due 4,200": the word is not a currency, the number is; "500 cr": the digits, when its word can be two things
+        for text in (m.group(0), sign + m.group("n"), sign + m.group("digits")):
             n = to_number(text.strip().rstrip(".,"))
             if n is not None:
                 return n
     return None
+
+
+def plain_number(x) -> str:
+    """A number as the chat and the files show it: 27.189999999999998 (a sum's float noise) as "27.19", an endless
+    fraction rounded once ("0.333333", "10.333333", six significant digits when it is smaller), a decimal with an end kept
+    whole ("51.50735091"), a whole one without a point. Text stays itself, None is ""."""
+    if x is None or isinstance(x, (str, bool, int)):
+        return "" if x is None else str(x)
+    if not isinstance(x, float) or not math.isfinite(x):
+        return str(x)
+    written = repr(x)
+    if len(written) < 16 and "e" not in written and x:              # as people write them: nothing to round
+        return written.removesuffix(".0")
+    whole = len(str(int(abs(x))))
+    shown = f"{x:.15g}"                                              # what a float holds for certain (and Excel keeps)
+    if len(re.sub(r"\D", "", shown.partition("e")[0]).lstrip("0")) >= 14 and len(written) > 16:
+        # still going: no float noise but an endless fraction
+        shown = f"{x:.6g}" if abs(x) < 0.1 else f"{x:.{max(0, min(6, 15 - whole))}f}"
+    if "e" in shown:
+        shown = format(Decimal(shown), "f")
+    if "." in shown:
+        shown = shown.rstrip("0").rstrip(".")
+    return "0" if shown == "-0" else shown
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Rows that total the others
+
+_TOTAL_WORDS = re.compile(r"(?i)\b(?:sub|grand)?[-\s]?tota(?:l|ls|al|le|is|les)\b|\b(?:sum|summe|suma|somme|gesamt\w*|overall|average|avg|mean)\b|итого|合计|总计|合計")
+_TOTAL_HINTS = ("tota", "sum", "som", "overall", "average", "avg", "mean", "gesamt", "итого", "合计", "总计", "合計")     # any of its words holds one
+_ONLY_TOTAL = re.compile(r"(?i)\W*(?:(?:sub|grand)[-\s]?)?(?:totals?|sum|overall|average|avg|mean)\W*(?:\([^()]{0,20}\))?")
+
+
+class TotalRows:
+    """Which rows of a table total its other rows ("Total", "Contoso Total", "Gesamt", a row with no name), so that no sum
+    adds them again and no chart draws them beside their parts. Told by arithmetic: a row's numbers are the sums of
+    the rows above it, of those since the last total, or of all the others. A word ("Total") makes the sum enough; without
+    one the row must be the first or the last, and its sum no chance (see _surely). A row called a total that adds up to
+    nothing here is a row. add() each row in the table's order, then done(): {row number from 0: "total", or "named" (called
+    a total, adds up to nothing) or "equal" (the sum of the others, which may be chance): the last two are only said}, and
+    names has what each of them is called. Nothing but running sums and the rows in doubt is held."""
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.found: dict[int, str] = {}
+        self.names: dict[int, str] = {}
+        self._rows = 0
+        self._since: list[list] = []                      # per number column: [sum, how many] of the rows since the last total
+        self._before: list[list] = []                     # ... of the rows before it
+        self._subs: list[list] = []                       # ... of the totals since a total of totals
+        self._blank: dict[int, int] = {}                  # text column -> rows that leave it blank
+        self._doubt: list[tuple[int, list, Sequence[str]]] = []      # rows called a total whose sum is not known yet
+        self._first: tuple[int, list, Sequence[str]] | None = None
+        self._last: tuple[int, list, Sequence[str]] | None = None
+
+    def add(self, numbers: Sequence, texts: Sequence[str]) -> None:
+        """One row: its numbers (None: none) and the words of its other columns ("": blank), in the table's column order."""
+        at, self.n = self.n, self.n + 1
+        nums = [x if isinstance(x, (int, float)) and -1e300 < x < 1e300 and x is not True and x is not False else None for x in numbers]
+        if nums.count(None) == len(nums):
+            return
+        words = "\n".join(texts)
+        low = words.lower()
+        if any(h in low for h in _TOTAL_HINTS) and _TOTAL_WORDS.search(low):
+            cells = [t for t in texts if len(t) <= 60 and _TOTAL_WORDS.search(t)]
+            if cells:
+                least = 1 if self._only(texts) else 2     # "Total Logistics" after one row of its amount is a company
+                hit = next((p for p in (self._since, self._above(), self._subs) if self._sums(nums, p, least)), None)
+                self.names[at] = self._name(cells)
+                if hit is None:
+                    self._doubt.append((at, nums, texts))
+                else:
+                    self._total(at, nums, hit is self._subs)
+                return
+        elif not words.strip() and (self._sums(nums, self._since, 2, True) or self._sums(nums, self._above(), 2, True)):
+            self.names[at] = self._name(texts)
+            self._total(at, nums, False)
+            return
+        self._put(self._since, nums)
+        self._rows += 1
+        if "" in texts:
+            for k, t in enumerate(texts):
+                if not t:
+                    self._blank[k] = self._blank.get(k, 0) + 1
+        self._last = (at, nums, texts)
+        self._first = self._first or self._last
+
+    def done(self) -> dict[int, str]:
+        above = self._above()
+        for at, nums, texts in self._doubt:
+            only = self._only(texts)
+            if self._sums(nums, above, 1 if only else 2):
+                self.found[at] = "total"
+            elif only and len(self._doubt) <= self._rows:         # else the word is a kind of row here, not a row of totals
+                self.found[at] = "named"
+        if "total" not in self.found.values():
+            for at, nums, texts in [e for e in (self._last, self._first) if e]:
+                if not any(t.strip() for t in texts) or any(to_month(t) or to_year(t) for t in texts if t):
+                    continue                              # a month's amount is a record, whatever it equals
+                rest = [[p[0] - (x or 0), p[1] - (x is not None)] for p, x in zip(above, nums, strict=False)]
+                if self._sums(nums, rest, 2, True):
+                    sure = self._surely(nums, texts, rest)
+                    if sure or max(abs(x) for x in nums if x is not None) >= 10:
+                        self.found[at], self.names[at] = "total" if sure else "equal", self._name(texts)
+                    break
+        return dict(sorted(self.found.items()))
+
+    def _above(self) -> list[list]:
+        """The sums of every row so far that is no total."""
+        return [[a[0] + b[0], a[1] + b[1]] for a, b in zip(self._before, self._since, strict=True)] if self._before else self._since
+
+    def _total(self, at: int, nums: list, of_totals: bool) -> None:
+        self.found[at] = "total"
+        self._before = [list(p) for p in self._above()]
+        self._since = [[0.0, 0] for _ in self._before]
+        if of_totals:
+            self._subs = []
+        self._put(self._subs, nums)
+
+    @staticmethod
+    def _only(texts: Sequence[str]) -> bool:
+        return any(_ONLY_TOTAL.fullmatch(t.strip()) for t in texts if t)
+
+    @staticmethod
+    def _name(texts: Sequence[str]) -> str:
+        return next((" ".join(t.split()) for t in texts if t.strip()), "(blank)")
+
+    @staticmethod
+    def _put(sums: list, nums: list) -> None:
+        while len(sums) < len(nums):
+            sums.append([0.0, 0])
+        for p, x in zip(sums, nums, strict=False):
+            if x is not None:
+                p[0] += x
+                p[1] += 1
+
+    @staticmethod
+    def _sums(nums: list, of: list, least: int, strict: bool = False) -> bool:
+        """The row's numbers are the sums of these rows (at least `least` of them): most of its columns, or with strict every one, to the
+        last digit and not only zeros. Without strict an average counts too, and a sum may be off by its rows' rounding."""
+        hits = misses = 0
+        for x, (total, n) in zip(nums, of, strict=False):
+            if x is None:
+                continue
+            if n < least or strict and not x:
+                misses += 1
+                continue
+            slack = 1e-9 * abs(total) + 1e-6
+            if not strict:
+                slack = max(slack, min(0.0051 * n, 1e-4 * abs(total)))
+            if abs(x - total) <= slack or not strict and n > 1 and abs(x - total / n) <= 0.0051:
+                hits += 1
+            else:
+                misses += 1
+        return hits > 0 and (not misses if strict else hits >= misses)
+
+    def _surely(self, nums: list, texts: Sequence[str], rest: list) -> bool:
+        """More than chance (100 + 200 = 300, 1 + 2 = 3): a sum of three digits or more in a row that leaves blank a column of
+        words the others fill, or in two columns at once; or one of four digits over three or more rows."""
+        shown = [(len(plain_number(float(abs(x))).replace(".", "").strip("0")), p[1]) for x, p in zip(nums, rest, strict=False) if x is not None]
+        digits, rows = max(shown)
+        blank = any(self._blank.get(k, 0) - 1 <= 0.1 * (self._rows - 1) for k, t in enumerate(texts) if not t)
+        return digits >= 3 and (blank or len(shown) > 1) or digits >= 4 and rows >= 3
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -395,7 +635,10 @@ def _amount(s: str) -> tuple[Decimal, str | None, str | None, bool] | None:
     digits = re.sub(r"\D", "", s)
     if not digits or len(digits) > _EXACT_DIGITS or re.search(r"(?<![\d.,])0\d", s):
         return None
-    unit, parts = per(s), None
+    unit, parts = per(s) or ledger_mark(s), None
+    if unit in ("CR", "DR"):
+        parts = _number_parts(s)
+        return Decimal(repr(parts[0])) if isinstance(parts[0], float) else Decimal(parts[0]), parts[1], unit, parts[2]
     if unit:
         s_ = _PER_RE.sub(" ", s, count=1)
         parts = _number_parts(" ".join(s_.split()))
@@ -415,7 +658,9 @@ def _said_alike(a: str | None, b: str | None) -> bool | None:
         return True
     if a is None or b is None:
         return None
-    return True if {a, b} - {"$"} <= _DOLLARS and "$" in (a, b) else False
+    if "$" in (a, b) and {a, b} <= _DOLLARS | {"$"}:
+        return True if "USD" in (a, b) else None          # "$60" and "CAD 60": only one writing says whose dollars
+    return False
 
 
 def is_error(v) -> bool:
