@@ -152,9 +152,59 @@ def test_collect_fills_blank_contacts_by_the_finder_and_says_how(tmp_path):
     assert out.error is None, out.error
     rs = {r.values[0]: r for r in rows_of(root, out.result)}
     r = rs["Ravi Kumar"]
-    assert r.values[1:3] == ["", ""] and r.cells["Email"]["note"].startswith("not in this mailbox")
+    assert r.values[1:3] == ["", ""] and r.cells["Email"]["note"].startswith("not found: no spreadsheet row")
     k = rs["Kavya Raghunathan"]
     assert k.values[1] == "kavya.r@mailbox.test" and k.cells["Email"]["flag"] == "ok"   # its own column, as read
+
+
+def test_one_sheets_odd_spelling_never_hides_the_name_the_emails_use(tmp_path):
+    """Found on a real mailbox: a sheet writes "Priya Nair 1", and only that was looked for in the emails."""
+    mb = Mailbox(tmp_path / "cb")
+    mb.mail("New start", "NAME: PRIYA NAIR Email: priyanair14@mailbox.test Start: Monday", sender=("Lena Moreau", "lena@fabrikam.test"))
+    root = mb.build()
+    conn = indexdb.open_mail(root)
+    try:
+        f = contacts.finder(conn, True).find({"p": ["Priya Nair", "Priya Nair 1", "Priya Nair- I"]})
+    finally:
+        conn.close()
+    assert f["p"].best("email")[0] == "priyanair14@mailbox.test"
+
+
+def test_an_address_written_like_one_of_two_alike_names_is_that_ones(tmp_path):
+    mb = Mailbox(tmp_path / "cb")
+    mb.mail("Hours", "Mine.", sender=("omk", "omarkumarhaddad72@mailbox.test"))
+    mb.mail("Hours", "Mine.", sender=("rk", "ravikumar@mailbox.test"))
+    root = mb.build()
+    conn = indexdb.open_mail(root)
+    try:
+        f = contacts.finder(conn, True).find({"h": ["Omar Kumar Haddad"], "s": ["Omar Kumar Sato"],
+                                              "a": ["Ravi Kumar Mehta"], "b": ["Ravi Kumar Nair"]})
+    finally:
+        conn.close()
+    assert f["h"].best("email")[0] == "omarkumarhaddad72@mailbox.test" and f["s"].best("email")[0] is None
+    # it fits both alike: no one's, and that is known (never told as "not in the mailbox")
+    assert f["a"].best("email")[0] is None and f["b"].best("email")[0] is None
+    assert "email" in f["a"].shared and "email" in f["b"].shared
+
+
+def test_an_address_given_for_two_people_gives_way_to_ones_own(tmp_path):
+    """Found on a real mailbox: an account holder's address beside two people's names; one had her own elsewhere."""
+    mb = Mailbox(tmp_path / "cb")
+    mb.mail("Pay", "attached", files=[("p.xlsx", "xlsx", xlsx(sheet("P", [
+        ["Name", "Account", "Email"], ["Priya Nair", "1", "zq4444@mailbox.test"], ["Arjun Mehta", "2", "zq4444@mailbox.test"],
+        ["Kenji Sato", "3", "omar.haddad@mailbox.test"], ["Omar Haddad", "4", "omar.haddad@mailbox.test"]])))])
+    mb.mail("Hello", "It is me.", sender=("Priya Nair", "priya.nair@mailbox.test"))
+    mb.mail("Hello", "It is me.", sender=("Kenji Sato", "ksato5@mailbox.test"))
+    root = mb.build()
+    sp = {"what": "a person", "fields": ["Name", "Email"], "query": "", "match_on": ["Name"],
+          "contact": {"name": "Name", "email": "Email"}, "one_per": "Name", "scope": {"sheets": True, "emails": False}}
+    out = go(root, sp, FakeAI())
+    rs = {r.values[0]: r for r in rows_of(root, out.result)}
+    assert rs["Priya Nair"].values[1] == "priya.nair@mailbox.test"
+    assert "zq4444@mailbox.test is given too, but for several people" in rs["Priya Nair"].cells["Email"]["note"]
+    assert rs["Arjun Mehta"].values[1] == "zq4444@mailbox.test"        # nothing better: kept
+    assert rs["Omar Haddad"].values[1] == "omar.haddad@mailbox.test"
+    assert rs["Kenji Sato"].values[1] == "ksato5@mailbox.test"            # emptied first, then found
 
 
 # ------------------------------------------------------------------------------------------------ row filter, names

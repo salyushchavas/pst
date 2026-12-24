@@ -71,7 +71,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Collection, Iterable, Sequence
 
 from . import config, contacts, indexdb, memory, sheets, tablecheck, textutil, units, values, workspace
 from .aitypes import (AIError, AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated, ProviderUnavailable,
@@ -95,6 +95,9 @@ SAMPLE_ROWS_MORE = 10                 # when asked again (unsure, audit)
 SAMPLE_CELL = 80
 WORD_SHARED = 150                     # a word that more names than this hold tells nothing about two of them
 FACTS_ROWS = 60_000                   # rows whose pairs of facts are compared to join two spellings (memory)
+SEVERAL_PEOPLE = "also given for"      # a cell's note: its address stands beside other people's names as well
+TWICE_APART = 3                       # one number under two headings of a row, and another row this many times apart
+FAR = 5                               # a money value this many times below the list's middle one is said
 SIZE_APART = 10                       # two numbers this many times apart, under different headings: not one kind
 VALUES_ROWS = 400                     # rows read per table kind for the values its columns repeat
 VALUES_COLUMNS = 8                    # columns whose repeated values are shown
@@ -1388,6 +1391,47 @@ def standing_rules(terms: str, fact: str) -> dict[str, list[str]]:
                 re.match(r"(?i)\W*\w+\W+means?\b", rule) and hit[0].start() <= 1:
             out["counts"].append(_plain(rule, MAX_RULE))
     return out
+
+
+_SAYS_WHAT = r"(?i)\b{}\s+(?:always\s+)?(?:means?|is|=)\s+(?:the\s+|an?\s+|our\s+|their\s+)?([^,.;:()!?\n]+)"
+_SMALL_WORDS = frozenset("the a an our their its his her of in on for per to by".split())
+
+
+def said_fields(terms: str, fields: Sequence[str]) -> dict[str, tuple[str, ...]]:
+    """What the office's own terms say a field is, as the words a column heading must hold: "Amount means the bill
+    rate, and date means the project start date" gives {"Amount": ("bill", "rate"), "Date": ("project", "start",
+    "date")}. A longer explanation ("the staffing company between us and the client") is no column's name."""
+    out: dict[str, tuple[str, ...]] = {}
+    for f in fields:
+        m = re.search(_SAYS_WHAT.format(re.escape(f.strip())), terms or "")
+        # ("... and date means ..." starts the next explanation; any other "and" is part of this one)
+        said = re.split(r"(?i)\s+and\s+(?=[\w ]{1,40}?\b(?:means?|is|=))", m.group(1))[0] if m else ""
+        words = tuple(w for w in _fold(said).split() if w not in _SMALL_WORDS)
+        if 1 <= len(words) <= 4 and words != tuple(_fold(f).split()):
+            out[f] = words
+    return out
+
+
+def _headed(head: str, words: Sequence[str]) -> bool:
+    """A heading that holds every one of these words, in any form ("Billing Rate" for bill rate)."""
+    got = _fold(head).split()
+    return bool(words) and all(any(w == g or _same_word(w, g) for g in got) for w in words)
+
+
+_OPPOSITE = re.compile(r"(?:non|un|in|not|never)(?=.)")
+
+
+def status_key(value: Any, known: Collection[str] = ()) -> str:
+    """A status value as votes count it: spacing and punctuation gone, and a word turned round by "non", "un",
+    "in" or "not" is the opposite of that word where the word itself is a status value too ("Non- Productive",
+    "Un-Productive" and "Unproductive" are one value, "Interview" is itself). known: status_word of the values."""
+    w = status_word(value)
+    m = _OPPOSITE.match(w)
+    return "not " + w[m.end():] if m and w[m.end():] in known else w
+
+
+def status_word(value: Any) -> str:
+    return re.sub(r"[^\w]+", "", _fold(str(value if value is not None else "")))
 
 
 def _terms_line() -> str:
@@ -2726,6 +2770,7 @@ class _Run:
                     s.map, s.asked = s.map or mp, 2
             self._alike(todo)
             self._one_meaning(todo)
+            self._by_the_terms(todo)
             self._not_done(todo)
             for s in todo:
                 if s.use == "unsure" and not s.map:
@@ -2789,9 +2834,14 @@ class _Run:
         reading is held by at least three kinds of table and three times as many, the odd one out is not trusted: its
         rows with that value go to "Needs a look" and say so. A closer vote is left as the AI answered each table.
         A used table whose status column the AI did not name (a copy of the same sheet, say) is checked too: its rows
-        with a value that at least three others read as "it did not happen" are for a look as well. Never left out:
-        such a row was used for other reasons (it names a party), so what the value means is the user's to say."""
+        with a value that others read as "it did not happen" (three of them, or two and none the other way) are for a
+        look as well. Never left out: such a row was used for other reasons (it names a party), so what the value
+        means is the user's to say."""
         votes: dict[tuple[str, str], dict[str, list[SigInfo]]] = {}
+        said: set[str] = set()                             # every value the status columns of this list hold
+        for s in sigs:
+            if s.use in ("yes", "unsure") and s.only is not None and len(s.only) > 2:
+                said |= {status_word(v) for vals in (s.only[1], s.only[2] or ()) for v in vals}
         for s in sigs:
             if s.use not in ("yes", "unsure") or s.only is None or len(s.only) < 3 or s.only[2] is None:
                 continue
@@ -2799,12 +2849,14 @@ class _Run:
             if s.only[0] >= len(heads) or _NO_HEADING.fullmatch(heads[s.only[0]]):
                 continue
             for means, vals in (("yes", s.only[1]), ("no", s.only[2])):
-                for key in {(w, _fold(v)) for v in vals if _fold(v) for w in _fold(heads[s.only[0]]).split()}:
+                for key in {(w, status_key(v, said)) for v in vals if _fold(v)
+                            for w in _fold(heads[s.only[0]]).split()}:
                     votes.setdefault(key, {"yes": [], "no": []})[means].append(s)
         changed = 0
         never: dict[str, set[str]] = defaultdict(set)      # a status column's heading -> values that mean no there
         for (_word, value), by in votes.items():
-            if len(by["no"]) >= 3 and len(by["no"]) >= 3 * len(by["yes"]):
+            # (nobody reads it as "it happened": two kinds of table are enough to ask the user about the others)
+            if len(by["no"]) >= (3 if by["yes"] else 2) and len(by["no"]) >= 3 * len(by["yes"]):
                 for s in by["no"]:
                     never[_fold(shown_columns(s.header)[s.only[0]])].add(value)
         for (_word, value), by in votes.items():
@@ -2813,7 +2865,7 @@ class _Run:
                 continue
             for s in by[few]:
                 col, yes, no = s.only
-                gone = [v for v in (yes if few == "yes" else no) if _fold(v) == value]
+                gone = [v for v in (yes if few == "yes" else no) if status_key(v, said) == value]
                 if not gone:
                     continue                     # (already taken out by another word of the heading)
                 s.only = (col, [v for v in yes if v not in gone], [v for v in no if v not in gone])
@@ -2837,7 +2889,8 @@ class _Run:
                     break
             for i in cols:
                 bad = never[_fold(shown_columns(s.header)[i])]
-                odd = sorted(v for v in seen[i] if _fold(v) in bad)
+                known = said | {status_word(v) for v in seen[i]}
+                odd = sorted(v for v in seen[i] if status_key(v, known) in bad)
                 if odd:
                     s.only = (i, sorted({"", *(v for v in seen[i] if v not in odd)}), [])
                     s.unclear.update({_clip(v, 40): "in other tables it says that it did not happen" for v in odd})
@@ -2845,6 +2898,33 @@ class _Run:
                     break
         if changed:
             self.book.log(self.run, "one_meaning", changed=changed)
+
+    def _by_the_terms(self, sigs: list[SigInfo]) -> None:
+        """A field the office's terms explain by a column's name ("Amount means the bill rate") is read from the
+        column of that name wherever a used table has one with values: two copies of one sheet are never read from
+        "Billing Rate" in one run and "Amount" in the next. Tables without such a column stay as the AI mapped them."""
+        said = said_fields(config.ASK_TERMS, self.spec.fields)
+        changed = 0
+        for s in sigs if said else ():
+            if s.use not in ("yes", "unsure") or not s.map or header_is_data(s.header):
+                continue
+            heads = shown_columns(s.header)
+            for f, words in said.items():
+                if s.map.get(f) is not None and s.map[f] < len(heads) and _headed(heads[s.map[f]], words):
+                    continue
+                cols = sorted((i for i, h in enumerate(heads) if i not in s.map.values() and _headed(h, words)),
+                              key=lambda i: (len(heads[i]), i))
+                full = {i for t in s.tables for _no, _role, cells in self._table_rows(t, limit=VALUES_ROWS, roles=("data",))
+                        for i in cols if i < len(cells) and str(cells[i] if cells[i] is not None else "").strip()} \
+                    if cols else set()
+                col = next((i for i in cols if i in full), None)
+                if col is None:
+                    continue
+                s.map[f], s.kinds[f] = col, " ".join(words)
+                s.joins.pop(f, None)
+                changed += 1
+        if changed:
+            self.book.log(self.run, "by_the_terms", changed=changed)
 
     def _not_done(self, sigs: list[SigInfo]) -> None:
         """A used table with no status column named, though one of its columns says on many rows that it did not
@@ -4105,10 +4185,17 @@ class _Run:
         rstats["look_rows"] = dict(Counter(next(words for mark, words in ROW_LOOKS if mark in w) for r in look_recs
                                            if (w := look_why.get(id(r), "")) not in LOOK_KINDS.values()))
         rstats["other_size"] = self._one_kind_of_number(recs, sig_of, set(one_ent)) if one_per and not eo else 0
+        first = self._others_address(recs)       # (before the blanks are filled: a cell it empties is looked up too)
+        weak = self._set_aside(recs)
         enrich = self._enrich(recs)
+        self._put_back(weak)
         rstats["shared_address"] = self._shared_addresses(recs)
-        rstats["others_address"] = self._others_address(recs)
+        again = self._others_address(recs)
+        rstats["others_address"] = {k: again[k] + (first[k] if k == "moved" else 0) for k in again}
+        rstats["other_heading"] = self._named_column_first(recs, sig_of, set(one_ent)) if one_per and not eo else {}
+        rstats["written_twice"] = self._written_twice(recs, sig_of, set(one_ent)) if one_per and not eo else 0
         rstats["other_kind"] = self._other_kind_of_number(recs, sig_of, set(one_ent)) if one_per else {}
+        rstats["far"] = self._far_from_usual(recs, set(one_ent)) if one_per else {}
         rows = [self._row(r) for r in recs]
         event_rows = self._event_rows(recs, one_ent, rstats)
         held_rows = [self._row(r) for r in held_recs]
@@ -4210,6 +4297,80 @@ class _Run:
         return any(re.search(r"\bperson|\bpeople\b|\bfull name\b", k) for k in said) and not any(
             re.search(r"\b(?:company|companies|organi[sz]ation|firm|business|vendor|supplier|product)\b", k) for k in said)
 
+    def _set_aside(self, recs: list["Record"]) -> list[tuple["Record", str, dict]]:
+        """Emails given for several people and written like nobody's name: taken out while the blanks are filled, so an
+        address the mailbox ties to the person alone is found first. [(record, value, its cell)] for _put_back."""
+        ef, out = named_contact(self.spec).get("email"), []
+        for r in recs if ef else ():
+            cell = r.cells.get(ef) or {}
+            if r.values.get(ef) and SEVERAL_PEOPLE in str(cell.get("note") or ""):
+                out.append((r, r.values[ef], cell))
+                r.values[ef], r.cells[ef] = "", {"flag": "missing"}
+        return out
+
+    def _put_back(self, weak: Sequence[tuple["Record", str, dict]]) -> None:
+        ef = named_contact(self.spec).get("email")
+        for r, v, cell in weak:
+            if not r.values.get(ef):
+                note = str(cell.get("note") or "")         # (marked again by the next look at shared addresses)
+                note = note[:note.rfind(SEVERAL_PEOPLE)].rstrip("; ")
+                r.values[ef], r.cells[ef] = v, {**{k: x for k, x in cell.items() if k != "note"}, **({"note": note} if note else {})}
+                continue
+            new = dict(r.cells.get(ef) or {})
+            new["also"] = list(dict.fromkeys([*(new.get("also") or []), v]))[:50]
+            new["also_src"] = list(dict.fromkeys([*(new.get("also_src") or []), *(cell.get("src") or [])]))[:200]
+            new["note"] = "; ".join(x for x in (new.get("note"), f"{_clip(v, 80)} is given too, but for several people")
+                                    if x)
+            r.cells[ef] = new
+
+    def _named_column_first(self, recs: list["Record"], sig_of: Callable, skip: set) -> dict[str, dict[str, int]]:
+        """A text field of a record joined from several sheets takes its newest value; but a column headed as the
+        field is ("Vendor name") says it, and one headed otherwise ("Company name") only may. Where the newest value
+        stands under another heading and another sheet has one under the field's own, that one is shown, and the cell
+        says what the newer sheet writes. Records left with another heading's value only: {field: {heading: n}}."""
+        out: dict[str, dict[str, int]] = {}
+        for f in self.spec.fields:
+            words = tuple(w for w in _fold(f).split() if w not in _SMALL_WORDS)
+            if f in skip or not words or tablecheck.money_head(f) or re.search(r"(?i)\b(?:date|day|month|year|time)\b", f):
+                continue
+
+            def head(m: Draft) -> str:
+                g = sig_of(m)
+                k = g.map.get(f) if g is not None else None
+                return " ".join(str(g.header[k]).split()) if k is not None and k < len(g.header) else ""
+            named = sum(1 for r in recs if any(m.vals.get(f) and _headed(head(m), words) for m in r.members))
+            if 2 * named < len(recs):                    # the field's own word heads no usual column of this list
+                continue
+            left: Counter = Counter()
+            for r in recs:
+                key = next((_dkey(m, f) for m in r.members if m.vals.get(f) == r.values.get(f)), "")
+                mine = [m for m in r.members if _dkey(m, f) == key] if key else []
+                if not mine or any(m.kind == "email" or not head(m) or _headed(head(m), words) for m in mine):
+                    continue
+                own = next((m for m in r.members if _headed(head(m), words) and str(m.vals.get(f) or "").strip()
+                            and not _FILLER.fullmatch(str(m.vals[f]).strip()) and not _NO_VALUE.fullmatch(str(m.vals[f]).strip())),
+                           None)
+                if own is None:
+                    left[_clip(head(mine[0]), 40)] += 1
+                    cell = dict(r.cells.get(f) or {})
+                    cell["note"] = "; ".join(x for x in (f"from a column headed {_clip(head(mine[0]), 40)}", cell.get("note")) if x)
+                    r.cells[f] = cell
+                    continue
+                was, k2 = str(r.values[f]), _dkey(own, f)
+                same = [m for m in r.members if _dkey(m, f) == k2]
+                rest = [m for m in r.members if m.vals.get(f) not in (None, "") and _dkey(m, f) != k2]
+                refs = lambda ms: list(dict.fromkeys(  # noqa: E731
+                    x for m in ms for x in ((m.cells.get(f) or {}).get("src") or m.refs)))
+                r.values[f] = own.vals[f]
+                r.cells[f] = {**{k: v for k, v in (own.cells.get(f) or {}).items() if k == "kind"}, "src": refs(same),
+                              "flag": "ok", "also": list(dict.fromkeys(m.vals[f] for m in rest))[:50],
+                              "also_src": refs(rest)[:200],
+                              "note": f"from the column {_clip(head(own), 40)}; a newer sheet writes {_clip(was, 60)} under "
+                                      f"{_clip(head(mine[0]), 40)}, which may be another company or thing"}
+            if left:
+                out[f] = dict(left.most_common(5))
+        return out
+
     def _others_address(self, recs: list["Record"]) -> dict:
         """One email given for people of different names (an "Email ID" column that holds the account holder's, not the
         worker's). Where it is written like the name of one of them, it is that one's: another record shows its next
@@ -4241,7 +4402,7 @@ class _Run:
                 cell = dict(r.cells.get(ef) or {})
                 others = ", ".join(_clip(names[j], 60) for j in (own[:1] or [k for k in range(len(rs)) if k != i][:3]))
                 if not own:
-                    cell["note"] = "; ".join(x for x in (cell.get("note"), f"also given for {others}, so it may not be "
+                    cell["note"] = "; ".join(x for x in (cell.get("note"), f"{SEVERAL_PEOPLE} {others}, so it may not be "
                                                                            "this person's own") if x)
                     r.cells[ef] = cell
                     out["marked"] += 1
@@ -4286,23 +4447,31 @@ class _Run:
             self.book.log(self.run, "party_is_a_person", rows=done)
         return done
 
-    def _same_row_number(self, r: "Record", sig_of: Callable, fits: set[str], usual: float) -> tuple | None:
+    def _cells_of(self, m: Draft) -> list:
+        """The whole row a sheet draft was read from ([] for an email)."""
+        try:
+            _s, blob, tab, seg, row_no = m.cid.split(":")
+            got = self.conn.execute("SELECT cells FROM ix.sheet_rows WHERE blob=? AND tab=? AND seg=? AND row_no=?",
+                                    (blob, int(tab), int(seg), int(row_no))).fetchone()
+        except (ValueError, sqlite3.Error):
+            return []
+        return _jl(got[0], []) if got else []
+
+    def _same_row_number(self, r: "Record", sig_of: Callable, fits: set[str], usual: float,
+                         before: Draft | None = None) -> tuple | None:
         """(value, its heading, the row's draft): a number of the list's usual size under a heading other records of the
-        list take theirs from ("Billing rate"), in a row where the AI took another column ("Amount"). Newest row first."""
+        list take theirs from ("Billing rate"), in a row where the AI took another column ("Amount"). Newest row first;
+        before: only the rows newer than that one."""
         for m in r.members:
+            if m is before:
+                break
             g = sig_of(m)
             if g is None or not m.cid.startswith("s:"):
                 continue
             cols = [i for i, h in enumerate(g.header) if _fold(str(h or "")) in fits and i not in g.map.values()]
             if not cols:
                 continue
-            try:
-                _s, blob, tab, seg, row_no = m.cid.split(":")
-                got = self.conn.execute("SELECT cells FROM ix.sheet_rows WHERE blob=? AND tab=? AND seg=? AND row_no=?",
-                                        (blob, int(tab), int(seg), int(row_no))).fetchone()
-            except (ValueError, sqlite3.Error):
-                continue
-            cells = _jl(got[0], []) if got else []
+            cells = self._cells_of(m)
             for i in cols:
                 v = " ".join(str(cells[i] if i < len(cells) and cells[i] is not None else "").split())
                 n = tablecheck._number(v)
@@ -4409,6 +4578,18 @@ class _Run:
                     continue
                 win = next((x for x in other if weight[_fold(x[0])][0]), None) or max(     # the newest of the usual size
                     other, key=lambda x: weight[_fold(x[0])])
+                own = self._same_row_number(r, sig_of, {h for h, w in weight.items() if w[0]}, usual, before=win[2])
+                if own is not None:                     # a newer row writes the list's kind of number in another column
+                    v, col, m = own
+                    old = r.cells.get(f) or {}
+                    r.cells[f] = {"src": list(m.refs), "flag": "ok",
+                                  "also": list(dict.fromkeys([str(r.values[f]), *(old.get("also") or [])]))[:50],
+                                  "also_src": list(dict.fromkeys([*(old.get("src") or []), *(old.get("also_src") or [])]))[:200],
+                                  "note": f"from the column {_clip(col, 40)} of the same row; its {_clip(cur[0], 40)} is a "
+                                          "number of another size than this list's"}
+                    r.values[f] = v
+                    done += 1
+                    continue
                 key, was = _dkey(win[2], f), r.values[f]
                 src = lambda ms: list(dict.fromkeys(  # noqa: E731
                     x for m in ms for x in ((m.cells.get(f) or {}).get("src") or m.refs)))
@@ -4422,6 +4603,117 @@ class _Run:
                 r.values[f], r.cells[f] = win[2].vals[f], cell
                 done += 1
         return done
+
+    def _written_twice(self, recs: list["Record"], sig_of: Callable, skip: set) -> int:
+        """A row that writes one number under two headings ("Rate 14, Margin 14"), in a kind of table where the two
+        normally differ: one of the two is not what its heading says. When another row of the same record and the same
+        parties has a number TWICE_APART times apart, written once, under that heading or another that holds the list's
+        usual numbers ("Rate 71"), that one is shown, and the cell says what the newer row writes. Nothing is
+        changed without such a row. Records changed."""
+        differ: dict[tuple[str, int, int], bool] = {}
+
+        def normally(g: SigInfo, a: int, b: int) -> bool:
+            if (g.sig, a, b) not in differ:
+                both = [(x, y) for t in g.tables for _no, _role, c in self._table_rows(t, limit=VALUES_ROWS, roles=("data",))
+                        if (x := tablecheck._number(c[a] if a < len(c) else None))
+                        and (y := tablecheck._number(c[b] if b < len(c) else None))]
+                differ[(g.sig, a, b)] = len(both) >= 3 and 2 * sum(x != y for x, y in both) > len(both)
+            return differ[(g.sig, a, b)]
+
+        def twin(m: Draft, f: str) -> str:              # the other heading its row has the number under, or ""
+            g = sig_of(m)
+            k = g.map.get(f) if g is not None else None
+            n = tablecheck._number(m.vals.get(f))
+            if k is None or not n or not m.cid.startswith("s:"):
+                return ""
+            for i, v in enumerate(self._cells_of(m)[:len(g.header)]):
+                if i != k and i not in g.map.values() and tablecheck._number(v) == n and \
+                        _fold(str(g.header[i])) != _fold(str(g.header[k])) and normally(g, k, i):
+                    return " ".join(str(g.header[i]).split())
+            return ""
+
+        def one_party(a: Draft, b: Draft, f: str) -> bool:
+            for x in self.spec.fields:
+                va, vb = (re.sub(r"\W", "", _fold(str(d.vals.get(x) or ""))) for d in (a, b))
+                if x == f or not va or not vb or canon(a.vals[x]).startswith("d:") or canon(b.vals[x]).startswith("d:") \
+                        or tablecheck.money_head(x) or x in skip:
+                    continue
+                if not va.startswith(vb) and not vb.startswith(va):
+                    return False
+            return True
+        done = 0
+        for f in self.spec.fields:
+            if f in skip or not tablecheck.money_head(f):
+                continue
+
+            def head_of(m: Draft) -> str:
+                g = sig_of(m)
+                k = g.map.get(f) if g is not None else None
+                return " ".join(str(g.header[k]).split()) if k is not None and k < len(g.header) else ""
+            shown = sorted(n for r in recs if (n := tablecheck._number(r.values.get(f))))
+            usual = shown[len(shown) // 2] if shown else 0
+            under: dict[str, list[float]] = defaultdict(list)
+            for r in recs:
+                for m in r.members:
+                    if n := tablecheck._number(m.vals.get(f)):
+                        under[_fold(head_of(m))].append(n)
+            fits = {h for h, ns in under.items()
+                    if h and usual / SIZE_APART < sorted(ns)[len(ns) // 2] < usual * SIZE_APART}
+            for r in recs:
+                now = tablecheck._number(r.values.get(f))
+                m = next((m for m in r.members if m.vals.get(f) == r.values.get(f) and sig_of(m) is not None), None)
+                if not now or m is None or not (two := twin(m, f)):
+                    continue
+                head = head_of(m)
+                for x in r.members:
+                    n, h = tablecheck._number(x.vals.get(f)), _fold(head_of(x))
+                    if not n or not h or h != _fold(head) and h not in fits or max(n, now) < TWICE_APART * min(n, now) \
+                            or not one_party(m, x, f) or twin(x, f):
+                        continue
+                    was, key = str(r.values[f]), _dkey(x, f)
+                    same = [y for y in r.members if _dkey(y, f) == key]
+                    rest = [y for y in r.members if y.vals.get(f) not in (None, "") and _dkey(y, f) != key]
+                    refs = lambda ms: list(dict.fromkeys(ref for y in ms for ref in y.refs))  # noqa: E731
+                    r.values[f] = x.vals[f]
+                    r.cells[f] = {"src": refs(same), "flag": "ok", "also": list(dict.fromkeys(y.vals[f] for y in rest))[:50],
+                                  "also_src": refs(rest)[:200],
+                                  "note": f"a newer sheet writes {_clip(was, 20)} under both {_clip(head, 40)} and "
+                                          f"{_clip(two, 40)}, so it is probably the {_clip(two, 40)}; this is the "
+                                          f"{_clip(head_of(x), 40)} an older sheet gives for the same {', '.join(self._parties(f, skip)) or 'record'}"}
+                    done += 1
+                    break
+        return done
+
+    def _parties(self, f: str, skip: set) -> list[str]:
+        return [x for x in self.spec.fields if x != f and x not in skip and not tablecheck.money_head(x)
+                and not re.search(r"(?i)\b(?:date|day|month|year|time)\b", x)][:2]
+
+    def _far_from_usual(self, recs: list["Record"], skip: set) -> dict[str, dict]:
+        """Money values far below or above the middle one of the list (FAR times) that stay as their sheets write them
+        (an hourly margin of 4 under "Rate" in a list of 80s): each cell says so, and the notes name them."""
+        out: dict[str, dict] = {}
+        who = self.spec.one_per or name_field(self.spec)
+        for f in self.spec.fields:
+            if f in skip or not tablecheck.money_head(f):
+                continue
+            got = [(r, n) for r in recs if (n := tablecheck._number(r.values.get(f)))]
+            if len(got) < 10:
+                continue
+            usual = sorted(n for _r, n in got)[len(got) // 2]
+            if 2 * sum(usual / FAR < n < usual * FAR for _r, n in got) < len(got):
+                continue                                 # no usual size: nothing stands out
+            far = [(r, n) for r, n in got if n <= usual / FAR and "another kind of amount" not in
+                   str((r.cells.get(f) or {}).get("note") or "")]
+            for r, _n in far:
+                cell = dict(r.cells.get(f) or {})
+                cell["note"] = "; ".join(x for x in (
+                    f"as its source writes it; far below most of this list (about {usual:g}), so it may be another kind "
+                    "of amount", cell.get("note")) if x)
+                r.cells[f] = cell
+            if far:
+                out[f] = {"usual": usual, "rows": len(far),
+                          "who": [_clip(str(r.values.get(who) or ""), 40) for r, _n in far if who][:8]}
+        return out
 
     def _headings(self) -> set[str]:
         """The column headings used in this dataset's spreadsheets, folded."""
@@ -4715,8 +5007,9 @@ class _Run:
                 out["conflicts"] += 1
             else:
                 r.cells[f] = {**(r.cells.get(f) or {}), "flag": "missing",
-                              "note": "not in this mailbox: no spreadsheet row, email, address or resume ties one "
-                                      "to this name"}
+                              "note": ("one that fits this name fits others of this list as well: left blank"
+                                       if role in fo.shared else "not found: no spreadsheet row, email, address or "
+                                       "resume of this mailbox ties one to this name")}
                 out["not_in_mailbox"] += 1
             return True
 
@@ -5148,6 +5441,15 @@ class _Run:
             lines.append(f"{f}: {sum(heads.values()):,} rows show a number of another size than the rest, from other "
                          "columns (" + ", ".join(f"{h}: {n:,}" for h, n in heads.items()) + "): probably another kind "
                          "of amount, and no better one was found for them. Say so to the user, with how many.")
+        for f, heads in ((rstats or {}).get("other_heading") or {}).items():
+            lines.append(f"{f}: {sum(heads.values()):,} rows have it only from a column with another name ("
+                         + ", ".join(f"{h}: {n:,}" for h, n in heads.items()) + "), so it may be another company or "
+                         "thing. Say so to the user, with how many.")
+        for f, far in ((rstats or {}).get("far") or {}).items():
+            lines.append(f"{f}: {far['rows']:,} rows show a number far below the rest (most are about {far['usual']:g}), as "
+                         "their sheets write it: it may be another kind of amount, not this one"
+                         + (" (" + ", ".join(far["who"]) + (" …" if far["rows"] > len(far["who"]) else "") + ")"
+                            if far["who"] else "") + ". Say so to the user, with how many.")
         if self.ctx.call is not None and self._fact == "" and t["used"]:
             lines.append(NO_CONDITION)
         if (rstats or {}).get("events_set"):

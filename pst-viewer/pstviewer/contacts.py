@@ -38,6 +38,7 @@ NEAR_CHARS = 300                  # how far after a full name a phone may be wri
 RESUME_TOP = 2_500                # characters at the top of a resume read for its address and phone
 MAX_NAMES = 5_000                 # names looked up in one call (more: the rest are not looked up)
 MAX_NEAR_EMAILS = 200             # emails read per name for phones near it
+MAX_SPELLINGS = 6                 # ways one person's name is written that are looked for in emails
 _CONTACT_WORDS = {"email", "e", "mail", "emails", "id", "address", "addr", "phone", "ph", "no", "number", "num",
                   "mobile", "mob", "cell", "contact", "direct", "personal", "primary", "tel", "telephone", "voice",
                   "google", "work", "home", "office", "alt", "alternate", "s", "of", "the", "nos", "numbers"}
@@ -82,6 +83,15 @@ def _local_has(email: str, words: Sequence[str], need: int = 2) -> bool:
     return len(words) >= need and sum(1 for w in set(words) if w in local) >= need
 
 
+def _best_fit(email: str, rids: Iterable[str], words: dict[str, list[str]]) -> set[str]:
+    """The one of these people whose name the address holds the most words of ("omarkumarhaddad72" is Omar Kumar
+    Haddad's, not Omar Kumar Sato's), or no one when two are alike."""
+    local = re.sub(r"[^a-z]", "", email.split("@", 1)[0].lower())
+    fit = {rid: sum(len(x) for x in set(words.get(rid) or []) if len(x) >= 3 and x in local) for rid in rids}
+    best = [rid for rid, n in fit.items() if n and n == max(fit.values())]
+    return set(best) if len(best) == 1 else set()
+
+
 def _emails(text) -> list[str]:
     return [m.group(0).lower() for m in textutil.EMAIL_RE.finditer(str(text or ""))]
 
@@ -105,6 +115,7 @@ class Found:
     """One person's candidate values: value -> way -> the sources (refs) that show it."""
     email: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     phone: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+    shared: set[str] = field(default_factory=set)      # "email", "phone": a value fits others of the list as well
 
     def add(self, role: str, value: str, way: str, ref: str | None) -> None:
         d = self.email if role == "email" else self.phone
@@ -250,7 +261,10 @@ class Finder:
                         given[(v, w)].add(rid)
             for (v, w), rids in given.items():
                 if len(rids) > 1:
+                    if role == "email" and w in ("address", "resume"):   # written like one of them more than the others
+                        rids = rids - _best_fit(v, rids, words)
                     for rid in rids:
+                        out[rid].shared.add(role)
                         d = out[rid].email if role == "email" else out[rid].phone
                         d.get(v, {}).pop(w, None)
                         if v in d and not d[v]:
@@ -267,7 +281,8 @@ class Finder:
             return
         for blob, fn, text in rows:
             f = re.sub(r"[^a-z]", "", _fold(fn))
-            hits = [rid for rid, w in words.items() if len(w) >= 2 and sum(1 for x in set(w) if x in f) >= 2]
+            fit = {rid: n for rid, w in words.items() if len(w) >= 2 and (n := sum(1 for x in set(w) if x in f)) >= 2}
+            hits = [rid for rid, n in fit.items() if n == max(fit.values())]
             if len(hits) != 1:
                 continue                     # a file named for no one, or for several people
             top = str(text or "")[:RESUME_TOP]
@@ -278,12 +293,13 @@ class Finder:
 
     def _near(self, out: dict[str, Found], people: dict[str, Sequence[str]], words: dict[str, list[str]]) -> None:
         """Phones written just after a person's full name, and addresses there holding their name, in emails."""
-        full = {rid: max((" ".join(_fold(n).split()) for n in names), key=len, default="")
+        # every way the name is written: one sheet's "Priya Nair 1" never hides the "Priya Nair" of the emails
+        full = {rid: list(dict.fromkeys(" ".join(_fold(n).split()) for n in names))[:MAX_SPELLINGS]
                 for rid, names in people.items() if rid in out}
         seen_by: dict[str, set[str]] = defaultdict(set)
         found: dict[str, Counter] = defaultdict(Counter)
         refs: dict[tuple[str, str], list[str]] = defaultdict(list)
-        for rid, name in full.items():
+        for rid, name in ((rid, name) for rid, names in full.items() for name in names):
             ws = name.split()
             if len(ws) < 2 or len(name) < 6:
                 continue

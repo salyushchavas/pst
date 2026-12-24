@@ -997,4 +997,34 @@ the AI wrote its answer**; the list itself was saved: 242 rows, 54 under "needs 
 - **Costs told before were too low.** The test meter left out requests that failed. This run: $0.155 told, $0.179 known, and
   12 more failed requests whose tokens Groq does not report (at most about $0.06). The run before: $0.135 told, $0.149
   known, at most about $0.03 more. The meter counts failed requests now, at their most when the service gives no number.
-- **Not done:** a full run with these fixes, to its written answer.
+- A full run with these fixes, to its written answer: the next section.
+
+## The whole question to its written answer (2026-12-24)
+
+Run on a clean copy with the code above, live AI: 115 seconds, 35 requests answered and 4 failed, **$0.129 known and at most
+$0.161** (the failed ones counted at their most). About 290,000 tokens, under the 400,000 a question may read by itself, so the
+site would not stop to ask. The AI wrote its answer: the list, what needs a look and why, the look-alike names, the blanks, and
+one question. 175 rows, 116 under "needs a look". 149 of the 150 checked people were in it, no recruiter. What was wrong:
+- **The amount depended on luck.** For the same sheet the AI took "Billing Rate" in one run and "Amount" (hours times rate) in
+  the next. The office's terms say "Amount means the bill rate": a field the terms explain by a column's name is now read from
+  the column of that name in every sheet that has one (`said_fields`, `_by_the_terms`).
+- **The margin written as the rate.** A newer sheet writes one number under both "PO rate" and "Margin" for people whose real
+  rate is in an older sheet. Where the two columns normally differ and another row of the same person and company has a number
+  three times apart, that one is shown and the cell says so (`_written_twice`). Numbers far below the rest that nothing
+  corrects are shown as written, marked and counted.
+- **Two "Non-Productive" people listed.** Only two sheet kinds had read it as "no", and the word is written four ways. The
+  ways are one word now, and two sheets are enough when none says otherwise (`status_key`).
+- **One's own company shown as the vendor (5 people).** A newer sheet's "Company name" hid the "Vendor" of the others. A
+  column headed as the field is comes first; rows with nothing else are counted and said (`_named_column_first`).
+- **"Not in this mailbox" was untrue for some emails.** Only the longest spelling of a name was looked for ("... 1" in one
+  sheet), and an address that fits two people was dropped even when it is plainly one's. Both fixed in `contacts.py`; an
+  address given for several people gives way to the person's own; the note now says what was looked for.
+- **Result, this run's list built again (no AI):** 169 rows, 123 under "needs a look". Of the 150 checked people, 145 are in
+  it, 4 are under "needs a look" ("Non-Productive") and 1 is left out because the only sheet that places them says
+  "Un-Productive" (the checked list was wrong there). Compared with the checked list: amounts 134 of 142 equal (114 of 146
+  before), the other 8 are another job's or blank on the checked list; vendors differ for 4, all people with two jobs.
+- **The checked list was short, too.** 24 rows are not on it: 20 are placed people it had missed (vendor and start date, or
+  "Productive" with a vendor), 4 have only a company, one flat sum and "Active" in a transfer sheet and are not proved.
+- **Left as it is:** a person with two jobs has one row (the newest sheet's); the other job is in the cell's history and in the
+  events set.
+- **Not done:** a live run with these last fixes.

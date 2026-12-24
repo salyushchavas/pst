@@ -474,7 +474,7 @@ def test_the_rate_in_the_same_row_is_shown_when_the_ai_took_the_total(tmp_path):
     out = go(root, SPEC, _ai({"Fee rate": _yes, "Bill total": total}, aliases={"Fee rate": "Amount"}))
     rows = {r.values[0]: r for r in rows_of(root, out.result)}
     k = FIELDS.index("Amount")
-    assert rows["Omar Haddad"].values[k] == "64" and rows[a[0]].values[k] == "50"      # and no "0" for a rate
+    assert rows["Omar Haddad"].values[k] == "64" and rows[a[0]].values[k] == "51"      # that row's own rate, no "0"
     assert "another size than the rest" not in out.result_text
 
 
@@ -495,3 +495,127 @@ def test_a_party_who_is_one_of_the_people_of_the_list_is_no_party(tmp_path):
     assert [r.values[0] for r in look] == ["Priya Nair"]
     assert any("Paid to names Omar Haddad, who is one of the people of this list" in str(v) for v in look[0].values)
     assert "1 because the party its row names is one of the people of this list" in out.result_text
+
+
+# ------------------------------------------------------------------------------------- the office's words for a field
+def test_the_offices_terms_name_the_column_a_field_is_read_from():
+    got = collect.said_fields("Amount means the bill rate, and date means the project start date. School means the "
+                              "place between us and the family where lessons happen. Name is a name.", FIELDS)
+    assert got == {"Amount": ("bill", "rate"), "Date": ("project", "start", "date")}
+    assert collect.said_fields("Amount means the bill rate and date means the start date", FIELDS) == {
+        "Amount": ("bill", "rate"), "Date": ("start", "date")}
+    assert collect.said_fields("", FIELDS) == {} and collect.said_fields("Amounts vary. Email", FIELDS) == {}
+    assert collect._headed("Billing Rate", ("bill", "rate")) and collect._headed("BILL RATE ($)", ("bill", "rate"))
+    assert not collect._headed("Pay Rate", ("bill", "rate")) and not collect._headed("Billed", ("bill", "rate"))
+
+
+def test_the_column_the_office_means_is_read_whatever_the_ai_picked(tmp_path, monkeypatch):
+    """Found on a real mailbox: one sheet with "Billing Rate" and "Amount" was read from one in one run, from the
+    other in the next, though the office's terms say which it means."""
+    mb = Mailbox(tmp_path / "mb")
+    mb.mail("Bills", "attached", files=[("b.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Billing Rate", "Total sum"], ["Omar Haddad", "Contoso", "64", "10240"],
+        ["Kenji Sato", "Northwind", "", "9000"]])))])
+    mb.mail("Paid", "attached", files=[("p.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Billed rate", "Fee total"], ["Priya Nair", "Contoso", "", "1500"]])))])
+    root = mb.build()
+    monkeypatch.setattr(config, "ASK_TERMS", TERMS.replace("the monthly fee", "the bill rate"))
+    out = go(root, SPEC, _ai({"Total sum": _yes, "Fee total": _yes},
+                             aliases={"Total sum": "Amount", "Fee total": "Amount"}))
+    got = {r.values[0]: r.values[FIELDS.index("Amount")] for r in rows_of(root, out.result)}
+    assert got["Omar Haddad"] == "64" and got["Kenji Sato"] == ""       # never the total in its place
+    assert got["Priya Nair"] == "1500"                                    # the office's column is empty in that sheet
+
+
+# ----------------------------------------------------------------------------------- one status word, however written
+def test_a_word_turned_round_is_one_value_however_it_is_written():
+    known = {"productive", "active", "started"}
+    for v in ("Non-Productive", "non- productive", "Un-Productive", "Unproductive", "Non Productive"):
+        assert collect.status_key(v, known) == "not productive"
+    assert collect.status_key("Not started", known) == "not started" and collect.status_key("In-active", known) == "not active"
+    # a word that only begins like one is itself
+    for v in ("Interview", "Union", "Notice", "Productive", "Internal"):
+        assert not collect.status_key(v, known).startswith("not ")
+
+
+def test_two_sheets_that_read_a_status_as_no_are_enough_to_ask_about_a_third(tmp_path):
+    """Found on a real mailbox: "Non-Productive" people stood in the list because one sheet's status column went
+    unread and the word is written four ways."""
+    mb = Mailbox(tmp_path / "mb")
+    mb.mail("A", "attached", files=[("a.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Status", "Room"], ["Omar Haddad", "Contoso", "Productive", "1"],
+        ["Kenji Sato", "Contoso", "Non- Productive", "2"]])))])
+    mb.mail("B", "attached", files=[("b.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Status", "Floor"], ["Priya Nair", "Contoso", "Productive", "1"],
+        ["Dana Whitfield", "Contoso", "Unproductive", "2"]])))])
+    mb.mail("C", "attached", files=[("c.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Status", "Wing"], ["Lena Moreau", "Contoso", "Productive", "1"],
+        ["Arjun Mehta", "Contoso", "Un-Productive", "2"]])))])
+    root = mb.build()
+
+    def status(no):
+        return lambda n, a: a.update(status_column=3, status_values=[
+            {"value": "Productive", "means": "yes", "note": ""}, {"value": no, "means": "no", "note": ""}])
+    out = go(root, SPEC, _ai({"Room": status("Non- Productive"), "Floor": status("Unproductive"), "Wing": _yes}))
+    assert {r.values[0] for r in rows_of(root, out.result)} == {"Omar Haddad", "Priya Nair", "Lena Moreau"}
+    look = rows_of(root, out.look_result)
+    assert [r.values[0] for r in look] == ["Arjun Mehta"] and any("Un-Productive" in str(v) for v in look[0].values)
+
+
+# ------------------------------------------------------------------------------------ a number that is something else
+def _rates(mb, extra=()):
+    a = [f"Pupil{chr(97 + i)} Whitfield{chr(97 + i)}" for i in range(12)]
+    mb.mail("Rates", "attached", date="2024-01-05", files=[("r.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Fee rate"], *[[p, "Northwind", str(50 + i)] for i, p in enumerate(a)], *extra])))])
+    return a
+
+
+def test_one_number_under_two_headings_of_a_row_gives_way_to_the_rate_another_sheet_has(tmp_path):
+    """Found on a real mailbox: a newer sheet writes the margin under the rate as well ("rate 14, margin 14")."""
+    mb = Mailbox(tmp_path / "mb")
+    a = _rates(mb, [["Omar Haddad", "Contoso", "71"], ["Kenji Sato", "Contoso", "70"]])
+    mb.mail("End", "attached", date="2024-06-05", files=[("e.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Billing rate", "Margin"], ["Omar Haddad", "Contoso Inc", "14", "14"],
+        ["Kenji Sato", "Fabrikam", "14", "14"], ["Priya Nair", "Contoso", "11", "11"],
+        *[[p, "Northwind", str(50 + i), "5"] for i, p in enumerate(a[:6])]])))])
+    root = mb.build()
+    out = go(root, SPEC, _ai({"Fee rate": _yes, "Margin": _yes}, aliases={"Fee rate": "Amount", "Billing rate": "Amount"}))
+    rows = {r.values[0]: r for r in rows_of(root, out.result)}
+    k = FIELDS.index("Amount")
+    assert rows["Omar Haddad"].values[k] == "71"
+    note = str(rows["Omar Haddad"].cells["Amount"]["note"])
+    assert "14 under both Billing rate and Margin" in note and "Fee rate an older sheet gives" in note
+    assert rows["Kenji Sato"].values[k] == "14"       # the older rate is another school's: another job
+    assert rows["Priya Nair"].values[k] == "11"       # nothing else is known: shown as written, and said
+    assert "far below the rest" in out.result_text and "Priya Nair" in out.result_text
+
+
+def test_two_headings_that_always_hold_one_number_change_nothing(tmp_path):
+    mb = Mailbox(tmp_path / "mb")
+    a = _rates(mb, [["Omar Haddad", "Contoso", "71"]])
+    mb.mail("New", "attached", date="2024-06-05", files=[("n.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School", "Billing rate", "Net"], ["Omar Haddad", "Contoso", "20", "20"],
+        *[[p, "Northwind", str(50 + i), str(50 + i)] for i, p in enumerate(a[:6])]])))])
+    root = mb.build()
+    out = go(root, SPEC, _ai({"Fee rate": _yes, "Net": _yes}, aliases={"Fee rate": "Amount", "Billing rate": "Amount"}))
+    got = {r.values[0]: r.values[FIELDS.index("Amount")] for r in rows_of(root, out.result)}
+    assert got["Omar Haddad"] == "20"                 # the newest value, as always
+
+
+def test_a_column_headed_as_the_field_beats_a_newer_one_headed_otherwise(tmp_path):
+    """Found on a real mailbox: a transfer sheet's "Company name" (one's own company) hid the "Vendor name"."""
+    mb = Mailbox(tmp_path / "mb")
+    a = _rates(mb, [["Omar Haddad", "Contoso", "71"]])
+    mb.mail("Moves", "attached", date="2024-06-05", files=[("m.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "Company", "Wing"], ["Omar Haddad", "Fabrikam", "1"], ["Kenji Sato", "Bluepeak", "2"]])))])
+    mb.mail("Later", "attached", date="2024-05-05", files=[("l.xlsx", "xlsx", xlsx(sheet("F", [
+        ["Name", "School name", "Fee rate", "Hall"], [a[0], "Bluepeak", "50", "2"]])))])
+    root = mb.build()
+    out = go(root, SPEC, _ai({"Fee rate": _yes, "Wing": _yes, "Hall": _yes},
+                             aliases={"Fee rate": "Amount", "Company": "School", "School name": "School"}))
+    rows = {r.values[0]: r for r in rows_of(root, out.result)}
+    assert rows["Omar Haddad"].values[2] == "Contoso"
+    assert "a newer sheet writes Fabrikam under Company" in rows["Omar Haddad"].cells["School"]["note"]
+    assert rows[a[0]].values[2] == "Bluepeak"         # both headed as the field: the newest, as always
+    assert rows["Kenji Sato"].values[2] == "Bluepeak"
+    assert "School: 1 rows have it only from a column with another name (Company: 1)" in out.result_text
