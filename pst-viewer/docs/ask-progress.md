@@ -1269,3 +1269,49 @@ Each point was checked against the code and the 13 latest wrong or unfinished an
 
 **The next paid check** should give the same saved evidence to the model at two efforts, and to another model if a key is there. That tells
 the design and the model apart. The emails of a question then go to another company, so the owner decides.
+
+## The whole work once more: rules, tools, evidence, evaluation (2026-12-24, $0.4905 of AI)
+
+Seven kinds of known faults were put right first (`e72a4ab`), then lists of everyone, long threads, totals over documents, the number of steps, and an
+evaluation suite. Four reviewers read the code independently (retrieval and entities; evidence and memory; money and files; cost, waiting and
+evaluation). Every finding they could show was fixed with a test that failed before, or is named below as open.
+
+**The evaluation** (`evals/suite`): 161 independent questions over ten made-up mailboxes, 32 to develop with and 129 kept apart; truth set before any
+test and worked out again from the raw emails by a second program (517 values, 0 wrong). The first grader called 23 of 30 invented wrong answers right:
+it was thrown away. Now a person reads every answer that is not plainly wrong.
+
+**What the real AI answered** (every answer read by hand):
+
+| Questions | Right | Nearly | Wrong | Cut by the money limit |
+|---|---|---|---|---|
+| 11 real ones that had been wrong or unfinished, before the last fixes | 4 | 0 | 5 | 2 |
+| 4 of those again, after them | 1 | 0 | 1 | 2 |
+| 10 unseen ones, drawn at random from the 129 | 5 | 2 | 3 | 0 |
+
+These are far too few to give a percentage: 5 of 10 means anywhere from about 24% to 76%. The three wrong unseen ones had one cause each, all general,
+and were fixed after the run (what stands beside a file; a code of the question nobody looked for; a count of one way of writing). **Whether the
+real AI now answers them right was not measured.** They count as development questions from now on.
+
+**The free tests at the end:** 7,040 passed, 11 skipped, 1 failed: a real effect of a change of this round (the words of the email now follow a file that
+was read in part), which a smaller run had not covered. Its text was right, the test was made to say exactly where each line stands, and it passes.
+Offline evaluation 19 of 19. None of this says how often the real AI answers right.
+
+**Mistakes of the tests themselves**
+
+- $0.142 of the first $0.158, and about $0.045 at the end, went to questions the test's own spending limit cut off before their answer.
+- The copy of the real mailbox used for all checks had an index from 22 December, from before amounts kept their currency. The "invented" sign of one
+  answer came partly from that. It was found by comparing the old and new reading row by row, which also showed two faults of the new spreadsheet rules
+  that 200 tests had not: totals with names of more than 60 letters, and a skill ".NET" read as "net". Both fixed.
+
+**Open, by what was seen**
+
+- Two payroll files against each other: cut off twice. `compare` gives the whole answer for these files in 0.2 s without any AI (checked by hand), but the
+  AI wrote its own queries. It is now told of `compare` when two such files are open. Not measured with the real AI.
+- A long payment thread is still answered wrong: the AI adds payments of different years to one old balance.
+- "Everyone we ..." over 700 emails costs about $0.27 and was not measured.
+- Two parties exchanged in a sentence are not seen by the grader.
+- `compare` has no time limit (two lists of 150,000 rows: 13.5 s) and cannot be stopped half-way.
+- Equal rows of two files are one row in `collect`; a "tracker" is known by the headings of one trade (`doctext`, `classify`).
+- About 1.5% of the requests are refused by the AI service because the model wrote a function call in a wrong form (the last one: `files` with the
+  kind "csv", which is not in the list of kinds). The app takes the call out of the refusal where it can, and sends the request again where it cannot.
+- The sandbox's Linux layers were never run on a real Linux kernel here.
