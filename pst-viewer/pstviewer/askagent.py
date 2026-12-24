@@ -83,7 +83,12 @@ class Sizes:
     answer_tokens: int
 
 
-_PAID_REQUEST = 48_000
+# What one request of a paid plan may hold. The model reads 131,072 tokens. At 48,000 the AI was told "Steps left: 4" before its first
+# step of 16 (each counted at its largest), and of 174 real questions the seven that ran down to one or none were the hard ones: long
+# threads, two lists compared, everyone of a kind. A larger request costs only what is put in it.
+_PAID_REQUEST = 80_000
+READ_REQUEST = 48_000       # ... and of it, the most the chat before may take, and one request that reads emails or files in bulk (read_all, collect)
+_USUAL_RESULT = 2_500       # what a result takes, more often than not (median 789, one in ten above 5,012): for telling the steps left
 _FREE_STEPS = 4             # the free plan's lookups (system() tells a paid plan's sizes by more)
 _FIXED_ROOM = 3000          # SYSTEM, the functions and the head of a request, as sizes() leaves room for them
 
@@ -544,7 +549,7 @@ def fit_earlier(earlier: str | list[str], question: str, today: date, owner: str
                             head(question, today, owner, stats, "", hint, views=views, brief=brief, unread=unread,
                                  catalog=catalog), cpt)
     lookup = size.result_tokens if size.steps > 0 else 0
-    room = int((size.request_tokens - fixed - size.answer_tokens - 400 - lookup) * cpt) - 200
+    room = int((min(size.request_tokens, READ_REQUEST) - fixed - size.answer_tokens - 400 - lookup) * cpt) - 200
     if len(whole) <= room:
         return whole
     return fit_turns(turns, max(0, room))
@@ -8778,6 +8783,8 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         # the lookups the room still holds, each result as large as it may be, with the answer's room after them
         by_room = (size.request_tokens - used - size.answer_tokens - 400) // max(1, size.result_tokens)
         left = max(0, min(size.steps - looked, by_room))
+        if left > 1 and size.steps > _FREE_STEPS:       # one more always fits: how many, told by what results take, not by the largest
+            left = max(left, min(size.steps - looked, (size.request_tokens - used - size.answer_tokens - 400) // min(size.result_tokens, _USUAL_RESULT)))
         must_answer = left <= 0 or box.vain >= MOST_VAIN or mend
         if queued:
             nxt, made = queued.pop(0)

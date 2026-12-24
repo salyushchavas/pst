@@ -945,11 +945,11 @@ class _Job:
             call_parallel=self.call_parallel if par > 1 else None, parallel=par,
             session_dir=self.session_dir, ask_dir=self.dir, ask=self.dir.name, chat=chat, conn=self.conn,
             masker=self.masker, call=self.call, cpt=box.cpt, tz_min=box.tz_min, today=self.today,
-            room_tokens=max(2000, size.request_tokens - 2000 - size.answer_tokens // 2),
+            room_tokens=max(2000, min(size.request_tokens, askagent.READ_REQUEST) - 2000 - size.answer_tokens // 2),
             result_chars=int(size.result_tokens * box.cpt), get=self.store.get, put=self.store.put,
             should_stop=self.should_stop, progress=progress, tpm=int(MINUTE_SHARE * tpm) if tpm else 0,
             # collect builds every request to fit this (input plus allowed output): the plan refuses one past it
-            request_tokens=min(size.request_tokens, tpm) if tpm else size.request_tokens,
+            request_tokens=min(size.request_tokens, askagent.READ_REQUEST, tpm or size.request_tokens),
             approved=approved, where=lambda q: box._where(q)[:2], debug=self.debug,
             earlier_questions=self.earlier_questions(),
             ask_first=bool(config.ASK_CONFIRM and self.store.get("ask_first")),
