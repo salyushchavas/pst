@@ -36,6 +36,7 @@ MAX_ERROR_BODY = 64 * 1024          # largest error answer read (in memory only,
 BACKOFF = (2, 10, 30, 60)
 BUSY_PAUSE = 60                     # then the ask pauses: this long at first (askjob.busy_pause makes it grow)
 MAX_RATE_TRIES = 5                  # per-minute 429s allowed for one call
+ASK_AGAIN = 2.0                     # a request waiting for the minute's room looks again this often
 MAX_SLEEP = 120                     # longest single wait
 EFFORTS = ("low", "medium", "high")
 _SCHEMA_NAME = re.compile(r"^[a-z_]{1,40}$")
@@ -538,11 +539,15 @@ def _call(provider: Provider, limiter: Limiter, req: ChatRequest, chars: int, es
           should_stop: Callable[[], bool], on_wait: Callable[[float, str], None]) -> ChatResult:
     """llm.call's retry loop (llm.call ends the request's hold on the day's probe however this ends)."""
     rate_tries = busy_tries = auth_tries = 0
+    told = 0.0                          # when the user was last told this request would go
     while True:
         est = est_input + max_output(provider, req)
         wait = limiter.before(est)
         if wait > 0:
-            _wait(limiter, wait, "minute_limit", should_stop, on_wait)
+            until = limiter.clock() + wait
+            tell, told = (on_wait, until) if abs(until - told) > 5 else (_quiet, told)
+            # asked again soon: the requests before it mostly use far less than was set aside for them
+            _wait(limiter, wait, "minute_limit", should_stop, tell, most=ASK_AGAIN)
             continue
         started = time.monotonic()
         try:
@@ -584,8 +589,8 @@ def _call(provider: Provider, limiter: Limiter, req: ChatRequest, chars: int, es
             _wait(limiter, BACKOFF[0], "server_busy", should_stop, on_wait)
             continue
         except (OutputTruncated, BadOutput) as e:
-            # The service did the work, so its tokens count; without usage, count the estimate.
-            u = e.usage or Usage(prompt=est_input, completion=max_output(provider, req))
+            # The service did the work, so its tokens count, here and in every budget that sees this error; without usage, the estimate.
+            u = e.usage = e.usage or Usage(prompt=est_input, completion=max_output(provider, req))
             limiter.spent(prompt=u.prompt, cached=u.cached, completion=u.completion)
             _log_failure(req, e)
             raise
@@ -613,15 +618,21 @@ def _call(provider: Provider, limiter: Limiter, req: ChatRequest, chars: int, es
         return result
 
 
+def _quiet(_seconds: float, _why: str) -> None:
+    """The time told still holds."""
+
+
 def _wait(limiter: Limiter, seconds: float, why: str, should_stop: Callable[[], bool],
-          on_wait: Callable[[float, str], None]) -> None:
-    """Wait at most MAX_SLEEP seconds, checking should_stop() every second.
+          on_wait: Callable[[float, str], None], most: float = 0.0) -> None:
+    """Wait at most MAX_SLEEP seconds (or `most`, when the caller looks again before the time told), checking should_stop()
+    every second.
 
     The wait also ends once the limiter's clock (the wall clock the limits are measured in) has passed its
     end: a computer that slept, or a clock that jumped, has already waited, and the caller asks the limiter
     again anyway."""
     seconds = min(max(0.0, float(seconds)), MAX_SLEEP)
     on_wait(seconds, why)
+    seconds = min(seconds, most or seconds)
     remaining = seconds
     end = limiter.clock() + seconds
     while remaining > 0 and limiter.clock() < end:

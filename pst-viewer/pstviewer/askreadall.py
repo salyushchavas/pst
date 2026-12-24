@@ -132,6 +132,10 @@ class Outcome:
     tokens_out: int = 0
     note_ids: list[int] = field(default_factory=list)
 
+    def count(self, usage) -> None:
+        self.tokens_in += int(getattr(usage, "prompt", 0) or 0)
+        self.tokens_out += int(getattr(usage, "completion", 0) or 0)
+
     @property
     def left_batches(self) -> int:
         """Batches not read: not reached before a stop, or whose reply could not be read."""
@@ -476,8 +480,7 @@ def _requests(texts: list[str], room: int) -> list[list[str]]:
 
 
 def _data(texts: list[str]) -> str:
-    return "<<<DATA\n" + "\n\n".join(prompts.fenced_text(t, len(t) + 1).replace("DATA>>>", "DATA >>>")
-                                     for t in texts) + "\nDATA>>>"
+    return "<<<DATA\n" + "\n\n".join(prompts._defang(prompts.fenced_text(t, len(t) + 1)) for t in texts) + "\nDATA>>>"
 
 
 def _notes_of(data) -> list[tuple[str, list[int]]]:
@@ -570,11 +573,11 @@ def run(conn, sc: Scope, *, instruction: str, call: Callable[[ChatRequest], Chat
                         break
                     except (BadOutput, OutputTruncated, RequestTooLarge) as e:
                         log.info("read_all batch %d of %d not read: %s", k + 1, len(batches), type(e).__name__)
+                        out.count(getattr(e, "usage", None))        # an answer cut off or unreadable is paid for too
                         failed = True
                         break
                     got += _notes_of(res.data)
-                    out.tokens_in += int(getattr(res.usage, "prompt", 0) or 0)
-                    out.tokens_out += int(getattr(res.usage, "completion", 0) or 0)
+                    out.count(res.usage)
                 if out.stopped:
                     break
                 if failed:
@@ -645,11 +648,11 @@ def run(conn, sc: Scope, *, instruction: str, call: Callable[[ChatRequest], Chat
                     out.stopped = True      # the rest kept as they were (every map batch was read)
                     reduced += g
                     continue
-                except (BadOutput, OutputTruncated, RequestTooLarge):
+                except (BadOutput, OutputTruncated, RequestTooLarge) as e:
                     reduced += g            # kept as they were: nothing is lost
+                    out.count(getattr(e, "usage", None))
                     continue
-                out.tokens_in += int(getattr(res.usage, "prompt", 0) or 0)
-                out.tokens_out += int(getattr(res.usage, "completion", 0) or 0)
+                out.count(res.usage)
                 reduced += _notes_of(res.data) or g
             if len(reduced) >= len(notes):
                 break

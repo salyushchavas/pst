@@ -891,7 +891,7 @@ class _Job:
                                              "args": call.get("args") or {}},
                                   "result": result, "shown": [], "atts": [], "opened": [], "texts": [],
                                   "app": "The user pressed Continue under the estimate: this step ran in full.",
-                                  **({"partial": work.partial} if work.partial else {})})
+                                  **({"partial": work.partial, "agreed": work.approved_left or 0} if work.partial else {})})
                     self.store.put("agent_steps", steps[-askagent.MAX_STORED_STEPS:])
                 self.store.put(askwork.PENDING_KEY, None)
             elif box.work is not None and not steps and self.approved_call() is not None:
@@ -907,13 +907,17 @@ class _Job:
                 last = steps[-1]
                 act = dict(last.get("action") or {})
                 ids0 = set(box.ids)
-                result = box.run({"tool": act.get("tool"), "args": dict(act.get("args") or {})})
-                done = {k: v for k, v in last.items() if k not in ("partial", "app")}
+                call = {"tool": act.get("tool"), "args": {**(act.get("args") or {}), **({"continue": True} if act.get("tool") == "collect" else {})}}
+                if "agreed" in last:        # the user's yes to its cost holds for the rest of it
+                    work.approved, work.approved_left = call, last["agreed"] or None
+                result = box.run(call)
+                done = {k: v for k, v in last.items() if k not in ("partial", "app", "agreed")}
                 done.update(result=result, shown=sorted(set(last.get("shown") or []) | (box.ids - ids0)))
                 if box.app:
                     done["app"] = " ".join(box.app)
                 if box.partial:
                     done["partial"] = box.partial
+                    done.update({"agreed": work.approved_left or 0} if "agreed" in last else {})
                 steps[-1] = done
                 self.store.put("agent_steps", steps[-askagent.MAX_STORED_STEPS:])
             try:
@@ -947,7 +951,8 @@ class _Job:
             masker=self.masker, call=self.call, cpt=box.cpt, tz_min=box.tz_min, today=self.today,
             room_tokens=max(2000, min(size.request_tokens, askagent.READ_REQUEST) - 2000 - size.answer_tokens // 2),
             result_chars=int(size.result_tokens * box.cpt), get=self.store.get, put=self.store.put,
-            should_stop=self.should_stop, progress=progress, tpm=int(MINUTE_SHARE * tpm) if tpm else 0,
+            should_stop=self.should_stop, should_pause=lambda: self._flag("yield.flag").exists(),
+            progress=progress, tpm=int(MINUTE_SHARE * tpm) if tpm else 0,
             # collect builds every request to fit this (input plus allowed output): the plan refuses one past it
             request_tokens=min(size.request_tokens, askagent.READ_REQUEST, tpm or size.request_tokens),
             approved=approved, where=lambda q: box._where(q)[:2], debug=self.debug,
@@ -1012,7 +1017,7 @@ class _Job:
             try:
                 turns, _ = self.earlier()
             except Exception:           # the chat only helps: the question is read without it
-                log.info("ask %s earlier chat unavailable", self.tag, exc_info=True)
+                log.info("ask %s earlier chat unavailable", self.tag, exc_info=self.debug)
                 turns = []
             if turns:
                 base = getattr(self, "_base_limits", None) or self.limits
@@ -2857,6 +2862,10 @@ def earlier_answer(store: AskStore) -> tuple[str, list[str], list[int]]:
     unproved = [str(x) for x in (checks.get("examples") or []) if str(x).strip()][:5]
     if answer.get("v") == 2 and int(checks.get("numbers_not_in_results") or 0) > 0 and unproved:
         text = f"{askagent.UNPROVED.format(', '.join(unproved))} {text}"
+    tables = ((answer.get("blocks") or {}).get("tables") or {}) if isinstance(answer.get("blocks"), dict) else {}
+    short = list(dict.fromkeys(str(b["unfinished"])[:300] for b in tables.values() if isinstance(b, dict) and b.get("unfinished")))[:3]
+    if short:
+        text = f"({' '.join(short)}) {text}"
     doubt = [str(x)[:300] for x in (checks.get("unsettled") or []) if str(x).strip()][:5]
     if doubt:
         text = f"{askagent.UNSETTLED.format(' '.join(doubt))} {text}"

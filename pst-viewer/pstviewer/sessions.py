@@ -97,6 +97,7 @@ class AiEntry:
     rerun: bool = False               # new tasks arrived while its child was running: run it again afterwards
     yielded: bool = False             # yield.flag already touched in this round
     yielded_at: float = 0.0           # when; a child still running long after it is stopped (stuck in one step)
+    turned_out: bool = False          # that child was stopped so that another question could be answered
     resume: bool = False              # Continue was pressed while its stopped child was still exiting
     spent_seen: tuple[int, int] | None = None   # what the ledger counted for this ask, last charged to its browser
 
@@ -108,11 +109,13 @@ class AskInfo:
     request: str
     created: float
     waiting_index: bool = False       # in state queued_index: released when the pre-index is ready
+    turned_out: int = 0               # how often its child was stopped for another question's turn (it goes on from its saved steps)
     shown: str = ""                   # what the person typed, when the question asked is a fuller one built
     #                                   from it and the question before ("and in 2023?")
 
 
 EXIT_YIELD = askjob.EXIT_YIELD
+MAX_TURNED_OUT = 2                # a question stopped for turns this often is stuck in one step: it is told so
 # how long a child asked to stop after its batch may take to do so; one AI call with its retries and waits fits
 YIELD_GRACE_S = max(300.0, 4 * config.AI_TIMEOUT_SECONDS + 120)
 ACTIVE_STATES = frozenset({"queued_index", "queued", "planning", "searching", "reading", "paused"})
@@ -234,7 +237,7 @@ def _preindex_opts() -> dict:
 
 def _launch_ask(job: AskLaunch) -> ProcLike:
     return _ctx.Process(target=worker.ask_main,
-                        args=(str(job.ask_dir), str(job.session_dir), str(job.ledger), job.deadline, job.ai, job.debug),
+                        args=(str(job.ask_dir), str(job.session_dir), str(job.ledger), job.deadline, job.ai, job.debug, config.MODE),
                         name=f"pstv-ask-{_tag(job.ask_dir.name)}", daemon=True)
 
 
@@ -1732,6 +1735,10 @@ class Manager:
         elif state in FINAL_STATES:
             if entry is not None and (entry.resume or (entry.rerun and self._pending(ask_dir) > 0)):
                 self._enqueue(s, aid, write=not self._is_list(s, aid))
+        elif entry is not None and entry.turned_out and s.asks[aid].turned_out < MAX_TURNED_OUT:
+            s.asks[aid].turned_out += 1             # no fault of the question: it goes on when its turn comes again
+            self._set_state(ask_dir, "queued", askjob.LABEL_YIELD, kind="queued", ahead=self._ahead(aid))
+            self._enqueue(s, aid, 0.0, write=False)
         elif not askjob.settle_list(ask_dir, askjob.NOW_INTERNAL):
             self._fail(ask_dir, "internal", LABEL_INTERNAL)
 
@@ -1857,7 +1864,7 @@ class Manager:
             p = s.ask_proc if s is not None else None
             if p is not None and e.yielded_at and now - e.yielded_at > YIELD_GRACE_S and p.is_alive():
                 log.warning("ask %s did not stop when asked: stopped", _tag(e.aid))
-                e.yielded_at = 0.0
+                e.yielded_at, e.turned_out = 0.0, True
                 p.terminate()
                 p.join(3)
                 if p.is_alive():

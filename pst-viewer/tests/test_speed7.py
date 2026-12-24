@@ -416,3 +416,25 @@ def test_a_file_dropped_on_the_drop_box_is_uploaded_once_in_a_real_browser():
             server.wait(5)
     # one POST /api/uploads per dropped file: on the box, on the page around it, and a file dropped twice at once
     assert counts == {"box": 1, "page": 1, "box_twice": 1}
+
+
+def test_a_waiting_request_goes_as_soon_as_the_others_real_counts_leave_room(tmp_path):
+    """Its time was fixed by what was set aside for the others, mostly several times what they used: three questions at once
+    waited over six minutes while six sevenths of the minute's room stood empty."""
+    led = Ledger(tmp_path / "l.json", "m")
+    assert led.reserve("a", 60_000, 1000.0, 100_000) == 0 and led.reserve("b", 60_000, 1001.0, 100_000) == pytest.approx(59, abs=0.01)
+    assert led.reserve("c", 30_000, 1002.0, 100_000) == pytest.approx(58, abs=0.01)         # behind b, though it would fit now
+    led.record(prompt=52_000, cached=45_000, completion=400, t=1005.0, rid="a")             # 7,400 of the 60,000 set aside
+    assert led.reserve("c", 30_000, 1005.5, 100_000) == 0.0                                 # b's 60,000 and its own fit together
+    assert led.reserve("b", 60_000, 1006.0, 100_000) == 0.0
+
+
+def test_the_line_keeps_its_order_and_a_large_request_is_never_passed(tmp_path):
+    led = Ledger(tmp_path / "l.json", "m")
+    assert led.reserve("a", 50_000, 1000.0, 100_000) == 0
+    big = led.reserve("big", 90_000, 1001.0, 100_000)
+    for k in range(20):                                 # small ones keep coming and asking
+        assert led.reserve(f"s{k % 4}", 5_000, 1002.0 + k, 100_000) >= big - 25
+    assert led.reserve("big", 90_000, 1060.1, 100_000) == 0.0
+    assert led.reserve("s0", 5_000, 1060.2, 100_000) == 0.0 and led.reserve("s1", 5_000, 1060.3, 100_000) == 0.0
+    assert led.reserve("s2", 5_000, 1060.4, 100_000) > 0

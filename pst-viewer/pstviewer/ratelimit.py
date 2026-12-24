@@ -87,7 +87,9 @@ BUCKET = 60.0               # requests are counted per minute: one [t, requests,
 # The per-minute window every process shares (several ask children may run at once, each with calls sent ahead):
 # [t, tokens, request id, kind] per request of the last minute. A request about to be sent is counted at once
 # (SENT, with its estimate) and its real count replaces it when it is answered; one that must wait for room takes
-# its place in the line at once (WAITING, at the time it may go), so later requests queue behind it, never ahead.
+# its place in the line at once (WAITING, at the time it may go as far as is known), so later requests queue behind it, never
+# ahead. When it may go is worked out again each time it asks: an estimate is mostly far above the real count (text the service
+# has in its cache is free of the limit), and three questions at once waited minutes for room that was there.
 FINAL, SENT, WAITING = 0, 1, 2
 MINUTE_KEEP = 1000          # most requests kept in that window (far more than one minute ever holds)
 
@@ -251,25 +253,27 @@ class Ledger:
         """The per-minute limit, shared by every process: seconds request `rid` must wait before it is sent, 0 when
         it may go now (it is then counted at once, with its estimate). A request that must wait is put in line at
         the time it may go, behind every request already waiting, so a large one is never passed for ever by small
-        ones; asked again, it finds its place and goes when its time has come."""
+        ones; asked again, it keeps its place, and its time is worked out anew from what the others really used."""
         with self._update() as entry:
             window = _minute_list(entry, now)
             # an earlier try of this request that got no answer counted (a busy service): not counted any more
             window[:] = [x for x in window if not (x[2] == rid and x[3] == SENT)]
-            mine = next((x for x in window if x[2] == rid and x[3] == WAITING), None)
-            if mine is not None and est <= mine[1]:
-                if mine[0] <= now:
-                    mine[3] = SENT
-                    return 0.0
-                return mine[0] - now
-            if mine is not None:
-                window.remove(mine)
-            start = max([now] + [x[0] for x in window])
-            at = _slot(window, max(0, int(est)), start, budget)
+            mine = next((x for x in window if x[2] == rid), None)
+            if mine is None:
+                mine = [now, 0, rid, WAITING]
+                window.append(mine)
+            mine[1] = max(0, int(est))
+            used = [x for x in window if x[3] != WAITING]
+            at = max([now] + [x[0] for x in used])
+            for x in (x for x in window if x[3] == WAITING):        # those before this one in the line go first
+                at = _slot(used, x[1], at, budget)
+                used.append([at, x[1], x[2], SENT])
+                if x is mine:
+                    break
+            mine[0] = round(at, 3)
             if at <= now:
-                window.append([round(now, 3), max(0, int(est)), rid, SENT])
+                mine[3] = SENT
                 return 0.0
-            window.append([at, max(0, int(est)), rid, WAITING])
             return at - now
 
     def forget_process(self, pid: int) -> None:

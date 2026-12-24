@@ -259,12 +259,15 @@ def preindex_main(session_dir: str, opts: dict, debug: bool) -> None:
         _report(exc, debug)
 
 
-def ask_main(ask_dir: str, session_dir: str, ledger: str, deadline: float, ai: dict | None, debug: bool) -> None:
-    """Child process: answer one question (the only place the AI service is called). The exit code tells the server
+def ask_main(ask_dir: str, session_dir: str, ledger: str, deadline: float, ai: dict | None, debug: bool,
+             mode: str = "server") -> None:
+    """Child process: answer one question (the only place the AI service is called). mode: config.MODE of the server that started it
+    (a new process reads config afresh, as "local", and the AI's Python then ran without the system's sandbox where that could not start). The exit code tells the server
     what happened next: 0 done, 10 paused, 11 session ending, 12 taking turns; anything else is a crash."""
     code = 1
     try:
         from . import config
+        config.MODE = mode
         _limit_resources(config.WORKER_MEMORY_GB)
         from . import askjob, llm
         provider = llm.make_provider(ai) if ai else None
