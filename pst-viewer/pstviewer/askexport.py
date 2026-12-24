@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from html import escape
 
-from . import askagent, askjob, askwork, config, docxdoc, pdfdoc, table, textutil, workspace, xlsx
+from . import askagent, askbrief, askjob, askwork, config, docxdoc, pdfdoc, table, textutil, workspace, xlsx
 from .askstore import STATIC_KINDS, AskStore, is_static
 from .export import csv_cell
 from .pdfdoc import Grid, Para
@@ -1125,7 +1125,8 @@ def _v2_blocks(store: AskStore, answer: dict, limit: int | None) -> list:
 def document(store: AskStore, v: int, *, limit: int | None = None) -> Doc:
     """What every file of version v holds, in the chat's order and only that. limit: the most rows of the
     answer's own table (a PDF or Word file); a line under it says how many more the other files hold."""
-    title = str(store.get("shown") or store.get("request") or "Answer").strip() or "Answer"
+    approved = str(store.get(askbrief.ASKED_KEY) or "")
+    title = askbrief.title(approved) if approved else str(store.get("shown") or store.get("request") or "Answer").strip() or "Answer"
     answer = _answer(store)
     page = table.materialize(store, v, "answer", limit=ALL if limit is None else limit)
     agent = bool(answer.get("agent"))

@@ -4036,6 +4036,7 @@
     /** "… as a PDF", "… as markdown": the one file a question asked for starts downloading by itself once its
      *  answer is there; a list that found nothing has nothing to download. */
     autoFile(info) {
+      if (info.d && info.d.answer && info.d.answer.brief) return;      // "Do you want this?": no answer yet
       const c = (info.preview && info.preview.counts) || {};
       const listed = info.d && (ASK_STATIC.has(info.d.route) || ASK_STATIC.has(info.d.kind));
       const found = listed ? Number((info.d.answer || {}).count) > 0 : !!(info.d && info.d.answer);
@@ -4349,7 +4350,8 @@
     async ask(text, { shown = "", from = null } = {}) {
       // The time zone lets email dates show the day the user's calendar shows (an evening email is not tomorrow).
       // There is no depth choice: the AI decides how much to read, and a big step shows its cost first.
-      const body = { request: text, kind: "question", tz: -new Date().getTimezoneOffset() };
+      // ask_first: before a list is read, the AI says the request back ("Do you want this?") and waits for a yes.
+      const body = { request: text, kind: "question", tz: -new Date().getTimezoneOffset(), ask_first: true };
       if (shown && shown !== text) body.shown = shown;
       if (from) body.from = from;
       const r = await api(`${this.base()}/asks`, { method: "POST", body });
@@ -5011,7 +5013,7 @@
       out.push(...this.factNodes(info, ans));
       const k = (x) => ({ key: `${x}-${info.aid}` });
       const kids = [];
-      if (!ans.failed) kids.push(...this.fileButtons(info, askWantFor(info), "a", false, state !== "done").childNodes);
+      if (!ans.failed && !ans.brief) kids.push(...this.fileButtons(info, askWantFor(info), "a", false, state !== "done").childNodes);
       if (state === "partial" && d.stopped && !ans.estimate) {
         kids.push(h("button", { class: "btn small", type: "button", dataset: k("cont"), onclick: () => this.resume(info) }, "Continue"));
       }

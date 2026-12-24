@@ -235,6 +235,25 @@ and a click opens that email in a new tab.
 plan (Groq's headers say so), requests can hold the full rules (`SYSTEM_FULL`), every tool and the SQL views:
 `askagent.sizes`, `full_tools`.
 
+### 7.2b "Do you want this?" (`askbrief.py`)
+
+A list is the expensive kind of answer, so the request is said back in the chat before the mailbox is read for it:
+
+1. The AI's first step for a list is a `collect` call. With it the AI writes the whole request as a clear prompt (`request`) and at most two
+   short questions about what is open (`ask`, such as whether people with a missing amount stay). `askwork._confirm_first` **holds**
+   the call: nothing is read yet.
+2. The reply is plain chat text: "Do you want this?", the prompt, the questions, and about how long it takes. What the office's terms say
+   a column means is added when the AI did not write it.
+3. The user answers by typing. One tiny AI request (`askjob.read_reply`, about 300 tokens) says whether that is a yes, in any language; no
+   list of words in the code decides it. **A yes** runs the held call exactly as shown, and the approved prompt becomes the question (for the
+   sheets, the written answer and the files' names). **Anything else** goes to the AI as a normal message: it corrects the prompt,
+   and it is shown again.
+4. What the user says about a list that needs no new reading ("leave out the ones with no email", "the Non-Productive ones count too") comes
+   as `must_have` and `include` on the same call. `askbrief.choose` applies it by code to the saved sets, which are never changed.
+
+Not asked: questions that need no list, a list this chat has read already, a Continue, a caller that does not send `ask_first`, and
+`PSTV_ASK_CONFIRM=0`.
+
 ### 7.3 The chat workspace (`workspace.py`)
 
 Each chat (a question and its follow-ups) has one `workspace.db`. Every table a tool makes is an immutable
@@ -343,13 +362,16 @@ The steps:
 |---|---|---|
 | SCAN | no | Every table of every spreadsheet and every email in scope, with exact sizes. Tables with the same normalised header form one **signature** (layout). |
 | MAP | yes, small | First, one small request turns the user's own message plus WHAT into the **fact** each record must show ("placed with a client"), or none. An empty or failed answer is asked again another way when the words set a condition, and a list made with none says so. A condition on one particular value (a date, an amount, a named person) is never the fact, and a fact that holds a number is dropped in code: every record is kept and the condition is checked on the values afterwards ("a hearing after 1 June 2024" would otherwise set every table aside). Then each layout is shown with its columns, a few sample rows and the values its columns repeat ("Feedback: Rejected 12, Cleared 3"). A first row holding an email or phone is data, not headings, so its columns are shown as "Column N". For every table the AI says what one row records; yes / no / unsure; which column holds each field; which columns **prove** the fact (a status, the other party, or work and billing; an amount or a date alone is not proof, so a "yes" without proof becomes "unsure"); and, when only some rows show it, the column and values that do (a **row filter**). Copies of one sheet take the answer held by most of their rows. Medium reasoning effort when the plan's requests are big enough. On a paid plan the requests go out up to 4 at once; their answers are read in the order the tables were given, so the decisions are the same as one at a time. The office's own sentences about that fact ("... counts as placed", "... never placed", in `PSTV_ASK_TERMS`) are sent as the user's rules. Checked in code: an amount of money or a tally per person proves nothing unless the fact is about money; a bare Yes needs a heading; a rule the AI says is met needs a column that shows what the rule asks for, and a named party is checked in every row; a column that says "Rejected" or "Waiting" on many rows leaves those rows out; a reply that says nothing is asked again in smaller requests; a status value most tables read as "no" is for a look in a table that reads it otherwise or not at all ("Non-Productive", "Un-Productive" and "Unproductive" are one value); a field the office's terms explain by a column's name ("Amount means the bill rate") is read from that column in every table that has one with values. |
+| ONE READING | no | The AI reads each kind of table by itself, so what the tables say together decides. Copies of one sheet are used alike (each copy is one vote). A heading that most tables read as a field is read as that field in all of them; a column that most others do not take for it (a pay rate for the bill rate) is not read, and the cell says so. A status word means one thing in every table, and one that the user is asked about drops nobody in any of them. |
 | SHEETS | no | Every row of every "yes" table becomes a draft record (with a row filter: only rows whose value shows the fact; the rest are counted and said). Each cell keeps its `s:` reference. |
 | EMAILS | yes, batches | Emails are sent with numbered lines. The AI returns values and line ranges; code copies the exact text from those lines. Each batch is saved as it returns and never sent twice. |
+| FORMS (`mailforms.py`) | yes, a few | When the list is read from spreadsheets only: emails written as a form of the list's own fields ("Name: …", "Start date: …"; four fields or more, and most of them) are found by code and read too, each different form once. A person whose only record is such an email is not missed. The coverage says that the other emails were not read. |
 | EXPAND | no | Values found (names, addresses) are searched again to find more sources. |
-| AUDIT | yes | A sample of rejected tables and emails is looked at again with more rows; a "yes" adds them. |
+| AUDIT | yes | Rejected tables whose headings name a record and one more of its fields, and twelve others, are looked at again with more rows, and a sample of the emails set aside; a "yes" adds them, and a table's copies with it. |
 | FALLBACK | yes | Emails not yet read, when needed. |
 | RESOLVE | no (a small AI match step for look-alike names) | Drafts of the same record are joined. With one_per, spellings of one person are joined (other spacing or word order, a one-letter slip, a shorter form of exactly one longer person's name; never letters in another order, never a company inside a longer one). A name that fits two people is never joined; it is noted "may be the same as". One name with two emails or phones is two records (with one_per, and with match_on on the person's name), said in its cell; one name written two ways with the same email or phone is one, and so are two look-alike names that share two facts nobody else of the list has (the same company and start date). Other look-alike pairs are listed for the reader, not joined. An email given for two people is shown only for the one it is written like; one like nobody's name is kept and marked. A record's events (its projects, its orders) are kept apart: each field shows the newest value, and one from an older event that disagrees is marked; with event_on, the row is its newest event whole. With one_per, the newest value is shown, except for money: when two numbers of one record are ten times apart or more and stand under different column headings (a rate and a total), the one under the heading most of the list uses is shown, and the cell says what the other source writes; numbers of another size that nothing better replaces are marked and counted. A number a row writes under two headings that normally differ (rate and margin) gives way to the rate another row of the same person and company has. A text value from a column headed as the field ("Vendor name") comes before a newer one from a column headed otherwise ("Company name"). A newer "N/A" never hides an older value. When the call names a mostly blank field (one per Email), the name is used instead. |
-| ENRICH | no | Blank phone and email are filled from `contacts.py` (below). |
+| ONE ENTRY A ROW | no | With one_per and a date field: when a record's rows name different parties (two companies: a person's two jobs), its row shows one of them whole, the one with the latest day, never one company beside another's rate. The later one is taken only when it holds all that the row shows, its number is of the list's kind, no newer row says it is over, and it is still written of (not last seen two months before the other). Its cells say the others. Its day is the newest source's, except when that has day and month swapped (another row writes it the other way round and fits better: not after the first sheet that already lists it, just before that sheet, near a month the rows name, or written twice as often), lies long after the first sheet that lists it, or is another entry's day. The coverage counts both kinds. Which field names the party is told from its values (five different ones or more), not from its name. |
+| ENRICH | no | Blank phone and email are filled from `contacts.py` (below). Two records with look-alike names and one same email address are then one person, and the cell says so; a company's shared address (info@, hr@) joins no one. An address of the email's writer is not given to the person the email is about. |
 | VALIDATE | no | Every value is checked against its source; coverage of every source is recorded. |
 
 **The output:**
@@ -360,7 +382,11 @@ The steps:
   (one per name) a blank name;
 - an **events** set when a record holds more than one event: every event one row each, with only its own values.
   Conditions on two fields at once ("Java under Dana above $80 an hour") are filtered there, never on the main row;
-- a coverage text: what was read, what was not (spreadsheets that could not be read are named), and why. The
+- every blank cell of a list with one row each says why it is blank ("its sheet has no column for it", "its source
+  writes only N/A", "payroll@… is given in its place: a company's shared mailbox");
+- a coverage text: what was read, what was not (spreadsheets that could not be read are named), and why. It starts with
+  the few short lines the reply says (found, not confirmed, blank, doubtful, not read, one question); the rest is kept for
+  the user's next questions. The
   instructions in it that matter most (the Needs a look set, the events set, files not read) are also given to
   the AI as APP NOTEs, outside the data fence.
 
@@ -373,13 +399,20 @@ about people. A phone or email is tied to a name only when:
 2. it is an address whose display name belongs to that one person;
 3. the address's own letters hold two of the person's name words, and no one else owns it;
 4. it is on the person's resume (the first address and phone);
-5. a phone written near the name breaks a tie, never alone.
+5. it is written right after the full name ("Name <address>", "Name: … / Email id: …") in an email or a file, and is not
+   another party's ("Manager Email: …");
+6. it is written like the name in another spelling ("Danamaria" / "Dana Maria"), at a public mail service, and no other
+   person of the mailbox can be meant;
+7. a phone written near the name breaks a tie, never alone.
+
+A spreadsheet column with no heading counts when its cells are addresses, and only for a person whose name the address holds.
 
 Every way the list writes a person's name is looked for. A value that fits two people goes to the one whose name the
 address holds more of; when both fit alike it is dropped, and the note says so. A tie stays blank, with both values
 noted. Nothing found means blank, with a note that says where it was looked for.
 
-**Spending guards.** Every request is built to fit the plan's per-request limit. A cut-off answer is retried once
+**Spending guards.** An answer about sheet columns, the condition or look-alike names is kept in the mailbox's memory: the same
+question over the same files, in any chat, reads the sheets the same way and pays nothing for it again. Every request is built to fit the plan's per-request limit. A cut-off answer is retried once
 with twice the room, never resent unchanged. Three small requests failing in a row stop the run ("failing"): what
 is done is kept and the run can be continued. Reading more emails than the automatic budget allows is shown as an
 estimate, and only happens when the user presses Continue.

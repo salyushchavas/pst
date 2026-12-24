@@ -31,6 +31,11 @@ one side must be added here.
 - The front end shows a **Continue** button. It posts to the existing `/continue` route.
 - There is no depth toggle anywhere.
 
+### brief ("Do you want this?", 2026-12-24)
+- POST `/asks` takes `ask_first: true`: a list is said back to the user before it is read.
+- Such a reply is ordinary `text`, plus `answer.brief` `{"request", "ask": [text], "seconds"}`. It has no blocks, and the page offers no files
+  of it. The user's next message (asked with `from`, as any message under an answer) is read as a yes or as a change.
+
 ### Old answers
 - An answer without `"v": 2` is drawn the old way: today's single table, `/table`, and so on.
 

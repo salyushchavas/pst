@@ -24,7 +24,7 @@ from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from . import (askagent, askchat, askplan, askread, askwork, config, files, funnel, indexdb, llm, mails, people,
+from . import (askagent, askbrief, askchat, askplan, askread, askwork, config, files, funnel, indexdb, llm, mails, people,
                prompts, refine, search, skills, table, textutil, units, verify, workspace)
 from .aitypes import (AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated, ProviderUnavailable,
                       QuotaExhausted, Refused, RequestTooLarge, Stopped, TlsFailed)
@@ -98,6 +98,7 @@ NO_ANSWER_LOOKED = ("The AI looked through the emails but did not write an answe
 LABEL_NO_ANSWER_LOOKED = "Not answered: the AI looked through the emails but wrote no answer."
 # An answer the check left wholly out: every value in it was missing from the emails the AI was shown
 NOT_CONFIRMED = "The details could not be confirmed from the emails, so none is shown."
+LABEL_BRIEF = "Waiting for your yes."
 LABEL_NOT_CONFIRMED = "Not confirmed: the details could not be confirmed from the emails."
 LABEL_AGENT_PARTIAL = "Not answered yet: the answer was not written."
 WHY_STOPPED = "Stopped by you."
@@ -760,6 +761,57 @@ class _Job:
         self.list_changes()
         raise _Exit(EXIT_DONE)
 
+    def shown_request(self) -> dict | None:
+        """The request this message answers ("Do you want this?" was the reply before it): {call, question, text, request}."""
+        aid = self.store.get("earlier_ask")
+        if not isinstance(aid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,40}", aid):
+            return None
+        path = self.dir.parent / aid
+        if not (path / "ask.db").exists():
+            return None
+        try:
+            with AskStore(path) as other:
+                answer, call = other.get("answer"), other.get(askbrief.CALL_KEY)
+                question = str(other.get(askbrief.QUESTION_KEY) or "")
+        except (OSError, sqlite3.Error):
+            return None
+        brief = answer.get("brief") if isinstance(answer, dict) else None
+        if not isinstance(brief, dict) or not isinstance(call, dict):
+            return None
+        return {"call": call, "question": question, "text": str(answer.get("text") or ""), "request": str(brief.get("request") or "")}
+
+    def read_reply(self) -> None:
+        """A message under "Do you want this?": the AI says whether it is a yes (no list of words decides it). A yes makes
+        the shown request this question's own, and its held call runs with no other AI request to decide it. Anything
+        else goes on as any message: the AI has the shown request before it, corrects it, and it is shown again."""
+        if not self.store.get("ask_first") or self.store.get("agent_steps"):
+            return
+        card = self.shown_request()
+        if card is None:
+            return
+        user = self.masker.mask(askbrief.approve_user(card["text"], str(self.store.get("shown") or self.store.get("request") or "")))
+        system, schema = askbrief.APPROVE_SYSTEM, askbrief.APPROVE_SCHEMA
+        req = ChatRequest(purpose="agent", system=system, user=user, schema_name="approve", schema=schema, max_output_tokens=400,
+                          effort="low", est_input_tokens=llm.estimate_tokens(system + user + json.dumps(schema)))
+        try:
+            data = self.call(req).data
+        except (_Fail, _Exit):
+            raise
+        except Exception as e:                  # noqa: BLE001 - not read as a yes: the request is shown again
+            log.info("ask %s reply not read (%s)", self.tag, type(e).__name__)
+            return
+        if not isinstance(data, dict) or data.get("approves") is not True:
+            return
+        self.store.put(askbrief.CALL_KEY, card["call"])
+        self.store.put(askbrief.READ_AS_KEY, askbrief.judged_by(card["request"], card["question"]))
+        self.store.put(askbrief.ASKED_KEY, card["request"])
+        self.store.put("ask_first", False)
+
+    def approved_call(self) -> dict | None:
+        """The collect call of the request the user said yes to."""
+        call = self.store.get(askbrief.CALL_KEY) if self.store.get(askbrief.ASKED_KEY) else None
+        return call if isinstance(call, dict) else None
+
     def learn_plan(self) -> None:
         """A fresh server has not heard Groq state its limits yet, so a paid key would be sized as the free plan for
         its whole first question (a lookup-only answer). One tiny request first learns them; the ledger keeps them,
@@ -783,8 +835,9 @@ class _Job:
         self._paid_limits = None                # sized again from what Groq stated
 
     def agent_answer(self, approved: dict | None = None) -> askagent.Final:
-        request = str(self.store.get("request", "") or "")
         self.learn_plan()
+        self.read_reply()
+        request = str(self.store.get(askbrief.ASKED_KEY) or self.store.get("request", "") or "")
         base = getattr(self, "_base_limits", None) or self.limits
         room = askread.max_output(base, getattr(self.provider, "output_cap", None))
         # an owner's per-minute cap on a paid key stays in force (the limiter's tpm): a lookup never sizes past it
@@ -819,7 +872,9 @@ class _Job:
         earlier = askagent.fit_earlier(earlier, request, self.today, owner, stats, size, box.cpt, hint, **extra)
         head = askagent.head(request, self.today, owner, stats, earlier, hint, **extra)
         stored = self.store.get("agent_steps")
-        steps = list(stored) if isinstance(stored, list) else []
+        # (a call held for the user's yes is no step done: an ask that ended right after it holds it again)
+        steps = [s for s in stored if not str(s.get("result") or "").startswith(askbrief.HELD)] \
+            if isinstance(stored, list) else []
 
         def label(text: str) -> None:
             self.set_state("reading", text, counts=None, **self.progress())
@@ -836,6 +891,14 @@ class _Job:
                                   **({"partial": work.partial} if work.partial else {})})
                     self.store.put("agent_steps", steps[-askagent.MAX_STORED_STEPS:])
                 self.store.put(askwork.PENDING_KEY, None)
+            elif box.work is not None and not steps and self.approved_call() is not None:
+                call = dict(self.approved_call())
+                result = box.run({"tool": "collect", "args": call})
+                steps.append({"action": {"tool": "collect", **{k: None for k in askagent.ARGS}, "args": call},
+                              "result": result, "shown": sorted(box.ids), "atts": [], "opened": [], "texts": [],
+                              "app": " ".join(["The user said yes to this request.", *box.app]),
+                              **({"partial": box.partial} if box.partial else {})})
+                self.store.put("agent_steps", steps[-askagent.MAX_STORED_STEPS:])
             elif box.work is not None and steps and steps[-1].get("partial") == "stopped":
                 # the ask stopped inside a read: it reads the rest first (finished batches reuse their saved notes)
                 last = steps[-1]
@@ -885,7 +948,8 @@ class _Job:
             # collect builds every request to fit this (input plus allowed output): the plan refuses one past it
             request_tokens=min(size.request_tokens, tpm) if tpm else size.request_tokens,
             approved=approved, where=lambda q: box._where(q)[:2], debug=self.debug,
-            earlier_questions=self.earlier_questions())
+            earlier_questions=self.earlier_questions(),
+            ask_first=bool(config.ASK_CONFIRM and self.store.get("ask_first")))
 
     def earlier_questions(self, most: int = 3) -> list[str]:
         """The user's own earlier questions in this chat, oldest first (at most `most`, the latest ones): a
@@ -902,7 +966,7 @@ class _Job:
                 break
             try:
                 with AskStore(path) as other:
-                    q = str(other.get("shown") or other.get("request") or "").strip()
+                    q = str(other.get(askbrief.ASKED_KEY) or other.get("shown") or other.get("request") or "").strip()
                     aid = other.get("earlier_ask")
             except (OSError, sqlite3.Error):
                 break
@@ -1111,6 +1175,8 @@ class _Job:
                 answer["checks"] = checks       # the quiet prose check (askagent.prose_numbers): for review only
             if not final.failed:
                 answer["failed"] = False
+            if final.brief:
+                answer["brief"] = final.brief       # the request waits for the user's yes: nothing was read yet
             if not final.estimate:
                 self.store.put(askwork.PENDING_KEY, None)
         work = getattr(self, "_work", None)
@@ -1134,7 +1200,7 @@ class _Job:
         used = len(used_ids)
         est = final.estimate if final.v == 2 else None
         label = (LABEL_NO_ANSWER_LOOKED if looked else "Not answered: the AI service gave no answer." if final.failed
-                 else estimate_label(est) if est else LABEL_NOT_CONFIRMED if unconfirmed else
+                 else LABEL_BRIEF if final.brief else estimate_label(est) if est else LABEL_NOT_CONFIRMED if unconfirmed else
                  f"Answered from {used:,} of the {_count(matched, 'email')} that match." if matched else
                  f"Answered from {_count(used, 'email')}." if used else "Answered.")
         self.store.put("list_label", label)

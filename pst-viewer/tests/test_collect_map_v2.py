@@ -218,7 +218,8 @@ def test_a_table_without_a_heading_row_reads_its_first_row_as_data(tmp_path):
     assert got == ["Dock Two", "Pier Four", "Yard Seven"], got                    # the first row too
     assert "site name" in out.result_text                                          # the kind of value, said
     # without that verdict the first row is headings, as before (nothing guessed by the program)
-    out = go(root, sp, FakeAI(aliases={"Pier Four": "Site"}), chat="chat0002")
+    # (memory off: the same question again would reuse the first answer)
+    out = go(root, sp, FakeAI(aliases={"Pier Four": "Site"}), chat="chat0002", memory=False)
     assert sorted(r.values[0] for r in rows_of(root, out.result, "chat0002")) == ["Dock Two", "Yard Seven"]
 
 

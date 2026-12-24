@@ -177,6 +177,9 @@ ASK_CODE = os.environ.get("PSTV_ASK_CODE", "")
 # What this office means by its own words (who a client is, whose a personal address is), in plain sentences written by
 # the site's owner. Given to the AI with every question; the program itself knows no business.
 ASK_TERMS = " ".join(os.environ.get("PSTV_ASK_TERMS", "").replace("<<<", "").replace(">>>", "").split())[:1500]
+# The first list of a question waits for the user's yes: the request is shown written out, with what it leaves open,
+# before the mailbox is read for it. 0: it is read at once, as before.
+ASK_CONFIRM = os.environ.get("PSTV_ASK_CONFIRM", "1").strip() not in ("0", "false", "no")
 
 # How much one question reads, and how it is cut into AI requests (estimated tokens).
 ASK_MAX_UNITS = _bounded(_int("PSTV_ASK_MAX_UNITS", 400), 1, 2000)            # safety cap, conversations per question

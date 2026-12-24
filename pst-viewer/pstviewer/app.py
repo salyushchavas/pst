@@ -1598,6 +1598,8 @@ def _answer(st: askstore.AskStore) -> dict | None:
             blocks = raw.get("blocks") if isinstance(raw.get("blocks"), dict) else {}
             out.update(v=2, blocks={k: dict(blocks.get(k) or {}) for k in ("tables", "charts", "files")},
                        estimate=raw.get("estimate") if isinstance(raw.get("estimate"), dict) else None)
+            if isinstance(raw.get("brief"), dict):
+                out["brief"] = raw["brief"]     # "Do you want this?" (askbrief): no answer yet, so no files of it
             if isinstance(raw.get("checks"), dict) and raw["checks"]:
                 out["checks"] = raw["checks"]   # the quiet prose check: numbers in no RESULT (for review)
         # the AI's reply alone: no line of the app's under it ("Answered from 4 of the 28 emails that match.")
@@ -1810,7 +1812,9 @@ async def create_ask(request: Request, sid: str):
         elif depth == "deep":
             looked_up = None
         aid, state = manager.start_ask(sid, s.owner, text, k, tz_min=tz, shown=shown, depth=depth,
-                                       earlier=from_aid if from_n is not None else None, plan=looked_up)
+                                       earlier=from_aid if from_n is not None else None, plan=looked_up,
+                                       # the page can say a list's request back to the user before it is read (askbrief)
+                                       ask_first=body.get("ask_first") is True)
         if given is not None and k in askstore.STATIC_KINDS:
             with _ask_lock(aid), _ask_store(sid, aid) as b:
                 b.save_plan(given)

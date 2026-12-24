@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from . import (agentadapters, askreadall, charts, chatmemory, config, indexdb, memory, readability, tablecheck,
+from . import (agentadapters, askbrief, askreadall, charts, chatmemory, config, indexdb, memory, readability, tablecheck,
                units, workspace)
 
 log = logging.getLogger("pstviewer.askwork")
@@ -172,6 +172,9 @@ def _clip_text(s: str, n: int) -> str:
 class AgentWork:
     """The tools of one ask, over the chat's workspace and the session's memory."""
 
+    brief: dict | None = None       # the request shown to the user for a yes (askbrief.shown): the ask ends with it
+    confirm_list = False            # the first list of this question is said back to the user before it is read
+
     def __init__(self, *, session_dir: Path, ask_dir: Path, ask: str, chat: str, conn, masker,
                  call: Callable | None, cpt: float, tz_min: int, today, room_tokens: int, result_chars: int,
                  get: Callable[[str, Any], Any], put: Callable[[str, Any], None],
@@ -179,7 +182,7 @@ class AgentWork:
                  progress: Callable[..., None] | None = None, tpm: int = 0, approved: dict | None = None,
                  where: Callable[[str], tuple[str, list]] | None = None, debug: bool = False,
                  call_parallel: Callable | None = None, parallel: int = 1, request_tokens: int = 0,
-                 earlier_questions: Sequence[str] = ()):
+                 earlier_questions: Sequence[str] = (), ask_first: bool = False):
         self.debug = bool(debug)            # the job's debug (local mode, PSTV_ASK_DEBUG): tracebacks in the log
         self.earlier_questions = [str(q) for q in earlier_questions if str(q).strip()][-3:]
         self.session_dir = Path(session_dir)
@@ -217,6 +220,7 @@ class AgentWork:
             self.blocks.setdefault(k, {})
         self.estimate: dict | None = None
         self.pending: dict | None = None
+        self.confirm_list = bool(ask_first)
 
     # ------------------------------------------------------------------------------------------ plumbing
     def mask(self, text: str) -> str:
@@ -631,7 +635,10 @@ class AgentWork:
     def _question_for_collect(self) -> str:
         """The user's message as collect reads it: this one, and (a follow-up) the earlier questions of the chat,
         whose conditions hold unless this one changes them ("only the current ones" two messages back)."""
-        now = str(self.get("shown", "") or self.get("request", "") or "").strip()
+        saved = self.get(askbrief.READ_AS_KEY, None)
+        if isinstance(saved, str) and saved:        # a request the user said yes to: judged by it and by their own words
+            return saved[:2000]
+        now = str(self.get(askbrief.ASKED_KEY, "") or self.get("shown", "") or self.get("request", "") or "").strip()
         if not self.earlier_questions:
             return now[:2000]
         before = " ".join(f"<{_clip_text(q, 300)}>" for q in self.earlier_questions)
@@ -642,6 +649,16 @@ class AgentWork:
         ok, why = agentadapters.collect_available()
         if not ok:
             return why
+        args = dict(args)
+        written, open_ = args.pop("request", None), args.pop("ask", None)
+        said = {k: args.pop(k) for k in ("must_have", "include") if k in args}      # about the list, not its reading
+        if self._confirm_first(args):
+            held = askbrief.shown(args, request=written, ask=open_, conn=self.conn)
+            if held is not None:            # (a call collect cannot run is told to the AI below, never shown)
+                self.brief = held
+                self.put(askbrief.CALL_KEY, {**args, **said})
+                self.put(askbrief.QUESTION_KEY, self._question_for_collect())
+                return f"{askbrief.HELD} the user is asked whether they want this first."
         approved = self._approved_for("collect", args)
         auto = int(getattr(config, "COLLECT_AUTO_TOKENS", config.AGENT_AUTO_TOKENS))
         if approved:
@@ -707,6 +724,7 @@ class AgentWork:
                 self.app.append(f"{events} holds every event of these records, one row each with only its own values "
                                 "(not shown unless you place it). When the user's conditions are on two or more "
                                 f"fields at once, filter {events} with sql, never {name}, then count each record once.")
+            self._as_said(name, look, askbrief.choice(said.get("must_have"), said.get("include")))
         unread = [str(x) for x in (getattr(out, "unread_files", None) or [])]
         if unread:
             self.app.append(f"{len(unread):,} spreadsheet(s) in scope could not be read, so their rows are in no result: "
@@ -721,13 +739,49 @@ class AgentWork:
                    "seconds": int(tokens / max(1, self.tpm) * 60) if self.tpm else int(tokens / 4000 * 20)}
             if est["cost_usd"] <= config.ASK_OFFER_USD or args.get("everything") is True:
                 text += "\n" + self._ask_first(f"Reading the {left:,} emails and tables not read yet", est,
-                                               "collect", {**args, "continue": True})
+                                               "collect", {**args, **said, "continue": True})
             else:           # nobody asked for that: a price for everything left is no next step
                 self.app.append(f"{left:,} emails or tables were not read (reading them all would cost about "
                                 f"${est['cost_usd']:.2f}). Do not offer that. Say in one sentence that they were not "
                                 "read, and that the user can name a person, company or period to look there.")
         self.remember_step("collect", args, {"text": text, "result": name, "coverage": cov}, preview=text)
         return text
+
+    def _confirm_first(self, args: dict) -> bool:
+        """Whether this list is said back to the user before it is read: the first one of a question, not one this chat
+        has read already (the same call again costs nothing)."""
+        if not self.confirm_list or args.get("continue") is True:
+            return False
+        try:
+            return not agentadapters.load_collect().read_before(self.session_dir, self.chat, args)
+        except Exception as e:              # noqa: BLE001 - not known: the user is asked
+            log.info("earlier lists not read: %s", type(e).__name__)
+            return True
+
+    def _as_said(self, name: str, look: str, said: dict) -> None:
+        """The list drawn as the user's words want it (whom to leave out, which kept-apart records count: askbrief.choose,
+        no AI), and the AI told what the reader sees and what else can be said about it for nothing."""
+        try:
+            e = askbrief.choose(self.ws, main=name, look=look, blocks=self.blocks["tables"], said=said)
+            apart = [g for g in askbrief.groups(self.ws, look) if g["n"] and g["key"] != "no_name" and g["key"] not in e["add"]]
+        except (workspace.WorkspaceError, sqlite3.Error) as x:
+            log.warning("what the user said about the list could not be applied: %s", type(x).__name__)
+            self.app.append("What the user said about this list could not be applied: it is shown as collected. Say so.")
+            return
+        for k in (name, look):
+            self.blocks["tables"].pop(k, None)
+        self.blocks["tables"].update(e["show"])
+        self._save_blocks()
+        drawn = str(e["show"].get(name, {}).get("name") or name)
+        if drawn != name:
+            c = e["counts"]
+            self.app.append(f"As the user said, [[table:{name}]] draws {drawn} ({c['shown']:,} rows), not all {c['found']:,} above. "
+                            f"{askbrief.told(e['must'], e['add'], c)} Give the shown number, and what was left out or added; use "
+                            f"{drawn} in sql, chart and make_file.")
+        if apart:
+            self.app.append(self.mask("Kept apart, by why: " + "; ".join(f"{g['n']:,} {g['label']} = {g['key']}" for g in apart[:8]) + ". If "
+                            "the user later says some of them count, or that rows with no X go, call collect with the same what, fields and "
+                            "query plus include (those keys) or must_have (those fields): it reads nothing again."))
 
     # ------------------------------------------------------------------------------------------ read_all
     def t_read_all(self, args: dict) -> str:
@@ -1057,6 +1111,10 @@ class AgentWork:
         in this ask; every chart and file made in this ask."""
         for kind, bid in markers(text):
             if kind == "table" and bid not in self.blocks["tables"]:
+                drawn = next((k for k, b in self.blocks["tables"].items() if b.get("name") == bid and b.get("auto")), "")
+                if drawn:           # a list shown as the user said, named by its own set: the same table, drawn once
+                    self.blocks["tables"][bid] = self.blocks["tables"].pop(drawn)
+                    continue
                 name = bid
                 m = re.fullmatch(r"rs_(\d+)", bid)
                 if m:

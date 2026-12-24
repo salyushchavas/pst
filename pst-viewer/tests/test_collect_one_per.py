@@ -76,16 +76,17 @@ def test_one_per_joins_a_persons_rows_with_their_history_and_keeps_unclear_rows_
     out = go(root, sp, _Unsure())
     assert out.error is None, out.error
     rs = {r.values[0]: r for r in rows_of(root, out.result)}
-    assert sorted(rs) == ["KAVYA RAGHUNATHAN", "Ravi Kumar"]                       # one row each, newest spelling
-    k = rs["KAVYA RAGHUNATHAN"]
+    # one row each; the newest spelling, but not in capitals when another source writes the name normally
+    assert sorted(rs) == ["Kavya Raghunathan", "Ravi Kumar"]
+    k = rs["Kavya Raghunathan"]
     assert k.values[1:3] == ["Bluepeak", "2024-06-03"]                              # the newest source's values
     assert k.cells["Company"]["flag"] == "ok" and k.cells["Company"]["also"] == ["Northwind"]
     assert "older sources also say: Northwind" in k.cells["Company"]["note"]
     # each event is kept whole, one row each, for conditions on two fields at once
     assert out.events_result and out.events_result in out.result_text
     ev = sorted((r.values[0], r.values[1], r.values[2]) for r in rows_of(root, out.events_result))
-    assert ("KAVYA RAGHUNATHAN", "Bluepeak", "2024-06-03") in ev and ("KAVYA RAGHUNATHAN", "Northwind", "2024-01-08") in ev
-    assert "also written Kavya Raghunathan" in k.cells["Name"]["note"]
+    assert ("Kavya Raghunathan", "Bluepeak", "2024-06-03") in ev and ("Kavya Raghunathan", "Northwind", "2024-01-08") in ev
+    assert "also written KAVYA RAGHUNATHAN" in k.cells["Name"]["note"]
     assert k.values[3] == "2 spreadsheet rows in 2 files" and k.cells[collect.FOUND_IN]["src"]
     # the waiting list's table was unclear: its rows are apart, and Ravi Kumar (found above) is not repeated there
     assert out.look_result and out.look_records == 1
@@ -170,7 +171,8 @@ def test_one_sheets_odd_spelling_never_hides_the_name_the_emails_use(tmp_path):
     assert f["p"].best("email")[0] == "priyanair14@mailbox.test"
 
 
-def test_an_address_written_like_one_of_two_alike_names_is_that_ones(tmp_path):
+def test_an_address_written_like_one_of_two_alike_names_is_that_ones(tmp_path, monkeypatch):
+    monkeypatch.setattr(contacts, "is_public_domain", lambda d: d == "mailbox.test")
     mb = Mailbox(tmp_path / "cb")
     mb.mail("Hours", "Mine.", sender=("omk", "omarkumarhaddad72@mailbox.test"))
     mb.mail("Hours", "Mine.", sender=("rk", "ravikumar@mailbox.test"))
@@ -323,3 +325,99 @@ def test_every_mapping_request_shows_the_users_own_words_beside_what(tmp_path):
                                 question="who got a job or was hired"))
     maps = [r for r in ai.requests if r.schema_name == "collect_map"]
     assert maps and all("QUESTION: <<<who got a job or was hired>>>" in r.user for r in maps)
+
+
+def _find(root: Path, people: dict) -> dict:
+    conn = indexdb.open_mail(root)
+    try:
+        return contacts.finder(conn, True).find(people)
+    finally:
+        conn.close()
+
+
+def test_an_address_written_right_after_a_full_name_is_that_persons(tmp_path):
+    """Found on a real mailbox: "Name: … / Marketing Email id: …" and quoted "From: … [mailto:…]" lines were not read."""
+    mb = Mailbox(tmp_path / "cb")
+    mb.mail("New start", "Full Name (as per ID)   :  Omar Haddad\n\nMarketing Email id   :  omar.z81@mailbox.test\n",
+            sender=("Lena Moreau", "lena@fabrikam.test"))
+    mb.mail("Fwd", "See below.\n\nFrom: Kenji Sato [mailto:quiet.fox@mailbox.test]\nSent: Monday\nHello\n",
+            sender=("Lena Moreau", "lena@fabrikam.test"))
+    # about someone, and another party's address after the name: never theirs
+    mb.mail("Priya", "Please ask Priya Nair. Email: dana@bluepeak.test\nName: Arjun Mehta  Manager Email: rhea@bluepeak.test\n"
+            "Cc: Priya Nair; omarh@bluepeak.test", sender=("Lena Moreau", "lena@fabrikam.test"))
+    mb.mail("Work order", "attached", files=[("order.txt", "txt", b"Contractor Personnel: Ravi Kumar\n"
+                                              b"Contractor Personnel Email: blue.kite@mailbox.test\nClient contact: Ines Tanaka\n")])
+    f = _find(mb.build(), {"o": ["Omar Haddad"], "k": ["Kenji Sato"], "p": ["Priya Nair"], "a": ["Arjun Mehta"],
+                           "r": ["Ravi Kumar"], "d": ["Ines Tanaka"]})
+    assert f["o"].best("email")[0::2] == ("omar.z81@mailbox.test", "written")
+    assert f["k"].best("email")[0] == "quiet.fox@mailbox.test" and f["r"].best("email")[0] == "blue.kite@mailbox.test"
+    assert f["p"].best("email")[0] is None and f["a"].best("email")[0] is None and f["d"].best("email")[0] is None
+
+
+def test_a_very_long_emails_whole_text_is_searched():
+    import sqlite3
+    import zlib
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE items (id INTEGER, body_text TEXT, body_full BLOB)")
+    conn.executemany("INSERT INTO items VALUES (?, ?, ?)", [
+        (1, "first part", zlib.compress(b"first part ... Omar Haddad <omar.z81@mailbox.test>")), (2, "short", None)])
+    assert contacts.email_text(conn, 1).endswith("<omar.z81@mailbox.test>")
+    assert contacts.email_text(conn, 2) == "short" and contacts.email_text(conn, 3) == ""
+
+
+def test_an_address_under_another_spelling_is_taken_only_when_it_can_be_no_one_elses(tmp_path, monkeypatch):
+    monkeypatch.setattr(contacts, "is_public_domain", lambda d: d == "mailbox.test")
+    mb = Mailbox(tmp_path / "cb")
+    tab = [["Name", "Email"], ["Danamaria Whitfield", "danamaria.w@mailbox.test"], ["Omar Haddad", "omarhaddad5@mailbox.test"],
+           ["Kenji Sato", "kenjisato@contoso.test"], ["Ravi Kumar", "ravikumar3@mailbox.test"], ["Ravi Kumar Mehta", ""],
+           ["Ravi Kumar Nair", ""]]
+    mb.mail("Team", "attached", files=[("team.xlsx", "xlsx", xlsx(sheet("T", tab)))])
+    # a sheet with no heading row: its first row is a person too
+    mb.mail("Bench", "attached", files=[("bench.xlsx", "xlsx", xlsx(sheet("B", [
+        ["1", "Ines Tanakka", "Java", "inestanaka8@mailbox.test"], ["2", "Rhea Castelan", "Java", "rhea.c@mailbox.test"]])))])
+    f = _find(mb.build(), {"d": ["Dana Maria Whitfield"], "o": ["Omar Kumar Haddad"], "k": ["Kenji Ren Sato"], "m": ["Ravi Kumar Mehta"],
+                           "l": ["Ines Tanaka"], "r": ["Rhea Castellan"]})
+    assert f["d"].best("email")[0::2] == ("danamaria.w@mailbox.test", "spelling") and f["d"].spelled == "Danamaria Whitfield"
+    assert f["o"].best("email")[0] == "omarhaddad5@mailbox.test"
+    assert f["k"].best("email")[0] is None                    # a company's address: another person of a like name, maybe
+    assert f["m"].best("email")[0] is None                    # "Ravi Kumar" may be Ravi Kumar Nair as well
+    assert f["l"].best("email")[0] == "inestanaka8@mailbox.test" and f["r"].best("email")[0] == "rhea.c@mailbox.test"
+
+
+def test_an_address_that_holds_two_short_words_or_another_surname_is_not_theirs(tmp_path, monkeypatch):
+    """Found on a real mailbox: a recruiter's "samlee@company" given to a person of a longer name."""
+    monkeypatch.setattr(contacts, "is_public_domain", lambda d: d == "mailbox.test")
+    has = contacts._holds_name
+    assert has("omarkumar.haddad@mailbox.test", ["omar", "kumar", "haddad"]) and has("ravi.kumar@contoso.test", ["ravi", "kumar"])
+    assert has("omarhaddad.dev@mailbox.test", ["omar", "kumar", "haddad"])
+    assert not has("samlee@contoso.test", ["sam", "lee", "carter"]) and not has("samlee@mailbox.test", ["sam", "lee", "carter"])
+    assert not has("omarkumarsatoh72@mailbox.test", ["omar", "kumar", "haddad"])           # goes on with another surname
+    assert has("samleecartter@mailbox.test", ["sam", "lee", "carter"])                      # their own, a letter off
+
+
+def _one_list(root: Path, ai=None):
+    sp = {"what": "a person", "fields": ["Name", "Email", "Company"], "query": "", "match_on": ["Name"],
+          "contact": {"name": "Name", "email": "Email"}, "one_per": "Name", "scope": {"sheets": True, "emails": False}}
+    out = go(root, sp, ai or FakeAI())
+    assert out.error is None, out.error
+    return out, {r.values[0]: r for r in rows_of(root, out.result)}
+
+
+def test_two_spellings_with_one_address_are_one_person_and_two_addresses_are_both_said(tmp_path, monkeypatch):
+    monkeypatch.setattr(contacts, "is_public_domain", lambda d: d == "mailbox.test")
+    mb = Mailbox(tmp_path / "cb")
+    mb.mail("A", "attached", date="2024-01-05T10:00:00Z", files=[("a.xlsx", "xlsx", xlsx(sheet("A", [
+        ["Name", "Email", "Company"], ["Mohd. Omar Haddad", "omarh7@mailbox.test", "Contoso"], ["Kenji Sato", "", "Fabrikam"],
+        ["Anu Priya Nair", "family@mailbox.test", "Northwind"], ["Rhea Castellan", "family@mailbox.test", "Northwind"]])))])
+    mb.mail("B", "attached", date="2024-06-05T10:00:00Z", files=[("b.xlsx", "xlsx", xlsx(sheet("B", [
+        ["Name", "Email", "Company"], ["Mohammed Omar Haddad", "omarh7@mailbox.test", "Bluepeak"]])))])
+    mb.mail("Hi", "Mine.", date="2024-02-01T10:00:00Z", sender=("Kenji Sato", "kenjisato1@mailbox.test"))
+    mb.mail("Hi", "Mine.", date="2024-03-01T10:00:00Z", sender=("Kenji Sato", "sato.kenji2@mailbox.test"))
+    out, rs = _one_list(mb.build())
+    assert sorted(rs) == ["Anu Priya Nair", "Kenji Sato", "Mohammed Omar Haddad", "Rhea Castellan"]
+    o = rs["Mohammed Omar Haddad"]
+    assert o.values[2] == "Bluepeak" and o.cells["Company"]["also"] == ["Contoso"]
+    assert "also written Mohd. Omar Haddad: one person, by the same email address" in o.cells["Name"]["note"]
+    assert "Mohd" not in out.result_text.split("Names that may be one person", 1)[-1] or "Names that may be" not in out.result_text
+    k = rs["Kenji Sato"]
+    assert k.values[1] == "sato.kenji2@mailbox.test" and "kenjisato1@mailbox.test" in k.cells["Email"]["note"]

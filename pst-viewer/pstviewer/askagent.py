@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
-from . import askwork, classify, config, doctext, funnel, indexdb, llm, mails, prompts, search, textutil, units
+from . import askbrief, askwork, classify, config, doctext, funnel, indexdb, llm, mails, prompts, search, textutil, units
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
 from .files import _EXTS as _FILE_EXTS
 from .llm import estimate_tokens
@@ -335,8 +335,18 @@ def _work_functions() -> tuple:
                        "record from another (a project, an order, a site) when a record can have several and the "
                        "question's conditions are on one event: each row is then its newest event whole, and every "
                        "event is also saved one row each; continue: true resumes the same spec where it stopped; "
-                       "scope: read only spreadsheets or only emails.",
+                       "scope: read only spreadsheets or only emails; must_have: fields a row must have to be listed "
+                       "and include: keys of kept-apart records that count too (both only when the user says so). "
+                       "Before a list is read the app shows the user request and ask and waits for their yes, so never "
+                       "ask in words yourself. request: their whole request as the clear prompt they would have liked to "
+                       "write, in their language: which records count, every column and what it means, one row per what, "
+                       "the file they want; add no condition they did not set. ask: at most 2 short questions about "
+                       "what their words, the OFFICE TERMS and this chat leave open, each with what you will do if they "
+                       "just say yes; whether rows with something missing stay is one of them, unless they said so. "
+                       "When your last reply was such a request and they change something in it, call collect again "
+                       "with the whole corrected request.",
             {"what": text, "fields": names, "query": text, "match_on": names, "one_per": text, "event_on": names,
+             "request": text, "ask": names, "must_have": names, "include": names,
              "contact": {"type": "object", "properties": {"name": text, "email": text, "phone": text}},
              "everything": flag, "continue": flag,
              "scope": {"type": "object", "properties": {"sheets": flag, "emails": flag}}},
@@ -6224,6 +6234,7 @@ class Final:
     v: int = 0                  # 2: an answer with blocks (docs/ask-answer-contract.md); 0: the old shape
     blocks: dict = field(default_factory=dict)      # v2: {"tables", "charts", "files"} the markers place
     estimate: dict | None = None    # v2: a step that waits for Continue {"what", "tokens", "cost_usd", "seconds"}
+    brief: dict | None = None       # v2: the request the user is asked to say yes to (askbrief.shown)
     sources: list[int] = field(default_factory=list)
     columns: list[str] = field(default_factory=list)
     rows: list[tuple[list[str], list[int]]] = field(default_factory=list)
@@ -7603,6 +7614,9 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         raise Stop(reason)
 
     while True:
+        held = getattr(box.work, "brief", None) if box.work is not None else None
+        if held:            # the list waits for the user's yes: nothing more is asked of the AI
+            return Final(text=askbrief.words(held), v=2, blocks=askwork.empty_blocks(), brief=held, steps=len(steps))
         checkpoint()
         body = transcript(steps)
         used = fixed + (estimate_tokens(body, box.cpt) if body else 0)     # no step yet: nothing more is sent

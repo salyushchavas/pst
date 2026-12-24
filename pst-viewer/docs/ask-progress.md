@@ -1028,3 +1028,73 @@ one question. 175 rows, 116 under "needs a look". 149 of the 150 checked people 
 - **Left as it is:** a person with two jobs has one row (the newest sheet's); the other job is in the cell's history and in the
   events set.
 - **Not done:** a live run with these last fixes.
+
+## Missing emails and people written in emails only (2026-12-24, no AI cost)
+
+The list above was checked again, person by person, against an independent search of the mailbox. What was wrong:
+
+- **About 20 emails were left blank though the mailbox has them.** They stand in lines such as "Name: … / Marketing Email id: …",
+  in quoted "From: … [mailto:…]" lines, in work orders, at the top of a resume, under another spelling, or in sheets whose
+  columns have no headings. `contacts.py` reads all of these now, each with its own proof rule.
+- **Two addresses were another person's** (a mass email's receiver and a recruiter). An address that only looks like a name
+  must now hold every word of it, or stand beside it.
+- **Two placed people were missing.** They are only in confirmation emails, and the list was read from spreadsheets only.
+  Emails written as a form of the list's own fields are now found by code and read (`mailforms.py`): 27 forms, 46,000
+  characters, under one cent.
+- **Five people were listed twice** under two spellings with one same email address. They are one row now (`same_address`).
+- **Result, the same saved AI choices built again (no AI):** 166 rows, 123 under "needs a look". All 150 checked people are
+  accounted for: 146 in the list, 4 under "needs a look" ("Non-Productive"). Blank emails: 56 (were 83).
+- **Correction:** very low amounts (3 to 15) are real: on-demand and referral deals written as "$5/Hr". They are not mistakes.
+- **Not proved:** 3 people have only a company and one flat sum in a transfer sheet; 10 have a vendor but no amount and no date.
+- **Speed:** 6,000 people with 36,000 rows take 3.7 seconds of processor time (1.5 before the new spelling rules).
+- **Rows that mixed two jobs, or showed the job before (10 rows).** The newest file is not always about the newest job: an invoice
+  sheet of September still lists the contract that ended in May. And when the newest number was a bonus, the rate that
+  replaced it could be the other company's. A row now shows one job whole, the one that started last and is still written of
+  (`_whole_events`); 41 people have more than one company, and their cells and the events set say the others.
+- **Wrong start dates (9 rows).** Sheets write one day two ways (2026-01-12 and 2026-12-01), and the newest is often the wrong one: a
+  job that a sheet of March lists does not start in December. `_right_day` takes the one that fits the other rows. Two of
+  them could be checked against a payroll or paperwork email; both agree.
+- The rule needs five different companies in a list, so a very small list keeps the newest source's values.
+
+## The same list whichever way the AI reads the sheets, for less money (2026-12-24)
+
+One approved live run of the whole question with the changes above: 126 seconds, 38 requests, **$0.163 at most** ($0.140 told by
+the service). All 150 checked people were found. But the AI read 70 of the 158 kinds of sheet differently from the run of the
+day before, and the list differed with it: a pay rate for the bill rate, a rate column passed over, payroll@ as a person's
+email, "Non-Productive" counted in one run and not in the other. The closing text was 13 technical points.
+
+What changed (no AI cost; both live runs rebuilt from their saved answers):
+
+- **Copies of a sheet vote once each.** The biggest copy's "no" used to outvote four copies' "yes". A table taken in on the second look
+  brings its copies with it.
+- **One heading, one field; one status word, one meaning**, in every table of the list (`_one_heading`, `_one_meaning`).
+- **One person under more spellings:** "55" and "$55/hr" are one rate, and two names with the same first and last word are one
+  person when company, rate and start date all agree.
+- **A word the user is asked about drops nobody.** "Inactive" was asked about in one sheet and dropped in silence in others: 5 people
+  were in no list at all. Their rows are all under "needs a look" now. A plain "Rejected" or "went for next round" is still left out.
+- A row under "needs a look" says when it may be someone already in the list under another spelling.
+- **A company's shared mailbox is never shown as a person's email.** Every blank cell says why it is blank.
+- **The reply is told seven short lines at most**; the other notes are kept for questions.
+- **Result:** the two runs now give the same 165 people, and 5 of their 660 cells differ (before: 8 people and 21 cells). No company mailbox is left as an email. 146 of the 150 checked people are in the list, 4 are under "needs a look" in both
+  runs ("Non-Productive": the office has to say whether it counts).
+- **Less AI.** Reading sheet columns is most of the cost ($0.121 of $0.140). The second look now asks about 46 tables, not 103 (nothing
+  that it had brought into the main list is lost), which should save about $0.02 a question. The same question asked again
+  reuses its answers. These savings are calculated from the run's own figures, not yet measured live.
+
+## "Do you want this?" (2026-12-24, no AI cost)
+
+The owner: "user asks question, you reply like do you want this, the good prompt you create; if there is any mistake he will clarify; if he
+replied positive, send it, or check the requirement again". Others do the same: [ChatGPT deep research](https://help.openai.com/en/articles/10500283-deep-research-in-chatgpt)
+asks and shows its plan before the long part starts, and [work on ambiguous questions](https://arxiv.org/pdf/2412.17867) found answers clearly better after one
+clarification (34.5% to 49.0% there).
+
+- **A first version was a card** with options, tick boxes, a list of ready requests and saved requests. The owner rejected it the same day ("wtf the
+  tables and check boxes", "i want like gpt styles"). All of it was removed. What is left is chat text and typed answers.
+- **Built** (`askbrief.py`; how-it-works.md 7.2b): the request said back, the reply read by the AI, corrections shown again, and what is said about a
+  finished list applied by code with no new reading.
+- **Cost.** Writing the prompt is the request that decided the list before, so it is no extra one (about $0.002). Reading a "yes" is about $0.0002. The other
+  $0.13 to $0.14 is spent only after the yes. A correction costs about $0.002.
+- **Checked on the real mailbox data, free:** the reply says "Amount means bill rate. Date means project start date." and about 2 minutes (the two live
+  runs took 114 s and 124 s). Leaving out blank emails gives 109 rows, counting "Non-Productive" and "Inactive" too gives 174, each in under a quarter of a
+  second. Both live runs rebuilt give the same list as before, cell for cell.
+- **Not yet seen live:** how well the real AI writes the prompt. The tests use a scripted AI.

@@ -203,9 +203,9 @@ def test_the_party_a_rule_asks_for_is_looked_for_in_every_row(tmp_path):
     assert set(got) == {"Dana Whitfield", "Kenji Sato"}                      # another row of theirs names one
     look = {r.values[0]: r.values[-1] for r in rows_of(root, out.look_result)}
     assert set(look) == {"Omar Haddad", "Lena Moreau"} and "names no School" in look["Omar Haddad"]
-    # a shared mailbox is kept, marked and said
-    assert got["Kenji Sato"].values[1] == "payroll@bluepeak.test" and "shared mailbox" in got["Kenji Sato"].cells["Email"]["note"]
-    assert "shared mailbox" not in str(got["Dana Whitfield"].cells) and "shared mailbox (payroll@, hr@): 1" in out.result_text
+    # a company's shared mailbox is not shown as a person's own address, and is said
+    assert got["Kenji Sato"].values[1] == "" and "payroll@bluepeak.test is given in its place" in got["Kenji Sato"].cells["Email"]["note"]
+    assert "shared mailbox" not in str(got["Dana Whitfield"].cells) and "shared mailbox (payroll@, hr@) is given: 1" in out.result_text
 
 
 def test_a_person_listed_under_one_spelling_is_not_also_for_a_look_under_another(tmp_path):
@@ -336,6 +336,11 @@ def test_names_alike_is_open_but_not_loose():
     assert like("Kenji Sato", "Kenji R Sato") and like("Anu Priya Nair", "Priya Nair") and like("Anu P Nair", "Anu Priya Nair")
     assert not like("Priya Nair", "Priya Mehta") and not like("Priya", "Priya Nair") and not like("", "Priya Nair")
     assert like("Priya", "Priya Nair", one_word=True)
+    # two words written as one, other letters doubled, a long word two letters off, the short form of a long name
+    assert like("Dana Maria Whitfield", "Danamaria Whitfield") and like("Omar Haddad", "Omar Hadad")
+    assert like("Rhea Castellano", "Rhea Castellannos") and like("Mohd. Omar Haddad", "Mohammed Omar Haddad")
+    assert not like("Ravi Kumar", "Raghavi Kumar") and not like("Omar Kumar Haddad", "Omar Karim Haddad")
+    assert len(collect.same_groups(["Ravi Buddila", "Ravi Budilla"])[0]) == 1
     # one letter in a word that sorts on the other side of the next one
     assert len(collect.same_groups(["Cristin Krol Mehta", "Kristin Krol Mehta"])[0]) == 1
 
@@ -390,8 +395,10 @@ def test_a_status_value_most_sheets_read_as_no_is_for_a_look_where_one_does_not(
     out = go(root, SPEC, call)
     names = {r.values[0] for r in rows_of(root, out.result)}
     assert "Lena Moreau" in names and "Kenji Sato" not in names and not any("Haddad" in n for n in names)
-    assert [r.values[0] for r in rows_of(root, out.look_result)] == ["Kenji Sato"]           # asked about, not dropped
-    assert 'Values read so: "on hold"' in out.result_text and '"on-hold"' in out.result_text
+    # asked about, not dropped: in every sheet, or the user would be asked about one of five and never hear of the others
+    look = [r.values for r in rows_of(root, out.look_result)]             # (four names one letter apart are one row here)
+    assert {v[0].split()[-1] for v in look} == {"Sato", "Haddad"} and any("4 files" in str(v) for v in look)
+    assert "Values read so" not in out.result_text and 'does a status of "on-hold" count?' in out.result_text.replace("on hold", "on-hold")
 
 
 def test_numbers_of_another_size_that_nothing_better_replaces_are_said(tmp_path):
@@ -559,7 +566,10 @@ def test_two_sheets_that_read_a_status_as_no_are_enough_to_ask_about_a_third(tmp
     out = go(root, SPEC, _ai({"Room": status("Non- Productive"), "Floor": status("Unproductive"), "Wing": _yes}))
     assert {r.values[0] for r in rows_of(root, out.result)} == {"Omar Haddad", "Priya Nair", "Lena Moreau"}
     look = rows_of(root, out.look_result)
-    assert [r.values[0] for r in look] == ["Arjun Mehta"] and any("Un-Productive" in str(v) for v in look[0].values)
+    # one word, written three ways: whoever has it is asked about, in all three sheets, and the user is asked once
+    assert {r.values[0] for r in look} == {"Arjun Mehta", "Kenji Sato", "Dana Whitfield"}
+    assert any("Un-Productive" in str(v) for r in look for v in r.values) and out.result_text.count("does a status of") == 1
+    assert out.result_text.split("does a status of")[1].split("?")[0].count('"') == 2
 
 
 # ------------------------------------------------------------------------------------ a number that is something else
