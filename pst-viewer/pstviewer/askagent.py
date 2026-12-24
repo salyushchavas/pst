@@ -21,6 +21,7 @@ import logging
 import math
 import re
 import sqlite3
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -942,6 +943,64 @@ def _hit(snip) -> str:
 # what a RESULT says of a file the index read only in part (doctext status "truncated"), never the status code
 _PART_NOTE = ("That file was read only in part: what its text does not show may be in the part that was not "
               "read, so never say the file does not hold something.")
+
+
+COVER_CHARS = 600           # of the words of the email that brought a file
+_GOODBYE = re.compile(r"(?:^|[\s,.!]+)(?:--\s*)?(?:(?:many|warm|kind|best) )?(?:thanks|thank you|regards)(?:\s*(?:&|and|,)\s*(?:warm |best |kind )?regards)?[\s,.!]*$", re.I)
+BESIDE_CHARS = 1500         # with the newer emails about it
+NEWER_CODES = 80            # codes of a file looked for in newer emails, within NEWER_SECONDS
+NEWER_SECONDS = 2.0
+NEWER_TOO_MANY = 25         # a code in more newer emails than this says nothing about the file
+_CODE = re.compile(r"(?<![\w.@/$€£₹-])(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?![\w@/%-]|[.,:]\d)")
+# numbers with a unit, a day, a part of a year, an hour: no names of anything
+_NO_CODE = re.compile(r"\d+(?:st|nd|rd|th|am|pm|h|hrs?|hours?|k|m|mm|cm|km|kg|g|mb|gb|x|mins?|yrs?|years?|wks?|weeks?|days?|months?|p|s|sec|ft|in)|[qh][1-4]|fy\d+|"
+                      r"\d{0,4}-?(?:jan|feb|mar|apr|may|june?|july?|aug|sept?|oct|nov|dec)[a-z]*-?\d{0,4}|\d{1,4}(?:-\d{1,4})*|[a-z]", re.I)
+
+
+_NUMBERED = re.compile(r"(?i)(?:#|\b(?:no|nr|num|number|inv|invoice|bill|order|po|ref|reference|id|claim|case|ticket|job|check|cheque)\b)[\s:.#|-]*$")
+
+
+def _codes_in(text: str, strict: bool = False) -> list[str]:
+    """The codes that name single things in a text, in its order: "M-322", "6D", "KW-2025-040", "7001"; no amounts, dates, years or units.
+    strict: of a file, whose letters and digits are also street numbers and names of products ("75024", "HTML5"): a bare number counts
+    after "No", "Invoice" or "#" or as a table's cell, and one digit is enough only before letters ("6D")."""
+    out = {}
+    for m in _CODE.finditer(text):
+        c = m.group(0)
+        if not 2 <= len(c) <= 24:
+            continue
+        if c.isdigit():
+            if not 4 <= len(c) <= 9 or 1900 <= int(c) <= 2100:
+                continue
+            cell = text[max(0, m.start() - 3):m.start()].endswith(("| ", "\n")) and text[m.end():m.end() + 3].startswith((" |", "\n"))
+            if strict and not cell and not _NUMBERED.search(text[max(0, m.start() - 16):m.start()]):
+                continue
+        elif _NO_CODE.fullmatch(c) or strict and sum(ch.isdigit() for ch in c) < 2 and not c[0].isdigit():
+            continue
+        out.setdefault(c.casefold(), c)
+    return list(out.values())
+
+
+def codes_of(question: str) -> list[str]:
+    """What a question names exactly: its codes, and the words it puts in quotation marks."""
+    said = [q.strip() for q in re.findall(r'["“]([^"“”\n]{2,60})["”]', question or "")]
+    rest = re.sub(r'["“][^"“”\n]{2,60}["”]', " ", question or "")
+    return list(dict.fromkeys([*(c for c in _codes_in(rest) if not c.isdigit()), *said]))
+
+
+_CELL_NAME = re.compile(r"([^\W\d_][\w'’.\-]*(?: [^\W\d_][\w'’.\-]*)?), ([^\W\d_][\w'’.\-]*(?: [^\W\d_][\w'’.\-]*)?)")
+
+
+def _two_orders(text: str) -> str:
+    """A line on names a table holds in two orders ("Sato, Kenji" and "Kenji Sato"): each was given a total of its own."""
+    cells = {" ".join(c.split()) for line in text.split("\n") if " | " in line for c in line.split(" | ")}
+    have = {c.casefold(): c for c in cells if c}
+    same = [(c, have[f"{m.group(2)} {m.group(1)}".casefold()]) for c in sorted(cells)
+            if (m := _CELL_NAME.fullmatch(c)) and f"{m.group(2)} {m.group(1)}".casefold() in have]
+    if not same:
+        return ""
+    return ("\n[" + "; ".join(f'"{a[:40]}" is also written "{b[:40]}"' for a, b in same[:6]) + (f"; and {len(same) - 6} more" if len(same) > 6 else "") +
+            ": one name in two orders, one person in a total or a list. sql groups them with name_key(name).]")
 
 
 def _in_part(status, pages_read, pages_total) -> str:
@@ -2917,8 +2976,8 @@ class Mailbox:
         which other files hold the words searched."""
         if not ids:
             return "No file to read: give one @id from a RESULT (the number only)."
-        cols = (", t.status, t.is_tracker, t.text" if self.has_ix else
-                ", NULL AS status, 0 AS is_tracker, NULL AS text") + self._part_cols()
+        cols = (", t.status, t.is_tracker, t.is_resume, t.text" if self.has_ix else
+                ", NULL AS status, 0 AS is_tracker, 0 AS is_resume, NULL AS text") + self._part_cols()
         join = " LEFT JOIN ix.att_text t ON t.blob = a.blob" if self.has_ix else ""
         r = self.conn.execute(f"SELECT a.filename, a.item_id, a.embedded_item_id, a.blob, a.note AS att_note{cols} "
                               f"FROM attachments a{join} WHERE a.id = ?", (ids[0],)).fetchone()
@@ -2938,7 +2997,10 @@ class Mailbox:
         text = r["text"]
         if r["is_tracker"]:
             text = "\n".join(units._tracker_lines(text))
-        chunks = _chunks(self.mask(text), room or max(400, self.room() - 300))      # masked whole, then cut
+        text, hold = self.mask(text), room or max(400, self.room() - 300)      # masked whole, then cut
+        if not room and self.size.steps > _FREE_STEPS and len(text) > hold:     # in parts anyway: room in each for what stands beside it
+            hold -= BESIDE_CHARS
+        chunks = _chunks(text, hold)
         cut = len(chunks) if room else 0
         if part > len(chunks):
             parts = f"{len(chunks)} part{'s' if len(chunks) != 1 else ''}"
@@ -2967,6 +3029,10 @@ class Mailbox:
         else:
             self.files_read.add(ids[0])
         tail += beside
+        if part == 1 and self.size.steps > _FREE_STEPS:
+            tail += self._with_its_email(int(r["item_id"]), chunks[0], COVER_CHARS // 3 if room or len(chunks) == 1 and hold - len(text) < BESIDE_CHARS else COVER_CHARS,
+                                         bool(r["is_resume"]))
+            tail += _two_orders(chunks[0])
         came = self._came_before([ids[0]]).get(ids[0]) if self.size.steps > _FREE_STEPS else None
         if came:
             in_part += f"[{'not new: this file' if came[2] else 'a file of this name'} first came {came[0]} in #{came[1]}]\n"
@@ -2984,6 +3050,57 @@ class Mailbox:
                 tail += f"\n[{sums}]"
         unread = self._unread_matches(ids[0], r["blob"], int(r["item_id"])) if more else ""
         return f"{head_}:\n{in_part}{chunks[part - 1]}{tail}" + (f"\n{unread}" if unread else "")
+
+    def _with_its_email(self, item: int, text: str, most: int, skills: bool = False) -> str:
+        """What stands beside a file and not in it: the own words of the email that brought it ("Kit and Christopher are one person", "please
+        use this one instead"), and the newer emails that name something in it, since a list knows nothing of what came after it. Both were
+        missed by answers read off the file alone. skills: a resume, whose codes name what thousands know ("EC2")."""
+        r = self.conn.execute("SELECT * FROM items WHERE id = ?", (item,)).fetchone()
+        if r is None:
+            return ""
+        out = ""
+        if item not in self.texts:
+            own = _GOODBYE.sub("", " ".join(self._own_piece(r, [], most).split()))
+            if len(own) >= 12 and not own.startswith("(no words of its own"):
+                out = f'\n[The email it came with, #{item} {self._day(r["date"])}, says: "{own}"]'
+        newer = [] if skills else self._newer_about(str(r["date"] or ""), item, text, 8 if most == COVER_CHARS else 3)
+        if newer:
+            out += (f"\nNewer emails name things that stand in this file, which is of {self._day(r['date'])} and cannot know of them: {'; '.join(newer)}")
+            note = ("A file is as of the day it was sent. Where the question asks how things stand (open, paid, done, still there), read the newer emails "
+                    "named under it before you answer.")
+            if note not in self.app:
+                self.app.append(note)
+        return out
+
+    def _newer_about(self, day: str, item: int, text: str, most: int) -> list[str]:
+        """The newest emails after `day` whose own words name a code or a number that stands in a file's text."""
+        found: dict[int, list] = {}
+        codes = _codes_in(text, strict=True)[:NEWER_CODES]
+        after = dict(self.conn.execute("SELECT id, date FROM items WHERE date > ?", (day,)).fetchall()) if codes else {}
+        after.pop(item, None)
+        end = time.monotonic() + NEWER_SECONDS
+        for code in codes:
+            if time.monotonic() > end:
+                log.info("newer emails about a file: stopped after %.1f s", NEWER_SECONDS)
+                break
+            try:
+                hits = [i for (i,) in self.conn.execute("SELECT rowid FROM fts WHERE fts MATCH ? LIMIT 5000", (closest._quoted(code),)) if i in after]
+            except sqlite3.Error:
+                continue
+            if len(hits) > NEWER_TOO_MANY:              # a word of every second email
+                continue
+            for i in sorted(hits, key=lambda i: (str(after[i]), i), reverse=True)[:3]:
+                if i in found:
+                    found[i][1].append(code)
+                    continue
+                r = self.conn.execute(f"SELECT i.* FROM items i WHERE i.id = ? AND {mails._BASE}", (i,)).fetchone()
+                if r is not None and re.search(r"(?<!\w)" + re.escape(code) + r"(?!\w)",
+                                               f"{r['subject'] or ''}\n{textutil.split_quoted(self._start(r)[:OWN_CHARS])[0]}", re.I):
+                    found[i] = [r, [code]]
+                    break                               # the newest that says it itself
+        best = sorted(found.values(), key=lambda x: (str(x[0]["date"]), x[0]["id"]), reverse=True)[:most]
+        self.ids.update(r["id"] for r, _codes in best)
+        return [f"#{r['id']} {self._day(r['date'])} {prompts.quoted(self.mask(r['subject'] or ''), 60)} ({', '.join(map(self.mask, codes[:4]))})" for r, codes in best]
 
     def _rows_not_in_text(self, att_id: int, blob: str, status: str | None, told: bool = False) -> str:
         """What a spreadsheet holds that its text does not show (hidden sheets, rows past what one text keeps), and where it is read:
@@ -9396,6 +9513,9 @@ def _look_first_or_again(steps: list[dict], box: Mailbox, answer: str, seen: boo
     the answer's words: with nothing looked up it said "no email mentions it" of an email that does (2 of 20 real
     questions, 2026-12-24), and an answer that names no email is most often "not found" after one search."""
     draft = f"Your answer so far:\n<<<\n{prompts.fenced_text(answer, 1500)}\n>>>\n"
+    if seen and (left := _not_used(steps, said, answer)):
+        return (draft + f"The message says {', '.join(prompts.quoted(x, 60) for x in left[:4])}, and no lookup used it and no RESULT holds it. If it names what the question is "
+                "about, look with it and answer for it alone. If it is something else, or nothing holds it, send the answer again and say so.")
     # it places a table, chart or file saved before, or a tool that reads for itself ran (or said why it cannot)
     if "[[" in answer or _reads_for_itself(steps):
         return ""
@@ -9414,6 +9534,16 @@ def _look_first_or_again(steps: list[dict], box: Mailbox, answer: str, seen: boo
             "number of emails a RESULT gives needs none). If it says something was not found, look more before saying "
             "so: " + (f"open the likely ones of {_ids(unread)}, not opened yet, and " if unread else "") +
             "search again with other words (the name alone, another word for the same thing), then answer.")
+
+
+def _not_used(steps: list[dict], said: str, answer: str) -> list[str]:
+    """The codes and quoted words of a question that stand in no call, no RESULT and not in the answer: "6D how many people enquired"
+    was answered for every flat."""
+    codes = codes_of(said)
+    if not codes:
+        return []
+    held = textutil.fold(" ".join([answer, *(f"{json.dumps(s.get('action') or {}, ensure_ascii=False)} {_evidence(s)}" for s in steps)]))
+    return [c for c in codes if textutil.fold(c) not in held and re.sub(r"[\W_]+", "", textutil.fold(c)) not in re.sub(r"[\W_]+", "", held)]
 
 
 def _look_first(head_text: str) -> str:

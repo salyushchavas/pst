@@ -2345,10 +2345,16 @@ def _repeat_warning(conn: sqlite3.Connection, query: str) -> str:
         return ("\nWARNING: a sum over sheet_cells adds a sheet's own total cells to the values they total, and every copy "
                 "of a file that was sent again: it is too high. Read one file (read_file) and take the total it states, "
                 "or sum one column over sheet_records.")
-    if re.search(r"\bcount\s*\(", query, re.I) and re.search(r"\bsubject\b[^=<>]{0,12}\bLIKE\s*'%", query, re.I) and not \
+    counts, one_word = re.search(r"\bcount\s*\(", query, re.I), ""
+    if counts and re.search(r"\bemails\b", query, re.I) and re.search(r"\b(?:subject|body)\b[^=<>]{0,12}\bLIKE\s*'%", query, re.I):
+        one_word = ("\nWARNING: LIKE counts only the emails that write it this way. People say one thing in many words: see first how they say it "
+                    "(search or list_emails with the question's own words), then count those.")
+    if counts and re.search(r"\bsubject\b[^=<>]{0,12}\bLIKE\s*'%", query, re.I) and not \
             re.search(r"'(?:re|fwd?):", query, re.I):
         return ("\nWARNING: subject LIKE '%…%' counts replies and forwards of those emails too (Re:, Fw:), and our own: the count "
-                "tool with the same words says how many of them are.")
+                "tool with the same words says how many of them are." + one_word)
+    if one_word:
+        return one_word
     halves = _column_twice(conn, query) if re.search(r"\b(?:sum|total|avg)\s*\(", query, re.I) else ""
     if halves:
         return halves
