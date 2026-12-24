@@ -177,6 +177,11 @@ ASK_CODE = os.environ.get("PSTV_ASK_CODE", "")
 # What this office means by its own words (who a client is, whose a personal address is), in plain sentences written by
 # the site's owner. Given to the AI with every question; the program itself knows no business.
 ASK_TERMS = " ".join(os.environ.get("PSTV_ASK_TERMS", "").replace("<<<", "").replace(">>>", "").split())[:1500]
+# How hard the AI thinks at each step of a question (low, medium or high) on a paid plan. low was right far less often
+# with a search like this one (9.5% against 23.7% at medium for this model, arxiv.org/abs/2508.06600).
+ASK_EFFORT = os.environ.get("PSTV_ASK_EFFORT", "medium").strip().lower()
+if ASK_EFFORT not in ("low", "medium", "high"):
+    ASK_EFFORT = "medium"
 # When the AI cannot tell what list the user wants, it asks in the chat before the mailbox is read for it (askbrief).
 # 0: it never asks, and reads what it takes to be meant.
 ASK_CONFIRM = os.environ.get("PSTV_ASK_CONFIRM", "1").strip() not in ("0", "false", "no")

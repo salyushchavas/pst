@@ -1130,3 +1130,37 @@ These are searches, not answers: in real use the AI may search again. How much b
 - **Plurals had under-counted** on the real mailbox: "resumes" found 16 emails and "resume" 1,049; now 1,048 and 1,049.
 - **Speed.** Long HTML emails are read about twice as fast (68 s to 30 s of processor time for all of them), with the same text for every email.
 - **Not yet seen live:** how the real AI uses the closest emails, and when it chooses to remember something.
+
+## Whole answers, checked against the truth (2026-12-24, $0.99 of AI)
+
+The owner: "u r showing fake answers like every time u shown 90 percent 100 percent correct, while i started using full of bugs, improper
+answers; people use multiple inputs with different words, similar meanings too, test like that way". They were right: the 97% above is the
+first search alone. Since then **only whole answers by the real AI count as accuracy.**
+
+**How it is tested now.** 15 everyday needs on a real mailbox, each asked in full sentences and in short words with typing mistakes. Two
+checkers worked out the true answers by hand, apart from each other, and agree on all 15. An answer is right only when every fact asked for is right.
+
+| | Before | After |
+|---|---|---|
+| Short wording, the 11 needs finished in both runs | 5 right | 9 right |
+| Short wording, all 14 finished after | not asked | 10 right |
+| Both wordings, before the changes | 11 of 24 | **not measured yet** |
+| Public email test (Enron) | 13 of 19 | **not measured yet** |
+
+It is one run on one mailbox, so a few answers can go the other way next time. The four wrong ones and one unfinished:
+
+- A bill rate: two sheets give two rates, and the AI took the newest. Rows that do not agree are now pointed out. Asked again: right.
+- The hours of a month: a timesheet printed in two halves, sent ten times. Asked again after a first fix: still wrong. After a second
+  fix the test money was used up. **Open.**
+- Whether a payment came: 128 emails of one thread. The deciding email is now among those shown. **Not asked again.**
+- Everyone followed up with: the AI listed the vendors' contacts, not the people. **Open.**
+- Two payroll files compared: unfinished, because SQL did not know the files' numbers. Fixed. **Not asked again.**
+
+**Found on the way:** 37 people had a wrong start date, because Excel had swapped day and month (how-it-works.md 7.2f).
+
+**Size.** 73,772 public emails in one mailbox: opened in 61 s, prepared for questions in 12.5 minutes (2.7 minutes of processor time, on a very
+busy computer), at most 494 MB of memory. A lookup takes 0.05 to 2.2 s. A spreadsheet row is found among 600,000 rows in 0.3 s.
+
+**What others reach.** [Vals Finance Agent](https://www.vals.ai/benchmarks/finance_agent): about 70% for the best.
+[Anthropic's own data questions](https://claude.com/blog/how-anthropic-enables-self-service-data-analytics-with-claude): about 95%, after people wrote down
+what each term means. Nobody reports 100%.

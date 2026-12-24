@@ -44,6 +44,7 @@ onto a column that still holds that value."""
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
 import json
@@ -2273,6 +2274,13 @@ def _sheet_notes(conn: sqlite3.Connection, query: str) -> list[str]:
 def _repeat_warning(conn: sqlite3.Connection, query: str) -> str:
     """A line for a count or sum over sheet_rows when some data row is in two files (a file sent again): those
     rows are counted once per file; sheet_records holds each once. "" otherwise (or when it cannot be told)."""
+    if re.search(r"\bsheet_cells\b", query, re.I) and re.search(r"\bsum\s*\(", query, re.I):
+        return ("\nWARNING: a sum over sheet_cells adds a sheet's own total cells to the values they total, and every copy "
+                "of a file that was sent again: it is too high. Read one file (read_file) and take the total it states, "
+                "or sum one column over sheet_records.")
+    halves = _column_twice(conn, query) if re.search(r"\b(?:sum|total|avg)\s*\(", query, re.I) else ""
+    if halves:
+        return halves
     if not (re.search(r"\bsheet_rows\b", query, re.I) and _AGGREGATE.search(query)):
         return ""
     try:
@@ -2288,7 +2296,62 @@ def _repeat_warning(conn: sqlite3.Connection, query: str) -> str:
             "row once, from the newest file) unless every copy is wanted.")
 
 
+_FILE_IS = re.compile(r"(\bfile_id\s*(?:==?|!=|<>)\s*)'?@?(\d{1,9})'?(?![\w.'])", re.I)
+_FILE_IN = re.compile(r"(\bfile_id\s+(?:NOT\s+)?IN\s*\()((?:\s*'?@?\d{1,9}'?\s*,?)+)(\))", re.I)
+
+
+def _file_numbers(ws: Workspace, query: str) -> str:
+    """The query with a file's number as every RESULT writes it (@15684) put as the id the views have: "file_id = 15684" kept
+    no row, and the AI asked four more times. A number that is no attachment's stays."""
+    if not (_FILE_IS.search(query) or _FILE_IN.search(query)):
+        return query
+
+    numbers = {n for m in _FILE_IS.finditer(query) for n in [m.group(2)]}
+    numbers |= {n for m in _FILE_IN.finditer(query) for n in re.findall(r"\d+", m.group(2))}
+    try:
+        with contextlib.closing(sqlite3.connect(indexdb.ro_uri(ws.session_dir / "mail.db"), uri=True)) as mail:
+            ids = {str(i): "'" + str(b).replace("'", "''") + "'" for i, b in mail.execute(
+                "SELECT id, blob FROM attachments WHERE id IN (SELECT value FROM json_each(?)) AND blob <> ''",
+                (json.dumps([int(n) for n in numbers]),))}
+    except sqlite3.Error:
+        return query
+
+    def one(m: re.Match) -> str:
+        return ids.get(m.group("n"), m.group(0))
+
+    literal = re.compile(r"'?@?(?P<n>\d{1,9})'?")
+    query = _FILE_IS.sub(lambda m: m.group(1) + literal.sub(one, m.group(0)[len(m.group(1)):]), query)
+    return _FILE_IN.sub(lambda m: m.group(1) + literal.sub(one, m.group(2)) + m.group(3), query)
+
+
+_FILE_NAMED = re.compile(r"\bfile_name\s*(=|\bLIKE\b)\s*'((?:[^']|'')+)'", re.I)
 _CELL_NAME = re.compile(r"\bcell\s*\(\s*[^,()]+,\s*[^,()]+,\s*'((?:[^']|'')+)'\s*\)", re.I)
+
+
+def _column_twice(conn: sqlite3.Connection, query: str) -> str:
+    """A line for a sum over cell(cells, header, 'Hours') when a sheet of the files asked about has that column twice (days
+    1-15 and 16-31 printed side by side, each with its own total row): the sum was half the month, or twice it."""
+    names = {re.sub(r"[\W_]+", "", m.group(1).casefold()): m.group(1) for m in _CELL_NAME.finditer(query)}
+    files = re.findall(r"'([0-9a-f]{40,64})'", query)
+    held: dict[tuple, int] = {}
+    try:
+        for m in _FILE_NAMED.finditer(query) if names else ():      # files picked by their name
+            files += [r[0] for r in conn.execute(f"SELECT blob FROM ix.att_text WHERE filename {m.group(1)} ? LIMIT 200",
+                                                 (m.group(2).replace("''", "'"),))]
+        if not names or not files:          # over all files a few such sheets say nothing about this sum
+            return ""
+        for blob, tab, header in conn.execute("SELECT blob, tab, header FROM ix.sheet_tables WHERE blob IN "
+                                              "(SELECT value FROM json_each(?))", (json.dumps(files),)):
+            for h in json.loads(header or "[]"):
+                h = re.sub(r"[\W_]+", "", str(h or "").casefold())
+                if h in names:
+                    held[blob, tab, h] = held.get((blob, tab, h), 0) + 1
+    except (sqlite3.Error, ValueError):
+        return ""
+    twice = next((names[h] for (_b, _t, h), n in held.items() if n > 1), "")
+    return (f"\nWARNING: one sheet of these files has the column '{twice}' more than once (one table printed in parts next "
+            "to each other, often with a total row under each): this sum can leave parts out or add totals to what they "
+            "total. Read one of the files (read_file) and take the total it states for all of it.") if twice else ""
 
 
 def _column_hint(conn: sqlite3.Connection, query: str) -> str:
@@ -2346,6 +2409,7 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
     try:
         clock.__enter__()
         try:
+            query = _file_numbers(ws, query)
             cur = conn.execute(query)
         except (sqlite3.Error, sqlite3.Warning) as exc:
             text = hide(_error_text(exc, guard, seconds))

@@ -21,11 +21,12 @@ import logging
 import math
 import re
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
-from . import askbrief, askwork, classify, closest, config, doctext, funnel, indexdb, llm, mails, prompts, search, textutil, units
+from . import askbrief, askwork, classify, closest, config, doctext, funnel, indexdb, llm, mails, prompts, rowfind, search, sheetdates, textutil, units
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
 from .files import _EXTS as _FILE_EXTS
 from .llm import estimate_tokens
@@ -178,6 +179,14 @@ _QUERY_RULES = re.sub(r"Join a thing's\s+words with OR:.*?submission OR submitte
 _QUERY_RULES = re.sub(r"news of a start may\s+come weeks\s+before it\.", "news of an event may come before it.",
                       _QUERY_RULES, flags=re.S)
 
+# the paid plans' three searches in place of the free plan's one with its switches (_lookup_functions)
+_THREE_SEARCHES = (
+    ('- The first, last, latest or current status: search with order oldest or newest; its first row is the answer.\n',
+     '- The first, last, latest or current status: by_date. Its first row is the newest email, not always the newest\n  thing (a reminder names an older invoice): compare the numbers and dates the rows state.\n'),
+    ('A list of what subject lines name (submissions, requirements): search with brief true.\n',
+     'A list of what subject lines name (submissions, requirements,\n  everyone some matter is about): list_emails, which also gives every subject of the whole result.\n'),
+)
+
 SYSTEM_FULL = f"""\
 You are a general-purpose assistant over the user's whole dataset: their mailbox (emails, attachments,
 spreadsheets, documents) as the app has indexed it. Answer anything: questions, calculations, tables, charts,
@@ -186,8 +195,15 @@ a step; the next message shows its RESULT. When you can answer, reply with the a
 ask whether to look something up. Ids: the numbers after # (emails) or @ (attachments).
 
 Tools (you decide which, in any order, as the request needs):
-- Find and read: search, count, read, thread, files, read_file. read_all reads every email a query finds (with its
-  attachments) for one instruction and returns notes: summaries, timelines, reasoning over everything in scope.
+- Find and read: search (the best matches, and spreadsheet rows that hold the words), by_date, list_emails, count,
+  read, thread, files, read_file. read_all reads every email a query finds (with its attachments) for one
+  instruction and returns notes: summaries, timelines, reasoning over everything in scope.
+- The facts of one person, company or thing (a rate, a date, a status, an amount): search, then read what it names;
+  never collect. Before saying something is not there, search again in other words (fewer, or joined with OR).
+- The first, last, latest or current status: by_date. Its first row is the newest email, not always the newest thing
+  (a reminder names an older invoice): compare the numbers and dates the rows state, and open the one you answer from.
+- Everyone or everything that subject lines name (people chased, submissions, requirements): list_emails, which gives
+  every subject of the whole result; use other words for the same matter too, and list each name once.
 - Numbers come from code, never from you: sql (one read-only SELECT or WITH over the dataset views and this chat's
   saved results) or python (code over saved results, in a sandbox). Never add up more than a few values by hand.
   Never invent an input; when the data does not hold a value, say so. Keep revenue, invoiced, paid, profit and
@@ -261,7 +277,10 @@ def system(size: Sizes) -> str:
         return with_terms(SYSTEM_FULL)
     if size.steps <= _FREE_STEPS:
         return SYSTEM               # its small requests have no room for more
-    return with_terms(SYSTEM.replace(_PAID_AT, _PAID_LOOKING_UP + _PAID_AT, 1))
+    text = SYSTEM
+    for one, three in _THREE_SEARCHES:
+        text = text.replace(one, three, 1)
+    return with_terms(text.replace(_PAID_AT, _PAID_LOOKING_UP + _PAID_AT, 1))
 
 
 TERMS_HEAD = ("OFFICE TERMS (written by this site's owner: what this office means by its words. Read questions and data by "
@@ -303,9 +322,9 @@ def functions(size: Sizes | None = None) -> tuple:
     tools after them. The answer is the reply's text: a long answer packed into a call's JSON is what gpt-oss most
     often breaks."""
     if size is not None and full_tools(size):
-        looks = _lookup_functions()
+        looks = _lookup_functions(three=True)
         return looks[:-1] + _work_functions() + looks[-1:]       # show_emails, which ends the lookup, stays last
-    return _lookup_functions()
+    return _lookup_functions(three=size is not None and size.steps > _FREE_STEPS)
 
 
 def _fn(name: str, desc: str, props: dict, required: list[str]) -> dict:
@@ -327,7 +346,8 @@ def _work_functions() -> tuple:
                       "dicts, save_table(name, rows) saves a result, chart(spec) draws one; print what you need. "
                       "Standard library only.", {"code": text, "inputs": names}, ["code"]),
         _fn("collect", "Every record of one kind, from every spreadsheet row and every matching email, with "
-                       "evidence, saved as a result. what: one record in words, with the condition the user set "
+                       "evidence, saved as a result: for lists, never for facts of one person or thing (search and read "
+                       "those). what: one record in words, with the condition the user set "
                        "(\"a customer who paid\", not \"payment record\"); fields: the columns, in order, each "
                        "named as exactly as the user means it (\"Start date\", not \"Date\"; \"Invoice total\", "
                        "not \"Amount\"): tables' columns are matched to these names; "
@@ -381,7 +401,7 @@ def _work_functions() -> tuple:
     )
 
 
-def _lookup_functions() -> tuple:
+def _lookup_functions(three: bool = False) -> tuple:
     def fn(name: str, desc: str, props: dict, required: list[str]) -> dict:
         # no "additionalProperties": false (seven times 29 characters of a request with little room): a key the
         # model adds is left out when the call is read (_normal), never refused by the service as a bad call
@@ -393,10 +413,24 @@ def _lookup_functions() -> tuple:
     many = {"type": "array", "items": {"type": "integer"}}
     one = {"type": "integer"}
     page = {"type": "integer"}
-    return (
+    # no switches on a paid plan: gpt-oss fills in every optional one it sees ("order": "oldest", "brief": true in 28 of
+    # 32 real searches, 2026-12-24), so it read the oldest subject lines where it wanted the best matches. The free plan
+    # keeps the one function: its requests have no room for three
+    searches = (
+        fn("search", "Find emails: how many match, the most relevant first, with the words around what was found.",
+           {"query": query, "page": page}, ["query"]),
+        fn("by_date", "The newest (or oldest) emails a query finds, in date order.",
+           {"query": query, "first": {"type": "string", "enum": ["newest", "oldest"]}, "page": page},
+           ["query", "first"]),
+        fn("list_emails", "Every email a query finds, one short line each (date, who, subject).",
+           {"query": query, "page": page}, ["query"]),
+    ) if three else (
         fn("search", "Find emails: how many match, and one page of them.",
            {"query": query, "order": {"type": ["string", "null"], "enum": [*ORDERS, None]}, "page": page,
             "brief": {"type": "boolean"}}, ["query"]),
+    )
+    return (
+        *searches,
         fn("count", "Exact counts of emails a query finds: a total, or grouped.",
            {"query": query, "group_by": {"type": ["string", "null"], "enum": [*GROUPS, None]},
             "then_by": {"type": ["string", "null"], "enum": [*SERIES, None]}}, ["query"]),
@@ -682,6 +716,16 @@ class BadCall(ValueError):
 
 # Filters read before the search box reads the rest of a query (Mailbox._filters)
 _TERM = re.compile(r'(-?)(?:([A-Za-z][A-Za-z_]*):)?(?:"([^"]*)"|(\S+))')
+LONG_ROWS, LONG_CHARS = 8, 620      # the first rows of a search show this much of their email, around its words
+_PICTURE_LINK = re.compile(r"<https?://[^>\s]{20,}>")     # "Logo <https://…/x.png>": left out of a row's snippet
+# "RE2:- ", "[EXTERNAL EMAIL] Fwd: ": the same matter asked again, for the overview of a list's subjects
+_RESENT = re.compile(r"^(?:\s*(?:\[[^\]]{0,12}\bexternal\b[^\]]{0,20}\]|(?:re|fwd?|aw)\s*\d{0,2}\s*[:\-]+))+\s*", re.I)
+OWN_LOOK = 200              # of the newest emails, how many are looked through for the words in their own text
+OWN_CHARS = 6_000           # … and how much of each
+KEPT_BODIES = 60            # emails' texts kept at hand
+SPREAD = 200                # of the most relevant emails, how many are spread over their conversations
+SUBJECT_CHARS = 14_000      # the subjects of a whole list, under its first page
+SMALL_SEARCH = 8    # a search that finds no more: the ones not opened are named when one of them is read
 FEW = 3         # a search that finds no more than this also shows the emails closest to it
 _DAY_FIELDS = ("after", "since", "newer", "before", "older", "until", "on", "date", "day", "month", "year",
                "newer_than", "older_than")
@@ -863,6 +907,15 @@ class Mailbox:
         self.has_ix = any(r[1] == "ix" for r in conn.execute("PRAGMA database_list"))
         self.sent = mails._sent_sql(conn)
         mails._day_function(conn)
+        self._dates: sheetdates.Told | None = None
+        self._dates_told = False
+        self._collect_told = False
+        self._rows_beside = 0
+        self._names: dict[str, bool] = {}   # a word of the question or a search -> it names a record of the sheets
+        self.said = ""                      # the user's own words of this question
+        self._bodies: dict[int, str] = {}   # emails' texts read a moment ago (_whole)
+        self._own: list[str] | None = None
+        self._last_found: list[int] = []    # the emails of the last search when it found only a few
         self.ids: set[int] = set()          # emails shown in a result (an answer may cite only these)
         self.atts: set[int] = set()         # attachments shown
         self.opened: list[int] = []         # emails read (read, an attached email, the email a file read came
@@ -990,13 +1043,13 @@ class Mailbox:
 
     def _own_domains(self) -> list[str]:
         """Our company's email domain; none for an owner on free mail (gmail.com is everyone's)."""
-        if not self.has_ix:
-            return []
-        try:
-            domain = str(indexdb.owner(self.conn).get("domain") or "").lower()
-        except sqlite3.Error:
-            return []
-        return [domain] if domain and not classify.is_public_domain(domain) else []
+        if self._own is None:
+            try:
+                domain = str(indexdb.owner(self.conn).get("domain") or "").lower() if self.has_ix else ""
+            except sqlite3.Error:
+                domain = ""
+            self._own = [domain] if domain and not classify.is_public_domain(domain) else []
+        return self._own
 
     # ---- what a query finds
     def _where(self, query: str, *, match: bool = True) -> tuple[str, list, search.Query | None]:
@@ -1278,6 +1331,28 @@ class Mailbox:
             parts.append(f"“{snippet}”")
         return " | ".join(parts)
 
+    def _places(self, r, words: list[str], chars: int) -> str:
+        """The pieces of an email that hold the most different words of a query, in the email's order: what it says of
+        them all, where a snippet around the first word found shows one ("Mike Swartz", never whom he represents)."""
+        own, quoted = textutil.split_quoted(self._whole(r))
+        left = [w for w in dict.fromkeys(w.lower() for w in words) if len(w) > 1][:8]
+        out: list[str] = []
+        for text, mark in ((own, ""), (quoted, "[quoted earlier text] ")):
+            at = sorted((m.start(), w) for w in left for m in itertools.islice(
+                re.finditer(r"(?<!\w)" + re.escape(w), text, re.I), 60))
+            width, picked = max(200, chars // 2), []
+            while at and left and len(out) + len(picked) < 3:
+                best = max(range(len(at)), key=lambda k: (len({w for p, w in at[k:k + 40] if p - at[k][0] < width and
+                                                               w in left}), -k))
+                near = {w for p, w in at[best:best + 40] if p - at[best][0] < width}
+                if not near & set(left):
+                    break
+                picked.append(at[best])
+                left = [w for w in left if w not in near]
+            n = max(1, len(picked) + len(out))
+            out += [p for pos, w in sorted(picked) if (p := self._piece(text, w, chars // n, pos)) and (p := mark + p)]
+        return " ".join(out)
+
     def _snippet(self, r, hit: str = "", chars: int = 220) -> str:
         """A short piece of the email's own text: around the first word the search found, else its start. A reply's
         quoted original (or a forward's) is the email it replies to, never what this one says: a snippet from it,
@@ -1289,25 +1364,25 @@ class Mailbox:
         found = (lambda t: bool(hit) and re.search(r"(?<!\w)" + re.escape(hit), t, re.I) is not None)
         own, quoted = textutil.split_quoted(start)
         if not own.strip() or not quoted.strip() or not (not hit or found(own) or found(quoted[:-900])):
-            own, quoted = textutil.split_quoted(_body(r))
+            own, quoted = textutil.split_quoted(self._whole(r))
         if quoted.strip() and (not own.strip() or (found(quoted) and not found(own))):
             piece = self._piece(quoted, hit, chars - 22)
             return f"[quoted earlier text] {piece}" if piece else ""
         return self._piece(own, hit, chars)
 
-    def _piece(self, text: str, hit: str, chars: int) -> str:
-        """A piece of `text` around `hit` (else its start), cut out of text masked with room on both sides, so an ID
+    def _piece(self, text: str, hit: str, chars: int, start: int = 0) -> str:
+        """A piece of `text` around `hit` (the first from `start`, else its start), cut out of text masked with room on both sides, so an ID
         number is never parted from its label ("SSN: 512…", "Date of birth") before the masker sees it."""
         pos = 0
         if hit:
-            m = re.search(r"(?<!\w)" + re.escape(hit), text, re.I)
+            m = re.compile(r"(?<!\w)" + re.escape(hit), re.I).search(text, start)
             pos = m.start() if m else 0
         lo = max(0, pos - 800)
-        window = self.mask(text[lo:pos + 800])
+        window = self.mask(_PICTURE_LINK.sub(lambda m: " " * len(m.group(0)), text[lo:pos + 800]))
         at = 0
         if pos:
             # never from near the window's own cut edge, where a number may be cut in half (unmasked)
-            edge = 200 if lo else 0
+            edge = (max(200, pos - lo - 200) if start else 200) if lo else 0
             m = re.compile(r"(?<!\w)" + re.escape(hit), re.I).search(window, edge)
             if m is None:                       # the word itself was masked (a search for the number): the start
                 lo, window = 0, self.mask(text[:1600])
@@ -1330,7 +1405,10 @@ class Mailbox:
         room = self.room() - 160
         fixed = sum(len(ln) + 6 for ln in lines) + len(first_line(len(lines)))
         share = min(220, _share([len(s) for s in snips], room - fixed)) if any(snips) else 0
-        rows = [ln + (f" | “{_cut(s, share)}”" if s and share >= 40 else "") for ln, s in zip(lines, snips)]
+        longer = [k for k, s in enumerate(snips) if len(s) > 220]       # the first rows', where the room holds them
+        more = (room - fixed - sum(min(len(s), share) for s in snips)) // max(1, len(longer)) if share == 220 else 0
+        rows = [ln + (f" | “{_cut(s, share + max(0, more - 4) if k in longer else share)}”" if s and (share >= 40 or len(s) <= share) else "")
+                for k, (ln, s) in enumerate(zip(lines, snips))]
         keep = len(rows)
         while keep > 1 and len(first_line(keep)) + sum(len(r) + 1 for r in rows[:keep]) > room:
             keep -= 1
@@ -1348,8 +1426,11 @@ class Mailbox:
         n = 6 if self.size.email_chars < 3000 else 20      # each list says how many more it leaves out
         if max(len(to), len(cc), len(bcc)) > n and _CUT_LIST not in self.app:
             self.app.append(_CUT_LIST)          # and how to see the rest
+        # "the vendor keeps a share" from our own accounts desk is about whom they write to, never us: said by the address
+        ours = (r["sender_email"] or "").rpartition("@")[2].lower() in self._own_domains()
         head_ = [f"#{r['id']}", self._when(r["date"]),
-                 f"From: {_person(r['sender_name'], r['sender_email'])}", f"To: {_few(to, n) or '(none)'}"]
+                 f"From: {_person(r['sender_name'], r['sender_email'])}" + (" (our side)" if ours else ""),
+                 f"To: {_few(to, n) or '(none)'}"]
         if cc:
             head_.append(f"Cc: {_few(cc, n)}")
         if bcc:
@@ -1404,6 +1485,9 @@ class Mailbox:
             return ""
         notes = []
         for w in _names_searched(query)[:4]:
+            # "vendor": in many senders' names, and nobody's
+            if rowfind.column_word(self.conn, w.casefold()) or rowfind.ordinary(self.conn, w.casefold()):
+                continue
             names: dict[str, str] = {}
             firms: dict[str, dict[str, str]] = {}      # a full name -> its people, one a company (domain)
             for e in funnel.resolve_person(self.conn, w):
@@ -1522,8 +1606,19 @@ class Mailbox:
             for p in [p for p in parts if leave and p.sql]:
                 parts.remove(p)
                 base, args = f"{base} AND ({p.sql[0]})", [*args, *p.sql[1]]
-            found = closest.find(self.conn, parts, base, args, files=self.has_ix, leave=frozenset(leave),
-                                 limit=max(3, min(limit, self.size.rows // 2)))
+            most = max(3, min(limit, self.size.rows // 2))
+            found = closest.find(self.conn, parts, base, args, files=self.has_ix, leave=frozenset(leave), limit=4 * most)
+            if self.has_ix:                 # two of a conversation at most, then the others of it
+                conv = dict(self.conn.execute("SELECT item_id, conv FROM ix.item_flags WHERE item_id IN (SELECT value FROM "
+                                              "json_each(?))", (json.dumps([f.id for f in found]),)).fetchall())
+                n: Counter = Counter()
+                late = []
+                for f in found:
+                    n[conv.get(f.id, f.id)] += 1
+                    if n[conv.get(f.id, f.id)] > 2:
+                        late.append(f.id)
+                found = sorted(found, key=lambda f: f.id in late)
+            found = found[:most]
         except (sqlite3.Error, search.SearchError) as e:
             log.info("closest emails not looked for (%s)", type(e).__name__)
             return ""
@@ -1571,7 +1666,7 @@ class Mailbox:
         self._short_period(query)
         self._in_attachments_only(query, parsed)
         if not total:
-            near = self._closest(query)
+            near = "\n".join(x for x in (self._closest(query), self._sheet_rows(query) if page == 1 else "") if x)
             if not near or _required_terms(query) == 1:     # one word: its other forms are searched with OR too
                 self._none_found(query)
             return self._mark(self._matched(0, query, "{n} emails match") + ("\n" + near if near else ""))
@@ -1596,14 +1691,23 @@ class Mailbox:
             # the search box's best match (whole words, then the words together, then a person's name, then bm25)
             order, oargs = search.rank_sql(self.conn, parsed, has_index=self.has_ix) if best else ("", [])
             rank = f"{order}, {by_date}" if best else by_date
-            rows = self.conn.execute(
-                f"SELECT {cols}, snippet(fts, 3, char(2), char(3), '', 6) AS hit FROM fts "
-                f"JOIN items i ON i.id = fts.rowid WHERE fts MATCH ? AND {plain} ORDER BY {rank} LIMIT ? OFFSET ?",
-                [parsed.match, *pargs, *oargs, per, (page - 1) * per]).fetchall()
+            spread = self._spread(parsed, plain, pargs, rank, oargs, per, page) if best else None
+            if spread is not None:
+                got = {r["id"]: r for r in self.conn.execute(
+                    f"SELECT {cols}, snippet(fts, 3, char(2), char(3), '', 6) AS hit FROM fts JOIN items i ON "
+                    "i.id = fts.rowid WHERE fts MATCH ? AND i.id IN (SELECT value FROM json_each(?))",
+                    [parsed.match, json.dumps(spread)])}
+                rows = [got[i] for i in spread if i in got]
+            else:
+                rows = self.conn.execute(
+                    f"SELECT {cols}, snippet(fts, 3, char(2), char(3), '', 6) AS hit FROM fts "
+                    f"JOIN items i ON i.id = fts.rowid WHERE fts MATCH ? AND {plain} ORDER BY {rank} LIMIT ? OFFSET ?",
+                    [parsed.match, *pargs, *oargs, per, (page - 1) * per]).fetchall()
         else:
             rows = self.conn.execute(f"SELECT {cols}, NULL AS hit FROM items i WHERE {where} ORDER BY {by_date} "
                                      f"LIMIT ? OFFSET ?", [*args, per, (page - 1) * per]).fetchall()
         ids = [r["id"] for r in rows]
+        self._last_found = ids if total <= SMALL_SEARCH else []
         first = (page - 1) * per + 1
 
         def first_line(n: int) -> str:
@@ -1616,13 +1720,193 @@ class Mailbox:
 
         if brief:
             text = self._fit_rows(first_line, self._brief_lines(rows, first_line), [""] * len(rows), ids)
+            if total > per and page == 1 and self.size.steps > _FREE_STEPS:
+                text += self._by_subject(where, args, total)
         else:
             recips, atts = self._recipients(ids), self._att_list(ids)
             text = self._fit_rows(first_line, [self._line(r, recips, atts) for r in rows],
-                                  [self._snippet(r, _hit(r["hit"])) for r in rows], ids)
+                                  _said_once(self._snippets(rows, parsed), ids), ids)
         note = self._namesakes(query)
+        if how != "the most relevant" and total > per and page == 1 and words and not brief:
+            shown = [*ids]
+            if how == "the newest":
+                text += self._newest_own(parsed, plain, pargs, cols, rows, shown)
+            text += self._best_of(parsed, plain, pargs, cols, shown)
+        elif best and page == 1:
+            if self.size.steps > _FREE_STEPS:
+                self.app.append(f"This page shows {len(rows)} of {total:,}. For everyone or everything of a kind it is not "
+                                "enough: list_emails with these words gives every subject of all of them in one step.")
+            text += self._best_of(parsed, plain, pargs, cols, ids, newest=True)
         near = self._closest(query, tuple(ids), FEW + 2) if few else ""
-        return self._mark("\n".join(x for x in (text, near, note) if x))
+        held = self._sheet_rows(query) if page == 1 and words and not brief else ""
+        return self._mark("\n".join(x for x in (text, near, held, note) if x))
+
+    def _by_subject(self, where: str, args: list, total: int) -> str:
+        """Under a list's first page: every subject of the WHOLE result once (replies and forwards with their first
+        email), so "everyone we wrote about X" is read off all 228 emails, not off the 60 of page 1."""
+        got: dict[str, list] = {}
+        for r in self.conn.execute(f"SELECT i.id, i.date, i.subject FROM items i WHERE {where} "
+                                   "ORDER BY i.date DESC, i.id DESC LIMIT 50000", args):
+            subject = " ".join(_RESENT.sub("", textutil.strip_subject_prefixes(r["subject"] or "")).split())
+            g = got.setdefault(textutil.norm_subject(subject), [subject or "(no subject)", 0, r["id"], r["date"], ""])
+            g[1] += 1
+            g[4] = r["date"]
+        if len(got) > 0.8 * total:
+            return ""                       # as many subjects as emails: the pages say as much
+        lines, room = [], SUBJECT_CHARS
+        for subject, n, newest, last, first in got.values():
+            a, b = self._when(first)[:10], self._when(last)[:10]
+            line = f"- {self.mask(subject)[:110]} ({n}, {a if a == b else f'{a} to {b}'}, newest #{newest})"
+            room -= len(line) + 1
+            if room < 0:
+                break
+            self.ids.add(newest)
+            lines.append(line)
+        left = len(got) - len(lines)
+        self.app.append("The subjects are of the whole result, not of this page: take a list of names or things from all of "
+                        "them, each once however it is written. " + (
+                            f"{left:,} subjects did not fit: narrow the query (dates, a sender) for them, or say so. "
+                            if left else "") + "Leave out those the question does not mean, and look for the same thing "
+                        "in other words too (list_emails again).")
+        return (f"\nEvery subject of all {total:,} emails ({len(got):,} different; how many emails, from when to when):\n"
+                + "\n".join(lines) + (f"\n… and {left:,} more subjects" if left else ""))
+
+    def _sheet_rows(self, query: str) -> str:
+        """The spreadsheet rows that hold the query's plain words, one of each kind of table (rowfind): what a mailbox
+        knows of a person or an order is often a row, which no search of emails shows."""
+        if self.size.steps <= _FREE_STEPS or not self.has_ix:
+            return ""
+        said = [m.group(3) if m.group(3) is not None else m.group(4) or "" for m in _TERM.finditer(
+            search.fitted_query(_plain_query(query, self.named))) if not m.group(1) and not m.group(2)]
+        words = [t for x in said if x != "OR" for t in closest.tokens(x)]
+        if not self._named_in(words):           # "final notice vendor": every third row holds a word of it
+            return ""
+        try:
+            found = rowfind.find(self.conn, words)
+        except sqlite3.Error as e:
+            log.info("spreadsheet rows not looked for (%s)", type(e).__name__)
+            return ""
+        if not found:
+            return ""
+        self.ids.update(r.item for r in found)
+        self.atts.update(r.att for r in found)
+        self._rows_beside = max(r.beside for r in found)
+        self.app.append("Spreadsheet rows are part of the data: use their values with their columns' names, and cite the "
+                        "email of the file. They are whole rows: open a file only for what its row does not show; sql over "
+                        "sheet_records finds every row.")
+        differ = rowfind.differences(found, self.mask)
+        if differ:
+            self.app.append("The rows do not agree on everything (the RESULT's \"not the same in every row\"): never pick "
+                            "one value silently. A status or a balance is as the newest file has it; a rate, a name or a "
+                            "date that most rows give is the likelier one, and a value that stands alone may mean "
+                            "something else in its sheet (a share, another period). Say the other value too, and where "
+                            "it stands.")
+        low = " ".join(c for r in found for c in [*r.cells, *map(str, r.header)]).casefold()
+        lacks = [w for w in dict.fromkeys(words) if len(w) >= 4 and w.casefold() not in low]
+        return "\n".join(["Spreadsheet rows that hold it (one of each kind of table, from its newest file)" +
+                          (f"; none of them holds {', '.join(lacks[:6])}" if lacks else "") + ":",
+                          *rowfind.lines(found, self.mask, self._when), *differ])
+
+    def _snippets(self, rows, parsed) -> list[str]:
+        """What each row shows of its email: the first LONG_ROWS around every word of the query, the rest around one."""
+        words = re.findall(r'"([^"]+)"', parsed.match) if parsed is not None and parsed.match else []
+        wide = LONG_ROWS if words and self.size.steps > _FREE_STEPS else 0
+        out = []
+        for k, r in enumerate(rows):
+            hit = _hit(r["hit"])
+            out.append((self._places(r, words, LONG_CHARS) if k < wide and hit else "") or self._snippet(r, hit))
+        return out
+
+    def _spread(self, parsed, plain: str, pargs: list, rank: str, oargs: list, per: int, page: int) -> list[int] | None:
+        """The ids of a page of the most relevant emails, two of a conversation at most before the others of it: eight
+        replies of one thread filled a page and hid the one email that was asked for. Every email stays in the list
+        once; None on the free plan and past the first pages (as ranked)."""
+        if self.size.steps <= _FREE_STEPS or not self.has_ix or page * per > SPREAD:
+            return None
+        got = self.conn.execute(
+            f"SELECT i.id, f.conv FROM fts JOIN items i ON i.id = fts.rowid LEFT JOIN ix.item_flags f ON f.item_id = i.id "
+            f"WHERE fts MATCH ? AND {plain} ORDER BY {rank} LIMIT ?", [parsed.match, *pargs, *oargs, SPREAD]).fetchall()
+        n: dict = {}
+        first, rest = [], []
+        for i, conv in got:
+            n[conv] = n.get(conv, 0) + 1
+            (first if conv is None or n[conv] <= 2 else rest).append(i)
+        return (first + rest)[(page - 1) * per:page * per]
+
+    def _best_of(self, parsed, plain: str, pargs: list, cols: str, ids: list[int], newest: bool = False) -> str:
+        """Under a page in date order that does not hold every match: the most relevant ones that are not on it. Under
+        one by relevance the newest ones: "the latest invoice" was read off the most relevant, a year old."""
+        if self.size.steps <= _FREE_STEPS:
+            return ""
+        order, oargs = ("i.date DESC, i.id DESC", []) if newest else \
+            search.rank_sql(self.conn, parsed, has_index=self.has_ix)
+        rows = [r for r in self.conn.execute(
+            f"SELECT {cols}, snippet(fts, 3, char(2), char(3), '', 6) AS hit FROM fts JOIN items i ON i.id = fts.rowid "
+            f"WHERE fts MATCH ? AND {plain} ORDER BY {order}, i.date DESC LIMIT ?",
+            [parsed.match, *pargs, *oargs, OWN_LOOK if newest else 12]) if r["id"] not in ids]
+        if newest:
+            own = self._own_words(rows, parsed, 4)
+            rows = sorted({r["id"]: r for r in [*rows[:4 - min(2, len(own))], *own]}.values(),
+                          key=lambda r: (r["date"] or "", r["id"]), reverse=True)
+            return self._more_rows("The newest of them, not on this page:", rows[:6], parsed, {r["id"] for r in own})
+        return self._more_rows("The most relevant of them, not on this page:", rows[:5], parsed)
+
+    def _newest_own(self, parsed, plain: str, pargs: list, cols: str, page: list, shown: list[int]) -> str:
+        """Under a page of the newest emails that hold the words mostly in the older text they quote: the newest that
+        say them themselves. A thread goes on for a year under other names and carries every old email with it. Their ids
+        are added to `shown`."""
+        if self.size.steps <= _FREE_STEPS or 2 * len(self._own_words(page, parsed, len(page))) >= len(page):
+            return ""
+        ids = {r["id"] for r in page}
+        rows = [r for r in self.conn.execute(
+            f"SELECT {cols}, snippet(fts, 3, char(2), char(3), '', 6) AS hit FROM fts JOIN items i ON i.id = fts.rowid "
+            f"WHERE fts MATCH ? AND {plain} ORDER BY i.date DESC, i.id DESC LIMIT ?", [parsed.match, *pargs, OWN_LOOK])
+                if r["id"] not in ids]
+        own = self._own_words(rows, parsed, 5)
+        shown += [r["id"] for r in own]
+        if own:
+            self.app.append("Most emails of this page hold the words only in older text they quote: they are about something "
+                            "else by now. For the latest on what was asked, open the newest that say it themselves (listed "
+                            "after the page).")
+        return self._more_rows("The newest that say it themselves, not only in the older text they quote:", own, parsed,
+                               {r["id"] for r in own})
+
+    def _start(self, r) -> str:
+        return units.email_start(r, chars=2 * OWN_CHARS)[0] or self._whole(r)
+
+    def _whole(self, r) -> str:
+        """An email's text (_body), kept for a while: one search looks at a long thread three times."""
+        text = self._bodies.get(r["id"])
+        if text is None:
+            text = self._bodies[r["id"]] = _body(r)
+            if len(self._bodies) > KEPT_BODIES:
+                self._bodies.pop(next(iter(self._bodies)))
+        return text
+
+    def _own_words(self, rows, parsed, most: int) -> list:
+        """Of the rows, in their order, the first `most` whose subject or own text holds every plain word of the search."""
+        words = [w.casefold() for x in re.findall(r'"([^"]+)"', parsed.match or "") for w in x.split()]
+        every = any if " OR " in (parsed.match or "") else all
+        out = []
+        for r in rows:
+            if len(out) >= most:
+                break
+            said = (r["subject"] or "").casefold()
+            # what an email says itself stands at its start: a thread of a hundred quoted emails is not read to its end
+            if words and (every(w in said for w in words) or every(
+                    w in f"{said}\n{textutil.split_quoted(self._start(r)[:OWN_CHARS])[0]}".casefold() for w in words)):
+                out.append(r)
+        return out
+
+    def _more_rows(self, head: str, rows: list, parsed, own: set[int] = frozenset()) -> str:
+        """Rows under a page. Of an email in `own` its own first words are shown, whatever it quotes."""
+        if not rows:
+            return ""
+        snips = [self._snippet(r, "", 300) if r["id"] in own else x for r, x in zip(rows, self._snippets(rows, parsed))]
+        more = [r["id"] for r in rows]
+        recips, atts = self._recipients(more), self._att_list(more)
+        return "\n" + self._fit_rows(lambda n: head,
+                                     [self._line(r, recips, atts) for r in rows], snips, more)
 
     def _brief_rows(self) -> int:
         """The rows of a brief page: as many as the result's room holds at about 90 characters a row (27 on the
@@ -2042,7 +2326,36 @@ class Mailbox:
             notes.append(f"Not in any RESULT, so not opened: {_ids(unknown, mark='')}.")
         if len(found) < len(take):
             notes.append(f"Not in this mailbox: {_ids([i for i in take if i not in rows], mark='')}.")
+        if shown and self.size.steps > _FREE_STEPS:
+            notes += self._around(shown)
         return self._mark(self.fits("\n\n".join([text or "Those emails are not in this mailbox.", *notes])))
+
+    def _around(self, opened: list[int]) -> list[str]:
+        """After emails are opened: what stands around them and is not opened, so an answer is not made from the first
+        email that fits: the rest of each one's conversation (a later reply changes a status, an earlier one says who
+        "the vendor" is), and the other emails of a small search."""
+        out = []
+        if self.has_ix:
+            seen: set[str] = set()
+            for i in opened[:4]:
+                got = self.conn.execute("SELECT conv FROM ix.item_flags WHERE item_id = ?", (i,)).fetchone()
+                if not got or got[0] in seen:
+                    continue
+                seen.add(got[0])
+                rest = [(r[0], self._when(r[1])[:10]) for r in self.conn.execute(
+                    f"SELECT i.id, i.date FROM ix.item_flags f JOIN items i ON i.id = f.item_id WHERE f.conv = ? AND "
+                    f"{indexdb.eligible_sql('i')} ORDER BY i.date DESC, i.id DESC", (got[0],)) if r[0] not in self.texts]
+                if rest:
+                    self.ids.update(k for k, _ in rest[:6])
+                    out.append(f"Same conversation as #{i}, not opened: " + ", ".join(f"#{k} ({d})" for k, d in rest[:6]) +
+                               (f" and {len(rest) - 6} more" if len(rest) > 6 else "") + f" (thread #{i} shows it).")
+        near = [i for i in self._last_found if i not in self.texts]
+        if near:
+            out.append(f"Found by the same search, not opened: {_ids(near)}.")
+        if out:
+            self.app.append("Before answering: if what you opened does not itself state every part of the question, or a "
+                            "later email may have changed it, open those too.")
+        return out
 
     def thread(self, ids: list[int]) -> str:
         """The conversation an email belongs to (emails attached inside its emails too), oldest first. When it is
@@ -2121,10 +2434,21 @@ class Mailbox:
         st = (", t.status, t.is_resume, t.is_tracker" if self.has_ix else ", NULL AS status, 0 AS is_resume, "
                                                                           "0 AS is_tracker") + self._part_cols()
         rows = self.conn.execute(
-            f"""SELECT a.id, a.filename, a.ext, a.embedded_item_id, a.note AS att_note, i.id AS item_id, i.date,
+            f"""SELECT a.id, a.filename, a.ext, a.embedded_item_id, a.note AS att_note, i.id AS item_id, i.date, a.blob,
                 i.sender_name, i.sender_email{st} {base} ORDER BY i.date DESC, i.id DESC, a.position LIMIT ? OFFSET ?""",
             [*args, *more, per, (page - 1) * per]).fetchall()
         lines = []
+        # a file sent again with every reminder is one file: ten copies of a timesheet were added up
+        first_of: dict[str, int] = {}
+        if self.size.steps > _FREE_STEPS:
+            files_n = self.conn.execute(f"SELECT COUNT(DISTINCT coalesce(nullif(a.blob, ''), a.id)) {base}",
+                                        [*args, *more]).fetchone()[0]
+            if files_n < total and "different files" not in counted:
+                counted = (f"{counted[:-1]}, but only {files_n:,} different file{'s' if files_n != 1 else ''}: the same "
+                           "file was sent again (read or count each once).")
+            for r in rows:
+                if r["blob"]:
+                    first_of.setdefault(r["blob"], int(r["id"]))
         for r in rows:
             self._att_ids.setdefault(int(r["item_id"]), []).append(int(r["id"]))
             what = ("attached email: read_file opens it" if r["embedded_item_id"] else
@@ -2134,6 +2458,8 @@ class Mailbox:
                                          else "") if x)
             readable = f" ({part})" if part else "" if (r["status"] in doctext.OK_STATUSES) else \
                 (" (no text)" if r["status"] else "")
+            if first_of.get(r["blob"], r["id"]) != r["id"]:
+                readable += f" (the same file as @{first_of[r['blob']]})"
             lines.append(f"@{r['id']} | {self.mask(r['filename'] or 'file')[:100]} | {what}{readable} | "
                          f"in #{r['item_id']} {self._day(r['date'])} from "
                          f"{_person(r['sender_name'], r['sender_email'])}")
@@ -2197,6 +2523,11 @@ class Mailbox:
             if part < len(chunks) else "\n[the rest of this file was not read: it is not in this text]" \
             if in_part else ""
         self.files_read.add(ids[0])
+        twice = _side_by_side(chunks[part - 1]) if self.size.steps > _FREE_STEPS else ""
+        if twice:
+            self.app.append(f"In this file the columns {twice} stand more than once side by side: one table printed in "
+                            "parts next to each other. A total under one part is only that part's: the whole is all the "
+                            "parts together, or the one total the sheet states for all of it.")
         unread = self._unread_matches(ids[0], r["blob"], int(r["item_id"]))
         return f"{head_}:\n{in_part}{chunks[part - 1]}{tail}" + (f"\n{unread}" if unread else "")
 
@@ -2289,8 +2620,11 @@ class Mailbox:
         if tool in WORK_TOOLS:
             if self.work is None:
                 return askwork.NOT_AVAILABLE
+            if tool == "collect" and (told := self._one_record(action.get("args") or {})):
+                return told
             out = self.work.run(tool, action.get("args") or {})
             self.app = list(self.work.app)
+            self._dates_note(out)
             self.partial = str(getattr(self.work, "partial", "") or "")
             # the emails a RESULT names (#12, or an e:12 source) may be cited: those that are in the mailbox
             named = {int(m.group(1)) for m in re.finditer(r"(?:(?<![\w#])#|\be:)(\d{1,12})\b", out)} - self.ids
@@ -2299,11 +2633,63 @@ class Mailbox:
                     "SELECT id FROM items WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(named)),))}
             return out
         out = self._lookup(tool, action)
+        self._dates_note(out)
         if self.work is not None and tool in LOOKUPS and not out.startswith(_APP_MESSAGES):
             # L6: every lookup kept with its full RESULT (as the AI saw it, masked)
             self.work.remember_step(tool, {k: action.get(k) for k in ARGS if action.get(k) not in (None, [], "")},
                                     out, preview=out[:2000])
         return out
+
+    def _named_in(self, words: list[str]) -> list[str]:
+        """Of these words, those that name a record of the spreadsheets (rowfind.names), each looked up once."""
+        new = [w for w in dict.fromkeys(w.casefold() for w in words) if w not in self._names]
+        if new and self.has_ix:
+            try:
+                got = set(rowfind.names(self.conn, new))
+            except sqlite3.Error:
+                got = set()
+            self._names.update({w: w in got for w in new})
+        return [w for w in dict.fromkeys(w.casefold() for w in words) if self._names.get(w)]
+
+    def first_look(self) -> str:
+        """The search to make before the AI is asked: the names in the question; "" when it names nothing known."""
+        named = self._named_in(closest.tokens(self.said))
+        return " ".join(named) if len(named) <= 4 else ""
+
+    def _one_record(self, args: dict) -> str:
+        """collect reads every table and asks the AI about each: a minute and some cents, for a list of many. Asked for
+        what one row holds (one person's vendor, rate and start), the rows are given instead, once a question; ""
+        lets it run. Told by the question's own words and the data: a word of it that names a record."""
+        if self._collect_told or not self.said or not self.has_ix or args.get("continue") or self.size.steps <= _FREE_STEPS:
+            return ""
+        self._collect_told = True
+        try:
+            named = self._named_in(closest.tokens(self.said))
+            if not named or len(named) > 4:
+                return ""
+            query = " ".join(named)
+            held = self._sheet_rows(query)
+            if held and self._rows_beside > (3 if len(named) > 1 else 0):
+                self.app = []
+                return ""               # "everyone at Northwind": the name of many records, a list indeed
+            if not held:
+                held = self.search(query)       # a person of a form or an email, in no list's row
+        except (sqlite3.Error, search.SearchError):
+            return ""
+        self.app.append("collect was not run: it is for a list of many records. The question names one, and this RESULT "
+                        "holds it: answer from it, or open an email or a file it names for what it does not say. Only if "
+                        "the user wants a list of many records, call collect again.")
+        return self._mark(f"Not collected. What holds {query!r}:\n{held}")
+
+    def _dates_note(self, out: str) -> None:
+        """Said once a question, with the first RESULT that shows a date whose day and month were put right."""
+        if self._dates_told or not self.has_ix:
+            return
+        if self._dates is None:
+            self._dates = sheetdates.Told(self.conn)
+        if note := self._dates.note(out):
+            self._dates_told = True
+            self.app.append(note)
 
     def _lookup(self, tool, action: dict) -> str:
         try:
@@ -2336,6 +2722,39 @@ class Mailbox:
             log.warning("lookup step %s not run: %s", tool if tool in TOOLS else "?", type(e).__name__)
             return "That call could not be run as written: check its arguments (ids are numbers from a RESULT)."
         return "Unknown tool."
+
+
+def _side_by_side(text: str) -> str:
+    """The columns a sheet's text has more than once in one heading row ("Date | Hours | … | Date | Hours": days 1-15 and
+    16-31 next to each other), "" when there are none. The total under the first half was taken for the month's."""
+    lines = text.split("\n")
+    for k, line in enumerate(lines[:400]):
+        if line.count(" | ") < 3:
+            continue
+        cells = [c.strip().casefold() for c in line.split(" | ")]
+        n = Counter(c for c in cells if 1 < len(c) <= 30 and not any(x.isdigit() for x in c) and c[0].isalpha())
+        many = max(n.values(), default=0)
+        names = [c for c in n if n[c] == many]
+        if many < 2 or len(names) < 2 or [c for c in cells if c in names] != names * many:
+            continue
+        below = [x for x in lines[k + 1:k + 8] if x.count(" | ") >= 2]
+        # a heading's words do not stand again in the rows under it ("Yes | No | Yes | No" does)
+        if len(below) >= 3 and not any(c.strip().casefold() in names for x in below for c in x.split(" | ")):
+            return ", ".join(f'"{c}"' for c in names[:4])
+    return ""
+
+
+def _said_once(snippets: list[str], ids: list[int]) -> list[str]:
+    """The same reminder sent twenty times shows its words once."""
+    first: dict[str, int] = {}
+    out = []
+    for text, i in zip(snippets, ids):
+        if len(text) > 60 and text in first:
+            out.append(f"(the same words as #{first[text]})")
+        else:
+            first.setdefault(text, i)
+            out.append(text)
+    return out
 
 
 def _body(r) -> str:
@@ -7077,6 +7496,75 @@ def _gpt_cites(text: str) -> str:
     return re.sub(r"([ \t]*)【([^】]{0,80})】", lens, text) if "【" in text else text
 
 
+STEP_NUMBERS = 40           # a cite of no email with a number up to this one is a lookup's own ("[#4]")
+_UNSEEN = re.compile("[\u200b\u2060\ufeff]")
+_IN_BRACKETS = re.compile(r"\[([^\[\]\n]{2,160})\](?!\()")
+_CITE_GLUE = re.compile(r"(?i)(?:[\s,;:/|&+>→–—-]|\b(?:and|in|from|via|file|files|email|emails|attached|attachment|to|of|the)\b)*")
+_EMAIL_IDS = re.compile(r"(?i)\b(emails?|messages?)(\s+)(#\d{1,12}(?:(?:\s*,\s*(?:and\s+)?|\s*&\s*|\s+and\s+)#\d{1,12})*)")
+_FILE_ID = re.compile(r"(?<![\w.@\[])@(\d{2,12})(?![\w@\]]|\.\w)(?![^\[\]\n]*\])")
+_ID_LIST = re.compile(r"(?<![\w#\[])#\d{1,12}(?:\s*,\s*#\d{1,12})+(?![\w\]])")
+_ID_DAY = re.compile(r"(?<![\w#\[])#(\d{1,12})(?=\s*\((\d{4}-\d\d-\d\d)\))")
+
+
+def _loose_cites(text: str, box: "Mailbox") -> str:
+    """The model's other ways to cite, as [#id]: "[#52 → @16]", an invisible character in the brackets, a file's number
+    written as an email's ([#16]), "email #52", a list of ids ("#52, #40") or an id with its email's own day. Only ids it was
+    shown, and never a number that may be a check's or an invoice's ("Check #4410"). Five of 27 real answers had no link to
+    any email because of these."""
+    def ids(t: str) -> list[str]:
+        return [("@" if p == "#" and int(n) not in box.ids and int(n) in box.atts else p) + n
+                for p, n in re.findall(r"([#@])\s*(\d{1,12})", t)]
+
+    def bracket(m: re.Match) -> str:
+        if not re.search(r"[#@]\s*\d", m.group(1)):
+            return m.group(0)
+        if not _CITE.fullmatch(m.group(0)) and not _CITE_GLUE.fullmatch(re.sub(r"[#@]\s*\d{1,12}", " ", m.group(1))):
+            return m.group(0)
+        if re.search(r"(?<![#@\d])\d", re.sub(r"[#@]\s*\d{1,12}", " ", m.group(1))):
+            return m.group(0)               # "[#12, 13]": read as before
+        got = list(dict.fromkeys(ids(m.group(1))))
+        # "[#4]", the fourth RESULT's own number: no email the user can open
+        known = [x for x in got if int(x[1:]) in (box.ids if x[0] == "#" else box.atts) or int(x[1:]) > STEP_NUMBERS]
+        return "[" + ", ".join(known) + "]" if known else ""
+
+    def shown(found: str) -> bool:
+        return all(int(n) in box.ids for n in re.findall(r"\d+", found))
+
+    def listed(m: re.Match) -> str:
+        return "[" + ", ".join(dict.fromkeys(ids(m.group(0)))) + "]" if shown(m.group(0)) else m.group(0)
+
+    def day(m: re.Match) -> str:
+        if int(m.group(1)) not in box.ids:
+            return m.group(0)
+        r = box.conn.execute("SELECT date FROM items WHERE id = ?", (int(m.group(1)),)).fetchone()
+        return f"[#{m.group(1)}]" if r and box._when(r[0])[:10] == m.group(2) else m.group(0)
+
+    text = _IN_BRACKETS.sub(bracket, _UNSEEN.sub("", text))
+    text = _EMAIL_IDS.sub(lambda m: m.group(1) + m.group(2) + "[" + ", ".join(ids(m.group(3))) + "]"
+                          if shown(m.group(3)) else m.group(0), text)
+    text = _FILE_ID.sub(lambda m: f"[@{m.group(1)}]" if int(m.group(1)) in box.atts else m.group(0), text)
+    return _ID_DAY.sub(day, _ID_LIST.sub(listed, text))
+
+
+def _cite_files(text: str, box: "Mailbox") -> str:
+    """After the first mention of each file the AI was shown, the email it came in (the newest of a file sent again)."""
+    if not box.atts:
+        return text
+    rows = box.conn.execute("SELECT a.filename, a.item_id FROM attachments a JOIN items i ON i.id = a.item_id WHERE a.id IN "
+                            "(SELECT value FROM json_each(?)) AND length(a.filename) > 7 ORDER BY i.date DESC, i.id DESC",
+                            (json.dumps(sorted(box.atts)),)).fetchall()
+    done: set[str] = set()
+    for name, item in rows:
+        parts = re.findall(r"[^\W_]+", str(name))
+        if len(parts) < 2 or " ".join(parts).casefold() in done or int(item) not in box.ids:
+            continue
+        done.add(" ".join(parts).casefold())
+        m = re.search(r"(?<![^\W_])" + r"[\W_]+".join(map(re.escape, parts)) + r"(?![^\W_])[*`_\"”]*", text, re.I)
+        if m:
+            text = f"{text[:m.end()]} [#{item}]{text[m.end():]}"
+    return text
+
+
 def _cite_marks(group: str) -> list[tuple[str, int]] | None:
     """The ids of one "[…]" the model wrote, as (prefix, number); None when it is no cite: a cite names an email
     with # or a file with @ ([#12], [@39], [#12, 13]); "[1]", "[2024]" or "[3, 4]" are the model's own words."""
@@ -7368,7 +7856,10 @@ def _finish_v2(action: dict, box: Mailbox, *, steps: int) -> Final:
     final = Final(steps=steps, v=2)
     text = _outside_code(textutil.clean_text(str(action.get("answer") or "")).strip(), _gpt_cites)
     text = _own_line_markers(text.translate(_DISPLAY_CHARS))
+    text = _outside_code(text, lambda t: _loose_cites(t, box))
     atts = _att_items(box, [text])
+    if not atts and not _cite_ids(text):    # it names its files and cites none: each name gets its email's link
+        text = _outside_code(text, lambda t: _cite_files(t, box))
     text, order = _number_whole(text, box.ids, atts)
     text = box.work.drop_repeats(text)       # a follow-up's words, not the table an earlier answer already drew
     final.text, final.sources = text, order
@@ -7638,6 +8129,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
     sent back once, the check's one repair turn, values no email shows left out, and NOT_LOOKED_UP."""
     size = box.size
     old = bool(config.ASK_CHECK_REPAIR)
+    box.said = question
     box.named = _named_days(question)       # a day the question names stays in a lookup's dates (_windows)
     check = Check()
     check.add(question, asked=True)         # what the user typed is no evidence of what the emails say
@@ -7714,6 +8206,11 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         steps.append(step)
         save(steps[-MAX_STORED_STEPS:])
 
+    if not old and not steps and size.steps > _FREE_STEPS and (known := box.first_look()):
+        # the question names a person, a company or a number the sheets hold: looked up before the AI is asked, so it
+        # never answers from nothing, nor starts a list of thousands for what one row says
+        take(_normal({"step": "search", "query": known}))
+
     def give_up(reason: str) -> Final:
         """The loop cannot go on: what the AI wrote of its answer before a continuation failed is the answer, whole
         as far as it got; else the draft the check sent back (the old path), when there is one."""
@@ -7778,7 +8275,8 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
         if room_cuts:
             max_out = max(256, size.answer_tokens >> (room_cuts - 1))
         req = ChatRequest(purpose="agent", system=sys_text, user=user, schema_name="agent", schema=sch,
-                          max_output_tokens=max_out, effort="low", tools=fns,
+                          max_output_tokens=max_out, tools=fns,
+                          effort=config.ASK_EFFORT if size.steps > _FREE_STEPS else "low",
                           tool_choice="none" if must_answer else "auto", est_input_tokens=est)
         label(LABELS["answer"] if must_answer else LABELS["think"])
         try:
@@ -7912,7 +8410,13 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             take(action)
             queued = more
             continue
-        # the answer
+        # the answer: sent back once when nothing was looked up for it, and once when it names no email it is from
+        if not old and size.steps > _FREE_STEPS and left > 0:
+            again = "" if asked else _look_first_or_again(steps, box, str(action.get("answer") or ""), bool(seen),
+                                                           question)
+            if again:
+                asked, note = True, again
+                continue
         if old and not asked and not seen and left > 0 and best is None and \
                 not _no_lookup_needed(head_text, str(action.get("answer") or "")):
             asked = True            # an answer from nothing looked up: sent back once
@@ -8160,6 +8664,37 @@ def _from_earlier(head_text: str, cited: list[int]) -> bool:
     it restates checked facts, so it is from the emails (never marked NOT_LOOKED_UP)."""
     ids = {i for u in _head_parts(head_text)[2] for i in _cite_ids(u)}
     return bool(cited) and set(cited) <= ids
+
+
+_NAMES_A_SOURCE = re.compile(r"\[[^\]\n]{0,40}[#@]\s*\d+|\[\[\w+:")
+# steps whose RESULT is an answer's source by itself (a count, a sum, a saved list): no [#id] is asked for
+_OWN_SOURCES = frozenset({"count", "sql", "python", "collect", "read_all", "chart", "make_file", "recall", "fetch", "forget",
+                          "remember"})
+
+
+def _look_first_or_again(steps: list[dict], box: Mailbox, answer: str, seen: bool, said: str = "") -> str:
+    """The APP NOTE that sends an answer back once; "" for one that may stand. Decided by what the AI did, never by
+    the answer's words: with nothing looked up it said "no email mentions it" of an email that does (2 of 20 real
+    questions, 2026-12-24), and an answer that names no email is most often "not found" after one search."""
+    draft = f"Your answer so far:\n<<<\n{prompts.fenced_text(answer, 1500)}\n>>>\n"
+    # it places a table, chart or file saved before, or a tool that reads for itself ran (or said why it cannot)
+    if "[[" in answer or any((s.get("action") or {}).get("tool") in _OWN_SOURCES for s in steps):
+        return ""
+    if not seen:
+        if len(said.split()) < 3:           # "hi", "thank you": too short to ask anything of the emails
+            return ""
+        return (draft + "Nothing was looked up for it. If the message asks about anything the emails or files may hold, "
+                "call a function now: never say something is not there without a search. If it needs no data (a "
+                "greeting, thanks, a general question, something answered above), send the same answer again.")
+    if _NAMES_A_SOURCE.search(answer):
+        return ""
+    unread = [i for s in steps if (s.get("action") or {}).get("tool") == "search"
+              for i in map(int, _SHOWN_ID.findall(str(s.get("result") or ""))) if i not in box.texts]
+    unread = list(dict.fromkeys(unread))[:8]
+    return (draft + "It names no email it is from. If the RESULTs show it, send it again with the [#id] after each fact (a "
+            "number of emails a RESULT gives needs none). If it says something was not found, look more before saying "
+            "so: " + (f"open the likely ones of {_ids(unread)}, not opened yet, and " if unread else "") +
+            "search again with other words (the name alone, another word for the same thing), then answer.")
 
 
 def _look_first(head_text: str) -> str:
@@ -8427,6 +8962,12 @@ def _normal(data, named: frozenset = frozenset()) -> dict:
     if str(out.get("then_by") or "").strip().lower() in ("", "none", "null"):
         out["then_by"] = None
     out["tool"] = _step_of(a)
+    way = _name_of(a)
+    if way == "by_date":
+        out["order"] = _order(a.get("first") or a.get("order")) if (a.get("first") or a.get("order")) else "newest"
+        out["brief"] = None
+    elif way == "list_emails":
+        out["brief"], out["order"] = True, out.get("order") or "newest"
     if out["tool"] in WORK_TOOLS:
         # a workspace tool's own arguments, whole (askwork reads them): never the lookup keys above
         args = a.get("args") if isinstance(a.get("args"), dict) else {
@@ -8458,11 +8999,17 @@ def _text_reply(text: str) -> dict:
     return {"step": "answer", "answer": text}
 
 
-def _step_of(action: dict) -> str | None:
-    """The step an action names ("step"; "tool" in steps stored before, and as the model sometimes writes), as a
-    function's own name ("functions.search" is search)."""
+def _name_of(action: dict) -> str | None:
+    """The function an action names ("step"; "tool" in steps stored before, and as the model sometimes writes), as
+    its own name ("functions.search" is search)."""
     step = action.get("step") if action.get("step") is not None else action.get("tool")
     return llm.function_name(step) if isinstance(step, str) else None
+
+
+def _step_of(action: dict) -> str | None:
+    """The step an action is run as: by_date and list_emails are a search in date order and one of short lines."""
+    name = _name_of(action)
+    return "search" if name in ("by_date", "list_emails") else name
 
 
 _SHOWN_ID = re.compile(r"(?m)^#(\d+) \| ")         # an email's line or header, as search, read and thread write it

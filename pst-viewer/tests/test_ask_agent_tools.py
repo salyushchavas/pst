@@ -110,7 +110,7 @@ def test_every_search_snippet_holds_only_what_the_masked_email_holds(indexed_sma
         rows = {r["id"]: r for r in box._rows(_shown(out))}
         for line in out.split("\n"):
             m = re.match(r"#(\d+) \|.*“(.*)”$", line)
-            if not m:
+            if not m or m.group(2).startswith("(the same words as #"):
                 continue
             masked = Masker().mask(textutil.clean_text(units.email_body(rows[int(m.group(1))])))
             assert set(re.findall(r"\d+", m.group(2))) <= set(re.findall(r"\d+", masked)), line

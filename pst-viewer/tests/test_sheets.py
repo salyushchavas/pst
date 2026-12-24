@@ -572,7 +572,7 @@ def test_index_csv_tab_and_unreadable_files_have_a_reason(sheet_index):
 
 def test_index_stats_version_and_unchanged_att_text(sheet_index):
     meta = {r["key"]: r["value"] for r in sheet_index.ix.execute("SELECT key, value FROM meta")}
-    assert meta["version"] == str(indexdb.VERSION) == "4"
+    assert meta["version"] == str(indexdb.VERSION) == "5"
     stats = json.loads(meta["stats"])
     # stats["sheet_rows"] counts rows other than header rows (Tab.n_rows); sheet_rows also keeps the header rows
     total_rows = sheet_index.ix.execute("SELECT count(*) FROM sheet_rows WHERE role != 'header'").fetchone()[0]

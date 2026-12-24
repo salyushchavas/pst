@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
-from . import classify, cues, docworker, doctext, emlbuild, indexdb, ocr, search, sheets, skills
+from . import classify, cues, docworker, doctext, emlbuild, indexdb, ocr, search, sheetdates, sheets, skills
 from .textutil import (EMAIL_RE, address_fits, email_date, emails_in, loose, name_key, name_tokens, norm,
                        phones_in, signature_lines, split_quoted, strip_boilerplate, strip_subject_prefixes,
                        title_case_caps)
@@ -593,6 +593,7 @@ class _Builder:
         else:
             self._attachments_done(statuses, total)
             self._sheets(None)
+        self.stats["sheet_dates_put_right"] = sheetdates.put_right(self.db)
         self.db.execute("INSERT INTO fts_att(fts_att) VALUES('rebuild')")
         self.db.commit()
 

@@ -555,7 +555,8 @@ def test_brief_is_a_search_argument_and_said_in_system(indexed_small):
     assert len(_shown(out)) == 34
     # without brief: the page with snippets, as before
     full = box.run(_act("search", query="submission year:2024 -is:reply"))
-    assert len(_shown(full)) == box.size.rows and "“" in full
+    page = full.split("\nThe newest of them, not on this page:")[0]
+    assert len(_shown(page)) == box.size.rows and "“" in full
 
 
 def test_the_free_plan_keeps_room_for_three_lookups_with_the_new_arguments(indexed_small):

@@ -11,12 +11,13 @@ import threading
 import urllib.parse
 from pathlib import Path
 
-VERSION = 4
+VERSION = 5
 # Index versions the readers still understand: an older one lacks only newer tables (version 2 has no spreadsheet
 # tables), and code that needs those checks has_sheets(). The server still rebuilds an older index before it answers
 # questions (ready() is for this VERSION only). Version 3 (sheet rows without tables, never released) is not read:
-# its sheet_rows have another shape, so it is built again like a missing index.
-READABLE_VERSIONS = (2, 4)
+# its sheet_rows have another shape, so it is built again like a missing index. Version 4 lacks sheet_dates: dates
+# whose day and month Excel swapped are still wrong in its rows (sheetdates.py).
+READABLE_VERSIONS = (2, 4, 5)
 
 SCHEMA = """
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -70,6 +71,8 @@ CREATE TABLE sheet_tables(blob TEXT, tab INTEGER, seg INTEGER, kind TEXT, first_
 CREATE TABLE sheet_rows(blob TEXT, tab INTEGER, seg INTEGER, row_no INTEGER, role TEXT, cells TEXT, row_hash TEXT,
   PRIMARY KEY(blob, tab, seg, row_no));
 CREATE INDEX sheet_rows_hash ON sheet_rows(row_hash);
+CREATE TABLE sheet_dates(blob TEXT, tab INTEGER, seg INTEGER, row_no INTEGER, col INTEGER, was TEXT, now TEXT,
+  PRIMARY KEY(blob, tab, seg, row_no, col));
 """
 
 # The spreadsheet tables (sheets.py, filled by preindex), for every distinct spreadsheet attachment
@@ -88,6 +91,8 @@ CREATE INDEX sheet_rows_hash ON sheet_rows(row_hash);
 #   not a reason to drop it), note (a note line inside a table), text (a text segment's row); row_hash =
 #   sheets.row_hash. Every row of every table: sheet_rows JOIN sheet_tables USING(blob, tab, seg) WHERE
 #   kind = 'table' AND role IN ('data', 'summary').
+# - sheet_dates: the cells whose day and month the spreadsheet program had swapped (sheetdates.put_right): col = the
+#   cell's place in cells from 0, was = the date the file holds, now = the right one, which cells holds.
 SHEET_FILE_TAB = -1
 
 # Items the index reads: messages only, never calendar items, contacts, tasks, notes or exact duplicate copies.

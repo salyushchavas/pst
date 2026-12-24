@@ -304,7 +304,10 @@ def test_a_paid_plan_is_told_to_read_trackers_whole_and_the_free_plan_keeps_its_
     fns = json.dumps(list(askagent.functions()), separators=(",", ":"))
     assert askagent.system(free) == askagent.SYSTEM and askagent.functions(free) == askagent.functions()
     assert llm.estimate_tokens(askagent.system(free) + fns) <= 1800
-    assert not askagent.full_tools(capped) and askagent.functions(capped) == askagent.functions()
+    assert not askagent.full_tools(capped)
+    names = [x["function"]["name"] for x in askagent.functions(capped)]
+    assert names[:3] == ["search", "by_date", "list_emails"] and names[3:] == [
+        x["function"]["name"] for x in askagent.functions()][1:]     # a search for each need, no switches to fill in
     p = " ".join(askagent.system(capped).split())
     assert "All of a kind: read the newest tracker files whole, every part" in p
     assert "All of a kind" not in askagent.SYSTEM and askagent.system(capped).count("All of a kind") == 1

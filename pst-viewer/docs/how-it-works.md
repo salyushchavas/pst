@@ -115,6 +115,7 @@ way: it is the same web process on the person's own computer, with the same chil
 | Table | What it holds |
 |---|---|
 | `att_text` (+ `fts_att`) | the text of every attachment, and whether it is a resume |
+| `sheet_dates` | every spreadsheet date the app put right, with what the file held (7.2f) |
 | `sheet_tabs`, `sheet_tables`, `sheet_rows` | every sheet, every table in it (a table with its own header is its own unit), every row as JSON cells with a role: data, summary or note |
 | `item_skills`, `item_flags` | skills found, mass mail and other flags |
 | `people`, `person_items`, `candidates`, `candidate_mentions` | everyone in the mailbox, and where each person is mentioned |
@@ -215,7 +216,7 @@ check:      the answer is shown exactly as the AI wrote it (config.ASK_CHECK_REP
 
 | Tool | What it does | AI inside? |
 |---|---|---|
-| `search`, `count` | the search engine above, over emails and attachments (a query no email matches whole is shown the closest emails and what each lacks, 7.2c; one word that finds nothing is told the emails may write it other ways) | no |
+| `search`, `count` | the search engine above, over emails and attachments (a query no email matches whole is shown the closest emails and what each lacks, 7.2c; what is shown beside a page, 7.2e; one word that finds nothing is told the emails may write it other ways) | no |
 | `read`, `thread` | read emails or a whole conversation (masked text) | no |
 | `files`, `read_file` | list attachments, read one file's text (says when a file is incomplete; after a file is read, names the other files the last search found and not yet read, newer or older) | no |
 | `sql` | read-only SQL over views of the whole dataset (`emails`, `items`, `recipients`, `attachments`, `email_search`, sheet tables) and the chat's saved results; SQLite authorizer, no writes | no |
@@ -283,6 +284,34 @@ table reading alike. The newest rule wins.
 - **Kept in the user's own browser** (localStorage `pstv-ask-rules`; at most 20 rules, 1,000 characters) and sent with each question. The
   server has it only in that question's own store, deleted with the session.
 - "Forget that rule" takes it back. There is no screen for it.
+
+### 7.2e What a search shows beside its page (`askagent.py`, `rowfind.py`)
+
+An answer is only as good as what the AI was shown. These are done by code, on a paid plan (the free plan's requests are too small):
+
+- **The first look.** When the question names a person, a company's document or a number, the app searches for it before the AI is asked.
+  A word names a record when it fills cells of its own in few rows, stands in few emails and is written with a capital.
+- **Three searches instead of one:** `search` (by relevance), `by_date` (newest or oldest first) and `list_emails` (every subject of the
+  whole result, each once, with how many emails and from when to when: for "everyone" and "everything").
+- **Spreadsheet rows.** A search that names a record also shows its rows: one for each kind of table, from the newest file that has it.
+  Under them stands **what is not the same in every row**, with the place of each value. The AI may not pick one silently.
+- **The newest too.** A page by relevance is followed by the newest matches. A long thread carries every old email with it, so the newest
+  emails that say the words *themselves*, not only in the text they quote, are shown apart. A conversation has at most two rows before the others.
+- **One person's facts never start `collect`** (a minute and a few cents): the rows are given instead. Asked for again, it runs.
+- **An answer with nothing looked up goes back once.**
+- **Files.** A file sent again with every reminder is listed as the same file. A table printed in two halves next to each other is pointed
+  out when it is read, and so is an SQL sum over such a sheet. SQL takes a file's number as the results write it (`file_id = 15684`).
+- **Every way the AI cites an email becomes a link** (`_loose_cites`): `[#52 → @16]`, "email #52", a file's number, a file's name. Never a
+  number that may be a check's or an invoice's. Of 45 saved real answers 30 have a link now, 17 before; most others are counts and "not found".
+- **`read_all` sends quoted text once.** 228 emails about late payments went from 3.5 million characters to 0.3 million.
+
+### 7.2f Excel dates with day and month swapped (`sheetdates.py`)
+
+A date typed the US way on a computer set to day-first is kept by Excel as another day (7/4 becomes 7 April), but only when the day is 12 or less;
+the others stay text. While the index is made, a column is put right when its own dates prove it: every date cell has a day of 12 or less, and
+every text date has its larger part on the same side. Each change is kept in `ix.sheet_dates` with the value before and after, and the AI is
+told to say it. A mixed list is changed only for a record that another sheet proves. This made the index version 5: every mailbox is prepared
+again once.
 
 ### 7.3 The chat workspace (`workspace.py`)
 

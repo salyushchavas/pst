@@ -33,7 +33,7 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Callable
 
-from . import config, llm, memory, prompts, units
+from . import config, llm, memory, prompts, textutil, units
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, RequestTooLarge, Stopped
 
 log = logging.getLogger("pstviewer.askreadall")
@@ -48,6 +48,9 @@ MAX_ATT_CHARS = 400_000          # one attachment's text sent at most (the index
 MAX_REDUCE_LEVELS = 6
 FRAME_CHARS = 5200               # a request's characters besides its emails: the instruction (at most 4,000), the
                                  # system words, the schema and the fences
+EXACT_EMAILS = 400               # a read of more emails is measured on their plain text (their HTML takes too long)
+LONG_LINE = 25                   # a quoted line this long that was read before is the same line, not a chance match
+SAID = "[quoted lines read before]"
 PART_HEAD = 600                  # characters of a part's own lines (its email's header, "Attachment x (part 2 of 5)")
 
 MAP_SYSTEM = """\
@@ -80,6 +83,8 @@ class Unit:
     parts: int = 1
     blob: str = ""                  # a part of this attachment's text ("": a part of the email's own text)
     span: tuple[int, int] | None = None     # the characters [start, end) of that text it sends (end -1: to the end)
+    said: tuple[tuple[int, int], ...] = ()  # its quoted lines (from, to) that an email read before it holds: not sent
+    plain: bool = False             # those are lines of its plain text (a big read: the HTML is read only when sent)
 
     @property
     def size(self) -> int:
@@ -181,14 +186,16 @@ def scope(conn, where: str, args: list, *, attachments: bool, cpt: float, room_t
             if status == "truncated" or int(chars or 0) > MAX_ATT_CHARS:
                 cut.add(str(blob))
     seen: set[str] = set()
+    lines: set[int] = set()
+    plain = len(rows) > EXACT_EMAILS
     out: list[Unit] = []
     att_chars = n_files = 0
-    room = room_chars(room_tokens, cpt)
     for r in rows:
         item = int(r[0])
-        own = HEAD_CHARS + int(r[2] or 0) + int(r[3] or 0) + _full_chars(r[4], r[5])
-        if own > room // 2:
-            own = HEAD_CHARS + int(r[2] or 0) + int(r[3] or 0) + _body_chars(conn, item, own)
+        head = HEAD_CHARS + int(r[2] or 0) + int(r[3] or 0)
+        text = _body(conn, item, plain)
+        said = _said_before(text, lines) if text is not None else ()
+        own = head + (len(_unsaid(text, said)) if text is not None else _full_chars(r[4], r[5]))
         mine = []
         for blob, chars in att.get(item, []):
             if blob in seen:
@@ -197,7 +204,7 @@ def scope(conn, where: str, args: list, *, attachments: bool, cpt: float, room_t
             mine.append((blob, chars))
             att_chars += chars
             n_files += 1
-        out.append(Unit(item=item, date=str(r[1] or ""), chars=own, blobs=mine))
+        out.append(Unit(item=item, date=str(r[1] or ""), chars=own, blobs=mine, said=said, plain=plain))
     packed = _pack(out, room_tokens, cpt)
     batches = len(packed)
     data = sum(u.size for b in packed for u in b)
@@ -216,15 +223,71 @@ def scope(conn, where: str, args: list, *, attachments: bool, cpt: float, room_t
                  cut_files={b for b in cut if b in seen})
 
 
-def _body_chars(conn, item: int, guess: int) -> int:
-    """The exact length of an email's text as it is sent (units.email_body), for an email big enough to be read
-    in parts; the indexed length when it cannot be read."""
+def _body(conn, item: int, plain: bool = False) -> str | None:
+    """An email's text as it is sent (units.email_body), or its plain text; None for one that cannot be read."""
     try:
         r = conn.execute("SELECT i.body_text, i.body_full, i.body_kind, i.raw_html, i.body_html FROM items i "
                          "WHERE i.id = ?", (item,)).fetchone()
-        return len(units.email_body(r)) if r is not None else guess
+        return None if r is None else units.full_text(r) if plain else units.email_body(r)
     except Exception:                   # noqa: BLE001 - an odd row: its indexed size
-        return guess
+        return None
+
+
+def _said_before(text: str, seen: set[int]) -> tuple[tuple[int, int], ...]:
+    """The lines (from, to) of an email's quoted part that stand in an email read before it in this read: a reply
+    carries its whole thread again, so 228 emails held 3.5 million characters of which 0.4 million were said for the
+    first time. Only quoted lines are left out, never the sender's own; a short line ("Thanks", "$9,600") only
+    between lines that are left out, as it may stand in another passage by chance. `seen` takes this email's lines."""
+    lines = text.split("\n")
+    own, quoted = textutil.split_quoted(text)
+    first = own.count("\n") + 1 if quoted.strip() else len(lines)
+    folded = [" ".join(x.lstrip("> \t").casefold().split()) for x in lines]
+    marks = [hash(x) if x else 0 for x in folded]
+    held = [i >= first and (not marks[i] or marks[i] in seen) for i in range(len(lines))]
+    sure = [held[i] and len(folded[i]) >= LONG_LINE for i in range(len(lines))]
+    out: list[tuple[int, int]] = []
+    i = 0
+    while i < len(lines):
+        if not held[i]:
+            i += 1
+            continue
+        j = i
+        while j < len(lines) and held[j]:
+            j += 1
+        solid = [k for k in range(i, j) if sure[k]]
+        if solid:
+            lo = i if i == first else solid[0]
+            out.append((lo, j if j == len(lines) else solid[-1] + 1))
+        i = j
+    seen.update(m for m in marks if m)
+    return tuple(out)
+
+
+def _sent_text(r, u: Unit) -> str:
+    """What is sent of an email: its text without the lines read before."""
+    if not u.plain:
+        return _unsaid(units.email_body(r), u.said)
+    own, quoted = textutil.split_quoted(text := units.full_text(r))
+    if not quoted.strip():
+        return units.email_body(r)
+    # its own words from the HTML (tables with their columns' names), the quoted ones from the plain text; all from
+    # the plain text when the two are not cut at the same place, so nothing falls between them
+    left = _unsaid(text, u.said)
+    mine = textutil.split_quoted(units.email_body(r))[0]
+    if set(re.findall(r"\w+", own.casefold())) - set(re.findall(r"\w+", mine.casefold())):
+        return left
+    return mine + "\n" + "\n".join(left.split("\n")[own.count("\n") + 1:])
+
+
+def _unsaid(text: str, said: tuple[tuple[int, int], ...]) -> str:
+    """The text without those lines, a mark where they stood."""
+    if not said:
+        return text
+    lines, out, at = text.split("\n"), [], 0
+    for lo, hi in said:
+        out += [*lines[at:lo], SAID]
+        at = hi
+    return "\n".join(out + lines[at:])
 
 
 def room_chars(room_tokens: int, cpt: float) -> int:
@@ -307,7 +370,7 @@ def _parts(u: Unit, room: int) -> list[Unit]:
         if blob:
             out.append(Unit(u.item, u.date, PART_HEAD, [(blob, chars)], k, n, blob, span))
         else:
-            out.append(Unit(u.item, u.date, chars + (PART_HEAD if span else 0), [], k, n, "", span))
+            out.append(Unit(u.item, u.date, chars + (PART_HEAD if span else 0), [], k, n, "", span, u.said, u.plain))
     return out
 
 
@@ -370,11 +433,11 @@ def _email_text(conn, u: Unit, mask: Callable[[str], str]) -> str:
     head = f"#{r['id']} | {str(r['date'] or '')[:10]} | {r['sender_name'] or ''} <{r['sender_email'] or ''}> | " \
            f"{r['subject'] or ''}"
     if not u.part:
-        return mask(f"{head}\n{units.email_body(r)}")
+        return mask(f"{head}\n{_sent_text(r, u)}")
     head = head[:PART_HEAD - 120]
     if u.blob:
         return mask(head + f"\n(part {u.part} of {u.parts} of this email: {_att_text(conn, u.blob, u.span, u)}")
-    body = _cut(units.email_body(r), u.span)
+    body = _cut(_sent_text(r, u), u.span)
     return mask(head + f"\n(part {u.part} of {u.parts} of this email: its text"
                 + (f", characters {u.span[0] + 1:,} on" if u.span else "") + ")\n" + body)
 
