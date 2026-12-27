@@ -269,9 +269,10 @@ def scanned_pdf(pages: int = 1, w: int = 64, h: int = 64) -> bytes:
     return out
 
 
-def mixed_pdf(pages: list[str | None], w: int = 600, h: int = 800) -> bytes:
+def mixed_pdf(pages: list, w: int = 600, h: int = 800, shown: float = 1.0) -> bytes:
     """A PDF whose pages are text (a str, drawn in Helvetica), a scanned picture only (None: w x h gray pixels,
-    large enough to count as a scan) or blank (""). Made-up text only."""
+    large enough to count as a scan), text typed over such a picture ((text,)) or blank (""). shown: how large the picture is drawn.
+    Made-up text only."""
     objs: dict[int, bytes] = {3: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}
     kids = []
     pixels = zlib.compress(bytes(w * h))
@@ -280,12 +281,15 @@ def mixed_pdf(pages: list[str | None], w: int = 600, h: int = 800) -> bytes:
         page_id, content_id, img_id = nxt, nxt + 1, nxt + 2
         nxt += 3
         kids.append(page_id)
-        if text is None:
+        over = text[0] if isinstance(text, tuple) else ""
+        if text is None or over:
             objs[img_id] = (f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray "
                             f"/BitsPerComponent 8 /Filter /FlateDecode /Length {len(pixels)} >>\nstream\n").encode() \
                 + pixels + b"\nendstream"
-            draw = f"q {w} 0 0 {h} 0 0 cm /Im0 Do Q".encode()
-            res = f"<< /XObject << /Im0 {img_id} 0 R >> >>"
+            draw = f"q {w * shown:g} 0 0 {h * shown:g} 0 0 cm /Im0 Do Q".encode()
+            if over:
+                draw += f" BT /F1 12 Tf 72 740 Td ({over}) Tj ET".encode()
+            res = f"<< /XObject << /Im0 {img_id} 0 R >> /Font << /F1 3 0 R >> >>"
         else:
             draw = f"BT /F1 12 Tf 72 700 Td ({text}) Tj ET".encode() if text else b""
             res = "<< /Font << /F1 3 0 R >> >>"

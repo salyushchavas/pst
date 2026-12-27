@@ -751,6 +751,20 @@ def test_pdf_scanned_pages_read_by_ocr_leave_no_mark(fake_ocr):
     assert (r.status, r.note) == ("ok", "ocr") and "Invoice 4471 for Northwind seen-P5" in r.text
 
 
+def test_a_line_typed_over_a_scanned_page_does_not_pass_for_the_page(no_tesseract):
+    head = "Bluepeak Services, 12 Mill Road. Invoice enclosed."
+    r = _x(ff.mixed_pdf([(head,)]), "invoice.pdf")
+    assert (r.status, r.note) == ("ok", "scanned_pages:1") and head in r.text
+    assert _x(ff.mixed_pdf([(head,)], shown=0.4), "logo.pdf").note == ""             # a picture on a typed page
+    assert _x(ff.mixed_pdf([(head + " All of it is typed here." * 20,)]), "paper.pdf").note == ""      # a page with a picture behind its text
+
+
+def test_a_scanned_page_under_a_typed_line_is_read_by_ocr_and_keeps_the_line(fake_ocr):
+    head = "Bluepeak Services, 12 Mill Road. Invoice enclosed."
+    r = _x(ff.mixed_pdf([(head,)]), "invoice.pdf", ocr_seconds=30)
+    assert (r.status, r.note) == ("ok", "ocr") and head in r.text and "Invoice 4471 for Northwind seen-P5" in r.text
+
+
 def test_unread_report_counts_partly_scanned_pdfs():
     from pstviewer import readability
 

@@ -11,14 +11,15 @@ import threading
 import urllib.parse
 from pathlib import Path
 
-VERSION = 6
+VERSION = 7
 # Index versions the readers still understand: an older one lacks only newer tables (version 2 has no spreadsheet
 # tables), and code that needs those checks has_sheets(). The server still rebuilds an older index before it answers
 # questions (ready() is for this VERSION only). Version 3 (sheet rows without tables, never released) is not read:
 # its sheet_rows have another shape, so it is built again like a missing index. Version 4 lacks sheet_dates: dates
 # whose day and month Excel swapped are still wrong in its rows (sheetdates.py). Version 5 reads spreadsheets the old way: names
-# that begin with "Total" as totals, headings of years as records, merged cells only in their first row.
-READABLE_VERSIONS = (2, 4, 5, 6)
+# that begin with "Total" as totals, headings of years as records, merged cells only in their first row. Version 6 lacks the rows of
+# PDF tables drawn column by column (pdfrows.py).
+READABLE_VERSIONS = (2, 4, 5, 6, 7)
 
 SCHEMA = """
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);

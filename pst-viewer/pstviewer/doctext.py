@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 
+from . import pdfrows
 from .htmlsafe import html_to_text
 from .textutil import clean_text
 
@@ -642,36 +643,56 @@ def _pdf(src: _Src, limit: int, pdf_pages: int, info: _Reading, ctx: _Ctx) -> st
         parts: list[str] = []
         total = 0
         small: list[int] = []           # pages with (almost) no text layer: scanned pictures
+        over: list[int] = []            # pages with a line or two of text over a scanned picture (a letterhead typed on a scan)
         for i in range(min(total_pages, pdf_pages)):
             try:
-                t = reader.pages[i].extract_text() or ""
+                drawn = pdfrows.Heights()
+                t = reader.pages[i].extract_text(visitor_text=drawn) or ""
             except (DependencyError, FileNotDecryptedError):
                 info.note = "aes"
                 raise Unreadable("aes_unreadable") from None
             info.pages_read = i + 1
             if len(t.strip()) < SCANNED_PAGE_CHARS:
                 small.append(i)
+            else:
+                if len(t.strip()) < OVER_SCAN_CHARS and _has_scan(reader.pages[i]) and _picture_share(reader.pages[i]) > OVER_SCAN_SHARE:
+                    over.append(i)
+                if drawn.may_have_lost_rows():
+                    t = "\n\n".join(x for x in (t, _page_rows(reader.pages[i], t)) if x)
             parts.append(t)
             total += len(t)
             if total >= limit:
                 break
-        if small and ctx.ocr_exe:
-            done = _ocr_pages(reader, small, parts, info, ctx)
+        if (small or over) and ctx.ocr_exe:
+            typed = {i: parts[i] for i in over}
+            done = _ocr_pages(reader, sorted([*small, *over]), parts, info, ctx)
+            for i in done & typed.keys():
+                parts[i] = f"{typed[i]}\n\n{parts[i]}"          # what is typed and what the picture says
             if done:
                 info.note = "ocr"
-                small = [i for i in small if i not in done]
+                small, over = [i for i in small if i not in done], [i for i in over if i not in done]
         if info.pages_read and len(small) == info.pages_read:
             info.note = "scanned"
-        elif small:
+        elif small or over:
             # some pages read have text and some are only a scanned picture that OCR did not read (none here, or
             # it failed or ran out of time): counted, so the unread report shows the file as partly scanned. A
             # page with little text and no large picture (a blank or title page) is not a scan.
-            scans = sum(1 for i in small if _has_scan(reader.pages[i]))
+            scans = sum(1 for i in small if _has_scan(reader.pages[i])) + len(over)
             if scans:
                 info.note = f"scanned_pages:{scans}"
     if info.pages_read < total_pages:
         info.more = True
     return "\n\n".join(parts)
+
+
+def _page_rows(page, plain: str) -> str:
+    """The rows of the page's tables where its plain text has lost them (pdfrows.py); "" otherwise, also when the page cannot be laid out."""
+    try:
+        return pdfrows.rows(plain, page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False) or "")
+    except MemoryError:
+        raise
+    except Exception:       # noqa: BLE001 - the plain text is there: a page that cannot be laid out loses nothing it had
+        return ""
 
 
 SCAN_MIN_PIXELS = 200_000           # a picture this large (about 450 x 450 or more) on a page with no text is a scan
@@ -694,6 +715,35 @@ def _has_scan(page, depth: int = 0) -> bool:
     except Exception:
         return False
     return False
+
+
+OVER_SCAN_CHARS = 400               # a page with more text of its own is a typed page with a picture on it
+OVER_SCAN_SHARE = 0.3               # of the page, covered by its largest picture
+
+
+def _picture_share(page) -> float:
+    """How much of a PDF page its largest picture covers (0 to 1), from the places the pictures are drawn at. Without it a page with a
+    letterhead typed over a scanned invoice was read as one short line, and nothing said that the rest was not read."""
+    from pypdf.generic import ContentStream
+
+    def times(m: tuple, n: tuple) -> tuple:
+        return (m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3], m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3])
+    best, at, kept = 0.0, (1.0, 0.0, 0.0, 1.0), []
+    try:
+        area = float(page.mediabox.width) * float(page.mediabox.height)
+        pictures = page["/Resources"].get_object()["/XObject"].get_object()
+        for operands, op in ContentStream(page["/Contents"].get_object(), page.pdf).operations:
+            if op == b"q":
+                kept.append(at)
+            elif op == b"Q":
+                at = kept.pop() if kept else at
+            elif op == b"cm":
+                at = times(tuple(float(x) for x in operands[:4]), at)
+            elif op == b"Do" and operands and operands[0] in pictures and pictures[operands[0]].get_object().get("/Subtype") == "/Image":
+                best = max(best, abs(at[0] * at[3] - at[1] * at[2]) / area)
+    except Exception:       # noqa: BLE001 - a page drawn in a way not known here is taken as it was before
+        return best
+    return best
 
 
 # OCR of pictures and scanned pages (ocr.py; only when a tesseract program is installed)
