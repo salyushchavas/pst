@@ -25,6 +25,7 @@ jobs:
           persist-credentials: false
       - name: Sandbox tests in the website's image
         run: |
+          set -o pipefail
           docker run --rm -v "$PWD/pst-viewer:/src:ro" python:3.12-slim sh -ec '
             groupadd --system --gid 10001 pstv
             useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent pstv
@@ -39,4 +40,12 @@ jobs:
           print(\"LAYER:\", r.os_layer, \"ok:\", r.ok, r.error or \"\")
           raise SystemExit(not r.ok)"
             setpriv --reuid 10001 --regid 10001 --clear-groups python -m pytest -q -rs -p no:cacheprovider tests/test_sandbox.py tests/test_sandbox_escape.py tests/test_sandbox_os.py tests/test_sandbox_private_hook.py
-          '
+          ' 2>&1 | tee out.txt
+      - name: What it found, where anyone can read it
+        if: always()
+        run: |
+          say() { printf '::%s title=%s::%s\n' "$1" "$2" "$(tail -c 3800 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; }
+          grep -E "^LAYER|^[0-9]+\.[0-9]+\.[0-9]+|passed|failed" out.txt | say notice Result
+          grep -E "^(FAILED|ERROR|SKIPPED)" out.txt | cut -c1-260 | say notice Tests
+          grep -E "^E  " out.txt | cut -c1-240 | sort | uniq -c | sort -rn | say notice Why
+          tail -n 25 out.txt | cut -c1-200 | say notice End
