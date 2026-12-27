@@ -1544,3 +1544,89 @@ heading, not under a name a query gives them: they are ordinary numbers in many 
 - 10 replies of 3,543 stay apart.
 - Every mailbox is prepared again once (index version 9): 208 s for the large one, no AI.
 - A list of versions of one document that differ is named, and the AI still has to read them.
+
+## The paid test of the reliability phase (2026-12-27, limit $1.00)
+
+One frozen version (tag `stable-2026-12-27c`) for all of it, its files the same before and after; nothing was changed in the app. Same questions, made-up mailboxes, real mailbox, truth and
+reading rule as in the round before. Every answer was read by hand. The truth of the new real-mailbox questions was set from the documents before they were asked.
+
+**Result: better on the same questions, not good enough. 52 of 74 answers are fully right (70%).** The aim of 95% is not reached, and on the real mailbox it is far off (4 of 10).
+
+| Messages | Right | Partly | Wrong | No answer |
+|---|---|---|---|---|
+| The 16 questions asked before, with follow-ups (21) | 19 | 0 | 2 | 0 |
+| Two that failed as unseen last time (2) | 0 | 0 | 2 | 0 |
+| Six conversations (30) | 19 | 3 | 8 | 0 |
+| Real mailbox, asked before (4) | 2 | 0 | 1 | 1 |
+| Real mailbox, new (5) | 2 | 1 | 2 | 0 |
+| Unseen, drawn at random (9) | 8 | 0 | 1 | 0 |
+| The same thing in other words (3) | 2 | 0 | 1 | 0 |
+| **All (74)** | **52** | **4** | **17** | **1** |
+
+Five more were begun and ended by the limit of money per question; counted as failures they make it 52 of 79 (66%). None of the 17 wrong answers said that it was unsure.
+
+**Before and after, the same 57 messages**
+
+| | Right | Partly | Wrong | No answer |
+|---|---|---|---|---|
+| All 57, before | 31 | 10 | 16 | 0 |
+| All 57, now | 40 | 3 | 13 | 1 |
+| The 16 questions (21), before / now | 16 / 19 | 1 / 0 | 4 / 2 | 0 / 0 |
+| Conversations (30), before / now | 13 / 19 | 9 / 3 | 8 / 8 | 0 / 0 |
+| Real mailbox (4), before / now | 2 / 2 | 0 / 0 | 2 / 1 | 0 / 1 |
+| Sums and amounts (34 of the 57), before / now | 17 / 24 | 5 / 0 | 12 / 9 | 0 / 1 |
+
+11 became right, 2 that were right no longer are, 3 fell from partly to wrong. **This flatters the new version:** conversations with failures were chosen on purpose, and what failed once by chance does
+better the second time by chance. The set that was not chosen that way, the 21, went from 16 to 19: 4 better, 1 worse, which can still be chance.
+
+**Whole conversations:** 2 of 8 are right in every message (last time 0 of the same 7). **Money questions:** 29 of 43 right, 1 partly, 12 wrong, 1 without an answer.
+
+**The failures of last time**
+
+| Failure | Now |
+|---|---|
+| "The total is 0" for a supplier | mended: right, with the revised invoice counted once |
+| Invoices left out for the date of the email | mended: every invoice of the year is found |
+| Revised invoice | half: a corrected amount is right (new question); an invoice split in two still gives only the first part |
+| Repeated invoices | not reliable: the app marks the repeat and says so; the AI added it in twice and kept it out once (and once more in the repeat that is not counted) |
+| Payments against a list | not mended: 5 of 6 such questions are wrong |
+| Replies apart from their email | mended for the refund; "show me that email" still shows the wrong one of two |
+| Two people of one name | half: the travellers are told apart; the patients' two balances are again added as one person's |
+| Follow-ups that lose their subject | not mended: "how many reminders" counts all clients again; "which ones aren't paid" went from the supplier's bills to the patients' |
+
+**Not enough or conflicting evidence:** where the mailbox has no answer it said so, 4 of 4 (a damaged file, a plate not yet given, a will not yet settled, a payment not on record). It kept to a right answer when
+the user doubted it in 2 of 3; the third time ("are you sure") it threw away its own right total for a wrong one. Once it said that there is no phone number although both stand in emails.
+
+**Same question, other words:** 1 of 3 pairs right both times. A list of who owes over 300 was wrong in one wording and right in the other; a supplier's yearly total was wrong in one, and in the other froze once and was right when repeated.
+
+**New and critical: an answer can freeze the whole app.** The pattern that finds citations (`_CITE`, and `_WHOLE_END` with the same part) lets every number be split in many ways. A list of about eight or more emails in
+one bracket that does not end as expected, such as `[#101, #102, … and more]`, takes eight times longer for each further number: 3 s for 8, about half a minute for 9, hours for 12. Python runs nothing else meanwhile,
+so on the website everyone waits until it is started anew. The first question of this round stood still like that for ten minutes until it was stopped; the same freeze was then brought about in the frozen app without AI, by a
+made-up reply of this kind (the reply that did it first was not kept). In the code since 17 December. That question counts as "no answer"; asked once more to find the cause, it was right, which is not counted.
+
+**What the steps show (17 wrong answers)**
+
+| Where it went wrong | How many | What happened |
+|---|---|---|
+| Result not kept or misread | 6 | payments added to the pledges; a payment taken as already counted (twice); a right total given up; June and August balances in one list; a split invoice read as replaced |
+| Wrong person, client or document | 5 | reminders of all clients; patients in place of bills (2 messages); two people as one; the wrong email shown |
+| Evidence not complete | 4 | later payments not used; an exact phrase finds 5 of 8 people; phones looked for in the contacts alone; which invoices a payment covers read off by one |
+| Wrong sum | 2 | repeated invoices added in |
+| Intention, choice of tool | 0 by themselves | |
+
+**The common cause:** in at least 8 of the 17 the app had put the right hint in front of the AI (this row repeats another, this payment came after the list, this lookup does not name the client you are talking about) and the AI
+answered without it. More and better hints have done what they can. What is certain has to be done by the code before the AI sees a number: repeats left out of the sum, later payments joined to the list, the lookup of a follow-up
+held to its subject.
+
+**Other causes found:** a rate confirmation could not be answered because the thread view hides quoted text even when the quoted email is nowhere else in the mailbox; "paid back" is not found by "refund"; simple sums sent as
+broken Python calls (5 of 7 refused requests), and one question used up its money on two of them; a real-mailbox question needs more than twice the money of the others ($0.021 against $0.009).
+
+**Time, one user at a time, without the frozen one:** middle 2.1 s, nine of ten within 5.1 s, longest 16.0 s. Without waiting for the limit of tokens a minute: 2.0, 4.8 and 11.3 s. 2 of 73 waited, 15 s together. The same
+questions last time: middle 2.2 s, now 2.1 s.
+
+**Money:** 365 requests. $0.884 for those that were answered, and at most $0.091 for the 7 refused ones: **between $0.88 and $0.975**. The last $0.025 were left, as no further question fitted safely.
+
+**Not reached:** four conversations (t003, t006, t008, t010) and the last three messages of t001; the comparison of two payroll files and the rate confirmation on the real mailbox, one unseen question and two rewordings (begun or
+drawn, ended by the limit); lists over hundreds of emails; several users at once with the real AI.
+
+**To do first, in this order:** the freeze; repeats and later payments settled by code; follow-ups held to their subject; quoted text shown when it is the only copy.
