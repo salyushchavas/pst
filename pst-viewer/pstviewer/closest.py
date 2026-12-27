@@ -354,7 +354,8 @@ def find(conn: sqlite3.Connection, parts: list[Part], base: str, base_args: list
             out.append(Found(i, score, [p.said for k, p in enumerate(parts) if k not in got],
                              [f"{parts[k].said}: {how}" for k, (_w, how) in sorted(got.items()) if how]))
     out.sort(key=lambda f: (-f.score, order[f.id]))
-    threads = dict(conn.execute("SELECT id, thread_key FROM items WHERE id IN (SELECT value FROM json_each(?))",
+    threads = dict(conn.execute("SELECT item_id, conv FROM ix.item_flags WHERE item_id IN (SELECT value FROM json_each(?))" if files else
+                                "SELECT id, thread_key FROM items WHERE id IN (SELECT value FROM json_each(?))",
                                 (json.dumps([f.id for f in out[:20 * limit]]),)).fetchall())
     shown: list[Found] = []
     of: dict[str, int] = {}

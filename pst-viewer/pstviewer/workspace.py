@@ -62,8 +62,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from . import config, docrows, evidence, filerows, indexdb, prompts, textutil, values
-from .mask import column_token, mask_row
+from . import config, docrows, documents, evidence, filerows, indexdb, prompts, textutil, values
+from .mask import column_token, mask_row, query_token
 
 log = logging.getLogger("pstviewer.workspace")
 
@@ -1295,26 +1295,34 @@ DATASET_VIEWS: dict[str, tuple[str, str, str]] = {
                      "repeats. For one file, or one file against another (who is in April's and not in March's)",
                      _EACH_ROW),
     "pdf_tables": ("docs", "file_id, file_name, page, table_id, header (JSON list), title, n_rows, note (what is not sure), "
-                   "checked (what arithmetic says: rows add up to the written total, or 'not settled'), file_date: the tables of PDF files",
+                   "checked (what arithmetic says, or 'not settled'), file_date: the tables of PDF files",
                    """SELECT t.blob AS file_id, x.filename AS file_name, t.tab + 1 AS page, t.seg AS table_id, t.header AS header, t.title AS title,
                       t.n_rows AS n_rows, t.note AS note, t.checked AS checked, substr(d.first_at, 1, 10) AS file_date, 'f:' || t.blob AS _src
                       FROM ix.doc_tables t JOIN ix.doc_files d ON d.blob = t.blob LEFT JOIN ix.att_text x ON x.blob = t.blob
                       WHERE d.same_as IS NULL"""),
     "pdf_records": ("docs", "file_id, file_name, page, table_id, row_no (the line on the page), cells, header, title, note, checked, file_date: "
                     "each record of those tables, without totals. A document saved twice counts once; equal rows of two documents both count. "
-                    "Join pdf_fields on file_id for its number, date, customer",
+                    "Join pdf_documents on file_id for number, date, party",
                     """SELECT r.blob AS file_id, x.filename AS file_name, r.tab + 1 AS page, r.seg AS table_id, r.row_no AS row_no, r.cells AS cells,
                        t.header AS header, t.title AS title, t.note AS note, t.checked AS checked, substr(d.first_at, 1, 10) AS file_date,
                        's:' || r.blob || ':' || r.tab || ':' || r.seg || ':' || r.row_no AS _src
                        FROM ix.doc_rows r JOIN ix.doc_tables t ON t.blob = r.blob AND t.tab = r.tab AND t.seg = r.seg
                        JOIN ix.doc_files d ON d.blob = r.blob LEFT JOIN ix.att_text x ON x.blob = r.blob
                        WHERE r.role = 'data' AND d.same_as IS NULL"""),
-    "pdf_fields": ("docs", "file_id, file_name, page, line, label, value, file_date: what a PDF writes as 'Label: value' or in a labelled box, "
-                   "totals too. One thing has many labels ('Invoice #', 'Invoice no.'): GROUP BY lower(label) shows them",
+    "pdf_fields": ("docs", "file_id, file_name, page, line, label, value, file_date: what a PDF writes as 'Label: value'. One thing has many labels: "
+                   "GROUP BY lower(label) shows them",
                    """SELECT f.blob AS file_id, x.filename AS file_name, f.tab + 1 AS page, f.line AS line, f.label AS label, f.value AS value,
                       substr(d.first_at, 1, 10) AS file_date, 'f:' || f.blob AS _src
                       FROM ix.doc_fields f JOIN ix.doc_files d ON d.blob = f.blob LEFT JOIN ix.att_text x ON x.blob = f.blob
                       WHERE d.same_as IS NULL"""),
+    "pdf_documents": ("heads", "file_id, file_name, kind (invoice, quote, order, receipt, credit note, statement), number, doc_date (its OWN day of issue; file_date = when "
+                      "emailed), total, letterhead (who it is from), billed_to, sent_by, direction, email_id, versions, version, family, repeat (1: sent again, nothing "
+                      "changed), said ('revised' ...): one row per PDF document; NULL = not found",
+                      """SELECT h.blob AS file_id, x.filename AS file_name, h.kind AS kind, h.number AS number, h.doc_date AS doc_date, substr(d.first_at, 1, 10) AS file_date,
+                         h.total AS total, h.letterhead AS letterhead, h.billed_to AS billed_to, h.sent_by AS sent_by, h.direction AS direction, h.item_id AS email_id,
+                         h.versions AS versions, h.version AS version, h.family AS family, EXISTS(SELECT 1 FROM ix.doc_heads p WHERE p.family = h.family AND
+                         p.version < h.version AND p.total = h.total AND p.doc_date IS h.doc_date) AS repeat, h.said AS said, 'f:' || h.blob AS _src
+                         FROM ix.doc_heads h JOIN ix.doc_files d ON d.blob = h.blob LEFT JOIN ix.att_text x ON x.blob = h.blob"""),
     "sheet_cells": ("sheets", "file_id, tab, sheet, table_id, row_no, role, col (from 1), column_name (its "
                     "header name), value: one row per non-empty cell",
                     """SELECT r.blob AS file_id, r.tab AS tab, b.name AS sheet, r.seg AS table_id, r.row_no AS row_no,
@@ -1402,9 +1410,8 @@ SQL_EXAMPLES = (
 # told only where the mailbox has PDF tables
 PDF_EXAMPLES = (
     ("the lines of PDF invoices with each one's number",
-     "SELECT r.file_name, r.page, n.value AS number, cell(r.cells, r.header, 'Description') AS what, num(cell(r.cells, r.header, 'Amount')) AS amount, "
-     "r.checked, r._src FROM pdf_records r LEFT JOIN (SELECT file_id, min(value) AS value FROM pdf_fields WHERE label LIKE 'Invoice%no%' GROUP BY "
-     "file_id) n ON n.file_id = r.file_id WHERE cell(r.cells, r.header, 'Amount') <> ''"),
+     "SELECT r.file_name, d.number, d.doc_date, cell(r.cells, r.header, 'Description') AS what, num(cell(r.cells, r.header, 'Amount')) AS amount, "
+     "r.checked, r._src FROM pdf_records r LEFT JOIN pdf_documents d ON d.file_id = r.file_id WHERE cell(r.cells, r.header, 'Amount') <> ''"),
 )
 
 
@@ -1413,9 +1420,11 @@ def available_views(conn: sqlite3.Connection) -> list[str]:
     have_ix = indexdb.has_index(conn)
     have_sheets = have_ix and indexdb.has_sheets(conn)
     have_docs = have_ix and indexdb.has_docs(conn)
+    have_heads = have_docs and documents.has(conn)
     out = []
     for name, (needs, _cols, _sql) in DATASET_VIEWS.items():
-        if needs == "ix" and not have_ix or needs == "sheets" and not have_sheets or needs == "docs" and not have_docs:
+        if needs == "ix" and not have_ix or needs == "sheets" and not have_sheets or needs == "docs" and not have_docs \
+                or needs == "heads" and not have_heads:
             continue
         out.append(name)
     return out
@@ -1856,6 +1865,43 @@ def _clip(v: Any, n: int = PREVIEW_CELL) -> str:
     return s if len(s) <= n else s[:n - 1] + "…"
 
 
+_NAMED_AS = re.compile(r"\bas\s+(\"[^\"]+\"|[^\W\d]\w*)|(?<=\))\s*(?!(?:as|from|where|and|or|then|else|end|when|over|on|join|left|inner|cross|group|order|limit|union|except|intersect|"
+                       r"is|in|not|like|between|collate|using|having|asc|desc|filter|escape|glob|regexp|match)\b)([^\W\d]\w*)", re.I)
+_ONLY_COUNTED = re.compile(r"\b(?:count|sum|avg|total|length|exists|round)\s*\(|\bis\s+(?:not\s+)?null\b|[=<>]|\blike\b", re.I)
+
+
+_TOKEN_NAMES = {"DL": "driver's license", "BANK": "bank account", "VISA_NO": "visa no", "A_NUMBER": "A number"}
+
+
+def _ids_named(cols: list[str], query: str) -> list[str]:
+    """The result's columns, one that holds ID numbers under another name (cell(cells, header, 'SSN') AS id_no) named for them ("id_no (SSN)"): every
+    later step hides an ID column's values by its name, so the name must say it."""
+    bare, called = filerows._bare(query), {}
+    for m in _NAMED_AS.finditer(bare):
+        at = m.start(1) if m.group(1) else m.start(2)
+        name = query[at:m.end()].strip('"')
+        lo, depth = m.start(), 0
+        while lo > 0:                                   # back to where this column's expression begins
+            ch = bare[lo - 1]
+            if depth == 0 and (ch in ",(" or re.search(r"\b(?:select|distinct)$", bare[max(0, lo - 8):lo], re.I)):
+                break
+            depth += {")": 1, "(": -1}.get(ch, 0)
+            lo -= 1
+        what = query[lo:m.start()]
+        if _ONLY_COUNTED.search(bare[lo:m.start()]):
+            continue
+        for x in [*re.findall(r"'((?:[^']|'')+)'|\"([^\"]+)\"", what), *((w, "") for w in re.findall(r"[^\W\d]\w*", bare[lo:m.start()]))]:
+            word = x[0] or x[1]
+            if token := query_token(word) or called.get(word.casefold()):
+                called[name.casefold()] = token
+                break
+    out = []
+    for c in cols:
+        token = None if column_token(c) else query_token(c) or called.get(str(c).casefold())
+        out.append(f"{c} ({_TOKEN_NAMES.get(token, token)})" if token else c)
+    return out
+
+
 def _preview_row(columns: Sequence[str], vals: Sequence[Any], mask: Callable[[str], str] | None) -> list[str]:
     """A preview row for the AI, masked before it is put on one line: the whole value is masked (a text's table
     layout, header over values, is still there), every value of an ID column (by name) is its token, and so are the
@@ -1943,6 +1989,27 @@ _FRIENDLY = (
                            "was saved. Run the query again in a moment."),
     ("database or disk is full", "The disk is full, so the result could not be saved; nothing was saved."),
 )
+
+
+def _right_name(conn: sqlite3.Connection, query: str, failed: str) -> str:
+    """After "no such column" or "no such function": the columns there are in what the query reads, or the functions closest to the one it
+    named. Told only what was wrong, the AI guessed the next name, and each guess was another paid request."""
+    if m := re.match(r"no such function: ([\w.]{1,60})", failed):
+        near = difflib.get_close_matches(m.group(1).lower(), [n for sig, _what in _HELPERS for n in re.findall(r"\b([a-z]\w*)\(", sig)], n=3, cutoff=0.45)
+        return f". Functions of this kind here: {', '.join(near)}" if near and not m.group(1).startswith("ws_") else ""
+    m = re.match(r"no such column: ([\w.\" ]{1,80})", failed)
+    if not m:
+        return ""
+    wanted, told = m.group(1).rpartition("."), []
+    for name, alias in list(dict.fromkeys(re.findall(r"\b(?:from|join)\s+\"?([a-z_]\w*)\"?(?:\s+(?:as\s+)?([a-z_]\w*))?", filerows._bare(query), re.I)))[:6]:
+        if wanted[0] and wanted[0].casefold() not in (name.casefold(), alias.casefold()):
+            continue
+        try:
+            cols = [d[0] for d in conn.execute(f"SELECT * FROM {_qi(name)} LIMIT 0").description]
+        except (sqlite3.Error, sqlite3.Warning):
+            continue                                 # a name the query itself gives (WITH)
+        told.append(f"{name} has {', '.join(cols[:40])}")
+    return ". " + "; ".join(told) if told else ""
 
 
 def _error_text(exc: BaseException, guard: _Guard, seconds: float) -> str:
@@ -2835,6 +2902,37 @@ def _column_twice(conn: sqlite3.Connection, query: str) -> str:
             "total. Read one of the files (read_file) and take the total it states for all of it.") if twice else ""
 
 
+def _column_elsewhere(conn: sqlite3.Connection, query: str, names: list[str]) -> str:
+    """A line for a column that some of the tables a query reads do not have: their rows are empty there, so a list has blanks and a
+    total leaves them out, while the sheet of one month may only call "Amount" its "Total due". Which files, and what their columns are."""
+    parts = _of_select(query)
+    if not parts or not re.search(r"\b(?:sheet_records|pdf_records|file_records)\b", parts[2], re.I):
+        return ""
+    try:
+        read = conn.execute(f"{parts[0]}SELECT header, min(file_name), count(*) FROM {parts[2]} GROUP BY header LIMIT 400").fetchall()
+    except (sqlite3.Error, sqlite3.Warning):
+        return ""                                   # joined, or its own columns: said by nothing
+    said = []
+    for n in names[:4]:
+        has = {h: {x for x in names if values.header_index(h, x) is not None} for h, _f, _c in read if h}
+        # a query that gives their own name for it too (coalesce, CASE, a second column), one the others do not have, has seen to it
+        both = {x for h in has if n in has[h] for x in has[h]}
+        without = [(h, f, c) for h, f, c in read if h and n not in has[h] and not has[h] - both]
+        if without and both:
+            rows = sum(c for _h, _f, c in without)
+            which = []
+            for h, f, c in sorted(without, key=lambda w: -w[2])[:4]:
+                try:
+                    cols = [str(x)[:40] for x in json.loads(h) if str(x or "").strip()][:14]
+                except (ValueError, TypeError):
+                    cols = []
+                which.append(f'"{str(f or "")[:80]}" ({c:,} row{"" if c == 1 else "s"}; its columns: {", ".join(cols)})')
+            said.append(f"{rows:,} of the {sum(r[2] for r in read):,} rows read come from tables without a column {n!r}, so it is empty for them: "
+                        + "; ".join(which) + (f"; and {len(without) - 4} more" if len(without) > 4 else ""))
+    return ("\n" + ". ".join(said) + ". Where one of those columns means the same, read it too: coalesce(cell(cells, header, 'one'), cell(cells, "
+            "header, 'other')).") if said else ""
+
+
 def _column_hint(conn: sqlite3.Connection, query: str) -> str:
     """A line for cell(cells, header, 'Name') naming a column that no spreadsheet table has (cell() is then
     empty on every row, and the result looks like "no such rows"): the closest real column names. "" otherwise."""
@@ -2846,11 +2944,17 @@ def _column_hint(conn: sqlite3.Connection, query: str) -> str:
             "SELECT DISTINCT header FROM ix.sheet_tables WHERE header IS NOT NULL LIMIT 5000")]
     except sqlite3.Error:
         return ""
+    if re.search(r"\bpdf_(?:records|tables)\b", query, re.I):           # cell() reads the tables of PDFs too
+        try:
+            headers = [str(h) for (h,) in conn.execute("SELECT DISTINCT header FROM pdf_records WHERE header IS NOT NULL LIMIT 5000")] + (
+                headers if re.search(r"\bsheet_", query, re.I) else [])
+        except sqlite3.Error:
+            return ""
     if not headers:
         return ""
     missing = [n for n in names if not any(values.header_index(h, n) is not None for h in headers)]
     if not missing:
-        return ""
+        return _column_elsewhere(conn, query, names)
     cols: dict[str, int] = {}
     for h in headers:
         try:
@@ -2870,7 +2974,7 @@ def _column_hint(conn: sqlite3.Connection, query: str) -> str:
         sugg = list(dict.fromkeys(close + near))[:6]
         parts.append(f"'{n}'" + (f" (closest column names: {', '.join(repr(x) for x in sugg)})" if sugg else ""))
     common = sorted(cols, key=lambda c: (-cols[c], c))[:30]
-    return ("\nNo spreadsheet table has a column named " + "; ".join(parts) + ": cell() is empty for it on every "
+    return (f"\nNo {'' if re.search(r'pdf_', query, re.I) else 'spreadsheet '}table has a column named " + "; ".join(parts) + ": cell() is empty for it on every "
             "row. Use the tables' own column names (sql over sheet_tables lists every header). The most common: "
             + ", ".join(repr(c) for c in common) + ".")
 
@@ -2897,7 +3001,7 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
                 whole = ""
             cur = conn.execute(query)
         except (sqlite3.Error, sqlite3.Warning) as exc:
-            text = hide(_error_text(exc, guard, seconds))
+            text = hide(_error_text(exc, guard, seconds) + _right_name(conn, query, str(exc)))
             return SqlResult(ok=False, text=text, error=text, seconds=time.monotonic() - started)
         raw_cols = [d[0] for d in (cur.description or [])]
         if not raw_cols:
@@ -2909,7 +3013,7 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
         if not keep:
             text = "The query returns only reserved columns (_row, _src, _cells): select at least one other column."
             return SqlResult(ok=False, text=text, error=text)
-        out_cols = unique_columns([raw_cols[i] for i in keep])
+        out_cols = unique_columns(_ids_named([raw_cols[i] for i in keep], query))
         cell_map = _CellMap(raw_cols, keep, out_cols, cells_idx, query) if cells_idx else None
         parents = _parents(ws, guard)
         # waiting for another writer of this chat counts against the query's own time limit (not BUSY_MS)
@@ -2967,10 +3071,11 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
                          if column_token(c) else s for c, s in summaries.items()}
         # the checks of the result have a time of their own: a query that ended just within its limit lost its warnings without a word
         guard.deadline = clock.deadline = max(guard.deadline, time.monotonic() + NOTES_SECONDS)
-        added = _added_up(conn, query) if info.n_rows else ""
-        text = hide(_ai_text(info, preview, summaries, took, prov, capped) + _repeat_warning(conn, query) +
+        none = evidence.explain(conn, query, info, _of_select(query), _quoted_name)
+        added = _added_up(conn, query) if info.n_rows and not none else ""
+        text = hide(_ai_text(info, preview, summaries, took, prov, capped) + (f"\n{none.result}" if none and none.result else "") + _repeat_warning(conn, query) +
                     _column_hint(conn, query) + added + _rests_on(ws, conn, query, info))
-        notes = [hide(n) for n in [whole, *(_checked(make, conn, *what) if info.n_rows else "" for make, *what in (
+        notes = [hide(n) for n in [none.note if none else "", whole, *(_checked(make, conn, *what) if info.n_rows else "" for make, *what in (
             (_summed_note, query), (_text_math_note, query), (_twice_joined_note, query), (_names_put_together_note, query),
             (_each_period_note, written, query), (docrows.notes, query))), *_sheet_notes(conn, query),
                                    _empty_note(conn, query, info), ADDED_NOTE if added else "", evidence.TWO_SETS if evidence.MIXED in text else "",

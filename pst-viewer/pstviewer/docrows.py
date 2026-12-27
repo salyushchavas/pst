@@ -14,8 +14,9 @@ import sqlite3
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
-from . import closest, filerows, pdftables
+from . import closest, documents, filerows, pdftables
 from .pdfpage import UNKNOWN
+from .prompts import quoted
 from .textutil import fold
 
 MAX_WORDS = 8
@@ -26,7 +27,7 @@ MAX_SHOWN_FIELDS = 9
 HELD = 0.6                  # the least share of the search's words a document holds
 _NUMBERED = re.compile(r"#|\bno\b\.?|\bnumber\b|\bnum\b|\bid\b", re.I)
 _TOTAL = re.compile(r"\b(?:total|amount due|balance due|amount payable|net pay)\b", re.I)
-VIEWS = re.compile(r"\bpdf_(?:records|tables|fields)\b", re.I)
+VIEWS = re.compile(r"\bpdf_(?:records|tables|fields|documents)\b", re.I)
 
 
 @dataclass
@@ -42,6 +43,8 @@ class Doc:
     unsure: str = ""
     more: int = 0                                       # documents of the same kind that hold the words too
     words: set = field(default_factory=set)
+    of: int = 1                                         # documents that hold the words in all, of every kind
+    versions: str = ""                                  # the other versions of it
 
 
 def _list(raw: str | None) -> list[str]:
@@ -86,7 +89,10 @@ def catalog(conn: sqlite3.Connection, plain, limit_chars: int = 1100) -> str:
         return ""
     if not n_tables and not labels:
         return ""
+    kinds = documents.kinds(conn)
     lines = [f"- {n_files:,} PDF files hold {n_tables:,} tables with {n_rows:,} rows (pdf_records)"]
+    if kinds:
+        lines.append("- documents (pdf_documents: number, own date, total, who it is from and to), " + "; ".join(kinds))
     if heads:
         lines.append("- headings, with how many files: " + "; ".join(f"{plain(h, 110)} ({n:,})" for h, n in heads.most_common(5)))
     if labels:
@@ -115,8 +121,12 @@ def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_DOCS) -> l
         return []
     rare = set(sorted(known, key=lambda w: count[w])[:2])
     kept = {b: ws for b, ws in by.items() if len(ws) >= HELD * len(words) and rare <= ws}
-    if not kept or len(kept) > MAX_HELD:
+    if not kept:
         return []
+    of = len(kept)
+    if of > MAX_HELD:                   # too many to look at each: the newest few, and how many there are is said
+        newest = conn.execute("SELECT blob FROM ix.doc_files WHERE blob IN (SELECT value FROM json_each(?)) ORDER BY first_at DESC LIMIT ?", (json.dumps(sorted(kept)), MAX_HELD))
+        kept = {b: kept[b] for (b,) in newest}
     out: dict[tuple, Doc] = {}
     seen: Counter = Counter()
     for a in conn.execute("SELECT a.blob, a.id, a.item_id, a.filename, i.date FROM attachments a JOIN items i ON i.id = a.item_id JOIN ix.doc_files d "
@@ -134,7 +144,8 @@ def find(conn: sqlite3.Connection, words: list[str], limit: int = MAX_DOCS) -> l
         if kind not in out and len(out) < limit:
             out[kind] = doc
     for kind, doc in out.items():
-        doc.more = seen[kind] - 1
+        doc.more, doc.of = seen[kind] - 1, of
+        doc.versions = documents.others(conn, doc.blob)
     return list(out.values())
 
 
@@ -174,6 +185,8 @@ def shown(found: list[Doc], mask) -> str:
         parts += [f"  row: {mask(r)}" for r in d.rows]
         if d.fields:
             parts.append(f"  the document: {mask('; '.join(d.fields))}")
+        if d.versions:
+            parts.append(f"  another version of it: {mask(d.versions)}")
         if d.unsure:
             parts.append(f"  NOT SURE: {mask(d.unsure)}")
         if d.more:
@@ -208,14 +221,14 @@ def notes(conn: sqlite3.Connection, query: str) -> str:
     try:
         touched = _touched(conn, query) if re.search(r"\bpdf_records\b", query, re.I) else None
         out = [x for x in (_doubtful(conn, touched) if touched is not None or re.search(r"\bpdf_records\b", query, re.I) else "",
-                           _revised(conn, {b for b, *_ in touched} if touched is not None else None), _without_table(conn)) if x]
+                           _versions(conn, query, touched), _without_table(conn)) if x]
     except sqlite3.Error:
         return ""
     return " ".join(out)
 
 
 def _names(names: list[str], most: int = 4) -> str:
-    names = [f'"{" ".join(n.split())[:70]}"'.replace("<", "(").replace(">", ")") for n in dict.fromkeys(names)]
+    names = [quoted(n, 70) for n in dict.fromkeys(names)]
     return ", ".join(names[:most]) + (f" and {len(names) - most:,} more" if len(names) > most else "")
 
 
@@ -241,6 +254,26 @@ def _doubtful(conn: sqlite3.Connection, touched: set | None) -> str:
     return ("Of the PDF tables " + ("this query read, " if touched is not None else "there are, ") + "; ".join(
         f"{len(set(v)):,} file{'' if len(set(v)) == 1 else 's'} hold{'s' if len(set(v)) == 1 else ''} {k} ({_names(v)})" for k, v in odd.items())
         + ": open those (read_file) before you rely on them, and tell the user which figures are not sure.")
+
+
+def _versions(conn: sqlite3.Connection, query: str, touched: set | None) -> str:
+    """Documents of the rows read that are there in several versions, or bear a date of another month than their email."""
+    if not documents.has(conn):
+        return _revised(conn, {b for b, *_ in touched} if touched is not None else None)
+    return documents.told(conn, {b for b, *_ in touched} if touched is not None else _files(conn, query))
+
+
+def _files(conn: sqlite3.Connection, query: str) -> set[str]:
+    """The PDFs whose documents or fields a query reads; an empty set when it is written in a way that cannot be told."""
+    flat = filerows.top_level(query)
+    m = re.match(r"\s*select\b.*?\bfrom\b(?P<rest>.*?)(?=\b(?:group\s+by|having|order\s+by|limit|window)\b|;|\Z)", flat, re.I | re.S)
+    if not m or filerows._SET.search(flat):
+        return set()
+    rest = query[m.start("rest"):m.end("rest")]
+    v = re.search(r"\b(pdf_documents|pdf_fields)\b(?:\s+(?:as\s+)?(?!(?:where|join|left|inner|cross|on|group|order|limit|natural|using)\b)([a-z_]\w*))?", rest, re.I)
+    if v is None:
+        return set()
+    return {str(r[0]) for r in conn.execute(f"SELECT DISTINCT {v.group(2) or v.group(1)}.file_id FROM {rest} LIMIT 20000")}
 
 
 def _revised(conn: sqlite3.Connection, blobs: set[str] | None) -> str:

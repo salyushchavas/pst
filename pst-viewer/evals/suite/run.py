@@ -207,7 +207,8 @@ def one(task: dict, k: int, args, purse: Purse | None, provider_of, before: list
             rows.append({**base, "in_first_request": got["fields"], "chars": len(seen)})
             break                                       # a follow-up needs the answer before it
         inner, price = provider_of()
-        m = Metered(inner, price, purse, args.label, args.each)
+        import worlds
+        m = Metered(inner, price, purse, args.label, args.each, keep_refused=task["world"] in worlds.WORLDS)
         # one that was cut goes on from its steps; a list that was closed early for want of money has its answer already: it is asked anew
         d, err = ask(root, turn["q"], task["today"], m, earlier, args.seconds, again=cut["ask"] if cut and not cut.get("closed") else "",
                      limits=args.work / "limits.json")

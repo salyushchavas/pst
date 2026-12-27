@@ -73,8 +73,10 @@ STALL_MINUTES = _int("PSTV_STALL_MINUTES", 10)              # stopped if no prog
 
 # The Python sandbox (sandbox.py) for code the AI writes. Strict: refuse to run code unless an OS-level sandbox
 # that isolates files (macOS Seatbelt, or Linux Landlock with seccomp; seccomp alone is not enough) is in force as
-# well as the in-process checks.
-SANDBOX_STRICT = os.environ.get("PSTV_SANDBOX_STRICT", "").strip().lower() in ("1", "true", "yes", "on")
+# well as the in-process checks. Not set: strict on the website, where a person's mailbox lies beside everybody else's, and
+# not on a person's own computer. PSTV_SANDBOX_STRICT=0 turns it off on the website too (IT's own decision).
+SANDBOX_STRICT = {"1": True, "true": True, "yes": True, "on": True, "0": False, "false": False, "no": False, "off": False}.get(
+    os.environ.get("PSTV_SANDBOX_STRICT", "").strip().lower())
 
 # Optional shared access code (for example, an office-wide code). Empty = open to anyone
 # who can reach the server, so protect it with your network or a reverse proxy.
@@ -116,6 +118,12 @@ STATIC_DIR = Path(__file__).parent / "static"
 #   "local":  on one person's computer. Files are opened where they are (no upload, no copy).
 #   "server": shared office server. People upload files through the browser.
 MODE = "local"
+
+
+def sandbox_strict() -> bool:
+    return MODE == "server" if SANDBOX_STRICT is None else SANDBOX_STRICT
+
+
 # True only in local mode while listening on this computer alone (127.0.0.1): enables
 # "Open a file from this computer", which reads the original file in place.
 LOCAL_FILES = False
@@ -210,7 +218,7 @@ ASK_BATCH_SET = frozenset(name for env, name in (("PSTV_ASK_UNITS_PER_CALL", "un
 # AI_CHILDREN_FREE of them (one unless set): the others wait in the queue and each is answered as soon as it can be.
 AI_CHILDREN = _bounded(_int("PSTV_AI_CHILDREN", 3), 1, 8)
 AI_CHILDREN_FREE = _bounded(_int("PSTV_AI_CHILDREN_FREE", 1), 1, 8)
-ASK_MAX_ASKS_PER_SESSION = _bounded(_int("PSTV_ASK_MAX_ASKS_PER_SESSION", 20), 1, 200)
+ASK_MAX_ASKS_PER_SESSION = _bounded(_int("PSTV_ASK_MAX_ASKS_PER_SESSION", 100), 1, 200)
 # Groq's list price of the default model (openai/gpt-oss-120b), dollars per million tokens (console.groq.com model
 # page, read 2026-12-21): Ask's estimate of what a step costs before it starts. Cached input is a prompt prefix
 # Groq already holds (it caches exact prefixes automatically, not guaranteed): estimates never count on it.
@@ -256,7 +264,7 @@ ASK_AGENT = _int("PSTV_ASK_AGENT", 1) != 0
 # out ("Not stated", rows dropped) and notes added. Off (the default): the AI's answer is shown exactly as it wrote
 # it, whole; the check never changes or delays it (owner, 2026-12-17). On: the old path, kept for its tests.
 ASK_CHECK_REPAIR = _int("PSTV_ASK_CHECK_REPAIR", 0) != 0
-AI_QUEUE_MAX = _bounded(_int("PSTV_AI_QUEUE_MAX", 10), 1, 100)
+AI_QUEUE_MAX = _bounded(_int("PSTV_AI_QUEUE_MAX", 30), 1, 100)
 # On the office site, one browser, or one network address, may use at most this share of the day's AI allowance
 # (tokens and requests, over a rolling 24 hours), so one person cannot use it up for everyone. 1 = no limit.
 ASK_USER_SHARE = _bounded(_float("PSTV_ASK_USER_SHARE", 0.4), 0.01, 1.0)

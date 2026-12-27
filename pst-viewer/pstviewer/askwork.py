@@ -469,6 +469,12 @@ class AgentWork:
         """What else a query's or a program's result depends on: the user's time zone, and today when it asks for it."""
         return {"tz": self.tz_min, **({"day": str(self.today)} if re.search(r"\bnow\b|\bcurrent_(?:date|time)|\btoday\b", code, re.I) else {})}
 
+    def _no_rows_in(self, names: list[str]) -> str:
+        """Python that works over a saved result with no row in it: its 0 is that of a query that found nothing (evidence.explain)."""
+        empty = [n for n in dict.fromkeys(names) if (info := self.ws.info(n)) is not None and not int(info.n_rows)]
+        return (f"{', '.join(empty)} held no row, so what the code made of it counts and adds up nothing: a 0 from it is no amount, no count and no \"none\". See what "
+                "the note on that query said it can be.") if empty else ""
+
     def _not_complete(self, name: str) -> str:
         part = self.ws.unfinished(name) if name else ""
         return f"It is made from a list that is not complete ({part}): never call its rows or totals all; the user must know that of any number from it." if part else ""
@@ -556,7 +562,7 @@ class AgentWork:
         info = self.ws.info(name)
         if info is not None and int(info.n_rows) <= 1:
             # told how to show it, the AI put a table of one row under the sentence that said the same
-            self.app.append(f"Saved as {name}: one row, so what it shows is said in your words, with no table.")
+            self.app.append(f"Saved as {name}: {'one row' if int(info.n_rows) else 'no row'}, so what it shows is said in your words, with no table.")
             return
         self.app.append(f"Saved as {name}. To show it, put [[table:{name}]] on a line of its own in your reply: the app draws every row from "
                         "the saved result; never retype its rows. That is for a list the user wants to see; one fact or total from it "
@@ -797,6 +803,7 @@ class AgentWork:
                 for n in names:
                     self._show_table_note(n)
                 self.app += list(dict.fromkeys(x for n in [*inputs, *names] if (x := self._not_complete(n))))
+                self.app += [x for x in [self._no_rows_in(inputs)] if x]
                 # the charts it made are made again for this ask (their specs are kept with the calculation)
                 kept = (calc.value or {}).get("charts") if isinstance(calc.value, dict) else None
                 lines = ["(The same code over the same inputs was run before: its output is reused.)\n" + calc.stdout]
@@ -818,6 +825,7 @@ class AgentWork:
             if checks:
                 lines.append(f"Checks of {n}:\n{checks}")
         self.app += list(dict.fromkeys(x for n in [*inputs, *names] if (x := self._not_complete(n))))
+        self.app += [x for x in [self._no_rows_in(inputs)] if x]
         specs = [dict(c) for c in out.charts if isinstance(c, dict)]
         lines += self._charts_of(specs, names)
         if not out.trusted:
@@ -1506,8 +1514,8 @@ def read_all_recall(conn, sc: askreadall.Scope, query: str) -> str:
     try:
         row = conn.execute(
             "WITH s(id) AS (SELECT value FROM json_each(?)) "
-            "SELECT COUNT(*), COUNT(DISTINCT i.thread_key) FROM items i WHERE i.item_type = 'mail' "
-            "AND i.thread_key IN (SELECT thread_key FROM items WHERE id IN (SELECT id FROM s) AND thread_key != '') "
+            "SELECT COUNT(*), COUNT(DISTINCT f.conv) FROM ix.item_flags f JOIN items i ON i.id = f.item_id WHERE i.item_type = 'mail' "
+            "AND f.conv IN (SELECT conv FROM ix.item_flags WHERE item_id IN (SELECT id FROM s)) "
             "AND i.id NOT IN (SELECT id FROM s)", (json.dumps(ids),)).fetchone()
     except sqlite3.Error:
         return ""

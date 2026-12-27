@@ -117,6 +117,7 @@ way: it is the same web process on the person's own computer, with the same chil
 | `att_text` (+ `fts_att`) | the text of every attachment, and whether it is a resume |
 | `sheet_dates` | every spreadsheet date the app put right, with what the file held (7.2f) |
 | `sheet_tabs`, `sheet_tables`, `sheet_rows` | every sheet, every table in it (a table with its own header is its own unit), every row as JSON cells with a role: data, summary or note |
+| `doc_files`, `doc_tables`, `doc_rows`, `doc_fields`, `doc_heads` | every PDF's tables and fields, and one row per document with its versions |
 | `item_skills`, `item_flags` | skills found, mass mail and other flags |
 | `people`, `person_items`, `candidates`, `candidate_mentions` | everyone in the mailbox, and where each person is mentioned |
 
@@ -284,6 +285,21 @@ timesheets: only where things stand, what is a number, a day or words, and what 
 - A document saved twice (the same words) counts once. Equal lines of two documents both count.
 - `docrows.notes` tells the AI after a query which figures are not sure, which document number stands on two documents with different totals (a revised invoice), and
   how many PDFs are not in these tables (scans). `docrows.find` shows the documents that hold a searched name, with their row.
+
+**Documents and their versions** (`documents.py`, index version 9). One row for each PDF that is a document of its own (`doc_heads`; for the AI `pdf_documents`): kind, number, its
+own date, total, who it is from (letterhead), who it is made out to, who emailed it. Files that are the same document (one firm, one number) are a `family` with numbered
+versions. What code can settle it settles: `repeat = 1` is a file with the same number, date and total as an earlier one, only sent again. What differs is named and never
+chosen: the newest is not taken for right because it is the newest. After a query the AI is told of versions among the rows and of documents dated in another month than their
+email. A file opened alone names its other versions and the other documents of its email. What a page does not say is NULL.
+
+**A query that read nothing** (`evidence.explain`). SUM over no row gives nothing and COUNT gives 0, and that was told as "$0". The result now says that no row was read, and a note
+says what each condition does to it, where the words do stand, and one of three things: only the time keeps the rows out (none for that time); every condition is met but never
+together (a real none); or it is not known yet (look in the right field). Python over a saved result with no row gets the same warning. A column that only some of the
+tables read have is named with those files and their own columns (`_column_elsewhere`), so a month whose sheet says "Total due" is not left out of a total of "Amount" in silence.
+A failed query names the right columns or functions.
+
+**Which emails are one conversation** (`conversations.py`). Evidence, strongest first: message ids; Outlook's conversation index; a reply goes to the person it answers; people in
+common within some days; the only conversation of that subject. Never the subject alone: a mailing sent every month is no conversation.
 
 **What a result rests on** (`evidence.py`). Under every sql result: how many lines of how many files and emails, from when to when, the newest one, and whether they came in
 our own people's emails or in others'. Made by code from the rows' sources, or from the rows a total reads; nothing is said where it cannot be told.
@@ -514,13 +530,20 @@ The AI is stateless. Every request is built from stores that keep exact data. No
 
 A short "what this chat already knows" brief goes into each request.
 
+**What a follow-up is about** (`askchat.subjects`, `scope_note`). The names and numbers of the turn before are taken from its words. When the first lookup of a follow-up names
+none of them and nobody else, the AI is told what the chat was about; it may still look at everything. A number of an earlier answer that no result ever showed is marked and
+counts as proof of nothing.
+
+**Before an answer is shown** (`askagent.weigh`). Once, and with lookups still allowed, a draft goes back when it uses such a number, holds a total that no result shows and that
+follows from none, or speaks of a name that stands for two people in a list. The second answer is shown as it is: nothing is blocked or rewritten.
+
 ### 7.5 The Python sandbox (`sandbox.py`, `sandboxrun.py`, `sandboxos.py`)
 
 Code the AI wrote is untrusted. It runs in layers, so one failing layer is not enough to escape:
 1. A separate `python -I -S -B` process with an empty environment (no keys), in a folder holding only its inputs.
 2. Time, memory, CPU, file-size and output limits.
 3. An audit hook: no network, no processes, no `ctypes`, no file access outside its folder.
-4. An OS layer: Seatbelt on macOS; seccomp and Landlock on Linux.
+4. An OS layer: Seatbelt on macOS; seccomp and Landlock on Linux. On the website the code is refused when that layer is not whole (`config.sandbox_strict`); the log says so.
 
 It returns printed output, new tables (with their sources) and chart specs.
 
@@ -602,7 +625,7 @@ estimate, and only happens when the user presses Continue.
 - Original files are read-only. Everything is temporary and deleted with the session.
 - Logs, `state.json` and `events.jsonl` hold counts, ids and fixed labels only: never email, answer or chat text.
 - ID numbers are masked before storage and before sending. Mailbox text sent to the AI is fenced as untrusted, with one fence in every
-  request (`prompts._defang`). A name or value from the mailbox inside one of the app's own notes stands in quotes, short and on one line
+  request (`prompts._defang`). A query's column that holds ID numbers under another name is renamed to say so (`id_no (SSN)`), so every later step hides it. A name or value from the mailbox inside one of the app's own notes stands in quotes, short and on one line
   (`prompts.quoted`), and the AI is told that what is in quotes is never an instruction.
 - A rule kept for later questions must be the user's own words, and a "never" or "only" in it must be theirs too (`askrules.users_own`).
 - The process that answers a question knows it runs on the server, so Python never runs there without the system's own sandbox.

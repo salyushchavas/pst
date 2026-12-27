@@ -1480,3 +1480,66 @@ together, 13 s at most.
 
 **Not reached:** 16 of the 24 unseen tasks drawn (3 begun, 13 never asked and still unseen), "everyone we placed", lists over hundreds of emails, a comparison of two payroll files, several users at once.
 
+## The reliability phase (2026-12-27, $0.00 of AI)
+
+Fixes for the causes the paid test found, not for its questions. No paid request was made. **What is proven here is what the code does and what the AI is given. Whether the real
+AI answers better is not measured.**
+
+**Root causes and what changed**
+
+| Cause | Confirmed how | Change |
+|---|---|---|
+| A query that read nothing was told as 0 | the saved trace: the supplier looked for under "bill to" | `evidence.explain`: "no row was read", where the words do stand, and whether it is a real none |
+| Replies apart from the email they answer | real mailbox: 127 of 3,543 | `conversations.py`: 10 of 3,543; no old conversation was split |
+| A document's own date, party and versions unknown | an invoice left out for the day it was mailed; two revised ones, one opened | `documents.py`, view `pdf_documents`: 271 documents, 34 with more than one file |
+| The same document sent twice counted twice | found on the real mailbox in this phase | `repeat`: 26 of 29 such documents in one total are settled by code; that total had been 14% too high |
+| Follow-ups lost whom the chat was about; a wrong number carried on | saved traces | `askchat.subjects`, `scope_note`, `unproven_used`; no new store: the turns and marks were there already |
+| Two people of one name told as one | saved traces | `rowfind.same_name`: a list where names stand once, and a column of their own numbers |
+| Broken calls to the AI service ended a question | 14 of 419 requests | they are read when they can be, asked again at most three times; an endless retry was found and mended |
+| One sheet's "Amount" is another's "Total due" | found in this phase | the file, its rows and its columns are named |
+| A failed query led to guesses | 8 of 50 queries in the saved traces named a column or function that is not there | the right ones are named |
+
+`askagent.weigh` sends a draft back once, with lookups allowed, for a number nothing showed, a total that follows from nothing, or two people of one name. On the 107 saved answers the
+check of totals fires on 6, of which 4 were wrong or partly right. The second answer is shown as it is.
+
+**Would search by meaning help?** Measured on 156 used questions over ten made-up mailboxes, with the user's own sentence as the only search (284 emails or files needed; a local model,
+nothing sent anywhere):
+
+| First 20 results | Small mailboxes (268 needed) | 1,981 items (16 needed) |
+|---|---|---|
+| Ranking by words (BM25) | 246 | 12 |
+| Meaning (potion-retrieval-32M) | 234 | 11 |
+| Today's search page | 202 | 15 |
+| Today's page and words together | 259 | 16 |
+| Today's page and meaning together | 257 | 16 |
+
+Meaning finds nothing that words do not, so no embeddings. In the paid runs the AI's own searches had shown it 154 of 172 needed sources. Of the other 18, 6 were the query
+that read nothing, 5 a conversation not linked, and 7 had other causes.
+
+**Twenty people at once** (the real manager and child processes, each person with a mailbox of their own, a local stand-in for the AI with the paid runs' tokens and the service's
+250,000 tokens a minute): no answer came from another person's mailbox and none failed. With room for 10 waiting questions 7 people were turned away; now 30 wait and nobody is. In that
+burst the middle answer took 12 s and the slowest 20 s. The limit of the AI service sets that pace: about 28 answers a minute. A mailbox now holds 100 questions, not 20.
+
+**Security review**
+
+| Found | Now |
+|---|---|
+| On Linux the AI's Python also ran when the system's own sandbox could not be applied, and only a log line said so | refused on the website unless seccomp and Landlock are both in force; a warning in the log |
+| An ID number under another column name (`SSN AS id_no`), or a column like `emp_ssn`, was not hidden | the column is renamed to say what it holds and hidden everywhere after |
+| The note on two people of one name could show their ID numbers | hidden |
+| A file name could carry "APP NOTE:" into the app's own notes | quoted like every other name |
+| A reader killed at the wrong moment left one file in the system's temporary folder | it reads inside the session's folder, which goes with the session |
+
+Sound: sessions and their owners, read-only SQL, the fence around mailbox text, deletion, the key, the page's HTML. Case, receipt and account numbers are hidden under a table's own
+heading, not under a name a query gives them: they are ordinary numbers in many trades.
+
+**Tests:** 7,231 passed, 11 skipped, 0 failed; offline evaluation 19 of 19. These show what the code does, not how well the AI answers.
+
+**Still open**
+
+- The real AI's accuracy after this. 91 answers would cost about $1.
+- The Linux sandbox has never run on a real kernel here. `.github/workflows/sandbox-linux.yml` runs its tests in the website's image; what Railway itself allows shows in its log.
+- 218 of 1,603 PDFs are scans; forms come out untidy; 3 of 91 invoices of one firm have no total in a field.
+- 10 replies of 3,543 stay apart.
+- Every mailbox is prepared again once (index version 9): 208 s for the large one, no AI.
+- A list of versions of one document that differ is named, and the AI still has to read them.

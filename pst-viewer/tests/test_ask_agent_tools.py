@@ -5,6 +5,7 @@ it can act on, never an ask that fails. Synthetic mailbox only (owner dana@acmet
 
 from __future__ import annotations
 
+import types
 import json
 import re
 import sqlite3
@@ -418,15 +419,22 @@ def test_read_names_what_it_did_not_open_and_opens_the_rest_when_asked_again(ind
     assert "Not in any RESULT, so not opened: 999999." in out
 
 
-def test_a_long_conversation_keeps_its_first_and_newest_emails(indexed_small):
+def test_a_long_conversation_keeps_its_first_and_newest_emails(indexed_small, tmp_path):
     """tools-sql-4, ai-pov-13: the room cut the end of an oldest-first list, so the newest email (the outcome) was
-    lost while still counted as shown."""
-    box = _box(indexed_small, result_tokens=450)
-    box.ids.add(66)
-    out = box.run(_act("thread", ids=[66]))
+    lost while still counted as shown. (Four mailings of one subject, a month apart, are no conversation.)"""
+    from collect_mailbox import OWNER, Mailbox as Made
+    lone = _box(indexed_small, result_tokens=2500)
+    lone.ids.add(66)
+    assert "#67" not in lone.run(_act("thread", ids=[66]))
+    made, ravi, words = Made(tmp_path / "mb"), ("Ravi Kumar", "ravi@bluepeak.test"), "The order and what is in it, line by line, as before. " * 12
+    ids = [made.mail(("RE: " if n else "") + "Order of lamps", f"Letter {n}. {words}", sender=OWNER if n % 2 else ravi, to=[ravi if n % 2 else OWNER],
+                     date=f"2024-02-{5 + n:02d}T07:30:00Z") for n in range(4)]
+    box = _box(types.SimpleNamespace(dir=made.build()), result_tokens=450)
+    box.ids.add(ids[0])
+    out = box.run(_act("thread", ids=[ids[0]]))
     shown = _shown(out)
-    assert out.startswith("This conversation has 4 emails") and shown[0] == 66 and shown[-1] == 69
-    left = [i for i in (66, 67, 68, 69) if i not in shown]
+    assert out.startswith("This conversation has 4 emails") and shown[0] == ids[0] and shown[-1] == ids[-1]
+    left = [i for i in ids if i not in shown]
     assert left and f"emails in between are left out here: {', '.join(f'#{i}' for i in left)}" in out
     assert set(left) <= box.ids                              # named, so read can open them
     assert "[… the rest is left out" not in out

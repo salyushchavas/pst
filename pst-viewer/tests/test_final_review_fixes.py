@@ -290,7 +290,7 @@ def test_a_v2_answer_carries_its_prose_check(session_copy, indexed_small, monkey
     _paid(monkeypatch)
     s = session_copy(indexed_small)
     prov = Script({"step": "sql", "query": "SELECT count(*) AS n FROM emails", "name": "n_emails"},
-                  {"content": "There are 987654 emails."})
+                  {"content": "There are 987654 emails."}, {"content": "There are 987654 emails."})      # asked once more, it stays with it
     _, _, answer, _ = _ask(s, "how many emails are there?", prov)
     assert answer["v"] == 2 and answer["text"] == "There are 987654 emails."      # the words never changed
     assert answer["checks"]["numbers_not_in_results"] == 1 and answer["checks"]["examples"] == ["987654"]

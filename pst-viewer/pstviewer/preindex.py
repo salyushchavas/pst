@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import time
 import urllib.parse
@@ -20,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
-from . import classify, cues, docworker, doctext, emlbuild, indexdb, ocr, pdftables, search, sheetdates, sheets, skills
+from . import classify, conversations, cues, documents, docworker, doctext, emlbuild, indexdb, ocr, pdftables, search, sheetdates, sheets, skills
 from .textutil import (EMAIL_RE, address_fits, email_date, emails_in, loose, name_key, name_tokens, norm,
                        phones_in, signature_lines, split_quoted, strip_boilerplate, strip_subject_prefixes,
                        title_case_caps)
@@ -67,8 +68,6 @@ _UNDERSCORES = re.compile(r"_+")
 _SEGMENTS = re.compile(r"[-–—|:/()\[\]]+")       # the pieces of "Topic - Client-11-06-2026- Name-02:00 PM"
 _SEGMENT_TAIL = " !?.*~"
 _WORDS = re.compile(r"[^\W_]+")
-CONV_DAYS = 45
-BIG_THREAD = 5000
 CHUNK = 500
 
 
@@ -371,8 +370,8 @@ class _Builder:
                 except ValueError:
                     tags = []
                 it = _Item(id=r["id"], date=date, day=email_date(date).toordinal(), parent=r["parent_item_id"],
-                           thread_key=r["thread_key"], message_id=(r["message_id"] or "").strip(),
-                           in_reply_to=(r["in_reply_to"] or "").strip(), subject=r["subject"] or "",
+                           thread_key=r["thread_key"], message_id=conversations.message_id(r["message_id"]),
+                           in_reply_to=conversations.message_id(r["in_reply_to"]), subject=r["subject"] or "",
                            att_count=r["att_count"] or 0, newsletter="newsletter" in tags)
                 sender = self._person(r["sender_email"])
                 parts: list[str] = []
@@ -478,18 +477,22 @@ class _Builder:
     def _conversations(self) -> None:
         total = len(self.items)
         self.progress("conversations", 0, total)
-        by_key: dict[str, list[_Item]] = defaultdict(list)
-        for it in self.items.values():
-            if self._top_parent(it) is not None:
-                continue
-            if it.thread_key and it.thread_key.startswith("t:"):
-                by_key[it.thread_key].append(it)
-            else:
-                it.conv = it.thread_key or f"i:{it.id}"
-        removable = {p.pid for p in self.by_pid.values() if p.kind in ("owner", "role")}
-        internal = {p.pid for p in self.by_pid.values() if p.kind == "internal"}
-        for key, group in by_key.items():
-            self._split_thread(key, group, removable, internal)
+        top_level = [it for it in self.items.values() if self._top_parent(it) is None]
+        # the ids of the emails before it, for one whose In-Reply-To is missing or leads nowhere
+        known = {it.message_id for it in top_level if it.message_id}
+        before: dict[int, tuple[str, ...]] = {}
+        for (item_id, headers) in self.db.execute("SELECT id, headers FROM m.items WHERE headers LIKE '%references:%'"):
+            it = self.items.get(item_id)
+            if it is not None and it.in_reply_to not in known:
+                before[item_id] = conversations.references(headers)
+        kinds = {p.pid: p.kind for p in self.by_pid.values()}
+        found, how = conversations.group(
+            (conversations.Mail(it.id, it.date, it.day, it.subject, it.thread_key or "", it.message_id, it.in_reply_to, before.get(it.id, ()), it.sender,
+                                frozenset(it.to_cc), frozenset(it.participants)) for it in top_level),
+            common=lambda p: kinds.get(p) in ("owner", "role"), colleague=lambda p: kinds.get(p) == "internal")
+        for it in top_level:
+            it.conv = found[it.id]
+        self.stats["conversation_links"] = how
         for it in self.items.values():
             top = self._top_parent(it)
             if top is not None:
@@ -512,42 +515,6 @@ class _Builder:
                 break
             cur = parent
         return cur if cur is not it else None
-
-    def _split_thread(self, key: str, group: list[_Item], removable: set[int], internal: set[int]) -> None:
-        """Emails sharing a subject key are one conversation only when they reply to each other or share
-        participants within 45 days (two shared participants for a generic subject such as "Resume")."""
-        group.sort(key=lambda i: (i.date, i.id))
-        uf = _UnionFind(len(group))
-        if len(group) > BIG_THREAD:
-            for k in range(1, len(group)):
-                if group[k].day - group[k - 1].day <= CONV_DAYS:
-                    uf.union(k - 1, k)
-        else:
-            by_msgid: dict[str, int] = {}
-            for k, it in enumerate(group):
-                if it.message_id:
-                    by_msgid.setdefault(it.message_id, k)
-            for k, it in enumerate(group):
-                j = by_msgid.get(it.in_reply_to) if it.in_reply_to else None
-                if j is not None:
-                    uf.union(j, k)
-            generic = cues.generic_subject(group[0].subject)
-            drop = removable | internal if generic else removable
-            need = 2 if generic else 1
-            last_seen: dict[int, int] = {}
-            for k, it in enumerate(group):
-                parts = {p for p in it.participants if p not in drop}
-                shared = Counter(last_seen[p] for p in parts if p in last_seen)
-                for j, count in shared.items():
-                    if count >= need and it.day - group[j].day <= CONV_DAYS:
-                        uf.union(j, k)
-                for p in parts:
-                    last_seen[p] = k
-        numbers: dict[int, int] = {}
-        for k, it in enumerate(group):
-            root = uf.find(k)
-            numbers.setdefault(root, len(numbers) + 1)
-            it.conv = f"{key}#{numbers[root]}"
 
     # ---------------------------------------------------------------------------------------- attachments
     def _attachments(self) -> None:
@@ -573,8 +540,10 @@ class _Builder:
         if total:
             n = self.opts.workers if self.opts.workers > 0 else min(2, os.cpu_count() or 1)
             ix_dir = indexdb.index_dir(self.session_dir)
-            pool = docworker.DocPool(n, self.opts.doc_seconds, self.opts.doc_memory_gb,
-                                     lambda pgids: _write_pgids(ix_dir, pgids))
+            tmp = ix_dir / "reading"
+            shutil.rmtree(tmp, ignore_errors=True)               # what a reader killed before this left
+            tmp.mkdir(mode=0o700)
+            pool = docworker.DocPool(n, self.opts.doc_seconds, self.opts.doc_memory_gb, lambda pgids: _write_pgids(ix_dir, pgids), tmp)
             try:
                 if self.on_pool is not None:
                     self.on_pool(pool)
@@ -591,6 +560,7 @@ class _Builder:
                 self._tables(pool, n)
             finally:
                 pool.close()
+                shutil.rmtree(tmp, ignore_errors=True)
         else:
             self._attachments_done(statuses, total)
             self._sheets(None)
@@ -774,6 +744,7 @@ class _Builder:
                         "AND t.chars >= ? AND COALESCE(t.note, '') = ''", (SAME_WORDS_CHARS,))
         self.db.execute("UPDATE doc_files SET same_as = (SELECT s.kept FROM temp.same_words s WHERE s.blob = doc_files.blob AND s.kept <> s.blob)")
         self.db.execute("DROP TABLE temp.same_words")
+        self.stats["documents"] = documents.store(self.db, "m.", indexdb.eligible_sql("i"))
         self.db.commit()
         self.stats.update(doc_files=len(todo), doc_tables=n[0], doc_rows=n[1], doc_fields=n[2], doc_status=dict(statuses),
                           doc_seconds=round(time.monotonic() - started, 1),

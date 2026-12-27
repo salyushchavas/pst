@@ -587,13 +587,13 @@ def run(code: str, inputs: Sequence[InputTable] = (), limits: Limits | None = No
         should_stop: Callable[[], bool] | None = None, _debug: dict | None = None) -> Result:
     """Run `code` once over `inputs` and return what it did (never raises for the code's faults). work_root: where
     the run's folder is made (default: the system's temporary folder); the folder is removed by Result.close().
-    strict (default config.SANDBOX_STRICT): refuse to run without an OS layer that isolates files. When the OS
+    strict (default config.sandbox_strict(): on for the website): refuse to run without an OS layer that isolates files. When the OS
     layer cannot start Python at all (a platform that refuses the profile), a run that is not strict is tried once
     more without it, and the result says so (os_layer "none" and a note). _debug is for the test suite only
     ({"hook": False} or {"os_layer": "off"} to check one layer on its own, {"launcher": True} to go through the
     Linux launcher on any system); never pass it from the app."""
     lim = (limits or Limits()).clamped()
-    strict = config.SANDBOX_STRICT if strict is None else bool(strict)
+    strict = config.sandbox_strict() if strict is None else bool(strict)
     if not isinstance(code, str):
         return _refused("The code must be text.", lim)
     if len(code) > MAX_CODE_CHARS:
@@ -628,7 +628,7 @@ def run(code: str, inputs: Sequence[InputTable] = (), limits: Limits | None = No
     res = Result(ok=False, limits=lim, work_dir=work, _run_dir=run_dir)
     try:
         _supervise(res, job, lim, work, input_bytes, should_stop, os_layer, debug)
-        # a shared server never runs the code with no OS layer at all: the run fails and says why (a person's own
+        # a shared server never runs the code without the OS layer (strict): the run fails and says why (a person's own
         # computer may, with the Python layer alone, as before)
         if res.error_type == "LaunchFailed" and os_layer == "on" and not strict and config.MODE != "server":
             why = res.error or ""
@@ -643,6 +643,8 @@ def run(code: str, inputs: Sequence[InputTable] = (), limits: Limits | None = No
         log.warning("sandbox run failed to start or finish: %s", type(exc).__name__)
         res.ok, res.error, res.error_type = False, f"The sandbox could not run the code ({type(exc).__name__}).", \
             "SandboxError"
+    if config.MODE == "server" and not sandboxos.file_isolated(res.os_layer):
+        log.warning("sandbox: the OS layer here is %s, so Python the AI writes %s", res.os_layer, "is not run" if strict else "has the Python layer only")
     log.info("sandbox run: %.2f s, layer %s, tables %d, rows %d, charts %d, blocked %d, limits %s",
              res.seconds, res.os_layer, len(res.tables), sum(t.n_rows for t in res.tables), len(res.charts),
              res.n_blocked, ",".join(res.limits_hit) or "-")
@@ -1097,6 +1099,6 @@ def available() -> tuple[bool, str]:
     if getattr(sys, "frozen", False) or not sys.executable or _platform_unready():
         return False, sandboxos.LAYER_NONE
     layer = sandboxos.expected()
-    if config.SANDBOX_STRICT and not sandboxos.file_isolated(layer):
+    if config.sandbox_strict() and not sandboxos.file_isolated(layer):
         return False, layer
     return True, layer

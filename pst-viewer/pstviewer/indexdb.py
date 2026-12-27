@@ -11,7 +11,9 @@ import threading
 import urllib.parse
 from pathlib import Path
 
-VERSION = 8
+from . import documents
+
+VERSION = 9
 # Index versions the readers still understand: an older one lacks only newer tables (version 2 has no spreadsheet
 # tables), and code that needs those checks has_sheets(). The server still rebuilds an older index before it answers
 # questions (ready() is for this VERSION only). Version 3 (sheet rows without tables, never released) is not read:
@@ -20,7 +22,7 @@ VERSION = 8
 # that begin with "Total" as totals, headings of years as records, merged cells only in their first row. Version 6 lacks the rows of
 # PDF tables drawn column by column (pdfrows.py). Version 7 lacks the tables and fields of PDF files (doc_files and the tables after it:
 # has_docs()), and the letters a PDF gives only beside its drawn text.
-READABLE_VERSIONS = (2, 4, 5, 6, 7, 8)
+READABLE_VERSIONS = (2, 4, 5, 6, 7, 8, 9)
 
 SCHEMA = """
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -85,7 +87,7 @@ CREATE TABLE doc_rows(blob TEXT, tab INTEGER, seg INTEGER, row_no INTEGER, role 
   PRIMARY KEY(blob, tab, seg, row_no));
 CREATE TABLE doc_fields(blob TEXT, tab INTEGER, n INTEGER, line INTEGER, label TEXT, value TEXT,
   PRIMARY KEY(blob, tab, n));
-"""
+""" + documents.SCHEMA
 
 # The spreadsheet tables (sheets.py, filled by preindex), for every distinct spreadsheet attachment
 # (blob = attachments.blob):
@@ -114,6 +116,8 @@ SHEET_FILE_TAB = -1
 # - doc_tables: tab = the page from 0, seg = the table on it. note = what could not be told for sure, checked = what arithmetic said.
 # - doc_rows: row_no = the line on the page. role as in sheet_rows (header, data, summary, note).
 # - doc_fields: the "Label: value" lines and boxes of each page.
+# - doc_heads: one row per PDF that is an invoice, a quote, an order or the like (documents.py): its number, own date, total, who it is for, who sent it, and
+#   its family: the files that are the same document in another version (version 1 = the first that came, versions = how many).
 
 # Items the index reads: messages only, never calendar items, contacts, tasks, notes or exact duplicate copies.
 ELIGIBLE_TYPES = ("mail", "post", "meeting", "report")

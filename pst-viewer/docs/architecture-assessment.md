@@ -489,7 +489,7 @@ against 12.
 | Priority | Work | Accepted when |
 |---|---|---|
 | P0 | Paid eval (section 5) | Event-level questions: the AI filters the events set in 5 of 6; MAP decisions right in 16 of 18 |
-| P0 | Strict sandbox on the website, daily dollar cap | A strict-mode run of the sandbox tests on Linux passes; the cap stops a job and says so |
+| P0 | Strict sandbox on the website (on since 2026-12-27), daily dollar cap | A strict-mode run of the sandbox tests on Linux passes; the cap stops a job and says so |
 | P1 | Sheets: merged cells, period headers, formula notes | The layout pack scores every cell right |
 | P1 | Typed tables marked (markdown, VALUES, python save_table) | Every table with no source rows shows "typed by the AI" |
 | P1 | Masker: unlabelled ID formats | A pack of 20 ID formats: 0 sent unmasked |
@@ -502,3 +502,17 @@ against 12.
   words, and only the free plan's fallback path uses it. Neutralizing it is P2 and needs your approval.
 - **Strict sandbox mode and a dollar cap** are deploy changes, and neither was approved.
 - **The answer check (ASK_CHECK_REPAIR)** stays off. The cheaper shown-not-rewritten checks were added instead.
+
+## 8. The review behind the reliability phase (2026-12-27)
+
+How the existing parts work together, checked against the code and the 107 saved answers.
+
+- **The parts are right, their joints were weak.** The agent loop, exact tools, saved results, evidence and memory all stay. The wrong answers came from what passes between them: a
+  query's emptiness, a document's date, a conversation's end, whom a follow-up means. So facts code can settle are settled in code and told beside the result.
+- **Memory is four modules with one task each.** `memory` keeps the session's facts, `chatmemory` a chat's results and calculations, `askchat` reads a message against the turn before,
+  `askjob` stores the turns. No overlap worth merging was found, and nothing was added beside them.
+- **Overlap found and removed.** `docrows._revised` and the new versions told the same thing: the older one now serves only indexes before version 9. Four small modules written in this phase
+  were folded into `evidence`, `rowfind` and `askchat`. Two are new: `conversations` (taken out of `preindex`) and `documents`.
+- **Instructions.** One contradiction was removed ("the newest version counts" against "the version the emails let stand"). The rules did not grow: 11,195 characters.
+- **Too large:** `askagent.py` has over 10,000 lines. Splitting it changes no answer and risks many, so it was left alone.
+- **Tool choice.** 313 calls in 107 answers: search 119, read 67, read_file 54, sql 50. 9 failed and 5 were the same call again, so the AI rarely chooses badly; it was misled by results.

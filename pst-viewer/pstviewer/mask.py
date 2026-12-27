@@ -129,6 +129,20 @@ _ANY_COLUMN_LABEL = re.compile("|".join(f"(?:{p.pattern})" for _t, p in _COLUMN_
 MAX_COLUMN_LABEL = 60
 
 
+_WORDS_JOINED = re.compile(r"_+|(?<=[a-z])(?=[A-Z])")
+# Words that number a shop's receipts, a law firm's cases and a clinic's accounts as well as an ID: a table's own heading decides (above), a name a
+# query gave its column (case_no) does not
+_NUMBERS_MUCH = re.compile(r"\b(?:receipt|case|acct|a/c|account)\s*(?:#|no\b|num\b|number)?", re.IGNORECASE)
+
+
+def query_token(name) -> str | None:
+    """column_token for a name written in a query, emp_ssn or passportNo, read as words; None for one that numbers other things too."""
+    if not isinstance(name, str) or not name:
+        return None
+    words = _WORDS_JOINED.sub(" ", name)
+    return column_token(words) if column_token(_NUMBERS_MUCH.sub(" ", words)) else None
+
+
 def column_token(name) -> str | None:
     """The token ("SSN", "DOB" ...) when a column's name says it holds ID numbers, else None."""
     if not isinstance(name, str) or not name or len(name) > MAX_COLUMN_LABEL:

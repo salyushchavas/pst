@@ -4,7 +4,10 @@ please"), the format a question wants its answer in, and a short follow-up writt
 
 from __future__ import annotations
 
+import json
 import re
+
+from .textutil import fold
 
 FORMATS = ("xlsx", "csv", "pdf", "docx", "json", "txt", "html", "md", "emails", "attachments")
 FORMAT_NAMES = {"xlsx": "Excel", "csv": "CSV", "pdf": "PDF", "docx": "Word", "json": "JSON", "txt": "Text",
@@ -323,3 +326,81 @@ def with_context(text: str, before: str, *, limit: int = 1000, always: bool = Fa
         before = swapped
     room = max(100, limit - len(text) - 20)
     return f"{before[:room]}{FOLLOW_UP}{text})"[:limit]
+
+
+# -------------------------------------------------------------------------------------------------- what the chat is about
+# What a message in the middle of a chat is about, and what of the answers before it is proven.
+_REFERENCE = re.compile(r"(?<![\w$€£₹.,/-])(?:[A-Za-z]{1,6}[-_#/]?)?\d[\w/-]*-?\d(?![\w,.]\d|[\w%])")
+_A_DAY = re.compile(r"\d{4}-\d\d(?:-\d\d)?|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?")
+LOOKS = frozenset(("search", "count", "sql", "files", "list_emails", "by_date", "collect"))
+_BLOCK = re.compile(r"\nEarlier in this chat[^\n]*\n<<<\n(.*?)\n>>>(?:\n|$)", re.S)
+_UNPROVED = re.compile(r"\(not confirmed: these numbers in it are in nothing it read: ([^)]*)\)")
+_NUMBER = re.compile(r"(?<![\w#@.,-])\d[\d,]*(?:\.\d+)?(?![\w%])")
+_ID = re.compile(r"\bfile_id\b|\bemail_id\b|\bthread\b|[#@]\d")
+_NO_SUBJECT = frozenset("the and for from with this that yes no re fw fwd date total amount status email emails invoice invoices bill bills file files page sheet row rows "
+                    "january february march april may june july august september october november december monday tuesday wednesday thursday friday saturday sunday".split())
+
+
+def last_turn(head_text: str) -> tuple[str, str]:
+    """The question and the answer just before this one, as the head gives them ("", "" in a new chat)."""
+    m = _BLOCK.search(head_text)
+    if not m:
+        return "", ""
+    turns = re.split(r"(?m)^Q: ", m.group(1))
+    q, _, a = turns[-1].partition("\nA: ")
+    return q.strip(), a.strip()
+
+
+def subjects(question: str, answer: str, names, codes) -> list[str]:
+    """What the last exchange was about, the most telling first: the names and codes its question writes, then those its answer writes most. names, codes:
+    askagent's readers of a text (the runs of capital words, the codes)."""
+    def codes_in(t: str) -> list[str]:
+        return list(dict.fromkeys([*codes(t), *(c for c in _REFERENCE.findall(t) if sum(ch.isdigit() for ch in c) >= 3 and not _A_DAY.fullmatch(c))]))
+
+    def names_in(t: str) -> list[str]:
+        return [n for x in names(t) if (n := re.sub(r"^(?:(?:the|our|your|their|a|an|dear|from|to) )+", "", x, flags=re.I))]
+    asked = [*codes_in(question), *names_in(question)]
+    words = fold(question)
+    # a name typed small in the question ("did kestrel pay") is known by how the answer writes it
+    said = names_in(answer)
+    asked += [n for n in said if any(len(w) > 2 and w not in _NO_SUBJECT and re.search(rf"(?<!\w){re.escape(w)}(?!\w)", words) for w in fold(n).split())]
+    told = sorted(set(said), key=lambda n: -said.count(n))
+    out: list[str] = []
+    for x in [*asked, *([] if asked else [*codes_in(answer)[:2], *told[:3]])]:
+        if fold(x) not in _NO_SUBJECT and not any(fold(x) in fold(y) or fold(y) in fold(x) for y in out):
+            out.append(x)
+    return out[:5]
+
+
+def dropped(said: str, about: list[str], action: dict, names, codes) -> bool:
+    """Whether a follow-up's lookup went over everything: neither it nor the message names what the chat was about, nor anything else of its own."""
+    tool = action.get("tool")
+    if not about or tool not in LOOKS or names(said) or codes(said):
+        return False
+    text = json.dumps({k: v for k, v in action.items() if k not in ("tool", "title", "name")}, ensure_ascii=False)
+    if tool == "sql":
+        text = str((action.get("args") or {}).get("query") or "")
+    if _ID.search(text):
+        return False                    # it works on an email, a file or a result shown before
+    held = fold(text)
+    if tool == "sql" and re.search(r"\bfrom\s+(?!emails\b|files\b|attachments\b|people\b|person_emails\b|contacts\b|found_people\b|sheet|file_records\b|pdf_)[a-z_]\w*", held):
+        return False                    # a saved result: already narrowed
+    return not any(w in held for x in about for w in fold(x).split() if len(w) > 2 and w not in _NO_SUBJECT)
+
+
+def scope_note(about: list[str], quoted) -> str:
+    return (f"This message goes on with the chat, whose last question and answer were about {', '.join(quoted(x) for x in about)}, and this lookup names none of them: its RESULT is for the whole "
+            "mailbox. If the message means them (\"we\", \"they\", \"it\" or nothing at all said), look again with them and answer for them only. If it does ask about everything, "
+            "answer that and say in a few words that it is for all.")
+
+
+def unproven_used(answer: str, head_text: str, shown: list[str]) -> list[str]:
+    """The numbers an answer takes from an earlier answer that could not prove them, and that nothing read for this question shows either."""
+    m = _BLOCK.search(head_text)
+    listed = {x.strip() for part in _UNPROVED.findall(m.group(1)) for x in re.split(r",\s+", part) if x.strip()} if m else set()
+    if not listed:
+        return []
+    key = lambda n: re.sub(r"\.0+$", "", n.replace(",", "")).lstrip("$€£₹")          # noqa: E731
+    doubtful = {key(x): x for x in listed}
+    here = {key(n) for t in shown for n in _NUMBER.findall(str(t or ""))}
+    return [doubtful[k] for k in dict.fromkeys(key(n) for n in _NUMBER.findall(answer or "")) if k in doubtful and k not in here]

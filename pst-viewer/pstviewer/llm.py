@@ -214,6 +214,10 @@ class GroqProvider:
         # Cleared for this process if the service ever refuses a request sent as a conversation (ChatRequest.turns):
         # the same request goes as one text again.
         self.send_turns = True
+        # Groq refuses a call whose function name is not letter for letter one it was sent (gpt-oss writes its own channel marks into the
+        # name: "search<|channel|>commentary"), with a 400 after the work is done. This asks for the call as it was made: the lookup checks every
+        # name and argument itself. Cleared for this process if the service ever does not take it.
+        self.send_unchecked_calls = True
         # The most output tokens one request may ask for, set for this process when the service says a request
         # asked for more than the model's per-minute output allows (llm.call); None: no cap known.
         self.output_cap: int | None = None
@@ -244,6 +248,8 @@ class GroqProvider:
             # a step is a call; the answer may be the reply's own text. "none" when only the answer can be taken:
             # the functions are still sent (the cached prefix holds), and a call is refused by the service
             body["tool_choice"] = req.tool_choice if req.tool_choice in ("auto", "none") else "auto"
+            if getattr(self, "send_unchecked_calls", False):
+                body["disable_tool_validation"] = True
         if self.send_include_reasoning:
             body["include_reasoning"] = turns is not None       # asked for only where it is given back at the next step
         return body
@@ -323,7 +329,7 @@ class GroqProvider:
         """Map an HTTP error to 5.5. The error message is read in memory only, to find a day signal, a
         "try again in" time or an include_reasoning complaint; it is never stored, logged or raised."""
         status = e.code
-        code = etype = message = failed = named = ""
+        code = etype = message = failed = named = raw_text = ""
         draft = None
         try:
             body = json.loads(e.read(MAX_ERROR_BODY) or b"{}")
@@ -333,6 +339,7 @@ class GroqProvider:
                 message = str(err.get("message") or "")
                 bad = code in _BAD_OUTPUT_CODES
                 draft = _draft(err.get("failed_generation"), calls=code != "json_validate_failed") if bad else None
+                raw_text = str(err.get("failed_generation") or "")[:MAX_ERROR_BODY] if bad else ""
                 failed = _failed_shape(err.get("failed_generation"), message) if bad else ""
                 m = re.match(r'\s*\{\s*"name"\s*:\s*"([\w.]{1,60})"', str(err.get("failed_generation") or "")) if bad else None
                 named = m.group(1) if m else ""
@@ -348,6 +355,7 @@ class GroqProvider:
             error.draft = draft
             error.failed_shape = failed
             error.failed_name = named
+            error.failed_text = raw_text        # in memory only, never logged: evals keep it for made-up mailboxes
         error.http_status = status
         error.error_code = code or etype
         return error
@@ -375,6 +383,8 @@ class GroqProvider:
                 return RequestTooLarge()
             if self.send_include_reasoning and "include_reasoning" in message:
                 return UnsupportedParam(param="include_reasoning")
+            if getattr(self, "send_unchecked_calls", False) and "disable_tool_validation" in message:
+                return UnsupportedParam(param="disable_tool_validation")
             if self.send_turns and _TURNS_REFUSED.search(message):
                 return UnsupportedParam(param="turns")
             return Refused()
@@ -466,6 +476,9 @@ def _failed_shape(raw, message: str) -> str:
     if re.search(r"to=functions\.|<\|call\|>|<\|channel\|>|\"name\"\s*:\s*\"(?:search|read|count|thread)", raw):
         kinds.append("call")
     t = raw.strip()
+    # how a call that could not be parsed was written, by fixed words only
+    kinds += [f"has-{k}" for k, x in (("to=", r"\bto\s*="), ("channel-word", r"\b(?:commentary|analysis|final)\b"), ("marks", r"<\|"),
+                                      ("json-at-end", r"\{.*\}\W*\Z"), ("open-brace", r"\{[^{}]*\Z")) if re.search(x, t, re.S)]
     if t.startswith("{"):
         try:
             json.loads(t)
@@ -486,11 +499,33 @@ def _draft(raw, *, calls: bool = False) -> dict | None:
         data = json.loads(raw)
     except ValueError:
         # a call in gpt-oss's own markers ("to=functions.read … <|message|>{…}"), or one with bare quotes in its one value
-        return (call_in_text(raw) or _mended_call(raw)) if calls else None
+        return (call_in_text(raw) or _mended_call(raw) or _call_at_end(raw)) if calls else None
     if isinstance(data, dict) and isinstance(data.get("name"), str) and isinstance(data.get("arguments"), dict):
         # a function call the service would not take (tool_choice "none", or a name it does not know)
         return {**data["arguments"], "step": function_name(data["name"])}
     return data if isinstance(data, dict) else None
+
+
+_NAMED_CALL = re.compile(r"(?:\bto\s*=\s*|\bfunctions\.)(?:functions\.)?([A-Za-z_]{2,40})\b[^{}]{0,80}\Z", re.S)
+
+
+def _call_at_end(raw: str) -> dict | None:
+    """A reply the service could not parse (output_parse_failed) that thinks in words and then ends with one whole call, its function named
+    ("… to=search commentary json {…}"): that call. None when no function is named or the JSON is not whole: a call is never guessed."""
+    t = raw.rstrip().rstrip(";").rstrip()
+    t = re.sub(r"(?:<\|[a-z_]{2,20}\|>\s*)+\Z", "", t).rstrip()
+    if not t.endswith("}"):
+        return None
+    at = t.find("{")
+    for _ in range(40):                     # the first brace from which the rest is one whole object
+        if at < 0:
+            return None
+        args = _json_object(t[at:])
+        if args is not None:
+            m = _NAMED_CALL.search(re.sub(r"<\|[a-z_]{2,20}\|>", " ", t[:at]))
+            return {**args, "step": function_name(m.group(1))} if m else None
+        at = t.find("{", at + 1)
+    return None
 
 
 _ONE_VALUE = re.compile(r'\A\s*\{\s*"name"\s*:\s*"([\w.<>|]{1,80})"\s*,\s*"(?:arguments|parameters)"\s*:\s*\{\s*"(\w{1,40})"\s*:\s*"(.*)"\s*\}\s*\}\s*\Z', re.S)
@@ -575,6 +610,10 @@ def _call(provider: Provider, limiter: Limiter, req: ChatRequest, chars: int, es
             if e.param == "include_reasoning" and getattr(provider, "send_include_reasoning", False):
                 provider.send_include_reasoning = False      # for this process; same attempt, sent again at once
                 log.info("ai %s: include_reasoning not accepted, sending without it", _purpose(req))
+                continue
+            if e.param == "disable_tool_validation" and getattr(provider, "send_unchecked_calls", False):
+                provider.send_unchecked_calls = False        # as include_reasoning: once a process, never a loop
+                log.info("ai %s: disable_tool_validation not accepted, sending without it", _purpose(req))
                 continue
             if e.param == "turns" and getattr(provider, "send_turns", False):
                 provider.send_turns = False                  # the same request as one text, sent again at once

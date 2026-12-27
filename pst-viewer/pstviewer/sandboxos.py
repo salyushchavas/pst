@@ -134,8 +134,9 @@ def macos_command(work: str, read_roots: list[str], read_files: list[str], exe: 
 
 
 def file_isolated(layer: str) -> bool:
-    """Whether this OS layer keeps files outside the folder out of reach on its own (seccomp alone does not)."""
-    return layer == LAYER_MACOS or "landlock" in str(layer)
+    """Whether this OS layer keeps files and the network out of reach on its own: on Linux both halves (seccomp alone leaves the files,
+    an old Landlock alone the network)."""
+    return layer == LAYER_MACOS or "landlock" in str(layer) and "seccomp" in str(layer)
 
 
 # ------------------------------------------------------------------------------------------------ Linux: seccomp

@@ -155,7 +155,8 @@ def test_through_the_agent_the_note_is_an_app_note_and_an_inline_marker_draws_it
     prov = Script({"step": "sql", "name": "signed_total",
                    "query": "SELECT sum(num(cell(cells, header, 'Value'))) AS total FROM sheet_records "
                             "WHERE cell(cells, header, 'Status') = 'Signed'"},
-                  {"content": "The total of the signed contracts is\u202f**184,000**. [[table:signed_total]]"})
+                  {"content": "The total of the signed contracts is\u202f**184,000**. [[table:signed_total]]"},
+                  {"content": "The total of the signed contracts is\u202f**184,000**. [[table:signed_total]]"})      # no RESULT holds it: asked once more
     _c, _d, ans, _steps = _ask(types.SimpleNamespace(dir=root), "What is the total of all signed contracts?", prov)
     second = prov.requests[-1].user
     after = second[second.rindex("DATA>>>"):]

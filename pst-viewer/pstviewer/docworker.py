@@ -113,9 +113,9 @@ def _worker_env(tmp: str = "") -> dict[str, str]:
 class _Worker:
     """One worker process and the thread that reads its answers."""
 
-    def __init__(self, memory_gb: float):
+    def __init__(self, memory_gb: float, root: Path | None = None):
         pkg_parent = Path(doctext.__file__).resolve().parent.parent
-        self.tmp = tempfile.mkdtemp(prefix="pstv-docs-")       # 0700; see the module docstring
+        self.tmp = tempfile.mkdtemp(prefix="pstv-docs-", dir=root)       # 0700; see the module docstring
         try:
             self.proc = subprocess.Popen(
                 [sys.executable, "-I", "-c", BOOT, str(pkg_parent), str(memory_gb)],
@@ -169,7 +169,9 @@ class _Worker:
 class DocPool:
     """A fixed number of worker processes. extract() is thread-safe: each call borrows one idle worker."""
 
-    def __init__(self, n: int, seconds: float, memory_gb: float, on_change: Callable[[list[int]], None]):
+    def __init__(self, n: int, seconds: float, memory_gb: float, on_change: Callable[[list[int]], None], root: Path | None = None):
+        """root: where the workers' private folders are made. In the session's own folder one left by a hard kill goes with the session."""
+        self.root = root
         self.n = max(1, int(n))
         self.seconds = max(1.0, float(seconds))
         self.memory_gb = float(memory_gb)
@@ -199,7 +201,7 @@ class DocPool:
             pass    # a progress file that cannot be written must not stop the reading
 
     def _start(self) -> _Worker:
-        w = _Worker(self.memory_gb)
+        w = _Worker(self.memory_gb, *([self.root] if self.root else []))
         with self._lock:
             if self._closed:
                 w.kill()

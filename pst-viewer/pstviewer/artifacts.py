@@ -26,6 +26,7 @@ import csv
 import io
 import logging
 import math
+import json
 import re
 import zipfile
 from collections import Counter
@@ -312,6 +313,25 @@ _CHART_KEYS = ("chart_type", "x", "y", "series", "agg", "format", "y_format", "x
                "top", "x_label", "y_label")
 
 
+_ONLY_A_COLUMN = re.compile(r"\s*=\s*\[([^\[\]]+)\]\s*")
+
+
+def _renamed(p: dict, cols: list, computed: list) -> list:
+    """The computed columns left once those that only repeat a column under a better name ("=[still_owed]" called "Still open") have named that
+    column instead: the file showed each of them twice. A column anything else of the table refers to keeps its own name."""
+    left = []
+    for c in computed:
+        m = _ONLY_A_COLUMN.fullmatch(str(c.get("formula") or "")) if isinstance(c, dict) and set(c) <= {"name", "as", "formula"} else None
+        name = str(c.get("name") or c.get("as") or "") if m else ""
+        col = next((x for x in cols if x.kind == "data" and _norm(x.name) == _norm(m.group(1))), None) if m else None
+        rest = json.dumps([{k: v for k, v in p.items() if k not in ("columns", "computed")}, [o for o in computed if o is not c]], ensure_ascii=False, default=str) if col else ""
+        if col is None or not name or col.name in rest or any(_norm(x.name) == _norm(name) for x in cols if x is not col):
+            left.append(c)
+        else:
+            col.name = name
+    return left
+
+
 def _columns_of(p: dict, columns: list[str], where: str, src) -> list[_Col]:
     cols: list[_Col] = []
     if p.get("sno", True) is not False:
@@ -341,6 +361,7 @@ def _columns_of(p: dict, columns: list[str], where: str, src) -> list[_Col]:
                         "\"=C{row}*D{row}\"}].")
     if len(computed) > MAX_COMPUTED:
         raise SpecError(f"{where}: at most {MAX_COMPUTED} computed columns.")
+    computed = _renamed(p, cols, computed)
     placed: list[tuple[_Col, str]] = []
     for c in computed:
         if not isinstance(c, dict) or not c.get("formula"):

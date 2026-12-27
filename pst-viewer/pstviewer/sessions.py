@@ -1674,6 +1674,7 @@ class Manager:
                     os.killpg(pg, signal.SIGKILL)
             except (ProcessLookupError, PermissionError, ValueError, TypeError, OSError):
                 pass
+        shutil.rmtree(indexdb.index_dir(s.dir) / "reading", ignore_errors=True)     # their folders, with the file being read
 
     def _release_ready_indexes(self) -> None:
         """Asks waiting for an index that became ready without a child of ours (it was built earlier)."""

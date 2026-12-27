@@ -72,8 +72,9 @@ class Metered:
     purse's limit is held before a request at the most it can cost: held for each too, 8,000 answer tokens that are almost never
     written stopped nine questions at 60% of what they were allowed."""
 
-    def __init__(self, provider, price: Price, purse: Purse, label: str, each: float = 1.0):
+    def __init__(self, provider, price: Price, purse: Purse, label: str, each: float = 1.0, keep_refused: bool = False):
         self.p, self.price, self.purse, self.label, self.each = provider, price, purse, label, each
+        self.keep_refused = keep_refused    # a made-up mailbox only: what a refused reply said, so its cause can be read later
         self.name, self.model = provider.name, provider.model
         self.spent, self.n, self.failed = 0.0, 0, 0
         self.tokens = {"prompt": 0, "cached": 0, "completion": 0}
@@ -109,7 +110,8 @@ class Metered:
                 self.purse.lock.notify_all()
                 self.failed += 1
                 self.spent += cost
-                self.purse.write({"label": self.label, "schema": req.schema_name, "failed": getattr(e, "code", type(e).__name__), "sure": bool(sure), "usd": round(cost, 6)})
+                self.purse.write({"label": self.label, "schema": req.schema_name, "failed": getattr(e, "code", type(e).__name__), "sure": bool(sure), "usd": round(cost, 6),
+                                  **({"why": getattr(e, "error_code", ""), "said": getattr(e, "failed_text", "")[:2000]} if self.keep_refused else {})})
             raise
         u = r.usage
         cost = self.price.of(u.prompt, u.cached, u.completion)
@@ -134,3 +136,11 @@ class Metered:
     @send_turns.setter
     def send_turns(self, v):
         self.p.send_turns = v
+
+    @property
+    def send_unchecked_calls(self):
+        return self.p.send_unchecked_calls
+
+    @send_unchecked_calls.setter
+    def send_unchecked_calls(self, v):
+        self.p.send_unchecked_calls = v

@@ -10,7 +10,7 @@ import json
 import math
 import re
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -18,7 +18,7 @@ from . import closest
 from .collect import shown_columns
 from .mask import column_token, mask_value
 from .textutil import emails_in, fold, phones_in, unaccented
-from .values import compare, to_date
+from .values import compare, phone_key, to_date
 
 MAX_KINDS = 7           # kinds of table shown, one row of each
 MAX_WORDS = 8
@@ -511,3 +511,82 @@ def longer(a: str, b: str) -> bool:
     """One is the other with more words after it ("ICS", "ICS Global Soft"): told, but no other value to choose between."""
     p, q = sorted((re.findall(r"[^\W_]+", t.casefold()) for t in (a, b)), key=len)
     return bool(p) and q[:len(p)] == p and not re.search(r"\d", a + b)
+
+
+# -------------------------------------------------------------------------------------------------- two of one name
+# Two people (or two firms) of one name. A name is no proof of who somebody is: two patients called the same were given one balance, two customers one set of trips. What does tell people apart is what stands beside the name: an address, a phone, a number the list gives each of its people. The kind of a list and of its columns is read from its values, never from words like "account" or "patient": a list of people names nearly each of them once, so a name that stands twice there with two different numbers is worth a word; in a list of invoices the same customer stands many times, and that says nothing.
+MOST_ROWS = 3000        # of one table, to see what its columns are
+EACH_ONCE = 0.75        # of the names of a list of people (or firms) stand once, at least
+OWN_VALUE = 0.9         # of the values of a column that tells them apart are different, at least
+
+
+@dataclass(frozen=True)
+class SameName:
+    name: str
+    file: str
+    column: str
+    values: tuple[str, ...]
+
+
+def _texts(raw) -> list[str]:
+    try:
+        got = json.loads(raw or "[]")
+    except ValueError:
+        return []
+    return [" ".join(str(v if v is not None else "").split()) for v in got] if isinstance(got, list) else []
+
+
+def _tells_apart(column: list[str]) -> bool:
+    """Whether a column's values are such as belong to one person or firm: addresses, phones, or numbers and codes of their own; never amounts, days, hours."""
+    filled = [v for v in column if v]
+    if len(filled) < 4 or len(set(map(str.casefold, filled))) < OWN_VALUE * len(filled) - 1:
+        return False
+    if sum("@" in v for v in filled) * 2 > len(filled):
+        return True
+    if sum(bool(phone_key(v)) and len(re.sub(r"\D", "", v)) >= 9 for v in filled) * 2 > len(filled):
+        return True
+    codes = [v for v in filled if re.fullmatch(r"(?=[\w/#-]*\d)[\w/#-]{3,24}", v) and not to_date(v)]
+    if len(codes) < 0.9 * len(filled):
+        return False
+    # bare numbers are codes only when they are written alike ("00418", "00973"): 90, 310 and 1040 are amounts
+    return len({len(v) for v in codes}) <= 2 and (any(re.search(r"[^\W\d_]", v) or v.startswith("0") for v in codes) or min(len(v) for v in codes) >= 4)
+
+
+def same_name(conn: sqlite3.Connection, names: list[tuple[str, str]], most: int = 3) -> list[SameName]:
+    """For names of two words (as asked): the lists of people in which one stands in several rows with a value of its own in each."""
+    out: list[SameName] = []
+    for a, b in names[:4]:
+        held = closest.holds(conn, "r.cells")
+        by: dict[tuple, list[tuple[int, list[str]]]] = defaultdict(list)
+        for blob, tab, seg, no, cells in conn.execute(f"SELECT r.blob, r.tab, r.seg, r.row_no, r.cells FROM ix.sheet_rows r WHERE r.role = 'data' AND {held} AND {held} LIMIT 400",
+                                                      (*closest.holds_args(a), *closest.holds_args(b))):
+            by[(blob, tab, seg)].append((no, _texts(cells)))
+        for (blob, tab, seg), rows in by.items():
+            if len(rows) < 2 or len(out) >= most:
+                continue
+            spots = [{k for k, v in enumerate(c) if {fold(a), fold(b)} <= set(re.findall(r"[^\W_]+", fold(v))) and len(v.split()) <= 4} for _no, c in rows]
+            at = min(set.intersection(*spots), default=None) if all(spots) else None
+            if at is None:
+                continue
+            table = [_texts(c) for (c,) in conn.execute("SELECT cells FROM ix.sheet_rows WHERE blob = ? AND tab = ? AND seg = ? AND role = 'data' LIMIT ?", (blob, tab, seg, MOST_ROWS))]
+            named = [fold(c[at]) for c in table if at < len(c) and c[at]]
+            if len(named) < 4 or len(set(named)) < EACH_ONCE * len(named):
+                continue
+            header, file = conn.execute("SELECT t.header, x.filename FROM ix.sheet_tables t LEFT JOIN ix.att_text x ON x.blob = t.blob WHERE t.blob = ? AND t.tab = ? AND t.seg = ?",
+                                        (blob, tab, seg)).fetchone()
+            head = _texts(header)
+            for k in range(max(len(c) for _n, c in rows)):
+                own = [c[k] if k < len(c) else "" for _n, c in rows]
+                if k != at and all(own) and len(set(map(str.casefold, own))) == len(own) and _tells_apart([c[k] if k < len(c) else "" for c in table]):
+                    column = head[k] if k < len(head) and head[k] else f"column {k + 1}"
+                    found = SameName(rows[0][1][at], str(file or ""), column, tuple(mask_value(column_token(column), v) for v in own[:5]))
+                    if not any((f.name.casefold(), f.file, set(f.values)) == (found.name.casefold(), found.file, set(found.values)) for f in out):
+                        out.append(found)
+                    break
+    return out
+
+
+def same_name_note(x: SameName, quoted) -> str:
+    return (f"{quoted(x.name)} stands in {len(x.values)} rows of {quoted(x.file)}, a list in which nearly every name stands once, each with another {quoted(x.column)}: "
+            f"{', '.join(quoted(v) for v in x.values)}. That is one name and most likely {len(x.values)} different people or firms. Never add their values together and never give one's fact for the "
+            "other: say that there are several of this name and give each its own, told apart by that value, or ask which one is meant.")

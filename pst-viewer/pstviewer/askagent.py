@@ -28,7 +28,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Callable
 
-from . import askbrief, askwork, classify, closest, config, docrows, doctext, funnel, indexdb, llm, mails, prompts, rowfind, search, sheetdates, textutil, units, values
+from . import askbrief, askchat, askwork, classify, closest, config, docrows, documents, doctext, evidence, funnel, indexdb, llm, mails, prompts, rowfind, search, sheetdates, textutil, units, values
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
 from .files import _EXTS as _FILE_EXTS
 from .llm import estimate_tokens
@@ -39,6 +39,7 @@ log = logging.getLogger("pstviewer.askagent")
 
 TOOLS = ("search", "count", "read", "thread", "files", "read_file", "answer", "show_emails")
 LOOKUPS = TOOLS[:6]                 # what Mailbox.run does; "show_emails" ends the lookup with a list of emails
+LOOKUP_NAMES = frozenset((*LOOKUPS, "by_date", "list_emails"))       # as the AI calls them: each only reads
 # the workspace tools (askwork): offered on a plan whose requests hold them (full_tools), run by Mailbox.work
 WORK_TOOLS = askwork.TOOLS
 ALL_TOOLS = (*TOOLS, *WORK_TOOLS)
@@ -208,20 +209,20 @@ The conversation:
   in the message; do not tell the last answer again.
 - Your earlier answers are no proof: look a fact up again (its ids, recall, fetch) before you build on it. Asked where it
   is from, name the emails or files. Asked if you are sure, or told it is wrong: open the source again and say what it
-  shows; correct yourself plainly, or say kindly that it stands and why. Never give in to please.
+  shows; correct yourself plainly, or say that it stands and why. Never give in to please.
 - People write short, misspelt office talk: take its likely meaning, without correcting it. "names", "who", "new",
   "missing" mean the people, companies or things in the records, never sheet tabs, tables or columns. Ask back, one short
-  question, only when two readings give really different answers and nothing decides between them.
+  question, only when two readings give really different answers and nothing decides.
 
 How you write (your reply's text):
 - Like a colleague who has just gone through the mail: natural, plain, direct, in the user's language. Begin with the
   answer, not the steps to it: "You still owe them $310: the $480 order less $170 for the returned lamps", not the order,
-  the return and the result at the end. A simple fact is one sentence. Whoever asks why, what happened or what came of it
+  the return and the result at the end. A simple fact is one sentence, with the amount, day or reason that decides it. Whoever asks why, what happened or what came of it
   was not there: tell it to be understood, who did what, when, for what reason and how it ended, in as many
-  sentences, steps or paragraphs as that takes. The question decides length and shape, never a habit; a format the user
+  sentences or steps as that takes. The question decides length and shape, never a habit; a format the user
   asks for wins.
 - No opening about records, searches or analysis, no repeat of the question. Say each thing once, not in words and a table
-  and a summary. No headings such as Overview, Summary or Bottom line on an answer that reads well without. Stop when it
+  and a summary. No headings such as Overview or Summary on an answer that reads well without. Stop when it
   is said: no recap, offer, advice or question nobody asked for.
 - Paragraphs for what happened and why, a list for separate points, a table only for several records side by side or when
   asked for one. Bold only the one or two things they are looking for (an amount, a date, a name, a status).
@@ -255,12 +256,12 @@ Tools (you decide which, in any order, as the request needs):
   saved results) or python (code over saved results, in a sandbox). Never add up more than a few values by hand.
   Never invent an input. Keep revenue, invoiced, paid, profit and projected amounts apart. A spreadsheet sent again
   repeats its rows: count and sum over sheet_records (each row once), not sheet_rows; one file: file_records.
-- A total or count of things that each come as a document of their own (invoices, orders, receipts, claims): first the
-  whole set (list_emails and files, in other words for them too), then each one once by its own number, with its date,
-  party, amount and currency: read them all in one call when they are few, else collect with match_on that number;
-  then add with sql. One sent again, forwarded or chased is still one; of a corrected one the newest version counts; a
-  credit is taken off; two currencies are two totals. The user is told how many it adds, and any with no amount or that
-  could not be read.
+- A total or count of things that each come as a document of their own (invoices, orders, claims): first the
+  whole set (sql over pdf_documents for PDFs; list_emails and files, in other words too, for the rest), then each once by
+  its number, by its own date, party, amount and currency: read what is left open (much of it: collect, match_on that
+  number); then add with sql. One sent again, forwarded or chased is still one; of one in several versions, the
+  one its emails let stand; a credit is taken off; two currencies are two totals. The user is told how many it adds, and
+  any with no amount or that could not be read.
 - Two files, sheets or lists against each other (who is new, who is gone, what changed): compare, with their two
   @ids (files finds them), never a query of your own.
 - Every record of a kind, in full (all X, every X with these fields, a list or sheet of them): collect, once,
@@ -555,8 +556,8 @@ def head(question: str, today: date, owner: str, stats: dict, earlier: str = "",
         lines += ["Spreadsheet tables (largest first; untrusted names from the dataset):", "<<<",
                   prompts.fenced_text(catalog, len(catalog) + 1), ">>>"]
     if views.strip() and str(stats.get("pdf_tables") or "").strip():
-        lines += ["Tables and labelled fields of PDF files, read and checked by the app's code, each with its page. For a list, "
-                  "a count or a total of such documents start with sql over pdf_records and pdf_fields, and read only what they do not hold "
+        lines += ["Documents, tables and labelled fields of PDF files, read and checked by the app's code, each with its page. For a list, "
+                  "a count or a total of such documents start with sql over pdf_documents and pdf_records, and read only what they do not hold "
                   "(untrusted names from the dataset):", "<<<",
                   prompts.fenced_text(str(stats["pdf_tables"]), 1200), ">>>"]
     if "tz_min" in stats:
@@ -722,6 +723,19 @@ def _call_made(data: dict, offered: tuple[str, ...]) -> dict | None:
     if name not in offered:
         return None
     return {"name": name, "args": {k: v for k, v in data.items() if k not in ("step", "tool", "_more")}}
+
+
+def _meant(data: dict, fns: tuple) -> dict:
+    """A call of a function that does not exist, as the one lookup it can only be: every argument it gives is one that function has, everything
+    that function needs is given, and no other function fits. gpt-oss asked twice for the files of a query by a name of its own; told so, it
+    needed another request each time. As it came when none or several fit: a call is never guessed."""
+    name = _name_of(data)
+    by = {f["function"]["name"]: f["function"]["parameters"] for f in fns}
+    given = {k for k in data if k not in ("step", "tool", "_more")}
+    if not name or name in by or len(given) < 2:
+        return data
+    fits = [n for n, p in by.items() if n in LOOKUP_NAMES and given <= set(p["properties"]) and set(p.get("required") or ()) <= given]
+    return {**{k: v for k, v in data.items() if k != "tool"}, "step": fits[0]} if len(fits) == 1 else data
 
 
 def _fenced(text) -> str:
@@ -1002,6 +1016,8 @@ NEWER_CODES = 80            # codes of a file looked for in newer emails, within
 NEWER_NAMES = 60            # and names of its rows
 NEWER_WORDS = 140           # of a newer email's own words
 NEWER_SECONDS = 2.0
+WORD_TOO_MANY = 25      # more emails than this without one word of a query: the word was needed
+LATER_OF = 5                # conversations of a search's emails whose later emails are named
 COUNT_SHOWN = 8             # a count this small shows its emails
 NEWER_TOO_MANY = 25         # a code in more newer emails than this says nothing about the file
 _CODE = re.compile(r"(?<![\w.@/$€£₹-])(?=[A-Za-z0-9-]*\d)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?![\w@/%-]|[.,:]\d)")
@@ -1180,6 +1196,8 @@ class Mailbox:
         self.files_read: set[int] = set()   # attachments read_file showed (their text, any part)
         self._open_lists: dict[int, frozenset] | None = {}      # spreadsheets a step was about, with their columns (_two_lists)
         self._addresses_told: set[str] = set()      # names said to write from two addresses (_two_addresses)
+        self.same_named: list[tuple[str, set[int]]] = []     # what was said of two people of one name, and the emails of each (weigh)
+        self._pairs: set[tuple[str, str]] = set()   # names looked for in lists of people (_same_names)
         self._beside_told: set[str] = set()         # files whose newer emails were named under a query's rows (_beside_rows)
         self._opened_conv: dict[str, int] = {}      # conversations opened email by email: how many steps (_around)
         self._file_words: str | None = None  # the words of the last search, count or files list (FTS,
@@ -2017,6 +2035,64 @@ class Mailbox:
                         "joined with OR.")
         return self._fit_rows(lambda n: "Closest emails, none holds all of it:", lines, snips, ids)
 
+    def _one_word_less(self, query: str, total: int) -> str:
+        """How many more emails hold all of a query but one of its words, and which: "Winona Adler Quebec" found five emails and not the one that
+        says "Ms Adler", which brought the second refund; "flat 6D" not those that write "6D" alone. Said as a count with the few it is about."""
+        terms = query.split()
+        plain = [k for k, t in enumerate(terms) if re.fullmatch(r"[\w'’./#-]{2,40}", t) and t != "OR" and not t.startswith("-")]
+        if not 2 <= len(plain) <= 6 or "OR" in terms or '"' in query:
+            return ""
+        out = []
+        for k in plain:
+            rest = [t for j, t in enumerate(terms) if j != k]
+            if not any(any(c.isdigit() for c in terms[j]) or len(terms[j]) >= 4 for j in plain if j != k):
+                continue
+            try:
+                where, args, parsed = self._where(" ".join(rest))
+                n = self._total(where, args) - total
+                if parsed is None or not parsed.match or not 0 < n <= WORD_TOO_MANY:
+                    continue
+                without, wargs, _ = self._where(query)
+                rows = self.conn.execute(f"SELECT i.id, i.date, i.sender_name, i.sender_email, i.subject FROM items i WHERE {where} AND i.id NOT IN (SELECT i.id FROM items i WHERE "
+                                         f"{without}) ORDER BY i.date DESC LIMIT 4", [*args, *wargs]).fetchall()
+            except (sqlite3.Error, search.SearchError):
+                continue
+            out.append((n, f"- without {prompts.quoted(terms[k], 40)}, {n} more: " + "; ".join(
+                f"#{r['id']} {self._day(r['date'])} from {self.mask(r['sender_name'] or r['sender_email'] or '?')[:50]} {prompts.quoted(self.mask(r['subject'] or ''), 70)}" for r in rows)
+                + (f"; and {n - len(rows)} others" if n > len(rows) else "")))
+        if not out:
+            return ""
+        self.app.append("Emails that lack one word of the query are named in the RESULT: a person is often written with one name or a title (\"Ms …\"), a thing with its code alone. Where the question "
+                        "asks for all of something (a sum, how many, who), look at those too; if they are about something else, leave them.")
+        return "Emails with every word but one:\n" + "\n".join(line for _n, line in sorted(out)[:3])
+
+    def _family_name_alone(self, query: str) -> str:
+        """The emails that name a person searched for by the family name only: "we give Ms Adler USD 415.00 back" holds no "Winona", and the refund was
+        told without it. Only for a name somebody in this mailbox has, and only a few."""
+        if not self.has_ix or '"' in query:
+            return ""
+        terms = query.split()
+        out = []
+        for a, b in zip(terms, terms[1:]):
+            if not all(re.fullmatch(r"[^\W\d_][\w'’.-]+", t) and t != "OR" for t in (a, b)) or len(b) < 3:
+                continue
+            try:
+                known = self.conn.execute("SELECT 1 FROM ix.people WHERE name LIKE ? ESCAPE '\\' UNION ALL SELECT 1 FROM ix.candidates WHERE name LIKE ? ESCAPE '\\' LIMIT 1",
+                                          (closest.like(a)[1:-1] + "%" + closest.like(b)[1:-1], closest.like(a)[1:-1] + "%" + closest.like(b)[1:-1])).fetchone()
+                if known is None:
+                    continue
+                where, args, _ = self._where(f"{b} -{a}")
+                n = self._total(where, args)
+                if not 0 < n <= WORD_TOO_MANY:
+                    continue
+                rows = self.conn.execute(f"SELECT i.* FROM items i WHERE {where} ORDER BY i.date DESC LIMIT 4", args).fetchall()
+            except (sqlite3.Error, search.SearchError):
+                continue
+            out.append(f"{n} email{'' if n == 1 else 's'} name{'s' if n == 1 else ''} {prompts.quoted(b, 40)} without {prompts.quoted(a, 40)} (the same person, or another of that name): " + "; ".join(
+                f"#{r['id']} {self._day(r['date'])} from {self.mask(r['sender_name'] or r['sender_email'] or '?')[:50]}: "
+                f"{prompts.quoted(self.mask(' '.join(self._own_piece(r, [b], 160).split())), 170)}" for r in rows) + (f"; and {n - len(rows)} more" if n > len(rows) else ""))
+        return "\n".join(out[:2])
+
     @staticmethod
     def _first_held(parts: list, found, row) -> str:
         """The word a closest email's snippet is cut around: of the parts it holds, the rarest its text writes."""
@@ -2120,7 +2196,14 @@ class Mailbox:
                 self.app.append(f"This page shows {len(rows)} of {total:,}. For everyone or everything of a kind it is not "
                                 "enough: list_emails with these words gives every subject of all of them in one step.")
             text += self._best_of(parsed, plain, pargs, cols, ids, newest=True)
+        if page == 1 and not brief and (later := self._later(ids)):
+            text += "\nLater in the same conversations, not in this list:\n" + "\n".join(f"- {x}" for x in later)
+            self._later_note()
         near = self._closest(query, tuple(ids), FEW + 2) if few else ""
+        if not few and page == 1 and words and not brief and total <= WORD_TOO_MANY and self.size.steps > _FREE_STEPS:
+            near = self._one_word_less(query, total)
+        if page == 1 and words and not brief and self.size.steps > _FREE_STEPS and (alone := self._family_name_alone(query)):
+            near = f"{near}\n{alone}" if near else alone
         held = [self._sheet_rows(query), self._pdf_rows(query)] if page == 1 and words and not brief else []
         return self._mark("\n".join(x for x in (text, near, *held, note) if x))
 
@@ -2315,8 +2398,10 @@ class Mailbox:
         if any(d.unsure for d in found):
             self.app.append("A PDF row marked NOT SURE could not be read for certain: open the file before you give its figures, and if they stay "
                             "unclear tell the user so.")
-        return ("PDF documents that hold it (the newest of each kind; the rows as the app read them from the page; cite the email, and say the page "
-                "where it helps):\n" + docrows.shown(found, self.mask))
+        of = found[0].of
+        few = (f"{of:,} PDF documents hold it, {len(found)} shown as examples (the newest of each kind), never all of them: for a list, a count, a total or the first and last of them "
+               "use sql over pdf_documents and pdf_records" if of > len(found) else "PDF documents that hold it")
+        return few + " (rows as the app read them from the page; cite the email, and say the page where it helps):\n" + docrows.shown(found, self.mask)
 
     def _snippets(self, rows, parsed) -> list[str]:
         """What each row shows of its email: the first LONG_ROWS around every word of the query, the rest around one."""
@@ -2899,6 +2984,44 @@ class Mailbox:
             notes += self._around(shown)
         return self._mark(self.fits("\n\n".join([text or "Those emails are not in this mailbox.", *notes])))
 
+    def _later(self, ids: list[int], conversations: int = LATER_OF, each: int = 2) -> list[str]:
+        """What came after these emails in their conversations and is not among them, nor opened: one line a conversation, its newest
+        emails with their own words. An answer from the email that asks ("you charged me twice") must know of the one that settles it,
+        and that one often names nothing the user would search for ("Refunded today, sorry")."""
+        if not self.has_ix or self.size.steps <= _FREE_STEPS or not ids:
+            return []
+        conv: dict[str, list[int]] = {}
+        for i, c in self.conn.execute("SELECT item_id, conv FROM ix.item_flags WHERE item_id IN (SELECT value FROM json_each(?))", (json.dumps(ids[:60]),)):
+            conv.setdefault(c, []).append(i)
+        place = {i: k for k, i in enumerate(ids)}
+        out: list[str] = []
+        for c, mine in sorted(conv.items(), key=lambda x: min(place[i] for i in x[1])):
+            if len(out) >= conversations:
+                break
+            rest = self.conn.execute(
+                f"SELECT i.* FROM ix.item_flags f JOIN items i ON i.id = f.item_id WHERE f.conv = ? AND {indexdb.eligible_sql('i')} AND i.parent_item_id IS NULL "
+                "ORDER BY i.date DESC, i.id DESC LIMIT 400", (c,)).fetchall()
+            newest = max(((str(x["date"] or ""), x["id"]) for x in rest if x["id"] in mine), default=None)
+            if newest is None:
+                continue
+            after = [x for x in rest if (str(x["date"] or ""), x["id"]) > newest and x["id"] not in place and x["id"] not in self.texts]
+            if not after:
+                continue
+            shown = []
+            for x in after[:each][::-1]:
+                words = _GOODBYE.sub("", " ".join(self._own_piece(x, [], NEWER_WORDS).split()))
+                shown.append(f"#{x['id']} {self._day(x['date'])} from {_person(x['sender_name'], x['sender_email'])}"
+                             + (f": {prompts.quoted(self.mask(words), NEWER_WORDS + 20)}" if len(words) >= 3 and not words.startswith("(no words of its own") else ""))
+                self.ids.add(x["id"])
+            out.append(f"after #{newest[1]}: " + "; ".join(shown) + (f" ({len(after) - len(shown):,} more between them: thread #{newest[1]} shows all)" if len(after) > len(shown) else ""))
+        return out
+
+    def _later_note(self) -> None:
+        note = ("Later emails of the same conversations are named in the RESULT with their own words: what they say (a payment, a refund, a refusal, a "
+                "correction) comes after what the others say. Take it into the answer, and open the one that settles it.")
+        if note not in self.app:
+            self.app.append(note)
+
     def _around(self, opened: list[int]) -> list[str]:
         """After emails are opened: what stands around them and is not opened, so an answer is not made from the first
         email that fits: the rest of each one's conversation (a later reply changes a status, an earlier one says who
@@ -2921,6 +3044,14 @@ class Mailbox:
                         self.app.append(f"This conversation is being opened email by email, and {len(rest)} are left: thread #{i} gives all of it at "
                                         "once, in order, each email with its own words. Take that now if the question is about what happened in it.")
                     self.ids.update(k for k, _ in rest[:6])
+                    later = self._later([i], each=3)
+                    if later:
+                        out.append(f"Later in the same conversation, not opened: {later[0]}.")
+                        self._later_note()
+                        told = {int(n) for n in re.findall(r"#(\d+) \d{4}-", later[0])}
+                        rest = [x for x in rest if x[0] not in told]
+                        if not rest:
+                            continue
                     out.append(f"Same conversation as #{i}, not opened: " + ", ".join(f"#{k} ({d})" for k, d in rest[:6]) +
                                (f" and {len(rest) - 6} more" if len(rest) > 6 else "") + f" (thread #{i} shows it).")
         near = [i for i in self._last_found if i not in self.texts]
@@ -3163,6 +3294,7 @@ class Mailbox:
             self.files_read.add(ids[0])
         tail += beside
         if part == 1 and self.size.steps > _FREE_STEPS:
+            tail += self._versions_beside(int(r["item_id"]), str(r["blob"] or ""))
             tail += self._with_its_email(int(r["item_id"]), chunks[0], COVER_CHARS // 3 if room or len(chunks) == 1 and hold - len(text) < BESIDE_CHARS else COVER_CHARS,
                                          bool(r["is_resume"]))
             tail += _two_orders(chunks[0])
@@ -3184,6 +3316,15 @@ class Mailbox:
         unread = self._unread_matches(ids[0], r["blob"], int(r["item_id"])) if more else ""
         return f"{head_}:\n{in_part}{chunks[part - 1]}{tail}" + (f"\n{unread}" if unread else "")
 
+    def _versions_beside(self, item: int, blob: str) -> str:
+        """The other versions of a document, the other documents its email brings, and its own date where that is of another month than the email.
+        One of two revised invoices was opened and the answer given from it."""
+        said, versions, ids = documents.beside(self.conn, blob, item, self.files_read)
+        self.atts.update(ids)
+        if versions and documents.VERSIONS_NOTE not in self.app:
+            self.app.append(documents.VERSIONS_NOTE)
+        return "".join(f"\n[{self.mask(line)}]" for line in said)
+
     def _with_its_email(self, item: int, text: str, most: int, skills: bool = False) -> str:
         """What stands beside a file and not in it: the own words of the email that brought it ("Kit and Christopher are one person", "please
         use this one instead"), and the newer emails that name something in it, since a list knows nothing of what came after it. Both were
@@ -3196,6 +3337,9 @@ class Mailbox:
             own = _GOODBYE.sub("", " ".join(self._own_piece(r, [], most).split()))
             if len(own) >= 12 and not own.startswith("(no words of its own"):
                 out = f'\n[The email it came with, #{item} {self._day(r["date"])}, says: "{own}"]'
+        if not skills and item not in self.texts and (later := self._later([item])):
+            out += f"\n[Later in the conversation of that email, {later[0]}]"
+            self._later_note()
         newer = [] if skills else self._newer_about(str(r["date"] or ""), item, text, 10 if most == COVER_CHARS else 3)
         if newer:
             out += (f"\nNewer emails name things that stand in this file, which is of {self._day(r['date'])} and cannot know of them: {'; '.join(newer)}")
@@ -3204,7 +3348,8 @@ class Mailbox:
 
     def _as_of_its_day(self) -> None:
         note = ("A file is as of the day it was sent. Where the question asks how things stand (how much came in, what is open, paid, done, still "
-                "there), its values and totals are changed by the newer emails named under it: take them in before you answer.")
+                "there), its values and totals are changed by the newer emails named under it: take them in before you answer. A payment or delivery that came after the list adds to what "
+                "the list has as paid or done; a new total or a corrected value replaces it. Then say what is left.")
         if note not in self.app:
             self.app.append(note)
 
@@ -3292,7 +3437,8 @@ class Mailbox:
         def own(r) -> str:
             words = _GOODBYE.sub("", " ".join(self._own_piece(r, [], NEWER_WORDS).split()))
             return f", says {prompts.quoted(self.mask(words), NEWER_WORDS + 20)}" if len(words) >= 12 and not words.startswith("(no words of its own") else ""
-        out = [f"#{r['id']} {self._day(r['date'])} {prompts.quoted(self.mask(r['subject'] or ''), 60)} ({', '.join(map(self.mask, codes[:4]))}{own(r)})" for r, codes in best]
+        out = [f"#{r['id']} {self._day(r['date'])} {prompts.quoted(self.mask(r['subject'] or ''), 60)} ({', '.join(map(self.mask, codes[:4]))}{own(r)})"
+               + (f", then {later[0].partition(': ')[2]}" if (later := self._later([r["id"]], each=1)) else "") for r, codes in best]
         return out + ([f"and {len(found) - len(best):,} more"] if len(found) > len(best) else [])
 
     def _rows_not_in_text(self, att_id: int, blob: str, status: str | None, told: bool = False) -> str:
@@ -3414,6 +3560,7 @@ class Mailbox:
                 out += self._beside_rows(str((action.get("args") or {}).get("query") or ""), out)
                 named = re.findall(r"\bfile_id\s*(?:=\s*@?(\d+)|in\s*\(([\d\s,@']+)\))", str((action.get("args") or {}).get("query") or ""), re.I)
                 self._two_lists([int(n) for a, b in named for n in re.findall(r"\d+", a or b)])
+                self._same_names(" ".join(re.findall(r"'((?:[^']|'')*)'", str((action.get("args") or {}).get("query") or ""))))
             elif tool == "compare":
                 self._open_lists = None         # it knows
             self.partial = str(getattr(self.work, "partial", "") or "")
@@ -3425,6 +3572,7 @@ class Mailbox:
             return out
         out = self._lookup(tool, action)
         self._dates_note(out)
+        self._same_names(str(action.get("query") or ""))
         self._two_addresses(out, str(action.get("query") or ""))
         if tool == "read_file":
             self._two_lists([i for i in _ints(action.get("ids")) if i in self.files_read])
@@ -3452,10 +3600,31 @@ class Mailbox:
             if len(found) < 2 or key in self._addresses_told:
                 continue
             self._addresses_told.add(key)
+            who = " and ".join(prompts.quoted(self.mask(a), 80) for a in list(found)[:4])
+            self.same_named.append((f"{prompts.quoted(self.mask(next(iter(found.values()))), 60)} (of {who})", set()))
             self.app.append(f"{prompts.quoted(self.mask(next(iter(found.values()))), 60)} writes from {len(found)} addresses here: "
                             f"{', '.join(prompts.quoted(self.mask(a), 80) for a in list(found)[:4])}. That is one person only if something shows it (one "
                             "answers for the other, the same phone or address). If nothing does, they are two people of one name: never put "
                             "their facts together as one person's; the user must be told there are two, and which fact is whose.")
+
+    def _same_names(self, query: str) -> None:
+        """Said once for a name: it stands in a list of people in two rows, each with a number or an address of its own (rowfind.same_name). Two patients of one name
+        were given one balance, added up."""
+        if not self.has_ix or self.size.steps <= _FREE_STEPS:
+            return
+        for text in (self.said, query):
+            words = [w.casefold() for w in closest.tokens(text)]
+            new = [p for p in zip(words, words[1:]) if p not in self._pairs and all(len(w) > 1 and not w.isdigit() for w in p)][:12]
+            self._pairs.update(new)
+            known = set(self._named_in([w for p in new for w in p])) if new else set()
+            pairs = [p for p in new if set(p) <= known]
+            try:
+                found = rowfind.same_name(self.conn, pairs) if pairs else []
+            except sqlite3.Error:
+                found = []
+            for x in found:
+                self.app.append(rowfind.same_name_note(x, lambda s: prompts.quoted(self.mask(s), 80)))
+                self.same_named.append((f"{prompts.quoted(self.mask(x.name), 60)} ({prompts.quoted(self.mask(x.column), 40)} {', '.join(prompts.quoted(self.mask(v), 40) for v in x.values)})", set()))
 
     def _two_lists(self, att_ids: list[int]) -> None:
         """Said once, when a second spreadsheet with the same columns is open: one step sets two lists against each other. With both
@@ -3506,6 +3675,17 @@ class Mailbox:
                 got = set()
             self._names.update({w: w in got for w in new})
         return [w for w in dict.fromkeys(w.casefold() for w in words) if self._names.get(w)]
+
+    def names_someone(self, said: str) -> bool:
+        """Whether a message names a person, a firm or a record of the data itself, however it is typed ("and marcus?")."""
+        words = [w for w in closest.tokens(said) if len(w) > 2 and not _common(w.casefold())]
+        if self._named_in(words):
+            return True
+        try:
+            return bool(self.has_ix and words and self.conn.execute(
+                "SELECT 1 FROM ix.people p, json_each(?) w WHERE ' ' || lower(p.name) || ' ' LIKE '% ' || w.value || ' %' LIMIT 1", (json.dumps([w.casefold() for w in words]),)).fetchone())
+        except sqlite3.Error:
+            return False
 
     def first_look(self) -> str:
         """The search to make before the AI is asked: the names in the question; "" when it names nothing known."""
@@ -9201,6 +9381,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
     sys_text, sch, fns = system(box.size), schema(), functions(box.size)
     offered = tuple(f["function"]["name"] for f in fns)
     fixed = estimate_tokens(sys_text + json.dumps(list(fns), separators=(",", ":")) + head_text, box.cpt)
+    unparsed = 0            # … of them that came as no call at all
     tries = 0               # replies in a row that were neither a call nor an answer
     stuck = False           # three of them after something was looked up: no more calls, the answer from what is there
     cut = 0                 # replies cut off at the length limit
@@ -9209,6 +9390,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
     asked = False           # an answer given before any lookup was sent back once
     checked = False         # an answer read off a line of a list: what it cites was opened by the app, once
     dated = False           # an answer with a date nothing holds was sent back once
+    weighed = False         # an answer with figures nothing shows, or of a name two people have, was sent back once
     mended: list[str] = []  # the values it was sent back for
     mend = False            # the next reply is that answer with its date put right: no lookup, nothing else changed
     note = ""               # an APP NOTE for the next request only: in its tail, never stored (the cache holds)
@@ -9222,6 +9404,10 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
     pieces = 0                  # continuations asked for
 
     turns = bool(config.ASK_TURNS) and not old and size.steps > _FREE_STEPS     # each step sent as its own messages
+    about: list[str] = []           # whom and what the last exchange of the chat was about; looked at once, for its first lookup
+    if not old and size.steps > _FREE_STEPS and not any((s.get("action") or {}).get("tool") in askchat.LOOKS for s in steps):
+        before = askchat.last_turn(head_text)
+        about = askchat.subjects(*before, _subject_names, codes_of) if before[0] else []
 
     def take(action: dict, made: dict | None = None, why: str = "") -> None:
         """One lookup, run here (or answered from the steps above), kept as a step with the ids it showed. made, why:
@@ -9248,6 +9434,10 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             # a read opens only the ids not opened before, says which were, and keeps the ids it opened
             # (Mailbox.took) as the step's own key
             result = box.run(run_)
+            if about and tool in askchat.LOOKS:
+                if not box.names_someone(question) and askchat.dropped(question, about, run_, _named, codes_of):
+                    box.app.insert(0, askchat.scope_note([box.mask(x) for x in about], lambda x: prompts.quoted(x, 60)))
+                about.clear()
             step["action"] = _kept(run_)
             if result.startswith(_APP_MESSAGES):
                 step.update(note=True, refused=True)        # the call could not run: told back, not a lookup
@@ -9358,7 +9548,9 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
                           # (nor a third time after two broken calls: at temperature 0 it gives the same broken call)
                           effort=config.ASK_EFFORT if size.steps > _FREE_STEPS and cut < 2 and tries < 2 else "low",
                           tool_choice="none" if must_answer else "auto", est_input_tokens=est,
-                          turns=conversation(head_text, steps, tail) if turns else ())
+                          # a reply the service could not parse twice: at temperature 0 the same messages give the same broken one, so the
+                          # third goes as one text (four refusals in a row ended a question on 2026-12-27)
+                          turns=conversation(head_text, steps, tail) if turns and unparsed < 2 else ())
         label(LABELS["answer"] if must_answer else LABELS["think"])
         why = ""
         try:
@@ -9371,9 +9563,10 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
                 #                     that does not exist is told so below
             else:
                 tries += 1
+                unparsed += 1
                 if tries >= 3 and (not seen or must_answer):
                     return give_up("bad_output")
-                stuck = tries >= 3
+                stuck = stuck or tries >= 3     # once words alone are asked for, that stays: reset, the round began again without end
                 name = llm.function_name(getattr(e, "failed_name", ""))
                 broken = (f"Your call of {name} was not valid JSON (try {tries + 1} of 3): its arguments are one JSON object, a quote or a line "
                           "break inside a value escaped. " + ("Its code is short and reads saved results by name (inputs), with rows never "
@@ -9432,6 +9625,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             continue
         except Refused:
             return give_up("refused")
+        data = _meant(data, fns)
         action = _normal(data, box.named)
         tool = action.get("tool")
         if old:
@@ -9468,7 +9662,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
                    f" (try {tries + 1} of 3). " + ("Reply with the answer as text." if must_answer else
                                                    "Call one function, or reply with the answer as text.")
             continue
-        tries = 0
+        tries = unparsed = 0
         if tool == "show_emails":
             q = " ".join(str(action.get("query") or "").split())[:500]
             problem = _list_problem(box, q)
@@ -9526,6 +9720,10 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             other = other_than_read(draft_, box.read_out) if whole else []
             signs = unseen_signs(draft_, [*(_evidence(s_) for s_ in steps), _given_words(_said_head(head_text))]) if whole else []
             made = contacts_not_in(draft_, [*(_evidence(s_) for s_ in steps), head_text]) if not dated and len(draft_) <= 6000 else []
+            if not weighed and seen and not (off or other or signs or made) and (doubt := weigh(draft_, steps, box, head_text)):
+                weighed = True
+                note = f"Your answer so far:\n<<<\n{prompts.fenced_text(draft_, 3000)}\n>>>\n{doubt}"
+                continue
             if off or other or signs or made:
                 # only that value: asked for more, it looked again and changed a rate that was right. The answer as it is
                 # stays when no corrected one comes
@@ -9591,6 +9789,37 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             final.text = (f"{NOT_LOOKED_UP}\n\n{final.text}" if _request_words(*_asked_now(head_text)) else
                           f"{final.text}\n\n{NOT_LOOKED_UP}").strip()
         return final
+
+
+def weigh(draft: str, steps: list[dict], box: Mailbox, head_text: str) -> str:
+    """The APP NOTE that sends an answer back once for what the app's code can see is not settled: figures nothing shows, a number of an earlier answer that
+    could not be shown then either, a name that two people have. "" for an answer that may stand. Never what is right: only what is open."""
+    shown = [_evidence(s) for s in steps]
+    out = []
+    old_ = askchat.unproven_used(draft, head_text, shown)
+    if old_:
+        out.append(f"{prompts._plain('; '.join(old_[:5]), 200)} comes from your earlier answer, which nothing had shown, and no RESULT here shows it: an earlier answer can be wrong. Find it in the emails "
+                   "or files, or work it out again from them, before you build on it; if it was wrong, say so.")
+    given = "\n".join(askchat.last_turn(head_text)) if not old_ else ""
+    figures = evidence.unshown_figures(draft, [*shown, _given_words(_said_head(head_text)), head_text if not old_ else given])
+    if figures := [f for f in figures if f not in old_]:
+        out.append(f"No RESULT holds {prompts._plain('; '.join(figures[:6]), 200)}, and it does not follow from the values you name. If you added it up yourself: calculate it with sql or python over "
+                   "every record the question means (one page of a list, or the files opened so far, are not all of them), leave out what was paid back, cancelled or replaced, and name the values it is "
+                   "made of. If a RESULT says it another way, write it as it stands there.")
+    if box.same_named:
+        out.append(f"Two or more may share the name {'; '.join(x for x, _ids in box.same_named[:3])}. Unless a RESULT shows that they are one, your first sentence says that there are several of "
+                   "that name, each one's facts stay their own, told apart by that address or number, and nothing is added up over them. If a RESULT does show it, send the same answer.")
+    return " ".join(out)
+
+
+def _subject_names(text: str) -> list[str]:
+    """The names a text writes, in its order, each as often as it stands there: runs of capital words, and single ones that are no common word."""
+    text = _CITE.sub(" ", plain_chars(text or "")).replace("**", "")
+    out = [m.group(0) for m in _NAME.finditer(text)]
+    rest = _NAME.sub(" . ", text)
+    out += [w for m in _TITLE.finditer(rest) if (w := re.sub(r"['’]s?$", "", m.group(0))) and len(w) > 2 and not _common(w.casefold())
+            and w.casefold() not in _NOT_NAME | _FORMAT_WORDS and not _SAID_WORDS.fullmatch(w)]
+    return out
 
 
 def _kept(action: dict) -> dict:

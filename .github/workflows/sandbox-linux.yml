@@ -1,0 +1,42 @@
+# The sandbox that runs the AI's Python has a layer that exists only on Linux (seccomp + Landlock, pstviewer/sandboxos.py). It cannot be tried on
+# the Mac the app is written on, so this runs its tests in the image the website is built from, as the website's own user. Made-up data only, no
+# secrets, no AI, nothing deployed.
+name: Linux sandbox
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "pst-viewer/pstviewer/sandbox*.py"
+      - "pst-viewer/tests/test_sandbox*.py"
+      - ".github/workflows/sandbox-linux.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Sandbox tests in the website's image
+        run: |
+          docker run --rm -v "$PWD/pst-viewer:/src:ro" python:3.12-slim sh -ec '
+            groupadd --system --gid 10001 pstv
+            useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent pstv
+            mkdir /app && cp -r /src/. /app && chown -R pstv:pstv /app && cd /app
+            python -c "import tomllib; p = tomllib.load(open(\"pyproject.toml\", \"rb\"))[\"project\"]; print(\"\n\".join(p[\"dependencies\"] + p[\"optional-dependencies\"][\"test\"]))" > /tmp/req.txt
+            pip install -q --no-cache-dir -r /tmp/req.txt
+            uname -r
+            export PYTHONPATH=.:tests HOME=/tmp
+            setpriv --reuid 10001 --regid 10001 --clear-groups python -c "
+          from pstviewer import sandbox
+          r = sandbox.run(\"print(1 + 1)\", strict=True)
+          print(\"LAYER:\", r.os_layer, \"ok:\", r.ok, r.error or \"\")
+          raise SystemExit(not r.ok)"
+            setpriv --reuid 10001 --regid 10001 --clear-groups python -m pytest -q -rs -p no:cacheprovider tests/test_sandbox.py tests/test_sandbox_escape.py tests/test_sandbox_os.py tests/test_sandbox_private_hook.py
+          '

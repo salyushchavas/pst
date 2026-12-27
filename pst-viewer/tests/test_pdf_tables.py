@@ -303,7 +303,7 @@ def ws(tmp_path_factory) -> workspace.Workspace:
     for k, (name, body) in enumerate(files):
         m.mail(f"Invoice {name}", "See attached.", date=f"2026-1{k // 3}-0{k % 3 + 1}T10:00:00Z", sender=("Dana Whitfield", "accounts@bluepeak.test"), files=[(name, "pdf", body)])
     m.build()
-    assert indexdb.VERSION == 8 and indexdb.ready(root)
+    assert indexdb.VERSION == 9 and indexdb.ready(root)
     got = workspace.Workspace.open(root, "c" * 32)
     yield got
     got.close()
@@ -334,10 +334,10 @@ def test_a_total_says_which_figures_are_not_sure(ws):
     _rows, r = run(ws, f"SELECT SUM({AMOUNT}) AS total FROM pdf_records")
     said = " ".join(r.notes)
     assert "do not add up to the total written" in said and '"October.pdf"' in said
-    assert "bp-103" in said and '"September revised.pdf"' in said and "tell the user which was counted" in said
+    assert "BP-103" in said and '"September revised.pdf"' in said and "tell the user which was counted" in said
     assert "page 1" in r.text                                       # what was added up, with its page
     _rows, r = run(ws, f"SELECT SUM({AMOUNT}) AS total FROM pdf_records WHERE file_name = 'August.pdf'")
-    assert "October" not in " ".join(r.notes) and "bp-103" not in " ".join(r.notes)
+    assert "October" not in " ".join(r.notes) and "BP-103" not in " ".join(r.notes)
 
 
 def test_what_a_document_says_once_joins_its_rows(ws):
@@ -348,7 +348,7 @@ def test_what_a_document_says_once_joins_its_rows(ws):
     for _what, sql in workspace.PDF_EXAMPLES:
         assert sql in text
         rows, _ = run(ws, sql)
-        assert sorted((x[2], x[4]) for x in rows)[:2] == [("BP-101", 8000.0), ("BP-102", 8000.0)]
+        assert sorted((x[1], x[4]) for x in rows)[:2] == [("BP-101", 8000.0), ("BP-102", 8000.0)]
 
 
 def test_a_search_for_a_name_shows_the_document_and_its_row(ws):

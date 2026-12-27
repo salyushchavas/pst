@@ -306,7 +306,7 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_READ_MINUTES_MIN` | 60 | reading a file (or preparing a download) is stopped after this long, or... |
 | `PSTV_READ_MINUTES_PER_GB` | 10 | ...this many minutes per GB of file, whichever is longer |
 | `PSTV_STALL_MINUTES` | 10 | reading is stopped if it makes no progress for this long (0 = never) |
-| `PSTV_SANDBOX_STRICT` | off | `1`: Ask runs the Python code its AI writes only when an operating-system sandbox that isolates files (macOS Seatbelt, or Linux Landlock with seccomp) can be applied on top of the in-process checks; without one, or on Linux with seccomp but no Landlock, the code is refused |
+| `PSTV_SANDBOX_STRICT` | on for the website, off on a person's own computer | On: Ask runs the Python code its AI writes only when an operating-system sandbox that isolates files (macOS Seatbelt, or Linux Landlock with seccomp) can be applied on top of the in-process checks; without one, or on Linux with seccomp but no Landlock, the code is refused and the log says so (Ask then works with its queries alone). `0` turns this off on the website too |
 | `PSTV_EXIT_WHEN_IDLE_MINUTES` | 10 | desktop app: stop this long after the last tab was closed (0 = never) |
 | `PSTV_IMPORT_DIR` | none | a folder IT can drop huge files into; they open on the site without an upload |
 | `PSTV_DOWNLOADS_DIR` | `dist/downloads` | desktop app downloads offered on the site |
@@ -333,9 +333,9 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_ASK_AGENT` | 1 | 1: a question answered in words is looked up by the AI itself, step by step (it searches, counts and reads the emails and files, then writes the answer in the shape the question needs, each fact linked to its email and checked by the program). How many emails (per month, sender or domain, also "as a table") is counted this way, exactly; how many placements, candidates, submissions or requirements is a table, whose rows are counted. A message typed after such an answer that leans on it ("put it in a table", "and their rates?") is looked up again with that answer; its Excel and CSV files hold the answer itself with its numbered sources. 0: the most relevant conversations are read in one request instead. In depth always reads every conversation |
 | `PSTV_ASK_UNIT_TOKENS` | 1300 | longer conversations are cut into parts of this size |
 | `PSTV_ASK_RESUME_TOKENS` | 700 | longest resume sent in full |
-| `PSTV_ASK_MAX_ASKS_PER_SESSION` | 20 | questions kept per open mailbox |
+| `PSTV_ASK_MAX_ASKS_PER_SESSION` | 100 | questions kept per open mailbox |
 | `PSTV_ASK_MIN_MINUTES` | 5 | no new question this close to a mailbox's 12-hour deletion |
-| `PSTV_AI_QUEUE_MAX` | 10 | questions that can wait for the AI at once |
+| `PSTV_AI_QUEUE_MAX` | 30 | questions that can wait for the AI at once |
 | `PSTV_ASK_USER_SHARE` | 0.4 | office site: the largest share of the day's AI allowance one browser, or one network address, may use over 24 hours (1 = no limit) |
 | `PSTV_AI_SLICE_SECONDS` | 300 | when others are waiting, a question takes turns after this long |
 | `PSTV_AI_CONCURRENCY` | 3 | reading calls one question sends at once on a paid Groq plan (1 to 6); the free plan always sends one at a time |
