@@ -26,7 +26,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from . import (agentadapters, askbrief, askreadall, askrules, charts, chatmemory, comparing, config, indexdb, memory, prompts, readability, tablecheck,
+from . import (agentadapters, askbrief, askreadall, askrules, charts, chatmemory, comparing, config, indexdb, memory, people, prompts, readability, tablecheck,
                units, workspace)
 from .aitypes import AuthFailed, ProviderUnavailable, QuotaExhausted, Stopped, TlsFailed
 from .values import plain_number
@@ -113,14 +113,15 @@ def markers(text: str) -> list[tuple[str, str]]:
 
 
 def brief_text(session_dir: Path, chat: str, message: str, mask: Callable[[str], str],
-               budget_tokens: int = BRIEF_TOKENS) -> str:
+               budget_tokens: int = BRIEF_TOKENS, *, turns: bool = True) -> str:
     """The memory brief for one request (memory.Memory.brief), masked; "" when there is nothing to say or memory
-    cannot be read right now (the ask goes on without it)."""
+    cannot be read right now (the ask goes on without it). turns: whether it says the chat's last turns (not when
+    the request already gives them in full)."""
     if budget_tokens < 120 or not workspace.valid_chat_id(chat):
         return ""
     try:
         with memory.Memory(session_dir) as mem:
-            b = mem.brief(chat, message, budget_tokens)
+            b = mem.brief(chat, message, budget_tokens, turns=turns)
     except (memory.MemoryStoreError, memory.MemoryBusy, memory.MemoryFull, OSError) as e:
         log.info("memory brief not made: %s", type(e).__name__)
         return ""
@@ -128,6 +129,40 @@ def brief_text(session_dir: Path, chat: str, message: str, mask: Callable[[str],
         log.warning("memory brief failed: %s", type(e).__name__)
         return ""
     return mask(b.text or "").strip()
+
+
+SOURCES_SHOWN = 8           # the emails behind the chat's earlier answers that a follow-up is told of, the newest answer's first
+
+
+def sources_text(conn: sqlite3.Connection, ids: list[int], mask: Callable[[str], str]) -> str:
+    """What the chat's earlier answers cite, one line an email: its day, who sent it, its subject and its files with
+    their ids, so "where is that from", "show me that email" and "are you sure" open the very thing meant. ids: the
+    newest answer's first. "" when they cite nothing."""
+    ids = [i for i in dict.fromkeys(ids) if isinstance(i, int)]
+    if not ids:
+        return ""
+    try:
+        metas = {m.item_id: m for m in people.item_metas(conn, ids[:SOURCES_SHOWN])}
+        files: dict[int, list[str]] = {}
+        for item, att, name in conn.execute(
+                "SELECT item_id, id, filename FROM attachments WHERE inline = 0 AND item_id IN (SELECT value FROM json_each(?)) "
+                "ORDER BY item_id, position",
+                (json.dumps(ids[:SOURCES_SHOWN]),)):
+            files.setdefault(item, []).append(f"@{att} {_clip_text(str(name or 'file'), 80)}")
+    except sqlite3.Error:
+        return ""
+    out = []
+    for i in ids[:SOURCES_SHOWN]:
+        m = metas.get(i)
+        if m is not None:
+            held = files.get(i) or []
+            out.append(f"- [#{i}] {(m.date or 'no date')[:10]}, {_clip_text(m.sender or 'unknown sender', 80)}: "
+                       f"{_clip_text(m.subject or '(no subject)', 100)}"
+                       + (f"; files {', '.join(held[:3])}" + (f" and {len(held) - 3} more" if len(held) > 3 else "") if held else ""))
+    if not out:
+        return ""
+    more = f" (the {len(out)} newest of {len(ids):,})" if len(ids) > len(out) else ""
+    return mask("\n".join([f"What your earlier answers cite{more}:", *out]))
 
 
 def unread_line(session_dir: Path) -> str:
@@ -421,12 +456,12 @@ class AgentWork:
             self._label("Running a query…", rows=int(res.info.n_rows))
         # the app's own notes on the data read (outside DATA), kept with the result for when it is used again
         notes = [n for n in [*(getattr(res, "notes", None) or []), self._literals_nowhere(query, res.info), self._named_for_the_month(query),
-                             self._not_complete(name)] if n]
+                             self._two_versions(name) if name else "", self._not_complete(name)] if n]
         self.app += notes
         if notes and name:
             self.ws.mark(name, notes=notes)
         checks = self._table_checks(name) if name else ""
-        text = res.text + ("\n" + checks if checks else "")
+        text = "\n".join(x for x in (res.text, self._said_from(name) if name else "", checks) if x)
         self.remember_step("sql", args, {"text": text, "result": name}, preview=text)
         return text
 
@@ -436,7 +471,7 @@ class AgentWork:
 
     def _not_complete(self, name: str) -> str:
         part = self.ws.unfinished(name) if name else ""
-        return f"It is made from a list that is not complete ({part}): never call its rows or totals all, and say so with any number." if part else ""
+        return f"It is made from a list that is not complete ({part}): never call its rows or totals all; the user must know that of any number from it." if part else ""
 
     def _literals_nowhere(self, query: str, info) -> str:
         """An APP NOTE for a query that keeps nothing (no row, or one row of empty values: what a SUM over no rows gives) while it
@@ -510,16 +545,62 @@ class AgentWork:
             for cells, src in rows:
                 w.add(cells, src)
             info = w.close()
-        self.app.append(f"These lists are whole and made by code: state them as they are, and say plainly that nobody or nothing is new or "
-                        f"gone where one is \"none\". Cite the emails of the two files. For a long list only: [[table:{info.name}]] on a "
+        self.app.append(f"These lists are whole and made by code: take them as they are. The user needs what differs, not those that stayed the "
+                        f"same; where one is \"none\", that nobody or nothing is new or gone is part of the answer. Cite the emails of the two files. For a long list only: [[table:{info.name}]] on a "
                         "line of its own shows each one and where it stands.")
         text = comparing.told(got, self.mask)
         self.remember_step("compare", args, {"text": text, "result": info.name}, preview=text)
         return text
 
     def _show_table_note(self, name: str) -> None:
-        self.app.append(f"Saved as {name}. To show it, put [[table:{name}]] on a line of its own in your reply: "
-                        "the app draws every row from the saved result; never retype its rows.")
+        info = self.ws.info(name)
+        if info is not None and int(info.n_rows) <= 1:
+            # told how to show it, the AI put a table of one row under the sentence that said the same
+            self.app.append(f"Saved as {name}: one row, so what it shows is said in your words, with no table.")
+            return
+        self.app.append(f"Saved as {name}. To show it, put [[table:{name}]] on a line of its own in your reply: the app draws every row from "
+                        "the saved result; never retype its rows. That is for a list the user wants to see; one fact or total from it "
+                        "is said in words, and nothing is given both ways.")
+
+    def rows_from(self, name: str, most: int = 4) -> list[tuple[int, str, str]]:
+        """(email, file name, the day the file first came) of what a small saved result's rows come from, a file sent several times
+        by its newest email; [] when they are more than that, or not known."""
+        refs: set[str] = set()
+        try:
+            for k, r in enumerate(self.ws.iter_rows(name)):
+                refs.update(":".join(x.split(":")[:2]) for x in r.src if isinstance(x, str) and x[:2] in ("e:", "f:", "s:"))
+                if k >= 2000 or len({x.split(":")[1] for x in refs}) > 2 * most:
+                    return []
+            blobs = sorted({x.split(":")[1] for x in refs if x[:2] in ("f:", "s:")})
+            files = self.conn.execute("SELECT a.blob, a.item_id, a.filename, i.date FROM attachments a JOIN items i ON i.id = a.item_id "
+                                      f"WHERE a.blob IN ({','.join('?' * len(blobs))}) ORDER BY i.date, i.id", blobs).fetchall() if blobs else []
+        except (sqlite3.Error, workspace.WorkspaceError, AttributeError, IndexError):
+            return []
+        first: dict[str, str] = {}
+        newest = {b: (int(i), str(f or ""), first.setdefault(b, str(d or "")[:10])) for b, i, f, d in files}
+        named = {i for i, *_ in newest.values()}
+        out = list(dict.fromkeys(newest.values())) + [(i, "", "") for i in sorted(workspace.email_ids(refs)) if i not in named]
+        return out if len(out) <= most else []
+
+    def _said_from(self, name: str) -> str:
+        """Where the rows come from, in the RESULT: a fact of a query with no email to cite was cited by the result's own name, or
+        by an email that does not say it."""
+        got = self.rows_from(name)
+        return "The rows come from " + ", ".join(f"#{i}" + (f" ({self.mask(f)[:80]})" if f else "") for i, f, _ in got) + "." if got else ""
+
+    def _two_versions(self, name: str) -> str:
+        """An APP NOTE when a query's rows are of files that share a name and came on different days: asked who owes more than 300
+        "right now", the AI listed two people twice, each with the balance of July and of August."""
+        by: dict[str, dict[str, int]] = {}
+        for item, file, day in self.rows_from(name, 12):
+            if file and day:
+                by.setdefault(re.sub(r"[\W\d_]+", " ", _MONTH_WORD.sub(" ", file.rsplit(".", 1)[0])).strip().casefold(), {})[day] = item
+        told = [", ".join(f"#{i} {d}" for d, i in sorted(days.items())) for days in by.values() if len(days) > 1]
+        if not told:
+            return ""
+        return (f"Its rows are from files that share a name and came on different days ({'; '.join(told[:3])}). If each is the whole list as of its "
+                "day, how things stand is in the newest alone, and a person or thing also in an older one is not one more (file_date tells "
+                "the rows apart); if each covers a time of its own, they belong together.")
 
     # ------------------------------------------------------------------------------------------ checks of a table
     def _exists(self, n: int) -> bool:
@@ -827,20 +908,18 @@ class AgentWork:
             if error:
                 # one of collect's own checks failed: the set is saved and shown, and the AI is told what failed
                 text += (f"\nWARNING: collect's own check failed ({self.mask(error)}): the {name} set is saved and "
-                         "shown, but say in the answer that its records did not pass every check.")
+                         "shown, but the user must be told that its records did not pass every check.")
             self.app.append(f"Every record is saved as {name} ({int(getattr(out, 'n_records', 0) or 0):,} rows) and is "
-                            f"shown in full under your reply (or where you put [[table:{name}]]). Do not retype "
-                            "the rows; write your explanation or summary; compute totals with sql over it. In your "
-                            "words call it the list, never by this saved name (the reader does not know it).")
+                            f"shown in full under your reply (or where you put [[table:{name}]]): never retype its rows. Compute "
+                            "totals with sql over it. The user does not know this saved name.")
             look = str(getattr(out, "look_result", "") or "")
             if look:
                 n_look = int(getattr(out, "look_records", 0) or 0)
                 self._add_table(look, auto=True, note=f"Needs a look: {n_look:,} record{'s' if n_look != 1 else ''} "
                                 "kept apart, not confirmed: the column \"Kept apart because\" says why for each "
                                 "row. They are not in the list above; each row opens its source.")
-                self.app.append(f"{look} ({n_look:,} rows, needs a look) is shown under it, apart: say in the answer "
-                                "what it is and how many it holds (call it the needs-a-look list, never its saved name), and "
-                                "never count its rows in the main list.")
+                self.app.append(f"{look} ({n_look:,} rows, needs a look) is shown under it, apart: the user should know "
+                                "that these are records not sure enough to count, and how many; never count them in the main list.")
             events = str(getattr(out, "events_result", "") or "")
             if events:
                 self.app.append(f"{events} holds every event of these records, one row each with only its own values "
@@ -850,7 +929,7 @@ class AgentWork:
         unread = [str(x) for x in (getattr(out, "unread_files", None) or [])]
         if unread:
             self.app.append(f"{len(unread):,} spreadsheet(s) in scope could not be read, so their rows are in no result: "
-                            f"say so in the answer, naming them ({'; '.join(prompts.quoted(self.mask(x), 90) for x in unread[:5])}"
+                            f"the user must be told which ({'; '.join(prompts.quoted(self.mask(x), 90) for x in unread[:5])}"
                             + (f"; and {len(unread) - 5:,} more" if len(unread) > 5 else "") + ").")
         left = int(getattr(out, "left", 0) or 0)
         if left and not approved:
@@ -864,8 +943,8 @@ class AgentWork:
                                                "collect", {**args, **said, "continue": True})
             else:           # nobody asked for that: a price for everything left is no next step
                 self.app.append(f"{left:,} emails or tables were not read (reading them all would cost about "
-                                f"${est['cost_usd']:.2f}). Do not offer that. Say in one sentence that they were not "
-                                "read, and that the user can name a person, company or period to look there.")
+                                f"${est['cost_usd']:.2f}). Do not offer that. The user should know they were not read, and that naming a "
+                                "person, company or period looks there.")
         self.remember_step("collect", args, {"text": text, "result": name, "coverage": cov}, preview=text)
         return text
 
@@ -888,7 +967,7 @@ class AgentWork:
             apart = [g for g in askbrief.groups(self.ws, look) if g["n"] and g["key"] != "no_name" and g["key"] not in e["add"]]
         except (workspace.WorkspaceError, sqlite3.Error) as x:
             log.warning("what the user said about the list could not be applied: %s", type(x).__name__)
-            self.app.append("What the user said about this list could not be applied: it is shown as collected. Say so.")
+            self.app.append("What the user said about this list could not be applied: it is shown as collected. The user must be told.")
             return
         for k in (name, look):
             self.blocks["tables"].pop(k, None)
@@ -1260,6 +1339,31 @@ class AgentWork:
         words = [x for x in segments(new) if isinstance(x, str) and x.strip() and x.strip() != SAME_TABLE]
         return new if dropped and words else text
 
+    def drop_said(self, text: str) -> str:
+        """A reply's table markers whose every row already stands in its words, a line each (the AI wrote the five totals as a list and
+        put their table under it): the words say it, so the table is not drawn too. Kept when the user asked for a table and
+        the words hold none."""
+        asked = str(self.get("shown", "") or self.get("request", "") or "")
+        if not any(k == "table" for k, _ in markers(text)):
+            return text
+        plain = [_said_plain(ln) for ln in text.split("\n") if ln.strip() and not ANY_MARKER.fullmatch(ln)]
+        if _ASKS_TABLE.search(asked) and not re.search(r"(?m)^[ \t]*\|.*\|[ \t]*$", text):
+            return text
+
+        def said(bid: str) -> bool:
+            info = self.ws.info(bid)
+            if info is None or not 1 <= int(info.n_rows) <= SAID_ROWS:
+                return False
+            for r in self.ws.iter_rows(info.name):
+                cells = [p for v in r.values if (p := _said_cell(v)) is not None]
+                if not cells or not any(all(p.search(ln) for p in cells) for ln in plain):
+                    return False
+            return True
+
+        out = [ln for ln in text.split("\n") if not ((m := MARKER.fullmatch(ln)) and m.group(1) == "table" and said(m.group(2)))]
+        new = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+        return new if new else text
+
     def answer_blocks(self, text: str) -> dict:
         """The blocks the answer shows: tables its markers name (any saved result of the chat) and those collect made
         in this ask; every chart and file made in this ask."""
@@ -1342,7 +1446,7 @@ def _cut_files_line(out: askreadall.Outcome) -> str:
     if not n:
         return ""
     return (f" {n:,} of the attachments read {'are' if n != 1 else 'is'} only in part: the index keeps the first "
-            "part of a very long file's text, and the rest was not read. Say so if the answer may need it.")
+            "part of a very long file's text, and the rest was not read. The user must know where the answer may need it.")
 
 
 def read_all_head(out: askreadall.Outcome, recall: str = "") -> str:
@@ -1367,7 +1471,7 @@ def read_all_head(out: askreadall.Outcome, recall: str = "") -> str:
     not_reached = out.left_batches - out.failed
     if out.stopped and not_reached > 0:
         lines.append(f"Stopped before the other {not_reached:,} batches were read.")
-    lines.append(f"NOT READ: {out.left_emails:,} emails and {out.left_files:,} attachments. Say so in the answer. "
+    lines.append(f"NOT READ: {out.left_emails:,} emails and {out.left_files:,} attachments. The user must be told. "
                  "Calling read_all again with the same arguments reads only those (the batches read are kept).")
     return " ".join(lines) + _cut_files_line(out) + recall + (f" Notes so far ({out.notes:,}):" if out.batches else "")
 
@@ -1452,6 +1556,30 @@ def _unfinished(cov: dict) -> str:
 _MONTH_NAMED = re.compile(r"(?<![a-z])(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|"
                           r"nov(?:ember)?|dec(?:ember)?)[\W_]{0,3}(20\d\d|\d\d)(?!\d)|(?<!\d)(20\d\d)[-_. ](0[1-9]|1[0-2])(?!\d)|"
                           r"(?<!\d)(0[1-9]|1[0-2])[-_. ](20\d\d)(?!\d)", re.I)
+
+
+SAID_ROWS = 20          # a longer table is never one the words have said already
+_MONTH_WORD = re.compile(r"(?i)(?<![a-z])(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?![a-z])")
+
+
+def _said_plain(line: str) -> str:
+    """A line of an answer as its values are looked for in it: no marks, no commas in numbers."""
+    return re.sub(r"(?<=\d),(?=\d{3})", "", " ".join(re.sub(r"\*\*|__|`|\|", " ", line).split())).casefold()
+
+
+def _said_cell(v) -> re.Pattern | None:
+    """A table's value as a line of words may write it; None for an empty one."""
+    if v is None or str(v).strip() == "":
+        return None
+    try:
+        n = float(str(v).replace(",", "")) if not isinstance(v, bool) and re.fullmatch(r"-?[\d,]+(?:\.\d+)?", str(v).strip()) else None
+    except ValueError:
+        n = None
+    if n is None or (isinstance(v, str) and re.match(r"0\d", v.strip())):
+        return re.compile(re.escape(_said_plain(str(v))))
+    whole, _, part = f"{abs(n):.6f}".partition(".")
+    part = part.rstrip("0")
+    return re.compile(rf"(?<![\d.]){whole}" + (rf"\.{part}0*(?!\d)" if part else r"(?:\.0+)?(?![\d]|\.\d)"))
 
 
 def _months_named(text: str) -> set[tuple[int, int]]:

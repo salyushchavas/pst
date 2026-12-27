@@ -2200,7 +2200,7 @@ def _periods_note(conn: sqlite3.Connection, query: str) -> str:
     if not said:
         return ""
     return ("; ".join(said) + ": compare, sum or average them only within one per() and one currency() (for "
-            "example WHERE per(cell(cells, header, 'Rate')) = 'hour'), and say in the answer which ones you left out.")
+            "example WHERE per(cell(cells, header, 'Rate')) = 'hour'), and the user must know which ones are left out.")
 
 
 def _unread_sheets(conn: sqlite3.Connection) -> list[tuple[str, str]]:
@@ -2224,7 +2224,7 @@ def _unread_note(conn: sqlite3.Connection, query: str) -> str:
         return ""
     shown = "; ".join(f"{_quoted_name(f)} ({why})" for f, why in bad[:5])
     return (f"{len(bad):,} spreadsheet file(s) could not be read, so their rows are in no sheet view and in no "
-            f"result: say so in the answer, naming them ({shown}" + (f"; and {len(bad) - 5:,} more" if len(bad) > 5
+            f"result: the user must be told which ({shown}" + (f"; and {len(bad) - 5:,} more" if len(bad) > 5
                                                                     else "") + ").")
 
 
@@ -2310,8 +2310,8 @@ def _filter_values_note(conn: sqlite3.Connection, query: str) -> str:
 
 
 NOTES_SECONDS = 10.0
-NOTES_CUT = ("The app's own checks of this result (copies of a file, periods, currencies, rows joined twice) did not end in time: say in "
-             "the answer that a total from it was not checked, or ask for less in one query.")
+NOTES_CUT = ("The app's own checks of this result (copies of a file, periods, currencies, rows joined twice) did not end in time: ask "
+             "for less in one query, or the user must be told that a total from it was not checked.")
 
 
 def _checked(make: Callable[..., str], conn: sqlite3.Connection, *query: str) -> str:
@@ -2377,7 +2377,7 @@ def _repeat_warning(conn: sqlite3.Connection, query: str) -> str:
 
 ADDED_NOTE = ("The end of the RESULT says which sheets' rows were added up. A column (Amount) means what its own sheet is about: if these "
               "are not the records the question asks for, that total is no answer. Take the values from the right emails or files "
-              "(read and read_file open many at once), list them in the answer, and add those up.")
+              "(read and read_file open many at once) and add those up.")
 
 
 def _added_up(conn: sqlite3.Connection, query: str) -> str:
@@ -2473,7 +2473,7 @@ def _summed_note(conn: sqlite3.Connection, query: str) -> str:
                 said.append(f"It adds amounts {what} (" + ", ".join(f"{c}: {n:,} row{'' if n == 1 else 's'}, {v:,.2f}" for c, (n, v) in sorted(
                     by.items(), key=lambda b: -b[1][0])[:6]) + "): that is no total. Give one total for each, never one of both")
         if none and none < rows and adds:
-            said.append(f"{none:,} of the {rows:,} rows it adds have no number there, so the total leaves them out: say so")
+            said.append(f"{none:,} of the {rows:,} rows it adds have no number there, so the total leaves them out: the user must know")
     for name in dict.fromkeys(re.findall(r"\b([a-z]\w*)_events\b", rest, re.I)):
         try:
             one, each = (conn.execute(f"SELECT count(*) FROM {_qi(t)}").fetchone()[0] for t in (name, f"{name}_events"))
@@ -2575,7 +2575,7 @@ def _each_period_note(conn: sqlite3.Connection, query: str, ran: str) -> str:
         said = f"With each period's row kept: {len(each):,}{'+' if len(each) == 5000 else ''} rows (here {len(one):,}{'+' if len(one) == 5000 else ''})"
     return (f"Equal rows stand in files of different periods ({', '.join(_quoted_name(f, 80) for f in files)}) and sheet_records keeps such a row once. "
             f"{said}. Right for money, hours or events of each period: the numbers with each period's row (file_records holds every "
-            "file's rows). Right for people or things on a list that is sent again: once. Say which you gave")
+            "file's rows). Right for people or things on a list that is sent again: once. Where the two differ, the user is told which this is")
 
 
 def _text_math_note(conn: sqlite3.Connection, query: str) -> str:

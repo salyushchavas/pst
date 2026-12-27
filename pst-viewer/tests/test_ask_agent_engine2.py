@@ -435,7 +435,7 @@ def test_the_namesake_instruction_is_an_app_note_outside_data(indexed_small):
     assert "Priya Kandaswamy" in inside and "Priya Sharma" in inside           # the names are mailbox data
     assert "Say which one" not in inside and "say which one" not in inside
     notes = _app_notes(user)
-    assert any("say which one each fact is about" in n for n in notes), notes
+    assert any("keep their facts apart, by full name" in n for n in notes), notes
     assert user.index("DATA>>>\nAPP NOTE: A name searched for") > user.index("Note: \"priya\"")
     # a resumed round sends the same bytes (the note is stored with the step)
     saved = []

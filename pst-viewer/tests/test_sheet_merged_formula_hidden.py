@@ -192,7 +192,7 @@ def test_the_index_holds_them_and_an_older_one_is_built_again(tmp_path):
     assert rows == ["Bluepeak"] * 3 + ["Contoso"] * 2
     assert "hidden sheet" in conn.execute("SELECT text FROM ix.att_text WHERE filename = 'h.xlsx'").fetchone()[0]
     conn.close()
-    assert indexdb.VERSION == 6 and indexdb.ready(root)
+    assert indexdb.VERSION == 7 and indexdb.ready(root)
     import sqlite3
     db = sqlite3.connect(indexdb.db_path(root))
     db.execute("UPDATE meta SET value = '5' WHERE key = 'version'")

@@ -97,12 +97,13 @@ def shown(args: dict, *, request: Any = None, ask: Any = None, conn: sqlite3.Con
 
 
 def words(c: dict) -> str:
-    """The reply: the request as a quote, what the AI cannot tell, and how to answer."""
+    """The reply, as a person would ask it: what the AI cannot tell (its own words), the request it would carry out, and how
+    long that takes."""
     secs = int(c.get("seconds") or 0)
-    took = "" if secs <= 0 else " It takes less than a minute." if secs < 60 else \
-        f" It takes about {round(secs / 60)} minute{'s' if round(secs / 60) != 1 else ''}."
+    took = [] if secs <= 0 else ["It takes less than a minute."] if secs < 60 else \
+        [f"It takes about {round(secs / 60)} minute{'s' if round(secs / 60) != 1 else ''}."]
     quote = "\n".join("> " + x for x in str(c.get("request") or "").split("\n"))
-    return "\n\n".join([f"**{ASKS}**", quote, *(c.get("ask") or []), f"Say yes and I will get it, or tell me what to change.{took}"])
+    return "\n\n".join([*(c.get("ask") or []), ASKS, quote, *took])
 
 
 def judged_by(request: str, question: str) -> str:

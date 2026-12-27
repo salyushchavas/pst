@@ -2104,11 +2104,12 @@ class Memory:
         return _clip(" ".join(bits), BRIEF_LINE)
 
     # -------------------------------------------------------------------------------------------- brief
-    def brief(self, chat: str | None, message: str, budget_tokens: int = BRIEF_TOKENS) -> Brief:
+    def brief(self, chat: str | None, message: str, budget_tokens: int = BRIEF_TOKENS, *, turns: bool = True) -> Brief:
         """A short text for the AI before it answers `message`, within budget_tokens (llm.estimate_tokens):
         static (what the dataset is; what memory holds; this chat's result sets with row counts) and dynamic (the
         chat's last turns and what recall finds for the message). Every line carries the ids to fetch the exact
-        rows (fetch / recall / sql); lines that do not fit are counted, never silently dropped."""
+        rows (fetch / recall / sql); lines that do not fit are counted, never silently dropped. turns=False: the
+        request gives the chat's last turns itself, in full, so they are not said a second time here."""
         budget = max(MIN_BRIEF_TOKENS, int(budget_tokens))
         chat = chat if workspace.valid_chat_id(chat) else None
         ids: list[str] = []
@@ -2166,7 +2167,9 @@ class Memory:
         static_text = "\n".join(out)
         n_static = len(out)
         shown: set[str] = set(ids)
-        if recent:
+        if recent and not turns:
+            shown |= {t.ref for t in recent}
+        elif recent:
             if add("Recent in this chat:"):
                 for t in recent:
                     if add(f"- [{t.ref}] {t.role}{NO_PROOF if t.role == 'assistant' else ''}: {_clip(t.text, 200)}", t.ref):

@@ -301,7 +301,7 @@ def test_a_file_sent_again_is_listed_as_the_same_file(tmp_path):
 
 # ------------------------------------------------------------------------------------- the ways the AI cites, all as links
 class _Box:
-    ids, atts = {52, 40, 4410, 700}, {816, 39}
+    ids, atts = {52, 40, 4410, 700}, {816, 39, 7}
     conn = type("C", (), {"execute": lambda self, q, a: type("R", (), {"fetchone": lambda s: ("2024-05-06T10:00:00Z",)})()})()
     _when = staticmethod(lambda d: d.replace("T", " ")[:16])
 
@@ -313,6 +313,9 @@ class _Box:
     ("in the sheet @816 (row 3)", "in the sheet [@816] (row 3)"), ("84 hours[#4].", "84 hours."), ("found none [#4], [#5].", "found none."),
     ("[#52, #40, #700, #1]", "[#52, #40, #700]"), ("(e.g., #52 dated 2024-05-06)", "(e.g., [#52] dated 2024-05-06)"),
     ("in email **#52**", "in email **[#52]**"),
+    ("(see the bill attached to #52 /@7)", "(see the bill attached to [#52] /[@7])"), ("| 378.0 | #52 (file @7) |", "| 378.0 | [#52] (file [@7]) |"),
+    ("the bank's notice #40)", "the bank's notice [#40])"), ("the files of #52 2024-05-06", "the files of [#52] 2024-05-06"),
+    ("open @7 pm, #52 of 80, ticket #52", "open @7 pm, #52 of 80, ticket #52"), ("ends @7:30", "ends @7:30"),
     # what is no cite stays as it was written
     ("Check #4410 came", "Check #4410 came"), ("Invoice #52", "Invoice #52"), ("[#12, 13]", "[#12, 13]"), ("[#52]", "[#52]"),
     ("write to dana@39.test", "write to dana@39.test"), ("[1] and [2024]", "[1] and [2024]"),

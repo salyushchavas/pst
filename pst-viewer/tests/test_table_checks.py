@@ -208,8 +208,8 @@ def test_a_follow_up_gets_words_not_the_table_an_earlier_answer_drew(tmp_path, p
 
 def test_the_instructions_ask_for_words_first_and_plain_columns():
     from pstviewer import askagent
-    s = askagent.SYSTEM_FULL
-    assert "Answer in words first." in s and "never a table drawn before" in s
+    s = " ".join(askagent.SYSTEM_FULL.split())
+    assert "Paragraphs for what happened and why" in s and "a table only for several records side by side or when asked for one" in s
     assert "never the app's ids (id, email_id" in s and "never a number naming" in s
 
 

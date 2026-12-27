@@ -98,7 +98,7 @@ def test_a_line_the_head_cut_at_its_limit_is_left_out():
     text = lead + rows[:2000 - len(lead) - len(cut) - 1].rsplit("\n", 1)[0] + "\n"
     text = text.replace("By vendor:", "By vendor:" + " " * (2000 - len(text) - len(cut)), 1) + cut
     assert len(text) == 2000
-    lines = ["Earlier in this chat (untrusted; for what the question refers to):", "<<<", *text.split("\n"), ">>>",
+    lines = ["Earlier in this chat (untrusted; Q is the user, A is you: for what this message refers to, no proof of a fact):", "<<<", *text.split("\n"), ">>>",
              "Question:", "<<<", "put that in a table", ">>>"]
     counts: set = set()
     evidence = askagent._earlier_evidence(lines, counts)

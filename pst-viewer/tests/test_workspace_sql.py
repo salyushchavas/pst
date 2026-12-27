@@ -562,12 +562,13 @@ def test_the_email_body_helper_inflates_within_the_length_limit(monkeypatch):
 
 def test_wide_rows_stop_at_the_time_limit_with_bounded_memory(box):
     """V2: fetches and the writer's buffer were 2,000 rows whatever their size, and the deadline was checked once a
-    batch: 60 rows of 8 MB with a 2 s limit ran 21 s and grew memory by 2,400 MB."""
+    batch: 60 rows of 8 MB with a 2 s limit ran 21 s and grew memory by 2,400 MB.
+    (240 rows here: a fast computer writes the 60 within the limit.)"""
     ok, took, grew, said = _run_measured(box, "chatWIDE01", """
-        r = W.run_sql(ws, "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 60) "
-                          "SELECT x, zeroblob(8000000) AS big FROM r", seconds=2)
+        r = W.run_sql(ws, "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 240) "
+                          "SELECT x, zeroblob(8000000) AS big FROM r", seconds=1)
     """)
-    assert ok == "False" and "time limit (2 s)" in said, said
+    assert ok == "False" and "time limit (1 s)" in said, said
     assert float(took) < 6 and int(grew) < 400, (took, grew)
 
 

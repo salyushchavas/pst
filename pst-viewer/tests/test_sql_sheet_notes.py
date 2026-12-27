@@ -83,7 +83,7 @@ def test_a_spreadsheet_that_could_not_be_read_is_named_to_the_ai(tmp_path):
     root = _contracts(tmp_path)
     r = _sql(root, "SELECT cell(cells, header, 'Site') AS site FROM sheet_records")
     assert r.ok
-    assert any('could not be read' in n and '"late.xlsx"' in n and "naming them" in n for n in r.notes), r.notes
+    assert any('could not be read' in n and '"late.xlsx"' in n and "must be told which" in n for n in r.notes), r.notes
     # a query that reads no spreadsheet view is not told
     assert not _sql(root, "SELECT count(*) AS n FROM emails").notes
 

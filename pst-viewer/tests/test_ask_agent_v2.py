@@ -545,7 +545,7 @@ def test_an_answer_given_because_no_lookup_was_left_says_so(session):
         return {"step": "sql", "query": f"SELECT count(*) AS n{n} FROM emails WHERE year > {2000 + n}"}
 
     def answer(req):
-        assert "say in the answer what it leaves out" in req.user
+        assert "say which part is still open" in req.user
         return {"content": "I counted the emails of some years only."}
 
     prov = Script(*([search] * 40))

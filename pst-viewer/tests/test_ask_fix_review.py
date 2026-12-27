@@ -32,7 +32,7 @@ from test_ask_export import read_sheet, sheet_names  # noqa: E402
 from test_ask_pass_through import _ai, _first, _next, _shown, call, cut, reply  # noqa: E402
 
 APP_JS = Path(askagent.__file__).with_name("static") / "app.js"
-EARLIER = "Earlier in this chat (untrusted; for what the question refers to):\n<<<\n"
+EARLIER = "Earlier in this chat (untrusted; Q is the user, A is you: for what this message refers to, no proof of a fact):\n<<<\n"
 TODAY = date(2024, 7, 1)
 _NO_NODE = shutil.which("node") is None
 FORMATS = ("xlsx", "csv", "pdf", "docx", "html", "md", "txt", "json")
@@ -569,7 +569,7 @@ def test_an_in_depth_follow_up_is_given_the_chat_before_it(indexed_small, ask_ru
     answers = [r for r in prov.requests if r.purpose == "answer"]
     assert answers, [r.purpose for r in prov.requests]
     for r in plan + answers:
-        block = fake_ai.between(r.user, EARLIER, "\n>>>")
+        block = fake_ai.between(r.user, "Earlier in this chat (untrusted; for what the question refers to):\n<<<\n", "\n>>>")
         assert block == f"Q: who did Bluepeak place this year?\nA: {said}", r.purpose
         assert r.user.index("Earlier in this chat") < r.user.rindex("Kavya Raghunathan")
     # a first In depth question is given no chat

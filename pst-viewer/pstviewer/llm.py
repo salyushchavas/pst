@@ -323,7 +323,7 @@ class GroqProvider:
         """Map an HTTP error to 5.5. The error message is read in memory only, to find a day signal, a
         "try again in" time or an include_reasoning complaint; it is never stored, logged or raised."""
         status = e.code
-        code = etype = message = failed = ""
+        code = etype = message = failed = named = ""
         draft = None
         try:
             body = json.loads(e.read(MAX_ERROR_BODY) or b"{}")
@@ -334,6 +334,8 @@ class GroqProvider:
                 bad = code in _BAD_OUTPUT_CODES
                 draft = _draft(err.get("failed_generation"), calls=code != "json_validate_failed") if bad else None
                 failed = _failed_shape(err.get("failed_generation"), message) if bad else ""
+                m = re.match(r'\s*\{\s*"name"\s*:\s*"([\w.]{1,60})"', str(err.get("failed_generation") or "")) if bad else None
+                named = m.group(1) if m else ""
         except (OSError, ValueError, http.client.HTTPException):
             pass
         finally:
@@ -345,6 +347,7 @@ class GroqProvider:
         if isinstance(error, BadOutput):
             error.draft = draft
             error.failed_shape = failed
+            error.failed_name = named
         error.http_status = status
         error.error_code = code or etype
         return error
@@ -482,12 +485,28 @@ def _draft(raw, *, calls: bool = False) -> dict | None:
     try:
         data = json.loads(raw)
     except ValueError:
-        # a call in gpt-oss's own markers ("to=functions.read … <|message|>{…}")
-        return call_in_text(raw) if calls else None
+        # a call in gpt-oss's own markers ("to=functions.read … <|message|>{…}"), or one with bare quotes in its one value
+        return (call_in_text(raw) or _mended_call(raw)) if calls else None
     if isinstance(data, dict) and isinstance(data.get("name"), str) and isinstance(data.get("arguments"), dict):
         # a function call the service would not take (tool_choice "none", or a name it does not know)
         return {**data["arguments"], "step": function_name(data["name"])}
     return data if isinstance(data, dict) else None
+
+
+_ONE_VALUE = re.compile(r'\A\s*\{\s*"name"\s*:\s*"([\w.<>|]{1,80})"\s*,\s*"(?:arguments|parameters)"\s*:\s*\{\s*"(\w{1,40})"\s*:\s*"(.*)"\s*\}\s*\}\s*\Z', re.S)
+
+
+def _mended_call(raw: str) -> dict | None:
+    """A call that is broken JSON only because its one value holds quotation marks that are not escaped (a search for an "exact
+    phrase"): the value as it stands between its own quotes. None for anything else: a call is never guessed."""
+    m = _ONE_VALUE.match(raw)
+    if m is None or re.search(r'"\s*,\s*"\w{1,40}"\s*:', m.group(3)):
+        return None
+    value = re.sub(r'(?<!\\)((?:\\\\)*)"', r'\1\\"', m.group(3))
+    try:
+        return {m.group(2): json.loads(f'"{value}"', strict=False), "step": function_name(m.group(1))}
+    except ValueError:
+        return None
 
 
 def _unavailable(reason: str) -> ProviderUnavailable:

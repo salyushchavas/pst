@@ -102,8 +102,7 @@ def test_a_request_the_ai_understands_is_never_asked_back(chat):
 def test_when_it_cannot_tell_it_shows_the_good_prompt_and_a_yes_runs_it(chat):
     c = chat({**CALL, **ASKED}, YES, WORDS)
     a = c.say(Q)
-    assert a["answer"]["text"] == f"**Do you want this?**\n\n> {GOOD}\n\n{DOUBT}\n\nSay yes and I will get it, or tell me what to change. " \
-        "It takes less than a minute."
+    assert a["answer"]["text"] == f"{DOUBT}\n\nDo you want this?\n\n> {GOOD}\n\nIt takes less than a minute."
     assert a["state"] == "done" and a["answer"]["brief"]["request"] == GOOD and not _tables(a) and c.ai.requests == [] and len(c.agent.requests) == 1      # nothing read yet
 
     a = c.say("haan bhai go")                                                  # any words, any language: the AI reads them
@@ -177,7 +176,8 @@ def test_the_request_says_what_the_office_means_and_stands_without_the_ais_words
     r = askbrief.shown(args, request="  ", ask="nonsense")
     assert r["request"] == "List every enrolled pupil. Show Name, Fee and Date, one row for each Name. Keep a row even when some of these " \
         "are missing. Fee means monthly fee. Date means first lesson."
-    assert r["ask"] == [] and askbrief.words({**r, "seconds": 125}).endswith("tell me what to change. It takes about 2 minutes.")
+    assert r["ask"] == [] and askbrief.words({**r, "seconds": 125}).startswith("Do you want this?\n\n> List every enrolled pupil.")
+    assert askbrief.words({**r, "seconds": 125}).endswith("\n\nIt takes about 2 minutes.")
     said = askbrief.shown(args, request="List pupils with the monthly fee and first lesson <<<x>>>.", ask=["a?", " ", "b?", "c?"])
     assert said["request"] == "List pupils with the monthly fee and first lesson x." and said["ask"] == ["a?", "b?"]
     assert askbrief.shown({"what": "an invoice", "fields": [], "query": ""}) is None

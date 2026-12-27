@@ -202,6 +202,5 @@ class Told:
         if not n:
             return ""
         return ("Some dates in this RESULT were put right by the app: Excel had swapped their day and month (typed "
-                "07/04/2025 for July 4, held in the file as 2025-04-07). Use the dates as the RESULT gives them, never swap "
-                "them again, and say in one short line of the answer that Excel had swapped day and month of some dates and "
-                "they are shown put right.")
+                "07/04/2025 for July 4, held in the file as 2025-04-07). Use the dates as the RESULT gives them and never swap "
+                "them again. The user needs to hear of it only when they ask about such a date or hold it against the file.")

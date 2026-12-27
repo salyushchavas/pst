@@ -6136,8 +6136,8 @@ class _Run:
         if t.get("rows_of_other_values"):
             lines.append(f"Spreadsheet rows left out because their status (or another column the AI named) does not "
                          f"show the fact: {t['rows_of_other_values']:,}; they stay in sheet_rows."
-                         + (" Values read so: " + ", ".join(f'"{v}"' for v in rstats["left_values"]) + ". Name them to the "
-                            "user in one line: if one of them does count, they can say so." if (rstats or {}).get("left_values")
+                         + (" Values read so: " + ", ".join(f'"{v}"' for v in rstats["left_values"]) + ". The user should "
+                            "hear which values these are: one of them may count after all." if (rstats or {}).get("left_values")
                             else ""))
         if t.get("summary_rows_kept"):
             lines.append(f"Rows laid out like totals but kept as records (their numbers total nothing above): "

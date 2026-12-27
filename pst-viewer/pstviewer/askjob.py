@@ -869,7 +869,10 @@ class _Job:
             # static SYSTEM and functions (the prefix Groq caches), masked as everything sent
             brief_room = min(askwork.BRIEF_TOKENS, max(0, size.request_tokens // 16))
             extra = {"views": work.schema_text(), "unread": askwork.unread_line(self.session_dir),
-                     "brief": askwork.brief_text(self.session_dir, work.chat, request, self.masker.mask, brief_room),
+                     # (the chat's last turns stand in the request itself: earlier)
+                     "brief": "\n".join(x for x in (
+                         askwork.brief_text(self.session_dir, work.chat, request, self.masker.mask, brief_room, turns=not earlier),
+                         askwork.sources_text(self.conn, seen, self.masker.mask)) if x),
                      "catalog": self.masker.mask(box.catalog())}
             work.add_turn("user", request)          # L7: the message, verbatim
         earlier = askagent.fit_earlier(earlier, request, self.today, owner, stats, size, box.cpt, hint, **extra)

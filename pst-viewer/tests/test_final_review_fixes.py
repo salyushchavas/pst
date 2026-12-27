@@ -408,7 +408,7 @@ def test_the_collect_schema_takes_continue_and_scope():
     fn = next(f for f in askagent._work_functions() if "collect" in json.dumps(f)[:200])
     props = json.loads(json.dumps(fn))
     text = json.dumps(props)
-    assert '"continue": {"type": "boolean"}' in text and '"scope": {"type": "object"' in text
+    assert '"continue": {"type": ["boolean", "null"]}' in text and '"scope": {"type": ["object", "null"]' in text
 
 
 def test_python_says_how_to_use_a_dataset_view(tmp_path):

@@ -229,7 +229,7 @@ def test_every_later_message_goes_to_the_ai_with_the_whole_earlier_answer(site, 
     req = provider.requests[1]
     assert _asked(req) == text
     # the earlier answer, whole: its words, every one of its 40 rows, its words under the table
-    earlier = fake_ai.between(req.user, "Earlier in this chat (untrusted; for what the question refers to):\n<<<\n",
+    earlier = fake_ai.between(req.user, "Earlier in this chat (untrusted; Q is the user, A is you: for what this message refers to, no proof of a fact):\n<<<\n",
                               "\n>>>")
     assert earlier and "Placements in 2024:" in earlier and "All 40 are from the tracker emails." in earlier
     assert all(f"Person {k} " in earlier for k in range(1, 41)), earlier
