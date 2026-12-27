@@ -78,6 +78,7 @@ class Metered:
         self.spent, self.n, self.failed = 0.0, 0, 0
         self.tokens = {"prompt": 0, "cached": 0, "completion": 0}
         self.biggest = 0
+        self.spans: list[tuple[float, float]] = []      # when each request was out, for the time the service itself took
         self.stopped = False                # a request was held back by the limit: the question was cut, no fault of the app's
 
     def chat(self, req):
@@ -93,7 +94,10 @@ class Metered:
             self.purse.held += worst
         t0 = time.time()
         try:
-            r = self.p.chat(req)
+            try:
+                r = self.p.chat(req)
+            finally:
+                self.spans.append((t0, time.time()))
         except Exception as e:
             u = getattr(e, "usage", None)
             sure = u is not None and (u.prompt or u.completion)

@@ -76,6 +76,35 @@ def groq():
     return llm.GroqProvider(key, config.GROQ_MODEL, config.GROQ_BASE_URL, float(config.AI_TIMEOUT_SECONDS)), GPT_OSS_120B_GROQ
 
 
+class Waits:
+    """How long the app stood still for the service's limit of tokens and requests a minute (llm._wait), apart from the time a request took.
+    Told right only with --par 1: questions side by side wait at the same time."""
+
+    def __init__(self):
+        from pstviewer import llm
+        self.total, wait = 0.0, llm._wait
+
+        def timed(*a, **k):
+            t0 = time.time()
+            try:
+                return wait(*a, **k)
+            finally:
+                self.total += time.time() - t0
+        llm._wait = timed
+
+
+WAITS: Waits | None = None
+
+
+def together(spans: list[tuple[float, float]]) -> float:
+    """Seconds in which at least one request was out."""
+    total, end = 0.0, 0.0
+    for a, b in sorted(spans):
+        total += max(0.0, b - max(a, end))
+        end = max(end, b)
+    return total
+
+
 class First:
     """Keeps the first request and ends the question: what the AI would have had in front of it before its first step."""
     name, model, send_turns = "none", "none", True
@@ -153,7 +182,7 @@ def answer_of(d: Path, root: Path) -> dict:
             "steps": [{k: v for k, v in (s.get("action") or {}).items() if v not in (None, "", [], {})} for s in steps]}
 
 
-COSTS = ("usd", "requests", "failed", "prompt", "cached", "completion", "s")
+COSTS = ("usd", "requests", "failed", "prompt", "cached", "completion", "s", "service_s", "limit_s")
 
 
 def one(task: dict, k: int, args, purse: Purse | None, provider_of, before: list[dict] = ()) -> list[dict]:
@@ -168,7 +197,7 @@ def one(task: dict, k: int, args, purse: Purse | None, provider_of, before: list
     for n, turn in enumerate(task["turns"], 1):
         if n <= len(rows):
             continue
-        t0 = time.time()
+        t0, waited = time.time(), WAITS.total if WAITS else 0.0
         base = {"id": task["id"], "turn": n, "try": k, "group": task["group"], "same_as": task.get("same_as"), "q": turn["q"]}
         if purse is None:
             p = First()
@@ -190,9 +219,9 @@ def one(task: dict, k: int, args, purse: Purse | None, provider_of, before: list
         a["shown"], a["asked"] = "\n".join(shown), " ".join(t["q"] for t in task["turns"][:n])
         rows.append({**base, "text": a["text"], "tables": [{**t, "rows": t["rows"][:400]} for t in a["tables"]], "files": [{**f, "text": f["text"][:4000]} for f in a["files"]],
                      "charts": a["charts"], "finished": a["finished"], "closed": m.stopped and a["finished"], "err": err, "steps": a["steps"], "usd": round(m.spent, 6), "requests": m.n, "failed": m.failed, **m.tokens,
-                     "biggest": m.biggest, "s": round(time.time() - t0, 1), "grade": grade(turn["gold"], a), "ask": str(d), "rounds": (cut or {}).get("rounds", 0) + 1})
+                     "biggest": m.biggest, "s": round(time.time() - t0, 1), "service_s": round(together(m.spans), 2), "limit_s": round((WAITS.total if WAITS else 0.0) - waited, 2), "grade": grade(turn["gold"], a), "ask": str(d), "rounds": (cut or {}).get("rounds", 0) + 1})
         if cut:
-            rows[-1].update({c: round(rows[-1][c] + cut[c], 6) for c in COSTS})
+            rows[-1].update({c: round(rows[-1][c] + cut.get(c, 0), 6) for c in COSTS})
             cut = None
         earlier = d.name
         if not a["finished"] or a["cut"]:
@@ -224,6 +253,10 @@ def summary(rows: list[dict]) -> str:
         out.append(f"Records: {sum(x['found'] for x in rec)} of {sum(x['wanted'] for x in rec)} right, {sum(x['extra'] for x in rec)} the truth does not have")
     out.append(f"Cost ${sum(r['usd'] for r in rows):.4f}, median ${statistics.median(r['usd'] for r in rows):.4f} a question; requests median {statistics.median(r['requests'] for r in rows)}; "
                f"input {sum(r['prompt'] for r in rows):,} ({sum(r['cached'] for r in rows):,} cached), output {sum(r['completion'] for r in rows):,}; seconds median {statistics.median(r['s'] for r in rows)}")
+    if all("limit_s" in r for r in rows):
+        mid = lambda k: statistics.median(k(r) for r in rows)       # noqa: E731
+        out.append(f"Seconds, median: the AI service {mid(lambda r: r['service_s']):.1f}, the app's own work {mid(lambda r: max(0.0, r['s'] - r['service_s'] - r['limit_s'])):.1f}, "
+                   f"waiting for the service's limit {mid(lambda r: r['limit_s']):.1f} (in all {sum(r['limit_s'] for r in rows):.0f}); without the waiting {mid(lambda r: r['s'] - r['limit_s']):.1f}")
     return "\n".join(out)
 
 
@@ -265,6 +298,8 @@ def main() -> int:
     # the app's own log (counts and fixed words, never text): why the service refused a reply stands nowhere else
     logging.basicConfig(filename=args.work / f"{args.label}.log", level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     how = production()
+    global WAITS
+    WAITS = Waits() if args.par == 1 else None
     todo = tasks(args.tasks)
     if args.ids:
         todo = [t for t in todo if t["id"] in args.ids.split(",")]

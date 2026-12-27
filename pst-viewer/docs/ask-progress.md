@@ -1436,3 +1436,47 @@ in a spreadsheet. All wordings together are a third of the mailbox, and being na
 - Forms such as insurance certificates and W-2s come out as untidy tables, most of them marked. A label can still be paired with the wrong value.
 - 16 of 213 invoices have no total in a field, and 1 of 40 people stands in no record.
 - Every mailbox is prepared again once after the deploy. The large one took 204 s here, 87 s of it for PDF tables.
+
+## The paid test of the records and the evidence line (2026-12-27, limit $1.00)
+
+One frozen version (tag `stable-2026-12-27b`) for all of it; every one of the 91 answers was read by hand. Four real-mailbox questions had their truth set by reading the documents.
+
+| Messages | Right | Partly | Wrong |
+|---|---|---|---|
+| The 16 questions asked before, with their follow-ups (21) | 16 | 1 | 4 |
+| Real mailbox (4) | 2 | 0 | 2 |
+| Ten whole conversations (55) | 36 | 11 | 8 |
+| Unseen, 8 tasks (11) | 8 | 1 | 2 |
+| **All (91)** | **62** | **13** | **16** |
+
+**Before and after.** First questions of the same 16: 10 right (old), 11 (round of 25 December), 13 now. One that was right is wrong now. The same 27 conversation messages,
+both rounds read by the same rule: 18 right, 4 partly, 5 wrong before; 15, 8, 4 now. **So single questions may be a little better, conversations are not, and neither difference is
+large enough to be sure of.** On the real mailbox the December hours of one person, wrong in every earlier round, came out right.
+
+**Causes of the 16 wrong answers**
+
+| Cause | How many | What happened |
+|---|---|---|
+| Indexing: conversations | 4 | the reply that settles the matter was not linked to the email it answers, so the AI was never told of it (a refund, 3 messages of one chat; a cancelled pledge) |
+| Conversation memory | 4 | "reminders" lost its customer; "before" was taken for the rent; the wrong one of two emails shown; a wrong sum carried on |
+| AI reasoning | 3 | two people of one name told as one (twice); an invoice left out because it was mailed in the next year |
+| Search and retrieval | 2 | a hotel that writes "Ms Adler" was missed; an exact phrase found 5 of 8 people |
+| Calculation | 2 | a query that found nothing was told as "the total is 0"; a payment in the list and a later one not added |
+| Context selection | 1 | one of two revised invoices opened, though both were named in the result |
+| Data extraction | 0 | |
+| Response generation | 0 wrong, 2 cut | 14 of 419 requests were refused for a broken call; it ended two unseen questions |
+
+The 13 partly right ones: 6 leave out the reason or the amount asked for, 3 took the question too widely or as a count, 3 hold a wrong or needless detail, 1 is an Excel file with doubled columns.
+
+**Conversations in the real mailbox:** up to 145 of 3,430 replies stand apart from the email they answer (same subject, answered to its sender). The index goes by Outlook's own
+conversation mark where there is one and then does not look at which email a reply names (`preindex._conversations`). Not yet mended.
+
+**The "0" is new.** The AI was told to start with the PDF records, looked for the supplier in the "Bill to" field, and nothing said that an empty result is no zero. It has to be mended first.
+
+**Time, one user at a time:** middle 2.2 s an answer, nine of ten within 3.9 s without waiting. The AI service takes 2.0 s of it, the app 0.2 s. 11 of 91 answers waited for the limit of tokens a minute, 52 s
+together, 13 s at most.
+
+**Money:** $0.825 for requests that were answered, and at most $0.156 for the 14 refused ones, counted at the most they can have cost: $0.981.
+
+**Not reached:** 16 of the 24 unseen tasks drawn (3 begun, 13 never asked and still unseen), "everyone we placed", lists over hundreds of emails, a comparison of two payroll files, several users at once.
+
