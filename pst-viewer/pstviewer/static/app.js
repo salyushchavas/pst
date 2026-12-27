@@ -56,6 +56,7 @@
     file: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6",
     image: "M3 3h18v18H3zM8.5 10a1.5 1.5 0 1 0 0-3a1.5 1.5 0 0 0 0 3zM21 15l-5-5L5 21",
     back: "M19 12H5M12 19l-7-7 7-7",
+    open: "M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5",
     filter: "M22 3H2l8 9.5V19l4 2v-8.5z",
     layers: "M12 2L2 7l10 5 10-5zM2 17l10 5 10-5M2 12l10 5 10-5",
     open: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14L21 3",
@@ -338,6 +339,7 @@
     // an answer's whole table, opened from the chat in its own tab
     const t = path.match(/^\/f\/([A-Za-z0-9_-]{20,64})\/ask\/([A-Za-z0-9_-]{8,64})$/);
     document.body.classList.toggle("in-viewer", !!(m || t));
+    if (t && (params.has("table") || params.has("words"))) return TablePage.open(t[1], t[2], params);
     if (t) return AskPage.open(t[1], t[2]);
     if (m) return Viewer.open(m[1], params);
     return Home.render();
@@ -3045,6 +3047,22 @@
     return out;
   }
 
+  /** The line over a table: its title, and the whole table in a tab of its own (owner, 2026-12-25). Every row stays in the
+   *  chat too. href: "" on that page itself. */
+  function askTableTop(title, href, what) {
+    if (!title && !href) return null;
+    return h("div", { class: "chat-table-top" }, title, href ? h("a", { class: "chat-link chat-open-table", href, target: "_blank", rel: "noopener",
+      title: "Open the full table in a new tab", "aria-label": `Open full table${what ? `: ${what}` : ""} (opens in a new tab)` }, "Open full table", icon("open")) : null);
+  }
+  const askTableHref = (sid, aid, q) => `#/f/${sid}/ask/${aid}${q ? `?${new URLSearchParams(q)}` : ""}`;
+  /** The tables written in an answer's words, in the order they stand. */
+  const askWordTables = (nodes) => nodes.filter((n) => n && n.classList && n.classList.contains("chat-grid-text"));
+  /** Each of them with its own "Open full table". */
+  function askOpenable(nodes, sid, aid) {
+    askWordTables(nodes).forEach((n, k) => n.prepend(askTableTop(null, askTableHref(sid, aid, { words: k }), `table ${k + 1}`)));
+    return nodes;
+  }
+
   /** "| a | b |" lines the AI wrote as a table: a real table, every row of it (the header row first, "|---|" lines
    *  skipped), as wide as its widest row (a cell past the header is never dropped), with one S.No column first. */
   function askPipeTable(lines, ans, base) {
@@ -3224,7 +3242,7 @@
    *  view and as it scrolls, or all at once with "Show all"), a row click opening that row's email in a new tab.
    *  Only the rows near the part in view are in the page at a time, so 10,000 rows scroll as smoothly as 10; the
    *  rows' real heights are measured as they are drawn, and the place being read is kept when they differ.
-   *  opts: { url, block, base, key, root (the chat's scrolling box) }. Returns { node, restore }. */
+   *  opts: { url, block, base, key, root (the chat's scrolling box), open (the address of its own page) }. Returns { node, restore }. */
   function askV2Table(opts) {
     const block = opts.block || {};
     let cols = Array.isArray(block.columns) ? block.columns.map(String) : [];
@@ -3251,7 +3269,7 @@
     const cover = [block.coverage ? String(block.coverage) : "", block.note ? String(block.note) : "",
       said.length ? `Dotted underline: ${said.join(", ")}` : ""].filter(Boolean);
     const title = block.title ? h("p", { class: "v2-title", role: "heading", "aria-level": "3" }, String(block.title)) : null;
-    const node = h("div", { class: "chat-grid v2-grid" }, title, wrap, foot,
+    const node = h("div", { class: "chat-grid v2-grid" }, askTableTop(title, opts.open || "", block.title ? String(block.title) : ""), wrap, foot,
       cover.length ? h("p", { class: "chat-stats v2-cover" }, cover.join(" · ")) : null);
 
     const sno = () => `${Math.max(58, String(num(total)).length * 8 + 30)}px`;
@@ -3428,7 +3446,7 @@
     }
     function countText() {
       const every = total > 0 && loaded >= total;
-      count.textContent = !total ? "No rows" : every ? `All ${plural(total, "row")}` : `${num(loaded)} of ${plural(total, "row")} loaded`;
+      count.textContent = !total ? "No rows" : every ? (block.unfinished ? `${plural(total, "row")} found so far` : `All ${plural(total, "row")}`) : `${num(loaded)} of ${plural(total, "row")} loaded`;
       showAll.hidden = every || !total;
       showAll.disabled = all;
       showAll.textContent = all ? "Loading every row…" : "Show all";
@@ -4981,6 +4999,7 @@
       out.push(...askAnswerNodes(split ? Object.assign({}, ans, { text: split[0] }) : ans, this.base()));
       if (grid) out.push(...this.previewNodes(info));
       if (split) out.push(...askAnswerNodes(Object.assign({}, ans, { text: split[1] }), this.base()));
+      askOpenable(out, this.sid, info.aid);
       if (state === "partial") {
         const why = askFillTime(st.label || "", st);
         if (why) out.push(h("p", { class: "chat-stats" }, plainDates(why)));
@@ -5010,7 +5029,8 @@
         let view = views.get(key);
         if (!view) {
           const base = this.askUrl(info.aid);
-          if (type === "table") view = askV2Table({ url: `${base}/results/${encodeURIComponent(id)}`, block: spec, base: this.base(), key: `${info.aid}-${id}`, root: this.el && this.el.scroll });
+          if (type === "table") view = askV2Table({ url: `${base}/results/${encodeURIComponent(id)}`, block: spec, base: this.base(), key: `${info.aid}-${id}`, root: this.el && this.el.scroll,
+            open: askTableHref(this.sid, info.aid, { table: id }) });
           else if (type === "chart") view = askV2Chart(spec, `${info.aid}-${id}`);
           else view = { node: askV2File(spec, `${base}/files/${encodeURIComponent(id)}`) };
           views.set(key, view);
@@ -5033,6 +5053,9 @@
       const unproved = askNumbersNote(ans);
       if (unproved && ASK_FINAL.has(state)) out.push(unproved);
       if (ASK_FINAL.has(state)) out.push(...askUnsettledNotes(ans));
+      if (ans.checks && Array.isArray(ans.checks.contacts_not_in_results) && ans.checks.contacts_not_in_results.length && ASK_FINAL.has(state)) {
+        out.push(h("p", { class: "chat-stats chat-check" }, `Nothing Ask read holds ${ans.checks.contacts_not_in_results.join(", ")}: check it before you use it.`));
+      }
       if (ans.checks && Array.isArray(ans.checks.signs_not_in_results) && ans.checks.signs_not_in_results.length && ASK_FINAL.has(state)) {
         out.push(h("p", { class: "chat-stats chat-check" }, `Nothing Ask read gives a currency for ${ans.checks.signs_not_in_results.join(", ")}: check the source.`));
       }
@@ -5047,9 +5070,12 @@
         if (why) out.push(h("p", { class: "chat-stats" }, plainDates(why)));
       }
       out.push(...this.factNodes(info, ans));
+      askOpenable(out, this.sid, info.aid);
       const k = (x) => ({ key: `${x}-${info.aid}` });
       const kids = [];
-      if (!ans.failed && !ans.brief) kids.push(...this.fileButtons(info, askWantFor(info), "a", false, state !== "done").childNodes);
+      // a file made for the answer stands in it with its own Download: never the same file a second time under it
+      const made = Object.values(blocks.files || {}).some((f) => f && String(f.name || "").toLowerCase().endsWith(`.${askWantFor(info)}`));
+      if (!ans.failed && !ans.brief) kids.push(...this.fileButtons(info, made ? null : askWantFor(info), "a", false, state !== "done", null, made).childNodes);
       if (state === "partial" && d.stopped && !ans.estimate) {
         kids.push(h("button", { class: "btn small", type: "button", dataset: k("cont"), onclick: () => this.resume(info) }, "Continue"));
       }
@@ -5209,7 +5235,7 @@
         const again = more && info.gridErr && tries >= ASK_GRID_RETRIES
           ? h("button", { class: "chat-link", type: "button", dataset: { key: `rows-again-${info.aid}-${tab}` },
             onclick: () => { info.gridErr = null; info.gridTries = 0; this.moreRows(info, tab); } }, "Try again") : null;
-        return [h("div", { class: "chat-grid" }, bar, wrap, h("div", { class: "chat-grid-foot" }, side,
+        return [h("div", { class: "chat-grid" }, askTableTop(null, askTableHref(this.sid, info.aid), ""), bar, wrap, h("div", { class: "chat-grid-foot" }, side,
           info.gridErr ? h("span", { class: "chat-error", role: "alert" }, more ? `${num(rows.length)} of ${num(total)} rows loaded: the rest did not load${again ? "." : ", trying again…"}` : info.gridErr) : null, again))];
       }
       showRows(info.asList ?? /\b(?:as a|use a|give me a) numbered list[.!? ]*$/i.test(question || ""));
@@ -5221,7 +5247,7 @@
         info.gridBusy ? "Loading…" : `Show ${num(Math.min(more, ASK_GRID_STEP))} more`) : null,
         side,
         info.gridErr ? h("span", { class: "chat-error", role: "alert" }, info.gridErr) : null);
-      return [h("div", { class: "chat-grid" }, bar, wrap, foot)];
+      return [h("div", { class: "chat-grid" }, askTableTop(null, askTableHref(this.sid, info.aid), ""), bar, wrap, foot)];
     },
 
     gridTab(info, t) {
@@ -5293,8 +5319,9 @@
       return h("div", { class: "chat-actions" }, kids);
     },
 
-    /** Excel, CSV, PDF and Word (the rows themselves are shown above, in the chat); the one asked for comes first. */
-    fileButtons(info, want, key, tooMany = false, partial = false, atV = null) {
+    /** The answer as a file: one quiet "Download" that opens every type in place. Only a type the user asked for (want), or
+     *  the files of a list of attachments, is a button of its own in front of it (owner, 2026-12-25). */
+    fileButtons(info, want, key, tooMany = false, partial = false, atV = null, given = false) {
       const v = atV || this.baseV(info);
       const d = info.d || {};
       const isFiles = d.route === "files" || d.kind === "files";
@@ -5302,19 +5329,20 @@
         dataset: { key: `${key}-${fmt}-${info.aid}`, fmt },
         "aria-label": partial ? `Download what was found so far as ${name}` : `Download as ${name}` }, icon("download"), name);
       // a list of attachments: the files themselves, in one zip, come with the four
-      const main = (isFiles ? [["attachments", "All files (.zip)"], ...ASK_FILES] : ASK_FILES).filter(([fmt]) => askZipHolds(d, fmt));
-      const rest = ASK_MORE_FILES.filter(([fmt]) => !main.some(([m]) => m === fmt) && askZipHolds(d, fmt));
-      const files = tooMany ? [] : main.map(btn);
-      const more = tooMany ? [] : rest.map(btn);
-      const first = files.find((a) => a.dataset.fmt === want) || more.find((a) => a.dataset.fmt === want);
-      if (first && more.includes(first)) more.splice(more.indexOf(first), 1);
-      const lead = first || files[0] || null;
-      if (lead) lead.classList.add("primary");
-      if (first) first.lastChild.textContent = `Download ${ASK_FILE_NAMES[want]}`;
-      const menu = more.length ? h("details", { class: "chat-more-fmt" },
-        h("summary", { class: "btn small", dataset: { key: `${key}-more-${info.aid}` } }, "More formats"),
-        h("div", { class: "chat-actions" }, more)) : null;
-      return h("div", { class: "chat-actions" }, lead, ...files.filter((a) => a !== lead), menu);
+      const all = (isFiles ? [["attachments", "All files (.zip)"]] : []).concat(ASK_FILES, ASK_MORE_FILES.filter(([fmt]) => !isFiles || fmt !== "attachments"))
+        .filter(([fmt]) => askZipHolds(d, fmt));
+      const files = tooMany ? [] : all.map(btn);
+      const first = files.find((a) => a.dataset.fmt === want) || (isFiles ? files.find((a) => a.dataset.fmt === "attachments") : null) || null;
+      if (first) {
+        first.classList.add("primary");
+        if (first.dataset.fmt === want) first.lastChild.textContent = `Download ${ASK_FILE_NAMES[want]}`;
+      }
+      const rest = files.filter((a) => a !== first);
+      const menu = rest.length ? h("details", { class: "chat-more-fmt" },
+        h("summary", { class: "btn small ghost", dataset: { key: `${key}-more-${info.aid}` }, "aria-label": "Download this answer: choose a file type" },
+          icon("download"), first || given ? "Other formats" : "Download"),
+        h("div", { class: "chat-actions" }, rest)) : null;
+      return h("div", { class: "chat-actions" }, first, menu);
     },
 
     /** A wait for the AI service while it makes a change typed after a finished answer ("Waiting 11 s for the
@@ -5386,6 +5414,56 @@
   };
 
   // ---------------------------------------------------------------- an answer's whole table, in its own tab
+  /** One table of an answer in a tab of its own: all its rows over the whole window, the answer's files, and the way back to
+   *  the chat, which stays as it was in its own tab. ?table=NAME: a saved table; ?words=K: the Kth table in its words. */
+  const TablePage = {
+    gen: 0, pingT: null,
+
+    async open(sid, aid, params) {
+      const gen = ++this.gen, base = `/api/sessions/${sid}`, url = askUrlOf(sid, aid), was = document.title;
+      App.cleanup = () => { this.gen++; clearInterval(this.pingT); document.title = was; };
+      clearInterval(this.pingT);
+      // the file is kept as long as a page of it is open
+      this.pingT = setInterval(() => { api(`${base}/ping`, { method: "POST" }).catch(() => {}); }, 60000);
+      setView(h("div", { class: "viewer table-page" }, h("p", { class: "chat-status table-page-wait" }, crocDots(), "Opening the table…")));
+      let d;
+      try { d = await api(url); } catch (e) { if (gen === this.gen) this.gone(sid, e.status === 404 ? "" : e.message); return; }
+      if (gen !== this.gen) return;
+      const ans = d.answer || {}, name = params.get("table");
+      const block = name !== null ? ((ans.blocks || {}).tables || {})[name] : null;
+      let node = null;
+      if (block) node = askV2Table({ url: `${url}/results/${encodeURIComponent(name)}`, block: Object.assign({}, block, { title: "" }), base, key: `page-${aid}` }).node;
+      else if (name === null) {
+        const nodes = askV2Parts(ans.text || "").filter((p) => p.text !== undefined && p.text.trim())
+          .flatMap((p) => askAnswerNodes(Object.assign({}, ans, { text: p.text, sources: ans.sources || [] }), base));
+        node = askWordTables(nodes)[Number(params.get("words")) || 0] || null;
+      }
+      if (!node) { this.gone(sid, ""); return; }
+      const asked = d.shown || d.request || "", title = (block && block.title) || asked || "Table";
+      document.title = `${title} · ${was}`;
+      const v = d.current_v || 1;
+      // a list whose reading ended early says so here too: without it "172 rows" reads as all there are. Rows typed in the
+      // words may come from any list of the answer
+      const short = [...new Set((block ? [block] : Object.values((ans.blocks || {}).tables || {})).map((b) => b && b.unfinished).filter(Boolean).map(String))];
+      const file = ([fmt, label]) => h("a", { class: "btn small", href: askDownloadHref(sid, aid, fmt, v), download: "", "aria-label": `Download the answer as ${label}` }, icon("download"), label);
+      const more = ASK_MORE_FILES.filter(([fmt]) => askZipHolds(d, fmt));
+      setView(h("div", { class: "viewer table-page" },
+        h("header", { class: "table-page-head" },
+          h("a", { class: "btn small ghost", href: `#/f/${sid}`, "aria-label": "Back to chat", onclick: () => { App.openChat = sid; } }, icon("back"), h("span", null, "Back to chat")),
+          h("div", { class: "table-page-title" }, h("h1", { tabindex: "-1" }, title), title !== asked && asked ? h("p", null, asked) : null),
+          h("div", { class: "chat-actions" }, ASK_FILES.map(file), h("details", { class: "chat-more-fmt ask-more-fmt" },
+            h("summary", { class: "btn small" }, "More formats"), h("div", { class: "chat-actions" }, more.map(file))))),
+        short.map((t) => h("p", { class: "chat-stats chat-check" }, t)),
+        node));
+    },
+
+    gone(sid, message) {
+      setView(h("div", { class: "gate" }, h("h1", null, "This table is not available"),
+        h("p", { class: "muted" }, message || "The file or the question may have been deleted. Files are removed when nobody has looked at them for a while."),
+        h("a", { class: "btn primary", href: `#/f/${sid}` }, "Back to the mailbox")));
+    },
+  };
+
   const AskPage = {
     sid: null, aid: null, el: null, isOpen: false, gen: 0, d: null, st: null, last: 0, tab: "answer", page: null, shown: 0,
     timer: null, errors: 0, pending: 0, stopping: false, detailSig: "", pop: null, lastAnchor: null, pingT: null, title: "",

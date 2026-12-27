@@ -720,21 +720,23 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
   margin: 0; max-width: min(78%, 560px); padding: 10px 16px; border-radius: 18px 18px 6px 18px;
   background: var(--bubble); color: var(--text); font-size: 15px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.msg-body { flex: 1; min-width: 0; padding-top: 4px; font-size: 15px; line-height: 1.55; }
+.msg-body { flex: 1; min-width: 0; padding-top: 3px; font-size: 16px; line-height: 1.62; }
 .msg-body > * { margin: 0; }
-.msg-body > * + * { margin-top: 12px; }
+.msg-body > * + * { margin-top: 14px; }
 .msg-body > .chat-stats { margin-top: 6px; }
-.chat-answer { max-width: 68ch; overflow-wrap: anywhere; white-space: pre-line; }
+.chat-answer { max-width: 68ch; overflow-wrap: anywhere; white-space: pre-line; text-wrap: pretty; }
+/* a list belongs to the line that brings it in */
+.msg-body > .chat-answer + .chat-list { margin-top: 8px; }
 .chat-hello { font-size: 20px; line-height: 1.35; font-weight: 650; letter-spacing: -0.01em; text-wrap: balance; }
 .chat-answer strong { font-weight: 650; }
 /* the AI's own headings in an answer it looked up ("## Rates") */
 .chat-answer-h { max-width: 68ch; font-size: 15px; font-weight: 650; color: var(--text); text-wrap: balance; overflow-wrap: anywhere; }
 .chat-answer-h.chat-h1 { font-size: 19px; line-height: 1.3; letter-spacing: -0.01em; }
-.chat-answer-h.chat-h2 { font-size: 17px; line-height: 1.35; }
-.chat-answer-h.chat-h3 { font-size: 15.5px; }
-.chat-answer-h.chat-h4 { font-size: 14.5px; color: var(--text-2); }
-.msg-body > .chat-answer-h:not(:first-child) { margin-top: 22px; }
-.msg-body > .chat-answer-h + * { margin-top: 8px; }
+.chat-answer-h.chat-h2 { font-size: 17.5px; line-height: 1.35; }
+.chat-answer-h.chat-h3 { font-size: 16px; }
+.chat-answer-h.chat-h4 { font-size: 15px; color: var(--text-2); }
+.msg-body > .chat-answer-h:not(:first-child) { margin-top: 24px; }
+.msg-body > .chat-answer-h + * { margin-top: 6px; }
 /* the AI's code blocks (a draft, a snippet): its lines exactly as written */
 .chat-pre {
   max-width: 100%; margin: 0; padding: 12px 14px; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-l);
@@ -767,15 +769,16 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-mono { font: .92em var(--mono); background: var(--surface-2); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; overflow-wrap: anywhere; }
 .chat-quote { max-width: 68ch; margin: 0; padding: 2px 0 2px 14px; border-left: 3px solid var(--line-strong); color: var(--text-2); white-space: pre-line; overflow-wrap: anywhere; }
 .chat-rule { max-width: 68ch; border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
-/* a point's sources: small numbers, each opening the email it came from */
+/* a point's sources: small raised numbers that read past, each opening the email it came from */
 .chat-cite {
-  display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px;
-  margin-left: 4px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--line);
-  font-size: 11px; font-weight: 600; line-height: 1; color: var(--text-2); text-decoration: none; vertical-align: 1px;
-  font-variant-numeric: tabular-nums; position: relative; transition: background-color .12s var(--ease), color .12s var(--ease);
+  display: inline-block; margin-left: -3px; padding: 2px; border-radius: 4px; text-align: center;
+  font-size: 11.5px; font-weight: 600; line-height: 1; color: var(--accent-ink); text-decoration: none; top: -.42em;
+  font-variant-numeric: tabular-nums; position: relative; transition: background-color .12s var(--ease);
 }
-.chat-cite::after { content: ""; position: absolute; inset: -4px; }
-.chat-cite:hover { background: var(--accent-soft); color: var(--accent-ink); border-color: var(--soft-line); }
+.chat-cite + .chat-cite { margin-left: 1px; }
+/* a 24 px target (WCAG 2.5.8) without changing the line's height */
+.chat-cite::after { content: ""; position: absolute; left: 50%; top: 50%; min-width: 24px; width: 100%; height: 26px; transform: translate(-50%, -50%); }
+.chat-cite:hover { background: var(--accent-soft); text-decoration: underline; }
 .chat-code .chat-row { display: flex; gap: 8px; margin-top: 10px; max-width: 420px; }
 .chat-code input { flex: 1; min-width: 0; }
 
@@ -815,7 +818,14 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 }
 /* a table the AI wrote in its reply: every row in the chat, no box of its own to scroll (only sideways, when wide) */
 .chat-table-wrap.chat-table-all { max-height: none; overflow-y: hidden; }
-.chat-table td .chat-cite { margin-left: 6px; }
+/* the line over a table: its title, and the way to see it whole in a tab of its own */
+.chat-table-top { display: flex; align-items: baseline; justify-content: flex-end; gap: 6px 16px; margin: 0; }
+.chat-table-top > .v2-title { flex: 1; min-width: 0; margin: 0; }
+a.chat-open-table { display: inline-flex; align-items: center; gap: 5px; flex: none; font-size: 13px; text-decoration: none; }
+a.chat-open-table:hover { text-decoration: underline; }
+.chat-open-table svg { width: 13px; height: 13px; flex: none; }
+/* a table in the AI's words: its own number column takes no more than it needs */
+.chat-grid-text .chat-table .chat-sno { width: 1px; }
 .chat-table tbody tr:first-child td { border-top: 0; }
 .chat-table tbody tr:nth-child(even) td { background: var(--surface-2); }
 .chat-table tbody tr:hover td { background: var(--hover); }
@@ -887,8 +897,9 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-more-fmt[open] { flex-basis: 100%; }
 .chat-more-fmt > summary { list-style: none; cursor: pointer; display: inline-flex; width: max-content; }
 .chat-more-fmt > summary::-webkit-details-marker { display: none; }
-.chat-more-fmt > summary::after { content: "▾"; margin-left: 6px; font-size: 11px; }
-.chat-more-fmt[open] > summary::after { content: "▴"; }
+.chat-more-fmt > summary::after { content: ""; width: 6px; height: 6px; margin: -3px 2px 0 2px; border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.chat-more-fmt[open] > summary::after { margin-top: 3px; transform: rotate(-135deg); }
 .chat-more-fmt > .chat-actions { margin-top: 8px; }
 .chat-more-fmt[hidden] { display: none; }
 /* on the table page the formats drop down under their button, over the page, never pushing the top bar apart */
@@ -905,7 +916,12 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
 .chat-file-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .chat-file-link svg { flex: none; width: 14px; height: 14px; }
 .ask-file { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
-.chat-del { margin-left: auto; color: var(--text-3); }
+/* under an answer: quiet, close to it, never louder than its words */
+.msg-body > .chat-actions:last-child { margin-top: 8px; gap: 4px; }
+.msg-body > .chat-actions:last-child > .chat-more-fmt > summary, .chat-del { color: var(--text-2); }
+.msg-body > .chat-actions:last-child > .chat-more-fmt:first-child > summary { margin-left: -10px; }
+.msg-body > .chat-actions:last-child > .btn.primary { margin-right: 6px; }
+.chat-more-fmt[open] + .chat-del { order: -1; margin-left: auto; }
 .chat-del:hover { color: var(--danger); }
 
 /* the box to type in */
@@ -981,10 +997,41 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
   .chat-table-wrap.chat-table-all { max-height: none; }
   .chat-table td { max-width: 28ch; }
   .msg { gap: 10px; }
+  /* a table has the whole width of the screen: it starts under the crocodile, not beside it */
+  .msg.bot > .msg-body > .chat-grid { margin-left: -42px; }
+  .chat-table { --sno-w: 46px; font-size: 14px; }
+  .chat-table :is(th, td) { padding-inline: 10px; }
+  .chat-table :is(th, td).chat-sno { padding-inline: 6px; }
+  .chat-table:has(.chat-sno) :is(th, td):nth-child(2) { max-width: 17ch; }
   .msg .bubble { max-width: 88%; }
   .chat-back span { display: none; }
   .chat-file { max-width: 30ch; }
   .chat-usage-track { width: 56px; }
+}
+
+/* one table of an answer, in a tab of its own: the table takes the window */
+.table-page { display: flex; flex-direction: column; min-height: 0; background: var(--bg); }
+.table-page-wait { padding: 32px 24px; }
+.table-page-head { flex: none; display: flex; align-items: center; gap: 10px 16px; padding: 10px 24px 10px 12px;
+  background: var(--surface); border-bottom: 1px solid var(--line); }
+.table-page-title { flex: 1; min-width: 0; line-height: 1.35; }
+.table-page-title h1 { margin: 0; font-size: 16px; font-weight: 650; overflow-wrap: anywhere; outline: none; }
+.table-page-title p { margin: 0; font-size: 13px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table-page > .chat-grid { flex: 1; min-height: 0; padding: 16px 24px 14px; }
+.table-page > .chat-check { flex: none; margin: 14px 24px 0; }
+/* (position: the words for screen readers inside a cell stay inside the table's own box) */
+.table-page .chat-table-wrap, .table-page .chat-table-wrap.chat-table-all { position: relative; flex: 0 1 auto; min-height: 0; max-height: none; overflow: auto; }
+.table-page .chat-table { font-size: 14px; }
+.table-page .chat-table td { max-width: 60ch; }
+.table-page .chat-grid > :not(.chat-table-wrap) { flex: none; }
+@media (max-width: 860px) {
+  .table-page-head { flex-wrap: wrap; padding: 8px 12px; }
+  .table-page-title { order: 3; flex-basis: 100%; }
+  .table-page-head > .btn span { display: none; }
+  .table-page-head > .chat-actions { margin-left: auto; }
+  .table-page > .chat-grid { padding: 10px 8px 8px; }
+  .table-page > .chat-check { margin: 10px 12px 0; }
+  .table-page .chat-table td { max-width: 34ch; }
 }
 
 /* an answer's whole table, in its own tab */
