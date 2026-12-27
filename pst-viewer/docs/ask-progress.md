@@ -1315,3 +1315,69 @@ Offline evaluation 19 of 19. None of this says how often the real AI answers rig
 - About 1.5% of the requests are refused by the AI service because the model wrote a function call in a wrong form (the last one: `files` with the
   kind "csv", which is not in the list of kinds). The app takes the call out of the refusal where it can, and sends the request again where it cannot.
 - The sandbox's Linux layers were never run on a real Linux kernel here.
+
+## How answers read, and whole conversations (2026-12-25, $0.9834 of AI)
+
+**Why answers read like database reports** (found by reading the code and what the AI was really sent):
+
+1. The instructions contradicted each other: be natural, but one or two sentences at most even for "why"; say what was read, how many, and what was
+   left out. About twenty notes of the tools ordered further lines into the answer ("say in one short line that Excel had swapped …").
+2. Every saved query result told the AI to put its table into the reply, so tables of one row stood under the sentence that said the same.
+3. A follow-up was given the chat twice, and not what the earlier answers rested on.
+4. Every answer, also a "thank you", had a blue Excel button, a PDF button, a menu and a bin under it.
+5. Calls the app could read were refused by the AI service for their form, and a broken call was asked for again without a word on what was wrong.
+
+**Measured with the real AI, every answer read by hand** (made-up mailboxes; the same unseen questions, old code and new):
+
+| | Right | Nearly | Wrong | No answer | Cut by the money limit |
+|---|---|---|---|---|---|
+| Old code, 16 questions | 10 | 0 | 6 | 0 | 0 |
+| New code, the same 16 | 11 | 0 | 3 | 2 | 0 |
+| New code, five more of them | – | – | – | – | 5 |
+| New code, eight conversations, 34 messages | 19 | 2 | 6 | 0 | 7 |
+
+These are too few to call the new code more accurate: 11 against 10 of 16 is no difference that means anything. The two with no answer were a fault that was then fixed:
+asked again, one was right and one wrong. Three conversations ran to their end (5, 6 and 5 messages), two to the message before the last, one two messages, two were cut
+at their first; two more were never asked. **The conversation test asked for ten, so it is not complete.** 19 of the 21 follow-ups that were answered were understood as they were meant.
+
+| Of the answers that finished | Old, the same questions | New, the same questions | New, conversations |
+|---|---|---|---|
+| Middle length (characters) | 317 | 238 | 277 |
+| Open with "Here is/are …" | 3 of 21 | 0 of 14 | 0 of 27 |
+| Tell how the search or query was done | 3 of 21 | 0 of 14 | 0 of 27 |
+| A table typed in words | 6 of 21 | 3 of 14 | 1 of 27 |
+| Middle cost | $0.0073 | $0.0068 | $0.0076 |
+| Middle time | 3.5 s | 5.7 s | 3.7 s |
+| Calls refused by the service | 4 of 105 | 10 of 83 | 3 of 127 |
+
+One request takes the service as long as before (0.36 s); the longer times are waits for the limit of tokens a minute, with six questions asked at once.
+The rules sent with every request grew from about 4,380 to 5,130 tokens (18,401 to 21,537 characters); nearly all of it is served from the cache at half the price.
+
+**The wrong answers of the conversations, and what was done about each (after the money was spent, so not measured with the real AI):**
+
+- "How much of it came in", "who do we need to follow up with": the total of the day the list was sent, without the five payments after it. The newer emails
+  about a list are now found by the names of its rows, not only by codes, and stand under it with their words. The same gap was behind two wrong
+  answers about grants of the old code.
+- "How many reminders did we send" counted two that went to another customer. A small count now lists its emails.
+- "What's the story with the damp": the conversation of 65 emails was opened one by one, and the email with the cause never. It is told to take the whole one.
+- A drafted email was signed with a phone number that stands nowhere. Such a number or address now sends the answer back once, and is named under it if it stays.
+- "What was it before" was read as the rent, not the reduction just talked about. Nothing was done.
+
+**Still open:** the AI still sometimes tells its reckoning before the result; two people of one name were told as one by both versions (now pointed out, not
+measured); the time of a question that asks for much; the five questions and four conversations the money did not reach.
+
+## An evidence-driven design, proposed from outside and tried (2026-12-25, no AI cost)
+
+Another AI's brief asked for a stored record behind every exact statement. Its two experiments were repeated and are right; what follows from them is not all right.
+The whole account, the comparison and the plan are in [evidence-assessment.md](evidence-assessment.md). In short:
+
+- **PDF tables drawn column by column lost their rows.** 113 of 400 real PDFs have such a page. Their rows now stand under the plain text (`pdfrows.py`, index version 7).
+- **A letterhead typed over a scanned page passed for the page** (6 of 400 files). It is read by OCR now, or said to be unread.
+- **The window with the full table did not say that a list is not complete.** It does now.
+- **Checking finished sentences against the evidence** was built and tried on saved real answers: on the real mailbox it stopped 9 of 47 right ones and 1 of 17 wrong
+  ones. Not built in.
+- In 11 of those 17 wrong answers the right values had been shown to the AI; in the made-up mailboxes most of the wrong ones had never seen them. The plan goes at both.
+- **The evaluation runner** used mailboxes prepared by an older reader without a word. It prepares them again now, and keeps the old ones beside them.
+
+**The free tests at the end of the day** (both rounds together, on a frozen copy): 7,097 passed, 11 skipped, 1 failed: a test that named the index version before
+this one. It was corrected and its file passes (34 tests). Offline evaluation 19 of 19. None of this says how often the real AI answers right.

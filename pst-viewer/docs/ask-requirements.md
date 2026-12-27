@@ -214,6 +214,10 @@ as our own local implementation.
   refuses. Any output format is available, including PDF. The AI-usage bar stays, and history is kept.
 - Tables have S.No first. Clicking a row opens only that row's own email, in a new tab. There is no "Sources"
   list under answers and no "Temporary" badge. There is no explainer text.
+- Every row of a table stands in the chat, and "Open full table" over it opens the whole table in a window of its own (asked for again on
+  2026-12-25, after it had been removed on request).
+- An answer reads like a reply from a capable colleague, not like a report from a database (2026-12-25): the answer first, as long and in the shape the
+  question needs, no fixed structure, no opening about records or searches, nothing said twice, no recap. Downloads stand back unless a file was asked for.
 - When the AI cannot tell what the user wants, and only then ("u should not ask everytime", owner, 2026-12-24), it says the request back as a
   clear prompt and asks "do you want this?" in the chat. A yes sends it; anything else is the correction. A clear request is answered at once. Plain
   chat text like ChatGPT: no cards, forms, tick boxes or lists of ready requests ("i want like gpt styles").

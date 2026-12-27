@@ -216,8 +216,8 @@ by code:    - a word looked up in everything and found nowhere (Mailbox._nowhere
               that date put right and nothing else changed, with no lookup. If no corrected one comes, it stays as it was;
             - an answer that gives another row's value for a column the question names, and not the one the app read out
               (other_than_read, 7.2e), goes back once the same way: "Bill Rate: 75, not 8 (that stands in @7 sheet Shares)";
-            - an answer that writes a currency nothing shown gives ("₹60" of a sheet's bare 60: unseen_signs) goes back once the same
-              way. Should the corrected answer lose a value, the first one stays and the page says so under it.
+            - an answer that writes a currency nothing shown gives ("₹60" of a sheet's bare 60: unseen_signs), or a phone number or email
+              address nothing shown or said holds (contacts_not_in: a draft was signed with an invented number), goes back once the same way. Should the corrected answer lose a value, the first one stays and the page says so under it.
             The program never edits the AI's words itself.
 check:      the answer is shown exactly as the AI wrote it (config.ASK_CHECK_REPAIR is off on the site); the
             program checks its words against every RESULT it was shown, and shows what it finds under it:
@@ -247,9 +247,34 @@ check:      the answer is shown exactly as the AI wrote it (config.ASK_CHECK_REP
 | `recall`, `fetch`, `forget`, `unread` | use the memory; what could not be read | no |
 | `remember` | keep a rule the user states for their later chats too, or take one back (7.2d) | no |
 
+**How an answer is worded** is said in one place, `askagent.VOICE`: what the records mean (promised, sent, due, paid …), the conversation (what
+"him" and "same for April" are about, an earlier answer is no proof), and how to write. The notes of the tools say what the data means and what the
+user must be told, never in how many words or where. `tests/test_ask_conversation.py` holds both to that.
+
+**A function call that did not work** (about 3 to 12 in 100 requests of the runs of 2026-12-25): a call the service refused is run as it was written when it can be
+read; one with bare quotation marks in its only value is read as it was meant; one of a function that does not exist, or that is no JSON, is told so by
+name; the third try is asked with less thinking (at temperature 0 the same request gives the same broken call); after three, the answer is asked for from what
+was found.
+
+**What a result also shows, so that the answer is not made from half of it:**
+
+- under a file that is read, and under a query over one file: the newer emails that name a code of it, or a name of its rows together with a word of what the list
+  is about, each with its own words (`_newer_about`, `_beside_rows`). A list knows nothing of the payments that came after it.
+- a query whose rows come from files that share a name says so, with their days (`_two_versions`), and which emails its rows come from (`rows_from`).
+- a count of eight or fewer lists its emails, with whom they went to.
+- one name writing from two addresses is pointed out once (`_two_addresses`).
+- the second email opened by itself out of a long conversation: `thread` gives all of it at once.
+- a table whose every row the words already give is not drawn under them (`askwork.drop_said`).
+
+**Tables in a PDF** (`pdfrows.py`, index version 7). The plain text of a PDF follows the order its pieces were drawn in: a table drawn column by column
+gives all names, then all rates. Where a page goes back to a line it had left, it is laid out by place as well, and the rows its plain text has lost are
+added under it ("[The tables of this page, row by row]", cells between " | ", an empty one kept). The plain text itself stays as it was. A page with a line
+or two typed over a scanned picture is read by OCR as well; without OCR the file is said to have a page that was not read.
+
 **The answer format** ("version 2"). The reply is the AI's own words, plus marker lines `[[table:NAME]]`,
 `[[chart:ID]]` and `[[file:ID]]`. The app draws each table, chart and file from the workspace at that spot. The AI
-never retypes data rows. The app adds one S.No column to every table itself. Each table row links to its source,
+never retypes data rows. The app adds one S.No column to every table itself. "Open full table" opens it alone in a window of its own
+(`#/f/<session>/ask/<answer>?table=NAME`, `TablePage` in app.js); every row stays in the chat as well. Each table row links to its source,
 and a click opens that email in a new tab.
 
 **Plans and sizes.** On the free Groq plan, requests are small and only the lookup tools are offered. On a paid
