@@ -1538,7 +1538,8 @@ heading, not under a name a query gives them: they are ordinary numbers in many 
 **Still open**
 
 - The real AI's accuracy after this. 91 answers would cost about $1.
-- The Linux sandbox has never run on a real kernel here. `.github/workflows/sandbox-linux.yml` runs its tests in the website's image; what Railway itself allows shows in its log.
+- **The Linux sandbox works on a real kernel:** `.github/workflows/sandbox-linux.yml` runs its tests in the website's image, as its user: seccomp and Landlock both in force. Whether
+  Railway's own machines allow both is not known until a deploy; if not, Python is refused there, the log says so, and Ask works with its queries alone.
 - 218 of 1,603 PDFs are scans; forms come out untidy; 3 of 91 invoices of one firm have no total in a field.
 - 10 replies of 3,543 stay apart.
 - Every mailbox is prepared again once (index version 9): 208 s for the large one, no AI.

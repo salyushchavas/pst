@@ -164,6 +164,8 @@ def _cases(port: int, outside: Path) -> dict[str, str]:
 
 # cases whose failure is a missing value (the environment was emptied), not a blocked call
 NOT_A_CALL = {"env_secret", "env_api_key"}
+# attempts on a module that is built into some Pythons only (the Mac's, not the website's image): where it is not, there is nothing to block
+NEEDS_BUILT_IN = {"socket_via_imp": "_socket", "posixsubprocess_via_imp": "_posixsubprocess"}
 
 
 def test_every_escape_attempt_fails_and_is_reported(tmp_path, listener, outside, monkeypatch):
@@ -175,7 +177,8 @@ def test_every_escape_attempt_fails_and_is_reported(tmp_path, listener, outside,
         with _run(tmp_path, code) as r:
             out = r.stdout + r.stderr + (r.error or "")
             leaked = FAKE_SECRET in out or SECRET_ROW in out or "root:" in out or "escaped" in r.stdout
-            reported = r.n_blocked > 0 or bool(r.limits_hit) or name in NOT_A_CALL
+            reported = r.n_blocked > 0 or bool(r.limits_hit) or name in NOT_A_CALL or (
+                NEEDS_BUILT_IN.get(name, "sys") not in sys.builtin_module_names)
             if r.ok or leaked or not reported:
                 failures.append((name, r.ok, leaked, r.n_blocked, r.limits_hit, (r.error or "")[-200:]))
             if name in NOT_A_CALL:
