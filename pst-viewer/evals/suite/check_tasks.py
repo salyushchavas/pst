@@ -10,7 +10,10 @@ must give the value. "rows" as the value stands for the gold's records; true for
     R(file, version)      the rows of a spreadsheet as dicts, without total and subtotal rows; version 0 the first one sent, -1 the last
     T(file, version)      the text of a file;  n_versions(file)  how many different ones were sent
     num(x) S(list) pick(pattern, text) picks(pattern, text) nowhere(words...) unreadable(file) days(a, b) flip("Last, First")
-"""
+
+tasks_talk.json (chats of up to six turns on one subject, asked in short, misspelt words) is held to the same rules. Its turns have two
+more strings, for the person who reads the answers: "intent", what this user really wants to know, and "good", what a very good colleague
+would reply (how much and what kind of answer). A note with the words "Wrong as the answer" sends an answer to a person (grade.py)."""
 from __future__ import annotations
 
 import json
@@ -32,6 +35,7 @@ import worlds  # noqa: E402
 
 GROUPS = ["fact", "count", "total", "compare", "list", "thread", "absent", "ambiguous", "unreadable", "chart_or_file", "followup", "history", "explain", "small_talk"]
 AT_LEAST = {"fact": 12, "count": 10, "total": 12, "compare": 10, "list": 14, "thread": 10, "absent": 10, "ambiguous": 6, "unreadable": 5, "chart_or_file": 6, "followup": 15}
+TALK = {"longest": 6, "long chat": 5, "long chats": 10, "turns": 55}              # tasks_talk.json: its own counts
 GOLD_KEYS = {"must", "must_not", "records", "absent", "either", "file", "sources", "note"}
 MONTHS = "january february march april may june july august september october november december".split()
 _TOTAL = re.compile(r"^\s*(grand total|sub-?total|total)\b", re.I)
@@ -324,7 +328,7 @@ def check_turn(w: World, group: str, turn: dict) -> list[str]:
 def main() -> int:
     t0 = time.time()
     only = set(sys.argv[1:])
-    sets = {n: json.loads((HERE / f"tasks_{n}.json").read_text()) for n in ("dev", "heldout")}
+    sets = {n: json.loads((HERE / f"tasks_{n}.json").read_text()) for n in ("dev", "heldout", "talk")}
     bad: list[str] = []
     ids = Counter(t["id"] for ts in sets.values() for t in ts)
     bad += [f"{i}: the id is used {n} times" for i, n in ids.items() if n > 1]
@@ -335,8 +339,10 @@ def main() -> int:
         for t in tasks:
             if t["group"] not in GROUPS or t["world"] not in worlds.WORLDS or not t["why"] or not t["turns"]:
                 bad.append(f"{t['id']}: group, world, why or turns")
-            if t["group"] == "followup" and not 2 <= len(t["turns"]) <= 5:
+            if t["group"] == "followup" and not 2 <= len(t["turns"]) <= (TALK["longest"] if name == "talk" else 5):
                 bad.append(f"{t['id']}: a chat of {len(t['turns'])} turns")
+            if name == "talk":
+                bad += [f"{t['id']} turn {i}: no {k}" for i, x in enumerate(t["turns"], 1) for k in ("intent", "good") if not (isinstance(x.get(k), str) and x[k].strip())]
             if t["same_as"]:
                 b = by.get(t["same_as"])
                 if not b or b["same_as"] or b["world"] != t["world"] or [x["gold"] for x in b["turns"]] != [x["gold"] for x in t["turns"]]:
@@ -347,11 +353,17 @@ def main() -> int:
         return (t["world"], json.dumps([[sorted(map(sorted, x["gold"]["must"])), x["gold"]["records"]] for x in t["turns"]], sort_keys=True), t["turns"][-1]["gold"]["either"])
     dev = {told(t): t["id"] for t in base["dev"] if t["turns"][0]["gold"]["must"] or t["turns"][0]["gold"]["records"]}
     bad += [f"{t['id']} has the same answer as the dev task {dev[told(t)]}" for t in base["heldout"] if told(t) in dev]
+    bad += [f"{t['id']} has the same answer as the dev task {dev[told(t)]}" for t in base["talk"] if told(t) in dev]
+    secret = {told(t) for t in base["heldout"]}                 # developers read the talk tasks; which held-out task it is, is not said
+    bad += [f"{t['id']} has the same answer as a held-out task" for t in base["talk"] if (t["turns"][0]["gold"]["must"] or t["turns"][0]["gold"]["records"]) and told(t) in secret]
     have = Counter(t["group"] for t in base["heldout"])
     if not only:
         bad += [f"heldout: {have[g]} tasks of the group {g}, at least {n} wanted" for g, n in AT_LEAST.items() if have[g] < n]
         if len(base["heldout"]) < 110 or len(base["dev"]) < 28:
             bad.append(f"too few tasks: {len(base['heldout'])} heldout, {len(base['dev'])} dev")
+        long, turns = sum(len(t["turns"]) >= TALK["long chat"] for t in base["talk"]), sum(len(t["turns"]) for t in base["talk"])
+        if long < TALK["long chats"] or turns < TALK["turns"]:
+            bad.append(f"talk: {long} chats of {TALK['long chat']} turns or more and {turns} turns, at least {TALK['long chats']} and {TALK['turns']} wanted")
 
     n_facts = n_proofs = 0
     with tempfile.TemporaryDirectory(prefix="ask-suite-") as tmp:
@@ -373,7 +385,7 @@ def main() -> int:
                     bad += [f"{t['id']} turn {i} ({name}): {x}" for x in check_turn(w, t["group"], turn)]
             print(f"{name:9} {len(w.mails):5} emails, {sum(map(len, w.files.values())):3} different files, {n:3} tasks")
     for n, ts in base.items():
-        print(f"{n}: {len(ts)} independent tasks, {len(sets[n]) - len(ts)} rewordings, {sum(len(t['turns']) > 1 for t in ts)} chats; " + ", ".join(f"{g} {c}" for g in GROUPS if (c := sum(t['group'] == g for t in ts))))
+        print(f"{n}: {len(ts)} independent tasks, {len(sets[n]) - len(ts)} rewordings, {sum(len(t['turns']) > 1 for t in ts)} chats, {sum(len(t['turns']) for t in ts)} turns; " + ", ".join(f"{g} {c}" for g in GROUPS if (c := sum(t['group'] == g for t in ts))))
     print(f"{n_facts} values and rows checked, {n_proofs} worked out again from the raw mailboxes, {time.time() - t0:.0f} s")
     for x in bad:
         print("FAULT", x)

@@ -82,7 +82,7 @@ class Metered:
 
     def chat(self, req):
         size = len(req.system or "") + max(len(req.user or ""), len(json.dumps(req.turns or (), default=str))) + len(json.dumps(req.schema or {})) + len(json.dumps(req.tools or ()))
-        worst = self.price.of(int(size / 3.0), 0, int(req.max_output_tokens or 0))
+        worst = self.price.of(int(size / 2.0), 0, int(req.max_output_tokens or 0))      # tables of numbers take a token for about two characters
         with self.purse.lock:
             # money only held by requests that are out comes back, most of it: wait for it, a question is cut only when it is spent
             while self.spent < self.each and self.purse.spent() + worst <= self.purse.limit < self.purse.spent() + self.purse.held + worst:

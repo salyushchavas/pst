@@ -47,9 +47,12 @@ def tasks(path: str) -> list[dict]:
 
 def world(name: str, work: Path) -> Path:
     """A made-up mailbox, built once and kept."""
+    from pstviewer import indexdb
     root = work / "worlds" / name
-    if not (root / "index" / "index.db").exists():
+    if not indexdb.ready(root):         # never made, or by an older reader: the old way of reading would be measured
         import worlds
+        if root.exists():
+            root.replace(root.with_name(f"{name}.old-{time.strftime('%Y%m%d-%H%M%S')}"))      # its saved answers stay readable there
         root.parent.mkdir(parents=True, exist_ok=True)
         worlds.WORLDS[name](root)
     return root
@@ -228,7 +231,9 @@ def unseen(todo: list[dict]) -> list[dict]:
     """The tasks without those of seen.txt: held-out ones whose answers were read, so the product may have been changed for them.
     Asked again they show whether a fix holds, never how good the product is: name them with --ids."""
     used = set((HERE / "seen.txt").read_text().split())
-    left = [t for t in todo if t["id"] not in used]
+    # another wording of a question that was read is no new question
+    used |= {t["same_as"] for t in todo if t["id"] in used and t.get("same_as")}
+    left = [t for t in todo if t["id"] not in used and t.get("same_as") not in used]
     if len(left) < len(todo):
         print(f"left out, as they are no longer unseen: {len(todo) - len(left)}")
     return left

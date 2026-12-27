@@ -346,3 +346,28 @@ def test_a_held_out_task_whose_answers_were_read_is_drawn_no_more():
     import run
     seen = (Path(run.__file__).parent / "seen.txt").read_text().split()
     assert seen and [t["id"] for t in run.unseen([{"id": seen[0]}, {"id": "new1"}])] == ["new1"]
+
+
+def test_another_wording_of_a_question_that_was_read_is_not_new():
+    import run
+    seen = (Path(run.__file__).parent / "seen.txt").read_text().split()
+    todo = [{"id": seen[0], "same_as": "first"}, {"id": "first"}, {"id": "second", "same_as": "first"}, {"id": "third", "same_as": seen[0]}, {"id": "new1"}]
+    assert [t["id"] for t in run.unseen(todo)] == ["new1"]
+
+
+def test_a_mailbox_prepared_by_an_older_reader_is_prepared_again(tmp_path, monkeypatch):
+    """Otherwise the old way of reading is measured. Its saved answers stay beside it."""
+    import run
+    import worlds
+    from pstviewer import indexdb
+    root, made = tmp_path / "worlds" / "dental", []
+    (root / "index").mkdir(parents=True)
+    (root / "index" / "index.db").write_bytes(b"old")
+    (root / "asks").mkdir()
+    monkeypatch.setitem(worlds.WORLDS, "dental", lambda r: made.append(r) or r.mkdir())
+    monkeypatch.setattr(indexdb, "ready", lambda d: False)
+    assert run.world("dental", tmp_path) == root and made == [root]
+    assert [p.name for p in next(tmp_path.glob("worlds/dental.old-*")).iterdir()]
+    monkeypatch.setattr(indexdb, "ready", lambda d: True)
+    run.world("dental", tmp_path)
+    assert made == [root]

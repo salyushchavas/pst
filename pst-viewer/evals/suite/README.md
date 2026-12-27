@@ -67,6 +67,11 @@ chat from turn to turn, one saved mailbox. It never calls the model by itself.
   is never sent. Runs one after another with one ledger share the limit; a second run at the same time is refused. A broken reply, or
   one that did not come in time, counts at its highest possible cost.
   `--each` is soft: it stops a question once it has really spent that much.
+- `tasks_talk.json` is for conversations: ten chats of five or six messages about one subject and eight single questions, written the way an
+  office types. Every turn also says what the user means (`intent`) and what a good reply is like (`good`), for the person who grades. It is
+  no held-out set: whoever works on the product may read it.
+- A mailbox prepared by an older reader (index version) is prepared again before a run; the old one is kept as `NAME.old-DATE`. Start a new
+  `--label` then: a run that was cut cannot go on in the new mailbox.
 - **A held-out task is unseen only once.** After somebody read its answers, or changed the product because of it, its id goes into
   `seen.txt`, and no sample draws it again (`--ids` still can, to see whether a fix holds).
 - **The unit is the whole answer.** One wrong value, one missing row, one currency nothing shown gives: wrong. Verdicts:
