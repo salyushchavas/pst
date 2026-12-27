@@ -1381,3 +1381,58 @@ The whole account, the comparison and the plan are in [evidence-assessment.md](e
 
 **The free tests at the end of the day** (both rounds together, on a frozen copy): 7,097 passed, 11 skipped, 1 failed: a test that named the index version before
 this one. It was corrected and its file passes (34 tests). Offline evaluation 19 of 19. None of this says how often the real AI answers right.
+
+## PDF tables as records, and a line that says what a result rests on (2026-12-27, no AI cost)
+
+The owner asked for step 1 of the plan with eight requirements: PDF tables that behave like spreadsheets, figures worked out by code, a source for every record, no
+silent guesses, and tests made from the real failures. Step 2 (one label on every result) was built with it. How it works: `how-it-works.md`, "PDF tables as records" and
+"What a result rests on".
+
+**Built**
+
+- `pdfpage.py` places every letter and drawn line of a page; `pdftables.py` makes tables, rows and "label: value" fields of them; both are kept with file, page and line in
+  the index (version 8), and the AI queries them as `pdf_tables`, `pdf_records` and `pdf_fields`.
+- Code checks each table: quantity x rate against the amount, and the rows against the total written on the page. A table whose sum does not agree says so.
+- What was not clear carries a note: two values in one cell's place, no header found, letters that could not be read. The query result repeats it.
+- A document saved twice is counted once. One document number on documents with different totals is pointed out.
+- Every query result ends with a line made by code: how many lines, files and emails it rests on, from which days, and in whose mail.
+
+**Measured on the 1,622 different PDFs of the real mailboxes (5,091 pages)**
+
+| | |
+|---|---|
+| Tables, rows, fields | 2,325 in 957 files, 16,343, 18,852 |
+| Files named as invoices that gave a table | 397 of 398 |
+| Of them, quantity x rate agrees with the amount | 371 |
+| Of them, the rows agree with the total written | 344 |
+| Pages whose letters could not be placed | 23 |
+| Processor time | about 3 minutes for all |
+
+**A check that does not use the reader's own word:** the file names of invoices often carry the number and the person.
+
+| | At first | Now |
+|---|---|---|
+| The invoice number stands in a field | 146 of 213 | 213 of 213 |
+| The person stands in a record | not counted | 39 of 40 |
+| A total stands in a field | not counted | 197 of 213 |
+
+**Found by looking at pages beside what was read, and mended:** form lines taken for the heading, one-record invoices, names cut in two, two close columns read as one, the box
+with the invoice number read as a table, labels paired with the wrong value, day numbers over a timesheet. **In the last check of all:** a one-line table could confirm
+itself, because its own figure was also kept as a field; and a round sum in a column without a name counted as confirmed. Neither does now (775 "agree with the total"
+became 524 over all files; the figure for invoices did not change).
+
+**Does searching in other words find more people?** Asked by the owner, and counted on the large mailbox against the 192 people its spreadsheets name with a vendor. Emails with
+"placed" name 16 of them; every wording tried together, 98; with invoices and timesheets, 108. The other 84 were not reached that way, 64 of them because they stand only
+in a spreadsheet. All wordings together are a third of the mailbox, and being named in such an email proves no placement. So the AI is told to look for the proofs too
+(offer, start date, invoice) and to use the records, not one word.
+
+**Tests:** 7,139 passed, 11 skipped, 0 failed; offline evaluation 19 of 19. The new tests use made-up documents with the shapes that failed.
+
+**What remains**
+
+- **Whether the real AI answers better is not measured.** That needs a paid run.
+- Scanned PDFs have no records. 218 of 1,603 are scans; they are read as text where OCR is installed.
+- 16 PDFs hold letters that could not be read. They are marked.
+- Forms such as insurance certificates and W-2s come out as untidy tables, most of them marked. A label can still be paired with the wrong value.
+- 16 of 213 invoices have no total in a field, and 1 of 40 people stands in no record.
+- Every mailbox is prepared again once after the deploy. The large one took 204 s here, 87 s of it for PDF tables.

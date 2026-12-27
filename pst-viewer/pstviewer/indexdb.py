@@ -11,15 +11,16 @@ import threading
 import urllib.parse
 from pathlib import Path
 
-VERSION = 7
+VERSION = 8
 # Index versions the readers still understand: an older one lacks only newer tables (version 2 has no spreadsheet
 # tables), and code that needs those checks has_sheets(). The server still rebuilds an older index before it answers
 # questions (ready() is for this VERSION only). Version 3 (sheet rows without tables, never released) is not read:
 # its sheet_rows have another shape, so it is built again like a missing index. Version 4 lacks sheet_dates: dates
 # whose day and month Excel swapped are still wrong in its rows (sheetdates.py). Version 5 reads spreadsheets the old way: names
 # that begin with "Total" as totals, headings of years as records, merged cells only in their first row. Version 6 lacks the rows of
-# PDF tables drawn column by column (pdfrows.py).
-READABLE_VERSIONS = (2, 4, 5, 6, 7)
+# PDF tables drawn column by column (pdfrows.py). Version 7 lacks the tables and fields of PDF files (doc_files and the tables after it:
+# has_docs()), and the letters a PDF gives only beside its drawn text.
+READABLE_VERSIONS = (2, 4, 5, 6, 7, 8)
 
 SCHEMA = """
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
@@ -75,6 +76,15 @@ CREATE TABLE sheet_rows(blob TEXT, tab INTEGER, seg INTEGER, row_no INTEGER, rol
 CREATE INDEX sheet_rows_hash ON sheet_rows(row_hash);
 CREATE TABLE sheet_dates(blob TEXT, tab INTEGER, seg INTEGER, row_no INTEGER, col INTEGER, was TEXT, now TEXT,
   PRIMARY KEY(blob, tab, seg, row_no, col));
+CREATE TABLE doc_files(blob TEXT PRIMARY KEY, status TEXT, note TEXT, pages INTEGER, pages_total INTEGER, unplaced INTEGER,
+  n_tables INTEGER, n_rows INTEGER, n_fields INTEGER, first_at TEXT, same_as TEXT);
+CREATE TABLE doc_tables(blob TEXT, tab INTEGER, seg INTEGER, header TEXT, header_row INTEGER, title TEXT, n_rows INTEGER,
+  note TEXT, checked TEXT,
+  PRIMARY KEY(blob, tab, seg));
+CREATE TABLE doc_rows(blob TEXT, tab INTEGER, seg INTEGER, row_no INTEGER, role TEXT, cells TEXT,
+  PRIMARY KEY(blob, tab, seg, row_no));
+CREATE TABLE doc_fields(blob TEXT, tab INTEGER, n INTEGER, line INTEGER, label TEXT, value TEXT,
+  PRIMARY KEY(blob, tab, n));
 """
 
 # The spreadsheet tables (sheets.py, filled by preindex), for every distinct spreadsheet attachment
@@ -96,6 +106,14 @@ CREATE TABLE sheet_dates(blob TEXT, tab INTEGER, seg INTEGER, row_no INTEGER, co
 # - sheet_dates: the cells whose day and month the spreadsheet program had swapped (sheetdates.put_right): col = the
 #   cell's place in cells from 0, was = the date the file holds, now = the right one, which cells holds.
 SHEET_FILE_TAB = -1
+# The tables of PDF files (pdftables.py, filled by preindex), for every distinct PDF attachment. They have the shape of the sheet tables,
+# so a row's reference is the same "s:<blob>:<tab>:<seg>:<row>", but they are tables of their own: a spreadsheet's rows are what somebody typed into
+# cells, these were found by where words stand on a page.
+# - doc_files: one row per PDF, also one that could not be read (status, note). unplaced = pages without places (their plain text only);
+#   first_at = when it first came by email; same_as = the file with the same words this one is a second copy of (NULL for all others).
+# - doc_tables: tab = the page from 0, seg = the table on it. note = what could not be told for sure, checked = what arithmetic said.
+# - doc_rows: row_no = the line on the page. role as in sheet_rows (header, data, summary, note).
+# - doc_fields: the "Label: value" lines and boxes of each page.
 
 # Items the index reads: messages only, never calendar items, contacts, tasks, notes or exact duplicate copies.
 ELIGIBLE_TYPES = ("mail", "post", "meeting", "report")
@@ -241,6 +259,14 @@ def has_sheets(conn: sqlite3.Connection) -> bool:
         return False
 
 
+def has_docs(conn: sqlite3.Connection) -> bool:
+    """True when the attached index has the tables of PDF files (one before version 8 does not)."""
+    try:
+        return conn.execute("SELECT 1 FROM ix.sqlite_master WHERE type='table' AND name='doc_rows'").fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
 def owner(conn: sqlite3.Connection) -> dict:
     """{"email", "domain", "names"} of the mailbox owner, from the attached index."""
     rows = {r[0]: r[1] for r in conn.execute(
@@ -255,4 +281,4 @@ def owner(conn: sqlite3.Connection) -> dict:
 
 __all__ = ["SCHEMA", "VERSION", "READABLE_VERSIONS", "SHEET_FILE_TAB", "ELIGIBLE_TYPES", "ELIGIBLE_SQL", "eligible_sql",
            "index_dir", "db_path", "ready", "readable", "build_status", "status", "ro_uri", "open_mail", "attach",
-           "has_index", "has_sheets", "owner"]
+           "has_index", "has_sheets", "has_docs", "owner"]

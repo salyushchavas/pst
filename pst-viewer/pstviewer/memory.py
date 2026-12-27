@@ -1732,6 +1732,9 @@ def source_hashes(session_dir: Path, refs: Iterable[str], *, chat: str = "") -> 
                         # a newer index may cut a sheet into its tables elsewhere: the row's own number stays
                         r = ix.execute("SELECT cells FROM sheet_rows WHERE blob=? AND tab=? AND row_no=? ORDER BY seg=? DESC LIMIT 1",
                                        (blob, int(tab), int(row), int(seg))).fetchone()
+                        if r is None:           # a PDF's row
+                            r = ix.execute("SELECT cells FROM doc_rows WHERE blob=? AND tab=? AND row_no=? ORDER BY seg=? DESC LIMIT 1",
+                                           (blob, int(tab), int(row), int(seg))).fetchone()
                     except sqlite3.Error:
                         r = None
                     if r is not None:
@@ -1811,6 +1814,10 @@ def dataset_summary(session_dir: Path) -> dict:
                 out["sheet_rows"] = ix.execute("SELECT COUNT(*) FROM sheet_rows r JOIN sheet_tables t ON "
                                                "t.blob=r.blob AND t.tab=r.tab AND t.seg=r.seg WHERE t.kind='table' "
                                                "AND r.role IN ('data','summary')").fetchone()[0]
+            if ix.execute("SELECT 1 FROM sqlite_master WHERE name='doc_rows'").fetchone():
+                out["pdf_tables"] = ix.execute("SELECT COUNT(*) FROM doc_tables t JOIN doc_files d USING(blob) WHERE d.same_as IS NULL").fetchone()[0]
+                out["pdf_rows"] = ix.execute("SELECT COUNT(*) FROM doc_rows r JOIN doc_files d USING(blob) WHERE r.role='data' "
+                                             "AND d.same_as IS NULL").fetchone()[0]
         except sqlite3.Error:
             pass
         finally:
@@ -1832,6 +1839,8 @@ def _dataset_line(d: dict) -> str:
         parts.append(f"{d['files_read']:,} files with readable text")
     if d.get("sheet_tables") is not None:
         parts.append(f"{d['sheet_tables']:,} spreadsheet tables with {d.get('sheet_rows', 0):,} rows")
+    if d.get("pdf_tables"):
+        parts.append(f"{d['pdf_tables']:,} tables of PDF files with {d.get('pdf_rows', 0):,} rows (pdf_records)")
     if d.get("people") is not None:
         parts.append(f"{d['people']:,} people")
     return "Dataset (sql views emails, attachments, files, sheet_rows ...): " + "; ".join(parts) + "."

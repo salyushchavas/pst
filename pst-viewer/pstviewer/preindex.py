@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
-from . import classify, cues, docworker, doctext, emlbuild, indexdb, ocr, search, sheetdates, sheets, skills
+from . import classify, cues, docworker, doctext, emlbuild, indexdb, ocr, pdftables, search, sheetdates, sheets, skills
 from .textutil import (EMAIL_RE, address_fits, email_date, emails_in, loose, name_key, name_tokens, norm,
                        phones_in, signature_lines, split_quoted, strip_boilerplate, strip_subject_prefixes,
                        title_case_caps)
@@ -42,11 +42,11 @@ class PreindexOptions:
 
 
 # Stage names passed to progress(stage, done, total), in the order they run.
-STAGES = ("owner", "people", "emails", "conversations", "attachments", "sheets", "candidates", "mentions")
+STAGES = ("owner", "people", "emails", "conversations", "attachments", "sheets", "tables", "candidates", "mentions")
 # Plain words for the Ask panel: "Preparing this mailbox for questions: reading attachments (40 of 120)".
 STAGE_LABELS = {"owner": "finding whose mailbox this is", "people": "listing people", "emails": "reading emails",
                 "conversations": "grouping conversations", "attachments": "reading attachments",
-                "sheets": "reading spreadsheet rows", "candidates": "finding candidates",
+                "sheets": "reading spreadsheet rows", "tables": "reading tables in PDF files", "candidates": "finding candidates",
                 "mentions": "linking candidates to emails"}
 
 # Shared mailboxes (spec 4.1.8): left out of conversation participants and of the people directory.
@@ -588,6 +588,7 @@ class _Builder:
                     self.progress("attachments", done, total)
                 self._attachments_done(statuses, total)
                 self._sheets(pool)          # while the document readers are still there
+                self._tables(pool, n)
             finally:
                 pool.close()
         else:
@@ -745,6 +746,65 @@ class _Builder:
             return False
         self.db.execute("RELEASE sheet_tab")
         return True
+
+    # -------------------------------------------------------------------------------------- the tables of PDF files
+    def _tables(self, pool: docworker.DocPool, workers: int) -> None:
+        """The tables and fields of every PDF (pdftables.py). A PDF that could not be read has its row in doc_files with the reason; one whose
+        words are the same as another's (a document saved twice) names the one it repeats, and is not counted twice."""
+        todo = [b for b in self.blobs.values() if b.ext == "pdf"]
+        started = time.monotonic()
+        self.progress("tables", 0, len(todo))
+        statuses: Counter = Counter()
+        n = [0, 0, 0]
+
+        def one(b: _Blob) -> tuple[_Blob, pdftables.Book]:
+            path = emlbuild.blob_path(self.blobs_dir, b.blob)
+            return b, pdftables.Book("failed", "missing") if path is None else pool.tables(path, seconds=self.opts.doc_seconds)
+
+        for done, (b, book) in enumerate(_ordered_map(one, todo, workers), 1):
+            for k, v in enumerate(self._store_tables(b, book)):
+                n[k] += v
+            statuses[book.status] += 1
+            if done % 50 == 0:
+                self.db.commit()
+            self.progress("tables", done, len(todo))
+        self.db.create_function("whole_words", 1, _words_hash, deterministic=True)
+        self.db.execute("CREATE TEMP TABLE same_words AS SELECT t.blob AS blob, first_value(t.blob) OVER (PARTITION BY whole_words(t.text), "
+                        "t.pages_total ORDER BY d.first_at, t.blob) AS kept FROM att_text t JOIN doc_files d ON d.blob = t.blob WHERE t.status = 'ok' "
+                        "AND t.chars >= ? AND COALESCE(t.note, '') = ''", (SAME_WORDS_CHARS,))
+        self.db.execute("UPDATE doc_files SET same_as = (SELECT s.kept FROM temp.same_words s WHERE s.blob = doc_files.blob AND s.kept <> s.blob)")
+        self.db.execute("DROP TABLE temp.same_words")
+        self.db.commit()
+        self.stats.update(doc_files=len(todo), doc_tables=n[0], doc_rows=n[1], doc_fields=n[2], doc_status=dict(statuses),
+                          doc_seconds=round(time.monotonic() - started, 1),
+                          doc_copies=self.db.execute("SELECT COUNT(*) FROM doc_files WHERE same_as IS NOT NULL").fetchone()[0])
+        self.progress("tables", len(todo), len(todo))
+
+    def _store_tables(self, b: _Blob, book: pdftables.Book) -> tuple[int, int, int]:
+        seg: Counter = Counter()
+        rows = 0
+        for t in book.tables:
+            tab, k = t.page - 1, seg[t.page]
+            seg[t.page] += 1
+            self.db.execute("INSERT INTO doc_tables(blob, tab, seg, header, header_row, title, n_rows, note, checked) VALUES(?,?,?,?,?,?,?,?,?)",
+                            (b.blob, tab, k, _json_list(t.header), t.header_row, t.title or None, sum(r[2] in ("data", "summary") for r in t.rows),
+                             t.note or None, t.check or None))
+            used: set[int] = set()
+            for no, cells, role in t.rows:
+                while no in used:               # two rows of one line: each keeps a number of its own, none is lost
+                    no += 1
+                used.add(no)
+                self.db.execute("INSERT INTO doc_rows(blob, tab, seg, row_no, role, cells) VALUES(?,?,?,?,?,?)",
+                                (b.blob, tab, k, no, role, _json_list(cells)))
+            rows += len(t.rows)
+        self.db.executemany("INSERT INTO doc_fields(blob, tab, n, line, label, value) VALUES(?,?,?,?,?,?)",
+                            ((b.blob, f.page - 1, k, f.line, f.label, f.value) for k, f in enumerate(book.fields)))
+        first = self.db.execute("SELECT min(i.date) FROM m.attachments a JOIN m.items i ON i.id = a.item_id WHERE a.blob = ? AND "
+                                + indexdb.eligible_sql("i"), (b.blob,)).fetchone()[0]
+        self.db.execute("INSERT INTO doc_files(blob, status, note, pages, pages_total, unplaced, n_tables, n_rows, n_fields, first_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?)", (b.blob, book.status, book.note or None, book.pages, book.pages_total, book.unplaced,
+                                                       len(book.tables), rows, len(book.fields), first))
+        return len(book.tables), rows, len(book.fields)
 
     def _store_sheet_file(self, blob: str, status: str, note: str) -> None:
         """The tab -1 row of a spreadsheet that could not be read (status says why; note is a short code)."""
@@ -1023,6 +1083,13 @@ class _Builder:
 
 
 # ---------------------------------------------------------------------------------------------- helpers
+
+SAME_WORDS_CHARS = 60          # a PDF with fewer letters than this is not held to be another's copy
+
+
+def _words_hash(text: str | None) -> str:
+    return hashlib.sha256(" ".join((text or "").split()).encode("utf-8", "replace")).hexdigest()
+
 
 def _json_list(values: list[str]) -> str:
     return json.dumps(values, ensure_ascii=False, separators=(",", ":"))

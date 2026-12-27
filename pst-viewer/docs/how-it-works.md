@@ -271,6 +271,23 @@ gives all names, then all rates. Where a page goes back to a line it had left, i
 added under it ("[The tables of this page, row by row]", cells between " | ", an empty one kept). The plain text itself stays as it was. A page with a line
 or two typed over a scanned picture is read by OCR as well; without OCR the file is said to have a page that was not read.
 
+**PDF tables as records** (`pdfpage.py`, `pdftables.py`, `docrows.py`, index version 8). A PDF has only words with places and drawn lines. `pdfpage` finds every
+letter's place itself, also inside pictures made of text, on a turned page, letters drawn several times for boldness, and figures a browser's PDF gives only
+beside the drawing (`/ActualText`; without them "8.00" was read as ".00"). A letter no font names becomes "�", never another letter. `pdftables` makes
+of them tables (heading, records, total rows, notes) and fields ("Label: value", boxes of labels, an address under its name), and knows nothing of invoices or
+timesheets: only where things stand, what is a number, a day or words, and what adds up.
+
+- Kept in `doc_files`, `doc_tables`, `doc_rows` and `doc_fields`; the AI asks them with sql as `pdf_tables`, `pdf_records` and `pdf_fields`. Every record has its file, page
+  and line (`_src`, the same `s:` reference as a spreadsheet's row).
+- Each table is checked by arithmetic (`checked`): is one column the product of two others, do the rows add up to the written total. "Not settled" is told, nothing is put
+  right. What could not be told apart is in `note`.
+- A document saved twice (the same words) counts once. Equal lines of two documents both count.
+- `docrows.notes` tells the AI after a query which figures are not sure, which document number stands on two documents with different totals (a revised invoice), and
+  how many PDFs are not in these tables (scans). `docrows.find` shows the documents that hold a searched name, with their row.
+
+**What a result rests on** (`evidence.py`). Under every sql result: how many lines of how many files and emails, from when to when, the newest one, and whether they came in
+our own people's emails or in others'. Made by code from the rows' sources, or from the rows a total reads; nothing is said where it cannot be told.
+
 **The answer format** ("version 2"). The reply is the AI's own words, plus marker lines `[[table:NAME]]`,
 `[[chart:ID]]` and `[[file:ID]]`. The app draws each table, chart and file from the workspace at that spot. The AI
 never retypes data rows. The app adds one S.No column to every table itself. "Open full table" opens it alone in a window of its own

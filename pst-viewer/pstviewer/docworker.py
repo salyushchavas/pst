@@ -5,7 +5,8 @@ Each worker is `python -I -c BOOT <package folder> <memory GB>`. It reads one JS
 ({"path","ext","limit","pdf_pages","ocr_seconds"}) and answers with one JSON line of DocResult fields. A request
 {"op": "sheets", "path", "ext"} (every row of a spreadsheet, sheets.read) is answered with one {"tab": ...} line
 per sheet as it is read, then one {"end": {"status", "note"}} line, so the index builder holds one sheet at a
-time. A worker that takes longer than the deadline is killed together with its process group and replaced.
+time. A request {"op": "tables", "path"} (the tables and fields of a PDF, pdftables.read) is answered with one line.
+A worker that takes longer than the deadline is killed together with its process group and replaced.
 
 A file inside another that a reader can only open by name (a spreadsheet in a zip) is written for a moment to the
 worker's own private temporary folder (PSTV_DOC_TMP), which is removed when the worker is killed or replaced, so a
@@ -26,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import doctext, sheets
+from . import doctext, pdftables, sheets
 
 BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from pstviewer.docworker import main; main()"
 _SECRET_ENV = ("GROQ_API_KEY", "PSTV_ASK_CODE", "PSTV_ACCESS_CODE")
@@ -82,6 +83,9 @@ def main() -> None:
             if isinstance(req, dict) and req.get("op") == "sheets":
                 if _answer_sheets(req, stdout):
                     return
+                continue
+            if isinstance(req, dict) and req.get("op") == "tables":
+                _send(stdout, pdftables.to_json(pdftables.read(Path(req["path"]))))
                 continue
             limit = max(1, int(req["limit"]))
             result = doctext.extract(Path(req["path"]), str(req["ext"]), limit=limit, pdf_pages=int(req["pdf_pages"]),
@@ -282,6 +286,33 @@ class DocPool:
             return doctext.DocResult("failed", "", 0, False, "worker")
         self._idle.put(w)
         return _result(answer, limit)
+
+    def tables(self, path: Path, *, seconds: float) -> "pdftables.Book":
+        """The tables and fields of a PDF, read by a worker within `seconds`; one that runs out of time is killed and replaced."""
+        w = None if self._closed else self._borrow()
+        if w is not None and not self._closed and not w.alive():
+            w = self._replace(w)
+        if w is None or self._closed:
+            return pdftables.Book("failed", "closed" if self._closed else "no worker")
+        book, answered = pdftables.Book("failed", "worker"), False
+        try:
+            w.proc.stdin.write(json.dumps({"op": "tables", "path": str(path)}).encode("utf-8") + b"\n")
+            w.proc.stdin.flush()
+            answer = w.answers.get(timeout=max(1.0, float(seconds)))
+            answered = answer is not None
+            if answered:
+                book = pdftables.from_json(json.loads(answer))
+        except queue.Empty:
+            book = pdftables.Book("too_slow", "deadline")
+        except OSError:
+            pass
+        except (ValueError, KeyError, TypeError, IndexError):
+            book = pdftables.Book("failed", "answer")
+        if not answered:
+            w = self._replace(w)
+        if w is not None:
+            self._idle.put(w)
+        return book
 
     def sheets(self, path: Path, ext: str, on_tab: Callable[["sheets.Tab"], None], *,
                seconds: float) -> "sheets.Workbook":

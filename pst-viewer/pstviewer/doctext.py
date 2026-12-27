@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 
-from . import pdfrows
+from . import pdfpage, pdfrows
 from .htmlsafe import html_to_text
 from .textutil import clean_text
 
@@ -657,7 +657,10 @@ def _pdf(src: _Src, limit: int, pdf_pages: int, info: _Reading, ctx: _Ctx) -> st
             else:
                 if len(t.strip()) < OVER_SCAN_CHARS and _has_scan(reader.pages[i]) and _picture_share(reader.pages[i]) > OVER_SCAN_SHARE:
                     over.append(i)
-                if drawn.may_have_lost_rows():
+                placed = _letters_beside(reader.pages[i], t)
+                if placed:
+                    t = placed
+                elif drawn.may_have_lost_rows():
                     t = "\n\n".join(x for x in (t, _page_rows(reader.pages[i], t)) if x)
             parts.append(t)
             total += len(t)
@@ -683,6 +686,25 @@ def _pdf(src: _Src, limit: int, pdf_pages: int, info: _Reading, ctx: _Ctx) -> st
     if info.pages_read < total_pages:
         info.more = True
     return "\n\n".join(parts)
+
+
+def _letters_beside(page, plain: str) -> str:
+    """The page's text by place (pdfpage.py) where its plain text lacks letters: a page may give a drawn shape's letter only beside it
+    (/ActualText), or in the font file it carries. Without this a timesheet's "8.00" is read as ".00". "" where the plain text is whole."""
+    try:
+        if _NO_LETTER.search(plain) is None:
+            content = page.get_contents()
+            if content is None or b"ActualText" not in content.get_data():
+                return ""
+        text = pdfpage.text_of(pdfpage.read(page))
+    except MemoryError:
+        raise
+    except Exception:       # noqa: BLE001 - words that cannot be placed: the plain text stays
+        return ""
+    return text if sum(map(str.isalnum, text)) >= sum(map(str.isalnum, plain)) or _NO_LETTER.search(plain) else ""
+
+
+_NO_LETTER = re.compile("[\x00-\x08\x0e-\x1f]")
 
 
 def _page_rows(page, plain: str) -> str:

@@ -90,6 +90,8 @@ processor time (10.3 s against 7.6 s for 120 files); other files as before. Abou
 
 ## 6. The plan
 
+**State on 2026-12-27:** steps 1 and 2 are built and tested without the AI (index version 8); see the last section of [ask-progress.md](ask-progress.md). Step 4 is next.
+
 Each step stands alone, keeps the chat as it is, and is kept only if it makes nothing worse.
 
 1. **PDF tables into the same store as spreadsheets.** Then adding up, comparing and reading out a row work on invoices and timesheets too. Aimed at

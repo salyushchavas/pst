@@ -586,7 +586,26 @@ class AgentWork:
         """Where the rows come from, in the RESULT: a fact of a query with no email to cite was cited by the result's own name, or
         by an email that does not say it."""
         got = self.rows_from(name)
-        return "The rows come from " + ", ".join(f"#{i}" + (f" ({self.mask(f)[:80]})" if f else "") for i, f, _ in got) + "." if got else ""
+        pages = self._pages(name) if any(f.lower().endswith(".pdf") for _i, f, _d in got) else {}
+        return "The rows come from " + ", ".join(f"#{i}" + (f" ({self.mask(f)[:80]}{pages.get(f, '')})" if f else "") for i, f, _ in got) + "." if got else ""
+
+    def _pages(self, name: str) -> dict[str, str]:
+        """The pages of PDF files that a small result's rows stand on, by file name: ", page 2"."""
+        at: dict[str, set[int]] = {}
+        try:
+            for r in self.ws.iter_rows(name):
+                for x in r.src:
+                    if isinstance(x, str) and x.startswith("s:"):
+                        _s, blob, tab, *_ = x.split(":")
+                        at.setdefault(blob, set()).add(int(tab) + 1)
+            named = self.conn.execute("SELECT x.blob, x.filename FROM ix.att_text x JOIN ix.doc_files d ON d.blob = x.blob WHERE x.blob IN "
+                                      "(SELECT value FROM json_each(?))", (json.dumps(sorted(at)),)).fetchall()
+        except (sqlite3.Error, workspace.WorkspaceError, AttributeError, ValueError):
+            return {}
+        out: dict[str, set[int]] = {}
+        for blob, file in named:
+            out.setdefault(str(file or ""), set()).update(at[blob])
+        return {f: f", page{'s' if len(p) > 1 else ''} {', '.join(map(str, sorted(p)[:6]))}{'…' if len(p) > 6 else ''}" for f, p in out.items()}
 
     def _two_versions(self, name: str) -> str:
         """An APP NOTE when a query's rows are of files that share a name and came on different days: asked who owes more than 300

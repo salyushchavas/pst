@@ -23,7 +23,8 @@ Source refs (the documented provenance convention):
 - "e:<email id>" an email (any item of mail.db; the emails view's id);
 - "f:<file id>"  an attached file as a whole (file id = the attachment's content hash, attachments.blob);
 - "s:<file id>:<tab>:<table>:<row>" one spreadsheet row (tab = sheet position from 0, table = the sheet's table
-  number, row = the sheet's own row number; the sheet_rows view's file_id, tab, table_id, row_no).
+  number, row = the sheet's own row number; the sheet_rows view's file_id, tab, table_id, row_no). A PDF's row has the same
+  form: tab = its page from 0, row = the line on the page (the pdf_records view).
 SQL keeps evidence when the query keeps a column named `_src` (every dataset view and result set has one; several
 `_src` columns, as a join gives, are merged; src_union(_src) merges them over a GROUP BY). Without `_src`, a column
 named email_id gives "e:" refs, and file_id with tab, table_id and row_no gives "s:" refs (file_id alone, "f:").
@@ -61,7 +62,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from . import config, filerows, indexdb, prompts, textutil, values
+from . import config, docrows, evidence, filerows, indexdb, prompts, textutil, values
 from .mask import column_token, mask_row
 
 log = logging.getLogger("pstviewer.workspace")
@@ -1212,7 +1213,7 @@ _EACH_ROW = """WITH f AS (SELECT a.blob AS blob, min(i.date) AS newest FROM mail
                       FROM p JOIN ix.sheet_tabs b ON b.blob = p.blob AND b.tab = p.tab
                       LEFT JOIN ix.att_text x ON x.blob = p.blob"""
 
-# name -> (needs, columns with a short meaning, SQL). needs: "" (mail.db), "ix" (any index), "sheets" (v4 index).
+# name -> (needs, columns with a short meaning, SQL). needs: "" (mail.db), "ix" (any index), "sheets" (v4 index), "docs" (v8 index).
 DATASET_VIEWS: dict[str, tuple[str, str, str]] = {
     "emails": ("", "id, date (UTC ISO), day/month/year (user's time zone), sender_name, sender_email, to_text, "
                "cc_text, subject, folder, conversation, parent_id (the email it is attached to), n_attachments, "
@@ -1251,7 +1252,8 @@ DATASET_VIEWS: dict[str, tuple[str, str, str]] = {
                      f"""SELECT f.rowid AS id, f.fts AS terms, f.rank AS rank, 'e:' || f.rowid AS _src
                          FROM mail.fts f JOIN mail.items i ON i.id = f.rowid WHERE {_ELIGIBLE}"""),
     "files": ("ix", "file_id, name, type, status (ok|truncated|scanned|empty|locked|failed|...), chars, pages_read, "
-              "pages_total, note, text (extracted text; capped per file; spreadsheets: read sheet_rows instead)",
+              "pages_total, note, text (extracted text; capped per file; spreadsheets: read sheet_rows instead, a PDF's tables: "
+              "pdf_records)",
               """SELECT t.blob AS file_id, t.filename AS name, t.ext AS type, t.status AS status, t.chars AS chars,
                  t.pages_read AS pages_read, t.pages_total AS pages_total, t.note AS note, t.text AS text,
                  'f:' || t.blob AS _src FROM ix.att_text t"""),
@@ -1292,6 +1294,27 @@ DATASET_VIEWS: dict[str, tuple[str, str, str]] = {
     "file_records": ("sheets", "the same columns: every data row of each file as that file holds it, also rows a newer file "
                      "repeats. For one file, or one file against another (who is in April's and not in March's)",
                      _EACH_ROW),
+    "pdf_tables": ("docs", "file_id, file_name, page, table_id, header (JSON list), title, n_rows, note (what is not sure), "
+                   "checked (what arithmetic says: rows add up to the written total, or 'not settled'), file_date: the tables of PDF files",
+                   """SELECT t.blob AS file_id, x.filename AS file_name, t.tab + 1 AS page, t.seg AS table_id, t.header AS header, t.title AS title,
+                      t.n_rows AS n_rows, t.note AS note, t.checked AS checked, substr(d.first_at, 1, 10) AS file_date, 'f:' || t.blob AS _src
+                      FROM ix.doc_tables t JOIN ix.doc_files d ON d.blob = t.blob LEFT JOIN ix.att_text x ON x.blob = t.blob
+                      WHERE d.same_as IS NULL"""),
+    "pdf_records": ("docs", "file_id, file_name, page, table_id, row_no (the line on the page), cells, header, title, note, checked, file_date: "
+                    "each record of those tables, without totals. A document saved twice counts once; equal rows of two documents both count. "
+                    "Join pdf_fields on file_id for its number, date, customer",
+                    """SELECT r.blob AS file_id, x.filename AS file_name, r.tab + 1 AS page, r.seg AS table_id, r.row_no AS row_no, r.cells AS cells,
+                       t.header AS header, t.title AS title, t.note AS note, t.checked AS checked, substr(d.first_at, 1, 10) AS file_date,
+                       's:' || r.blob || ':' || r.tab || ':' || r.seg || ':' || r.row_no AS _src
+                       FROM ix.doc_rows r JOIN ix.doc_tables t ON t.blob = r.blob AND t.tab = r.tab AND t.seg = r.seg
+                       JOIN ix.doc_files d ON d.blob = r.blob LEFT JOIN ix.att_text x ON x.blob = r.blob
+                       WHERE r.role = 'data' AND d.same_as IS NULL"""),
+    "pdf_fields": ("docs", "file_id, file_name, page, line, label, value, file_date: what a PDF writes as 'Label: value' or in a labelled box, "
+                   "totals too. One thing has many labels ('Invoice #', 'Invoice no.'): GROUP BY lower(label) shows them",
+                   """SELECT f.blob AS file_id, x.filename AS file_name, f.tab + 1 AS page, f.line AS line, f.label AS label, f.value AS value,
+                      substr(d.first_at, 1, 10) AS file_date, 'f:' || f.blob AS _src
+                      FROM ix.doc_fields f JOIN ix.doc_files d ON d.blob = f.blob LEFT JOIN ix.att_text x ON x.blob = f.blob
+                      WHERE d.same_as IS NULL"""),
     "sheet_cells": ("sheets", "file_id, tab, sheet, table_id, row_no, role, col (from 1), column_name (its "
                     "header name), value: one row per non-empty cell",
                     """SELECT r.blob AS file_id, r.tab AS tab, b.name AS sheet, r.seg AS table_id, r.row_no AS row_no,
@@ -1376,15 +1399,23 @@ SQL_EXAMPLES = (
      "'Status') AS status, file_date, _src, row_number() OVER (PARTITION BY name_key(cell(cells, header, 'Name')) "
      "ORDER BY file_date DESC, row_no DESC) AS k FROM sheet_records) WHERE k = 1 AND name <> ''"),
 )
+# told only where the mailbox has PDF tables
+PDF_EXAMPLES = (
+    ("the lines of PDF invoices with each one's number",
+     "SELECT r.file_name, r.page, n.value AS number, cell(r.cells, r.header, 'Description') AS what, num(cell(r.cells, r.header, 'Amount')) AS amount, "
+     "r.checked, r._src FROM pdf_records r LEFT JOIN (SELECT file_id, min(value) AS value FROM pdf_fields WHERE label LIKE 'Invoice%no%' GROUP BY "
+     "file_id) n ON n.file_id = r.file_id WHERE cell(r.cells, r.header, 'Amount') <> ''"),
+)
 
 
 def available_views(conn: sqlite3.Connection) -> list[str]:
     """The dataset views a query connection has (it depends on the index: none, version 2, version 4)."""
     have_ix = indexdb.has_index(conn)
     have_sheets = have_ix and indexdb.has_sheets(conn)
+    have_docs = have_ix and indexdb.has_docs(conn)
     out = []
     for name, (needs, _cols, _sql) in DATASET_VIEWS.items():
-        if needs == "ix" and not have_ix or needs == "sheets" and not have_sheets:
+        if needs == "ix" and not have_ix or needs == "sheets" and not have_sheets or needs == "docs" and not have_docs:
             continue
         out.append(name)
     return out
@@ -1405,7 +1436,7 @@ def schema_text(views: Sequence[str] | None = None) -> str:
     lines.append("One SELECT or WITH statement; the whole output is saved as a new result.")
     if "file_records" in names:
         lines.append("Examples (put the tables' own column names; a file's number as a RESULT writes it, @1234, is its id): "
-                     + "; ".join(f"{what}: {sql}" for what, sql in SQL_EXAMPLES))
+                     + "; ".join(f"{what}: {sql}" for what, sql in (*SQL_EXAMPLES, *(PDF_EXAMPLES if "pdf_records" in names else ()))))
     return "\n".join(lines)
 
 
@@ -2326,6 +2357,8 @@ def _checked(make: Callable[..., str], conn: sqlite3.Connection, *query: str) ->
 
 def _sheet_notes(conn: sqlite3.Connection, query: str) -> list[str]:
     """The app's notes on a query over the spreadsheets (versions of a record, mixed periods, files not read)."""
+    if docrows.VIEWS.search(query) and not re.search(r"\b(?:sheet_\w+|file_records)\b", query, re.I):
+        return []                           # they speak of the spreadsheets' columns of that name
     out = []
     for make in (_versions_note, _periods_note, _filter_values_note, _unread_note):
         try:
@@ -2380,6 +2413,18 @@ ADDED_NOTE = ("The end of the RESULT says which sheets' rows were added up. A co
               "(read and read_file open many at once) and add those up.")
 
 
+def _rests_on(ws: "Workspace", conn: sqlite3.Connection, query: str, info: "ResultInfo") -> str:
+    """What the result rests on (evidence.py), from its rows' own sources, else from the rows the query reads."""
+    if not info.n_rows:
+        return ""
+    try:
+        refs = evidence.refs_of(ws.iter_rows(info.name)) if info.stats.get("rows_with_src") else evidence.refs_read(conn, query)
+        said = evidence.label(conn, refs, bool(re.search(r"\bcount\s*\(\s*(?!distinct\b)", filerows._bare(query), re.I)), "mail.")
+    except (sqlite3.Error, WorkspaceError):
+        return ""
+    return "\n" + said if said else ""
+
+
 def _added_up(conn: sqlite3.Connection, query: str) -> str:
     """The sheets whose rows a sum adds, each with a row of it: a total alone does not say what it is a total of (asked for
     one vendor's invoices, the AI added the Amount column of an incentive sheet, and said it was the invoices)."""
@@ -2387,17 +2432,20 @@ def _added_up(conn: sqlite3.Connection, query: str) -> str:
     m = re.match(r"\s*select\b(?P<cols>.*?)\bfrom\b(?P<rest>.*?)(?=\b(?:group\s+by|having|order\s+by|limit|window)\b|;|\Z)", flat,
                  re.I | re.S)
     if not m or filerows._SET.search(flat) or not re.search(r"\b(?:sum|total|avg)\b", m.group("cols"), re.I) or \
-            not re.search(r"\b(?:sheet_records|sheet_rows|file_records)\b", query[m.start("rest"):m.end("rest")], re.I):
+            not re.search(r"\b(?:sheet_records|sheet_rows|file_records|pdf_records)\b", query[m.start("rest"):m.end("rest")], re.I):
         return ""
     try:
-        rows = conn.execute("SELECT file_name, sheet, count(*), cells, header, sum(count(*)) OVER (), count(*) OVER () FROM "
-                            f"{query[m.start('rest'):m.end('rest')]} GROUP BY file_id, sheet ORDER BY 3 DESC, 1 LIMIT 6").fetchall()
+        pdf = re.search(r"\bpdf_records\b(?:\s+(?:as\s+)?(?!(?:where|join|left|inner|cross|on|group|order|limit|natural|using)\b)([a-z_]\w*))?",
+                        query[m.start("rest"):m.end("rest")], re.I)
+        at = f"{pdf.group(1) or 'pdf_records'}." if pdf else ""
+        rows = conn.execute(f"SELECT {at}file_name, {at}{'page' if pdf else 'sheet'}, count(*), {at}cells, {at}header, sum(count(*)) OVER (), "
+                            f"count(*) OVER () FROM {query[m.start('rest'):m.end('rest')]} GROUP BY {at}file_id, 2 ORDER BY 3 DESC, 1 LIMIT 6").fetchall()
         lines = []
         for file, tab, n, cells, header, _all, _sheets in rows:
             names, vals = json.loads(header or "[]"), json.loads(cells or "[]")
             row = "; ".join(f"{names[k] if k < len(names) and names[k] else f'Column {k + 1}'}: {str(v)[:40]}"
                             for k, v in enumerate(vals) if str(v or "").strip())
-            lines.append(f"- {str(file or '')[:80]}, sheet {str(tab or '')[:40]}: {n:,} row{'' if n == 1 else 's'}, such as {row[:360]}")
+            lines.append(f"- {str(file or '')[:80]}, {'page' if pdf else 'sheet'} {str(tab or '')[:40]}: {n:,} row{'' if n == 1 else 's'}, such as {row[:360]}")
     except (sqlite3.Error, ValueError, TypeError):
         return ""                       # joined to another table, or written another way: said by nothing
     if not rows:
@@ -2921,11 +2969,11 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
         guard.deadline = clock.deadline = max(guard.deadline, time.monotonic() + NOTES_SECONDS)
         added = _added_up(conn, query) if info.n_rows else ""
         text = hide(_ai_text(info, preview, summaries, took, prov, capped) + _repeat_warning(conn, query) +
-                    _column_hint(conn, query) + added)
+                    _column_hint(conn, query) + added + _rests_on(ws, conn, query, info))
         notes = [hide(n) for n in [whole, *(_checked(make, conn, *what) if info.n_rows else "" for make, *what in (
             (_summed_note, query), (_text_math_note, query), (_twice_joined_note, query), (_names_put_together_note, query),
-            (_each_period_note, written, query))), *_sheet_notes(conn, query),
-                                   _empty_note(conn, query, info), ADDED_NOTE if added else "",
+            (_each_period_note, written, query), (docrows.notes, query))), *_sheet_notes(conn, query),
+                                   _empty_note(conn, query, info), ADDED_NOTE if added else "", evidence.TWO_SETS if evidence.MIXED in text else "",
                                    NOTES_CUT if guard.timed_out or guard.stopped else ""] if n]
         log.info("workspace %s: sql saved result %d (%d rows) in %.2f s", ws.chat_id[:6], info.id, info.n_rows, took)
         return SqlResult(ok=True, text=text, info=info, columns=list(info.columns), preview=preview,

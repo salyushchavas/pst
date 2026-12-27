@@ -20,7 +20,7 @@ dependencies = [
     "compressed-rtf>=1.0.6,<2",
     "lark>=1.1,<2",
     "RTFDE>=0.1.2,<0.2",
-    "pypdf>=7.3,<8",
+    "pypdf>=7.3.1,<7.4",
     "xlrd>=2.0.1,<3",
 ]
 

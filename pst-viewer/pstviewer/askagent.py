@@ -28,7 +28,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Callable
 
-from . import askbrief, askwork, classify, closest, config, doctext, funnel, indexdb, llm, mails, prompts, rowfind, search, sheetdates, textutil, units, values
+from . import askbrief, askwork, classify, closest, config, docrows, doctext, funnel, indexdb, llm, mails, prompts, rowfind, search, sheetdates, textutil, units, values
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
 from .files import _EXTS as _FILE_EXTS
 from .llm import estimate_tokens
@@ -240,7 +240,7 @@ RESULT. When you can answer, reply with the answer as text (no function). Never 
 the numbers after # (emails) or @ (attachments).
 
 Tools (you decide which, in any order, as the request needs):
-- Find and read: search (the best matches, and spreadsheet rows that hold the words), by_date, list_emails, count,
+- Find and read: search (the best matches, and sheet rows and PDFs with the words), by_date, list_emails, count,
   read, thread, files, read_file. read_all reads every email a query finds (with its attachments) for one
   instruction and returns notes: summaries, timelines, reasoning over everything in scope. read and read_file open
   many at once: give every id you need in one call, never one a step, and only one of the two when it shows the value.
@@ -260,7 +260,7 @@ Tools (you decide which, in any order, as the request needs):
   party, amount and currency: read them all in one call when they are few, else collect with match_on that number;
   then add with sql. One sent again, forwarded or chased is still one; of a corrected one the newest version counts; a
   credit is taken off; two currencies are two totals. The user is told how many it adds, and any with no amount or that
-  could not be read. A sheet's Amount column is about what that sheet lists: never take it for the documents.
+  could not be read.
 - Two files, sheets or lists against each other (who is new, who is gone, what changed): compare, with their two
   @ids (files finds them), never a query of your own.
 - Every record of a kind, in full (all X, every X with these fields, a list or sheet of them): collect, once,
@@ -268,7 +268,8 @@ Tools (you decide which, in any order, as the request needs):
   once), even when you have already found the files. what keeps the user's condition in their words ("a customer
   who paid", never only "payment record"). It reads every
   table of every file and layout and every matching email, and says what it read; sql over the few files you
-  found misses the same records in other files and layouts. Then sql, chart or make_file work on its result.
+  found misses the same records in other files and layouts. Give query its proofs too, with OR
+  (got a job: offer, start date, invoice). Then sql, chart or make_file work on its result.
 - Keep every record the question asks for: never filter by a status, type, category or date the user did not
   name. A word of the question ("active", "paid", "closed") keeps every row whose value may mean it: when the
   data has several such values, keep them all and say which values there are and how many rows each has. What you do
@@ -553,6 +554,11 @@ def head(question: str, today: date, owner: str, stats: dict, earlier: str = "",
         # in other words is still found
         lines += ["Spreadsheet tables (largest first; untrusted names from the dataset):", "<<<",
                   prompts.fenced_text(catalog, len(catalog) + 1), ">>>"]
+    if views.strip() and str(stats.get("pdf_tables") or "").strip():
+        lines += ["Tables and labelled fields of PDF files, read and checked by the app's code, each with its page. For a list, "
+                  "a count or a total of such documents start with sql over pdf_records and pdf_fields, and read only what they do not hold "
+                  "(untrusted names from the dataset):", "<<<",
+                  prompts.fenced_text(str(stats["pdf_tables"]), 1200), ">>>"]
     if "tz_min" in stats:
         lines.append(f"Dates and times are the user's own ({_zone(stats['tz_min'])}).")
     if earlier:
@@ -1282,6 +1288,8 @@ class Mailbox:
             f, t, r = self.conn.execute("SELECT COUNT(DISTINCT blob), COUNT(*), COALESCE(SUM(n_rows), 0) "
                                         "FROM ix.sheet_tables").fetchone()
             out.update(n_sheet_files=int(f or 0), n_sheet_tables=int(t or 0), n_sheet_rows=int(r or 0))
+            if indexdb.has_docs(self.conn):
+                out["pdf_tables"] = docrows.catalog(self.conn, prompts._plain)
         except sqlite3.Error:
             pass
         return out
@@ -2033,7 +2041,7 @@ class Mailbox:
         self._in_attachments_only(query, parsed)
         if not total:
             gone = self._nowhere(_words_of(query))
-            near = "\n".join(x for x in (self._closest(query), self._sheet_rows(query) if page == 1 else "") if x)
+            near = "\n".join(x for x in (self._closest(query), self._sheet_rows(query) if page == 1 else "", self._pdf_rows(query) if page == 1 else "") if x)
             if gone:
                 self.app.append(gone)
             elif not near or _required_terms(query) == 1:   # one word: its other forms are searched with OR too
@@ -2113,8 +2121,8 @@ class Mailbox:
                                 "enough: list_emails with these words gives every subject of all of them in one step.")
             text += self._best_of(parsed, plain, pargs, cols, ids, newest=True)
         near = self._closest(query, tuple(ids), FEW + 2) if few else ""
-        held = self._sheet_rows(query) if page == 1 and words and not brief else ""
-        return self._mark("\n".join(x for x in (text, near, held, note) if x))
+        held = [self._sheet_rows(query), self._pdf_rows(query)] if page == 1 and words and not brief else []
+        return self._mark("\n".join(x for x in (text, near, *held, note) if x))
 
     def _dated_lines(self, rows, parsed=None, chars: int = 260) -> tuple[list[str], list[str]]:
         """Emails in date order, one line each: who, what about, and what the email says itself, without the thread it carries, its
@@ -2284,6 +2292,31 @@ class Mailbox:
                           "row that holds most of what was asked first)" +
                           (f"; none of them holds {', '.join(lacks[:6])}" if lacks else "") + ":",
                           *rowfind.lines(found, self.mask, self._when), *differ])
+
+    def _pdf_rows(self, query: str) -> str:
+        """The PDF documents that hold the query's words, with the row that does and what the document says once (docrows): an invoice's hours
+        and rate or a timesheet's days, which a search of emails only names as an attachment."""
+        if self.size.steps <= _FREE_STEPS or not self.has_ix or not indexdb.has_docs(self.conn):
+            return ""
+        said = [m.group(3) if m.group(3) is not None else m.group(4) or "" for m in _TERM.finditer(
+            search.fitted_query(_plain_query(query, self.named))) if not m.group(1) and not m.group(2)]
+        words = [t for x in said if x != "OR" for t in closest.tokens(x)]
+        if not self._named_in(words):
+            return ""
+        try:
+            found = docrows.find(self.conn, words)
+        except sqlite3.Error as e:
+            log.info("PDF rows not looked for (%s)", type(e).__name__)
+            return ""
+        if not found:
+            return ""
+        self.ids.update(d.item for d in found)
+        self.atts.update(d.att for d in found)
+        if any(d.unsure for d in found):
+            self.app.append("A PDF row marked NOT SURE could not be read for certain: open the file before you give its figures, and if they stay "
+                            "unclear tell the user so.")
+        return ("PDF documents that hold it (the newest of each kind; the rows as the app read them from the page; cite the email, and say the page "
+                "where it helps):\n" + docrows.shown(found, self.mask))
 
     def _snippets(self, rows, parsed) -> list[str]:
         """What each row shows of its email: the first LONG_ROWS around every word of the query, the rest around one."""
@@ -3505,6 +3538,8 @@ class Mailbox:
                 return ""               # "everyone at Northwind": the name of many records, a list indeed
             if not held:
                 held = self.search(query)       # a person of a form or an email, in no list's row
+            elif pdf := self._pdf_rows(query):
+                held += "\n" + pdf
         except (sqlite3.Error, search.SearchError):
             return ""
         self.app.append("collect was not run: it is for a list of many records. The question names one, and this RESULT "
