@@ -1804,6 +1804,8 @@ It mended 3 and broke 7; the rule asked for at least four more mended than broke
 
 ## Finding what is said in other words (28 December, $0 of AI)
 
+> **Put right after the paid run below:** the AI never wrote the other wordings this section counts on, so that part is out of the app again. Without it the first search shows **107** of 213 needed emails on the held-out half (not 115) and **78** of 199 on the dev half (not 101), against 74 and 54 before.
+
 **Everything below measures the search: do the emails an answer needs reach the AI. It is not accuracy.** The real AI has not been asked since the change. In 16 of 22 answers read earlier that were not right, finding the evidence was not what had failed, so more found does not mean as many more right.
 
 **First, the step before (PDF tables, sums, evidence line), checked again:** 393 tests of it pass, the offline evaluation 19 of 19.
@@ -1870,3 +1872,28 @@ Four new mailboxes by two authors who saw neither the product nor each other's w
 **Read by hand** against the truth, whole answers, both sides mixed and without their origin: right, partly, wrong. Partly is not right.
 
 **The rule.** The list stays on when it mends more questions than it breaks (right on one side and not on the other). Otherwise it goes off. About 18 pairs fit into the money: enough to see a large effect or harm, not a small one.
+
+### What came out ($0.4587 in all, trials included): it stays on, on thin evidence
+
+Nine questions drawn; eight have both answers, in one the side without the list reached the most a question may cost.
+
+| 8 questions, whole answers read by hand, sides hidden | Right | Partly | Wrong |
+|---|---|---|---|
+| with the list | 3 | 1 | 4 |
+| without it | 2 | 1 | 5 |
+
+It mended one and broke none. By the rule it stays on. One question is no proof: chance does that easily.
+
+**The new mailboxes are much harder than the old ones** (39 of 48 right there): nobody in them uses the question's words. Three of eight is the honest figure for such questions, and a small one.
+
+**Why the four answers with the list are wrong** (needed emails, and when the AI first had them on its screen):
+
+- **Three had the deciding email in front of them after the first search and did not open it.** A sum of four months whose refund stood in a fifth email; a party moved twice, answered with the first date from the invitation; a price from the customer list although the email with the new price band was shown.
+- One never found it: "windows" and "off the floor" in the question, "sills" in the email.
+- The partly right one, a list of who left, named three of seven: the AI searched four words and stopped. It did not use `collect`, which reads every email.
+
+**The AI does not write other wordings.** It was given a field for them: 0 of 8 searches used it. As a field it must fill: an empty list. As a text it must fill: the same words turned round ("recalled; recall batch; recall batch number"), and 11 of 42 needed emails instead of 10. The free test could not show this, for its searches were written by another model. The field is gone; what is left finds nearly as much with a fifth less text.
+
+**What follows for the work:** the next gain is not in finding more. It is that an email which is on the screen and bears on the answer gets opened before the answer, above all a later one, and that a question for everybody goes to `collect`. Both can be built and tried without cost on saved runs first.
+
+47 one-message tasks and the eight chats of the new held-out set are still unseen.

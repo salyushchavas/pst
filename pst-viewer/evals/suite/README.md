@@ -35,13 +35,13 @@ in other words? Two authors wrote them, each without seeing the product or the o
 
 Their tasks are `tasks_words_a_*.json` and `tasks_words_b_*.json` (56 dev, 64 held out). A task has beside the usual keys `needs` (`wording`, `status`: offered, agreed,
 cancelled or changed; `hops`: from one email or file to the next; `list`, `total`, `talk`, `absent`), a turn has `mails`: the emails, `[when, subject]`, that a right answer
-rests on. **The held-out ones are held out like the others.** The real AI has not been asked any of them.
+rests on. **The held-out ones are held out like the others.** Nine of them were asked on 28 December 2026 (`seen.txt`).
 
 ## Is the evidence found at all? (`retrieval.py`, free)
 
     PYTHONPATH=.:tests .venv/bin/python evals/suite/retrieval.py dev       # or heldout: sums only
 
-How many of the needed emails the first search shows, with the other wordings and without. The searches (`searches_words_*.json`) come from a small model that saw
+How many of the needed emails the first search shows, with the list *Said in other words* and without. The searches (`searches_words_*.json`) come from a small model that saw
 only the questions; the real one writes its own. **This is no accuracy**: in most of the not-right answers read so far, finding the evidence was not what had failed.
 
 ## How the truth was set

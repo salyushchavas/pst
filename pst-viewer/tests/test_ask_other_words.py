@@ -58,28 +58,16 @@ def _id(conn, subject, like="%"):
     return conn.execute("SELECT id FROM items WHERE subject = ? AND body_text LIKE ? ORDER BY id", (subject, like)).fetchone()[0]
 
 
-def test_the_other_wordings_bring_what_the_query_does_not_hold(conn):
-    out = _run(_box(conn, "who got a project?"), step="search", query="project confirmed", also=["awarded the contract", "work order signed"])
-    assert f"#{_id(conn, 'Good news')} " in _other(out) and f"#{_id(conn, 'Work order')} " in _other(out)
-
-
 def test_they_are_never_counted_as_matches(conn):
-    box = _box(conn, "who got a project?")
-    out, plain = _run(box, step="search", query="work order", also=["awarded the contract"]), _run(_box(conn, ""), step="search", query="work order")
+    box = _box(conn, "were we awarded the contract?")
+    out, plain = _run(box, step="search", query="work order"), _run(_box(conn, ""), step="search", query="work order")
     assert out.partition(HEAD)[0].split("\n")[0] == plain.partition(HEAD)[0].split("\n")[0] and "2 emails" in plain.split("\n")[0]
     assert f"#{_id(conn, 'Good news')} " in _other(out) and "never count the rest" in " ".join(box.app)
     assert HEAD not in _run(_box(conn, "how many projects?"), step="count", query="warehouse")
 
 
-def test_the_days_of_the_search_hold_for_its_other_wordings(conn):
-    old = f"#{_id(conn, 'Old award')} "
-    box = _box(conn, "")
-    assert old not in _run(box, step="search", query="project after:2024-01-01", also=["awarded the contract"])
-    assert old in _run(_box(conn, ""), step="search", query="project", also=["awarded the contract"])
-
-
 def test_one_notice_sent_twice_takes_one_place(conn):
-    other = _other(_run(_box(conn, ""), step="search", query="project", also=["work order warehouse"]))
+    other = _other(_run(_box(conn, "is there a work order for the warehouse?"), step="search", query="zebra"))
     assert other.count("Subject: Work order") == 1
 
 
@@ -95,7 +83,7 @@ def test_a_person_is_found_by_the_family_name_alone(conn):
 
 
 def test_an_identity_number_is_no_name_of_a_thing(conn):
-    out = _run(_box(conn, "what is on the scan?"), step="search", query="zebra", also=["scan page two"])
+    out = _run(_box(conn, "what is on the scan, page two?"), step="search", query="zebra")
     assert "Subject: Scan" in _other(out) and PASSPORT not in out and "[names" not in out
     assert not _box(conn, "")._linked("scan page two", [_id(conn, "Scan")], set())
 
@@ -116,21 +104,19 @@ def test_a_message_that_names_nobody_is_looked_for_with_what_the_chat_is_about(c
 
 
 def test_it_can_be_switched_off_and_a_free_plan_is_as_it_was(conn, monkeypatch):
-    step = {"step": "search", "query": "project", "also": ["awarded the contract"]}
-    assert HEAD not in _run(_box(conn, "who got a project?", paid=False), **step)
+    step = {"step": "search", "query": "zebra"}
+    assert HEAD not in _run(_box(conn, "were we awarded the contract?", paid=False), **step)
     monkeypatch.setattr(config, "ASK_OTHER_WORDS", False)
-    assert HEAD not in _run(_box(conn, "who got a project?"), **step)
+    assert HEAD not in _run(_box(conn, "were we awarded the contract?"), **step)
 
 
-def test_the_list_stays_short(conn):
-    box = _box(conn, "does the ferry leave the pier in the morning when the wind is strong?")
-    other = _other(_run(box, step="search", query="zebra", also=["ferry crossing morning", "ferry timetable", "pier wind"]))
-    assert other.count("Subject: Ferry") >= 8 and len(other) <= askagent.OTHER_ROOM
-
-
-@pytest.mark.parametrize("given,kept", [(None, []), ("awarded", ["awarded"]), (["Awarded", "awarded", 7, "", "project"], ["Awarded", "awarded"]), (list("abcdefgh"), list("abcde"))])
-def test_what_the_ai_may_write_as_other_wordings(given, kept):
-    assert askagent._wordings(given, "project") == kept
+def test_the_list_stays_short(conn, monkeypatch):
+    said = "does the ferry leave the pier in the morning when the wind is strong?"
+    whole = _other(_run(_box(conn, said), step="search", query="zebra"))
+    monkeypatch.setattr(askagent, "OTHER_ROOM", 1_800)
+    short = _other(_run(_box(conn, said), step="search", query="zebra"))
+    assert whole.count("Subject: Ferry") >= 5 and 1_800 < len(whole) <= 5_000
+    assert short.count("Subject: Ferry") >= 2 and len(short) <= 1_800
 
 
 def test_a_sentence_is_looked_for_by_its_telling_words(conn):
@@ -138,11 +124,3 @@ def test_a_sentence_is_looked_for_by_its_telling_words(conn):
     said = lambda text: [p.said for p in closest.sentence_parts(text, words)]           # noqa: E731
     assert said("is the contract of the warehouse on the list?") == ["contract", "warehouse", "list"]
     assert "IT".lower() in [s.lower() for s in said("did IT sign the contract?")] and said("did it sign?") == ["sign"]
-
-
-def test_switched_off_the_ai_is_not_asked_for_other_wordings(monkeypatch):
-    size = askagent.sizes(True, 250_000, 8_000)
-    asked = lambda: [f["function"]["name"] for f in askagent.functions(size) if "also" in f["function"]["parameters"]["properties"]]      # noqa: E731
-    assert asked() == ["search", "list_emails"]
-    monkeypatch.setattr(config, "ASK_OTHER_WORDS", False)
-    assert asked() == []

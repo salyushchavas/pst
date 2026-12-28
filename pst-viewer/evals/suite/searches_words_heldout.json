@@ -1,90 +1,266 @@
 {
-"wb001.0": {"query": "has:resume is:sent", "also": ["candidate submitted", "CV sent to client", "profile shared", "not placed", "sent over candidate"]},
-"wb002.0": {"query": "is:received (complaint OR complained OR \"not happy\") year:2025", "also": ["unhappy with service", "formal complaint", "dissatisfied", "issue with our service", "not pleased"]},
-"wb003.0": {"query": "(vacation OR holiday OR \"annual leave\") after:2025-06-01 before:2025-09-01", "also": ["out of office", "away on leave", "OOO", "on holiday", "leave dates"]},
-"wb004.0": {"query": "drummond (compensation OR \"cancellation fee\" OR \"kill fee\" OR settlement) sidony", "also": ["kill fee", "cancellation charge", "termination fee", "paid us for cancelling", "compensation"]},
-"wb005.0": {"query": "lorcan tamarind (offer OR placement OR withdrawn OR rejected)", "also": ["offer withdrawn", "didn't go ahead", "pulled out", "placement cancelled", "not taking it"]},
-"wb006.0": {"query": "insurance (premium OR renewal OR increase) after:2025-01-01", "also": ["insurance renewal", "premium increase", "policy quote", "insurance costs next year", "cover renewal"]},
-"wb007.0": {"query": "harrowmere cosmo (rate OR \"per hour\" OR \"hourly rate\")", "also": ["hourly rate", "day rate", "rate card", "pay rate", "charge"]},
-"wb008.0": {"query": "merletta (notice OR \"notice period\")", "also": ["notice", "leaving date", "resign", "handover", "give notice"]},
-"wb009.0": {"query": "rafferty (\"on site\" OR site) (contact OR manager OR \"in charge\") phone", "also": ["site contact", "site manager", "person in charge", "on-site lead", "phone number"]},
-"wb010.0": {"query": "lumley isolde (rate OR \"per hour\" OR hourly)", "also": ["hourly rate", "bill rate", "pay rate", "day rate", "charge"]},
-"wb011.0": {"query": "isolde (hours OR timesheet OR timesheets)", "also": ["time sheet", "hours worked", "hours logged", "timesheet total", "weeks"]},
-"wb012.0": {"query": "billie (accommodation OR hotel OR lodging OR rent) after:2025-05-01 before:2025-09-01", "also": ["hotel", "lodging", "housing", "stay", "room booking"]},
-"wb013.0": {"query": "\"tax audit\" OR \"tax inspection\" OR HMRC", "also": ["HMRC visit", "tax investigation", "revenue check", "inspection", "tax review"]},
-"wb013.1": {"query": "\"tax audit\" (findings OR outcome OR result OR found)", "also": ["audit outcome", "audit result", "findings", "conclusion", "inspector report"]},
-"wb013.2": {"query": "\"tax audit\" (fee OR invoice OR cost OR charge OR penalty)", "also": ["audit fee", "how much", "invoice", "penalty", "bill"]},
-"wb013.3": {"query": "\"background check\" dulcie", "also": ["DBS", "vetting", "screening check", "reference check", "clearance"]},
-"wb014.0": {"query": "corvane billie (rate OR \"per hour\")", "also": ["hourly rate", "bill rate", "pay rate", "day rate", "charge"]},
-"wb014.1": {"query": "corvane (offer OR proposed OR \"wanted to pay\" OR rate)", "also": ["original rate", "initial offer", "opening rate", "first offer", "counter offer"]},
-"wb014.2": {"query": "barnaby corvane (rejected OR declined OR \"not want\")", "also": ["turned down", "not interested", "rejected candidate", "passed on", "didn't want him"]},
-"wb014.3": {"query": "\"fire drill\" building", "also": ["evacuation", "fire evacuation", "fire alarm test", "drill", "fire practice"]},
-"wb015.0": {"query": "emrys (counter OR offer OR raise OR salary OR stay)", "also": ["retention offer", "pay rise", "counter offer", "boss offered", "stayed on"]},
-"wb016.0": {"query": "tamarind caspian (rate OR \"per hour\" OR hourly)", "also": ["hourly rate", "pay rate", "bill rate", "day rate", "charge"]},
-"wb017.0": {"query": "quote year:2025 (lost OR declined OR \"not proceeding\" OR cancelled)", "also": ["quote rejected", "didn't go ahead", "lost bid", "no response", "dropped"]},
-"wb018.0": {"query": "(deposit OR \"advance payment\" OR \"payment on account\" OR retainer) year:2025", "also": ["deposit paid", "upfront payment", "advance", "down payment", "retainer"]},
-"wb019.0": {"query": "nordhall (prohibited OR forbidden OR \"not allowed\" OR restrictions OR banned)", "also": ["restrictions", "venue rules", "banned items", "prohibited items", "rules"]},
-"wb020.0": {"query": "choir (declined OR decline OR \"turn down\" OR \"not interested\" OR rejected)", "also": ["turned down", "said no", "declined our offer", "rejected", "reason"]},
-"wb021.0": {"query": "nordhall (penalty OR overrun OR overtime OR \"extra charge\" OR \"over time\")", "also": ["overrun fee", "late fee", "overstay", "extra hours charge", "penalty"]},
-"wb022.0": {"query": "halewood anniversary (party OR event) (date OR rescheduled OR moved OR changed)", "also": ["rescheduled", "moved to", "new date", "postponed", "anniversary party"]},
-"wb023.0": {"query": "orsolo (launch OR unveil OR reveal OR presentation)", "also": ["car launch", "unveiling", "new model", "showroom", "event venue"]},
-"wb024.0": {"query": "ilkay (colour OR color OR finish OR paint)", "also": ["colour choice", "paint", "finish", "chosen", "shade"]},
-"wb025.0": {"query": "ilkay (unload OR unloading OR \"load in\" OR access) hall", "also": ["load-in", "access hours", "unloading times", "finish time", "hall hours"]},
-"wb026.0": {"query": "\"heart congress\" (van OR vehicle OR \"number plate\" OR registration)", "also": ["registration", "reg number", "plate", "vehicle reg", "van hire"]},
-"wb027.0": {"query": "grubbe (wood OR timber) (refund OR refunded OR \"credit note\" OR credit) year:2025", "also": ["timber", "credit note", "rebate", "refund", "lumber"]},
-"wb028.0": {"query": "\"jazz weekend\" (invoice OR total OR quote OR additional OR extra OR variation)", "also": ["variation", "change order", "add-on", "extra charges", "final invoice"]},
-"wb029.0": {"query": "orsolo turntable (width OR wide OR dimensions OR size OR measurements)", "also": ["measurements", "dimensions", "size", "diameter", "turntable specs"]},
-"wb029.1": {"query": "orsolo turntable (invoice OR paid OR payment OR fee OR price)", "also": ["how much", "invoice", "payment received", "cost", "price"]},
-"wb029.2": {"query": "scratch floor (repair OR fee OR charge OR invoice OR damage)", "also": ["floor damage", "scuff", "damage charge", "floor repair", "scratch"]},
-"wb029.3": {"query": "\"van 3\" (MOT OR inspection OR due)", "also": ["MOT", "service due", "inspection date", "annual check", "roadworthy"]},
-"wb030.0": {"query": "bramblewick stand (metres OR m2 OR size OR \"square metres\")", "also": ["footprint", "stand size", "floor space", "dimensions", "booking"]},
-"wb030.1": {"query": "bramblewick (quote OR quotation OR estimate OR price)", "also": ["estimate", "price", "cost", "proposal", "how much"]},
-"wb030.2": {"query": "bramblewick (confirmed OR approved OR accepted OR agreed OR yes)", "also": ["agreed", "go ahead", "booking confirmed", "sign off", "approved"]},
-"wb030.3": {"query": "bramblewick (paid OR payment OR invoice OR \"payment received\") year:2025", "also": ["settled", "paid up", "payment received", "receipt", "cleared"]},
-"wb031.0": {"query": "\"jazz weekend\" (visitors OR attendance OR attendees OR footfall)", "also": ["footfall", "headcount", "numbers", "turnout", "crowd"]},
-"wb032.0": {"query": "\"vesper\" pine (award OR \"best stand\" OR won OR winner)", "also": ["prize", "winner", "trophy", "stand award", "shortlisted"]},
-"we001.0": {"query": "windows (sill OR cill OR \"from the floor\" OR height) (care OR \"old people's\")", "also": ["window sill height", "cill height", "sill level", "floor level", "elderly home"]},
-"we002.0": {"query": "library (refused OR rejected OR declined OR \"turned down\") council (reason OR because)", "also": ["planning refusal", "refused", "rejection", "decision notice", "reasons"]},
-"we003.0": {"query": "cinema (decision OR \"committee date\" OR result OR outcome OR shortlist)", "also": ["decision date", "results", "committee", "we've won", "shortlist"]},
-"we004.0": {"query": "observatory (\"project lead\" OR lead OR handover OR \"taking over\" OR \"now run by\")", "also": ["project manager", "handed over", "new lead", "takes over", "in charge"]},
-"we005.0": {"query": "library \"ground floor\" (plan OR drawing OR layout) (latest OR final OR revision OR rev OR issued)", "also": ["revision", "latest drawing", "approved plan", "rev C", "issued for construction"]},
-"we006.0": {"query": "\"rowing club\" (noise OR \"working hours\" OR \"construction hours\" OR hours) (until OR till OR \"up to\")", "also": ["working hours", "noisy work", "build hours", "site hours", "permitted hours"]},
-"we007.0": {"query": "bricks (cost OR price OR quote OR quoted OR rate) \"care home\"", "also": ["brick price", "masonry", "brick supplier", "cost", "quote"]},
-"we008.0": {"query": "(lost OR unsuccessful OR \"not successful\" OR \"turned down\") year:2025", "also": ["bid lost", "unsuccessful tender", "didn't win", "not shortlisted", "rejected"]},
-"we009.0": {"query": "(\"planning permission\" OR \"permission granted\" OR \"appeal allowed\" OR approved) (council OR appeal OR \"town hall\")", "also": ["consent", "green light", "approved", "planning consent", "appeal won"]},
-"we010.0": {"query": "(\"extra work\" OR variation OR \"additional work\" OR add-on) (phone OR verbal OR \"over the phone\") (agreed OR approved OR okayed)", "also": ["verbal approval", "phoned approval", "variation", "extra", "change request"]},
-"we011.0": {"query": "aldersey (paid OR payment OR payments OR invoice OR received)", "also": ["payments received", "total paid", "settled", "receipts", "balance"]},
-"we012.0": {"query": "nerys (mileage OR \"own car\" OR \"car allowance\") year:2025 before:2025-10-01", "also": ["mileage", "car allowance", "travel expenses", "private car", "milage"]},
-"we013.0": {"query": "(\"twelve houses\" OR \"12 houses\") after:2025-01-01", "also": ["12 houses", "housing scheme", "status", "project", "still going"]},
-"we013.1": {"query": "(\"twelve houses\" OR \"12 houses\") (paused OR stopped OR halted OR cancelled OR suspended)", "also": ["on hold", "stopped", "pulled out", "suspended", "why"]},
-"we013.2": {"query": "(\"twelve houses\" OR \"12 houses\") (invoice OR final OR fee OR billed OR billing)", "also": ["final invoice", "total fee", "fees", "closing bill", "amount billed"]},
-"we013.3": {"query": "marlpit (contact OR \"project manager\" OR \"point of contact\" OR lead)", "also": ["client contact", "who runs", "handover", "owner", "who to speak"]},
-"we014.0": {"query": "library (cheapest OR lowest OR \"lowest tender\" OR \"best price\") (contractor OR builder OR tender)", "also": ["lowest tender", "best price", "cheapest builder", "tender", "lowest bid"]},
-"we014.1": {"query": "rooksby library", "also": ["rooksby", "lowest tender", "cheapest", "tender", "bid"]},
-"we014.2": {"query": "rooksby (\"start date\" OR start OR mobilise OR available OR \"could start\")", "also": ["mobilisation", "availability", "when can they begin", "programme", "start on site"]},
-"we014.3": {"query": "ambrose (holiday OR leave OR \"out of office\" OR cover)", "also": ["annual leave", "OOO", "covering for", "away", "cover"]},
-"we015.0": {"query": "regal (seats OR seating OR capacity OR \"seating capacity\")", "also": ["capacity", "seats", "seating plan", "auditorium", "covers"]},
-"we016.0": {"query": "hexley gym (fee OR price OR quote OR asked OR request)", "also": ["fee", "budget", "quoted", "price", "estimate"]},
-"we017.0": {"query": "brindle (\"door code\" OR \"gate code\" OR \"entry code\" OR \"access code\" OR keypad)", "also": ["gate code", "access code", "keypad", "entry code", "pin"]},
-"we018.0": {"query": "mossend vaccines (problem OR complaint OR defect OR expired OR spoiled OR recall)", "also": ["faulty", "expired", "recalled", "bad batch", "out of date"]},
-"we019.0": {"query": "forklift (repair OR repaired OR fixed OR fix OR service OR \"back on\")", "also": ["repair date", "engineer", "broken forklift", "back in use", "mended"]},
-"we020.0": {"query": "mossend (\"payment terms\" OR \"credit terms\" OR \"days to pay\" OR \"pay within\") after:2025-01-01", "also": ["credit period", "payment days", "invoice terms", "extended terms", "payment window"]},
-"we021.0": {"query": "petrichor (\"price increase\" OR \"price rise\" OR \"new price\" OR increase) (from OR effective)", "also": ["price rise", "going up", "new prices", "effective date", "dearer"]},
-"we022.0": {"query": "stonecrop gloves (price OR \"per box\" OR cost OR rate)", "also": ["box price", "unit price", "current price", "pricelist", "cost"]},
-"we023.0": {"query": "willowbank (driver OR delivery OR delivers OR driving)", "also": ["driver", "delivery run", "van driver", "who delivers", "courier"]},
-"we024.0": {"query": "(application OR apply OR applied OR \"account request\") (declined OR refused OR rejected OR \"not accepted\") year:2025", "also": ["account declined", "credit refused", "not approved", "turned away", "blocked"]},
-"we025.0": {"query": "(\"practice closed\" OR \"no longer\" OR closed OR left OR retired) year:2025", "also": ["retired", "closed down", "moved on", "left the practice", "practice closure"]},
-"we026.0": {"query": "(damaged OR broken OR lost OR \"wrong order\" OR \"mixed up\" OR \"wrong item\" OR missing) delivery year:2025", "also": ["damaged goods", "missing items", "wrong delivery", "breakage", "short delivery"]},
-"we027.0": {"query": "willowbank gloves (boxes OR box OR cartons OR quantity OR units) year:2025", "also": ["quantity", "cartons", "units ordered", "total order", "how many"]},
-"we028.0": {"query": "dashaway (credit OR refund OR compensation OR claim OR settled OR paid) (damaged OR lost OR ruined OR broken)", "also": ["insurance claim", "compensation", "write off", "claim paid", "reimbursed"]},
-"we029.0": {"query": "\"paws and hooves\" (orders OR order OR buyer OR purchasing OR contact)", "also": ["buyer", "purchasing contact", "who buys", "order contact", "ordering"]},
-"we029.1": {"query": "\"paws and hooves\" (phone OR mobile OR number OR tel)", "also": ["phone", "contact number", "mobile", "tel", "call"]},
-"we029.2": {"query": "\"harrier hill\" (buyer OR orders OR ordering OR contact OR phone OR number)", "also": ["contact", "phone number", "buyer", "ordering", "mobile"]},
-"we029.3": {"query": "norvane (driver OR visit OR visiting OR coming OR delivery OR collect) after:2025-12-01", "also": ["visit", "calling", "collection", "rep", "appointment"]},
-"we030.0": {"query": "fair (attended OR attend OR stand OR exhibition OR attendance) after:2025-08-15 before:2025-10-15", "also": ["exhibition", "trade show", "expo", "attendance", "show"]},
-"we030.1": {"query": "fair (refund OR refunded OR credit OR deposit OR \"money back\" OR cancelled) year:2025", "also": ["refund", "money back", "stand fee", "cancellation", "credit note"]},
-"we030.2": {"query": "fair (\"next year\" OR \"next show\" OR 2027 OR upcoming) (date OR dates OR when)", "also": ["next show", "dates", "next event", "upcoming expo", "when is it"]},
-"we030.3": {"query": "fair (attend OR attending OR going OR staff OR team OR booked) (next OR 2027)", "also": ["attending", "who's going", "team", "staffing", "booked to attend"]},
-"we031.0": {"query": "warehouse lease (expire OR expires OR expiry OR ends OR end OR break OR renewal)", "also": ["lease end", "expiry date", "break clause", "renewal", "term ends"]},
-"we032.0": {"query": "\"seal hospital\" (phone OR number OR tel OR contact OR mobile)", "also": ["phone", "contact", "number", "reception", "tel"]}
+"wb001.0": {
+"query": "has:resume is:sent"
+},
+"wb002.0": {
+"query": "is:received (complaint OR complained OR \"not happy\") year:2025"
+},
+"wb003.0": {
+"query": "(vacation OR holiday OR \"annual leave\") after:2025-06-01 before:2025-09-01"
+},
+"wb004.0": {
+"query": "drummond (compensation OR \"cancellation fee\" OR \"kill fee\" OR settlement) sidony"
+},
+"wb005.0": {
+"query": "lorcan tamarind (offer OR placement OR withdrawn OR rejected)"
+},
+"wb006.0": {
+"query": "insurance (premium OR renewal OR increase) after:2025-01-01"
+},
+"wb007.0": {
+"query": "harrowmere cosmo (rate OR \"per hour\" OR \"hourly rate\")"
+},
+"wb008.0": {
+"query": "merletta (notice OR \"notice period\")"
+},
+"wb009.0": {
+"query": "rafferty (\"on site\" OR site) (contact OR manager OR \"in charge\") phone"
+},
+"wb010.0": {
+"query": "lumley isolde (rate OR \"per hour\" OR hourly)"
+},
+"wb011.0": {
+"query": "isolde (hours OR timesheet OR timesheets)"
+},
+"wb012.0": {
+"query": "billie (accommodation OR hotel OR lodging OR rent) after:2025-05-01 before:2025-09-01"
+},
+"wb013.0": {
+"query": "\"tax audit\" OR \"tax inspection\" OR HMRC"
+},
+"wb013.1": {
+"query": "\"tax audit\" (findings OR outcome OR result OR found)"
+},
+"wb013.2": {
+"query": "\"tax audit\" (fee OR invoice OR cost OR charge OR penalty)"
+},
+"wb013.3": {
+"query": "\"background check\" dulcie"
+},
+"wb014.0": {
+"query": "corvane billie (rate OR \"per hour\")"
+},
+"wb014.1": {
+"query": "corvane (offer OR proposed OR \"wanted to pay\" OR rate)"
+},
+"wb014.2": {
+"query": "barnaby corvane (rejected OR declined OR \"not want\")"
+},
+"wb014.3": {
+"query": "\"fire drill\" building"
+},
+"wb015.0": {
+"query": "emrys (counter OR offer OR raise OR salary OR stay)"
+},
+"wb016.0": {
+"query": "tamarind caspian (rate OR \"per hour\" OR hourly)"
+},
+"wb017.0": {
+"query": "quote year:2025 (lost OR declined OR \"not proceeding\" OR cancelled)"
+},
+"wb018.0": {
+"query": "(deposit OR \"advance payment\" OR \"payment on account\" OR retainer) year:2025"
+},
+"wb019.0": {
+"query": "nordhall (prohibited OR forbidden OR \"not allowed\" OR restrictions OR banned)"
+},
+"wb020.0": {
+"query": "choir (declined OR decline OR \"turn down\" OR \"not interested\" OR rejected)"
+},
+"wb021.0": {
+"query": "nordhall (penalty OR overrun OR overtime OR \"extra charge\" OR \"over time\")"
+},
+"wb022.0": {
+"query": "halewood anniversary (party OR event) (date OR rescheduled OR moved OR changed)"
+},
+"wb023.0": {
+"query": "orsolo (launch OR unveil OR reveal OR presentation)"
+},
+"wb024.0": {
+"query": "ilkay (colour OR color OR finish OR paint)"
+},
+"wb025.0": {
+"query": "ilkay (unload OR unloading OR \"load in\" OR access) hall"
+},
+"wb026.0": {
+"query": "\"heart congress\" (van OR vehicle OR \"number plate\" OR registration)"
+},
+"wb027.0": {
+"query": "grubbe (wood OR timber) (refund OR refunded OR \"credit note\" OR credit) year:2025"
+},
+"wb028.0": {
+"query": "\"jazz weekend\" (invoice OR total OR quote OR additional OR extra OR variation)"
+},
+"wb029.0": {
+"query": "orsolo turntable (width OR wide OR dimensions OR size OR measurements)"
+},
+"wb029.1": {
+"query": "orsolo turntable (invoice OR paid OR payment OR fee OR price)"
+},
+"wb029.2": {
+"query": "scratch floor (repair OR fee OR charge OR invoice OR damage)"
+},
+"wb029.3": {
+"query": "\"van 3\" (MOT OR inspection OR due)"
+},
+"wb030.0": {
+"query": "bramblewick stand (metres OR m2 OR size OR \"square metres\")"
+},
+"wb030.1": {
+"query": "bramblewick (quote OR quotation OR estimate OR price)"
+},
+"wb030.2": {
+"query": "bramblewick (confirmed OR approved OR accepted OR agreed OR yes)"
+},
+"wb030.3": {
+"query": "bramblewick (paid OR payment OR invoice OR \"payment received\") year:2025"
+},
+"wb031.0": {
+"query": "\"jazz weekend\" (visitors OR attendance OR attendees OR footfall)"
+},
+"wb032.0": {
+"query": "\"vesper\" pine (award OR \"best stand\" OR won OR winner)"
+},
+"we001.0": {
+"query": "windows (sill OR cill OR \"from the floor\" OR height) (care OR \"old people's\")"
+},
+"we002.0": {
+"query": "library (refused OR rejected OR declined OR \"turned down\") council (reason OR because)"
+},
+"we003.0": {
+"query": "cinema (decision OR \"committee date\" OR result OR outcome OR shortlist)"
+},
+"we004.0": {
+"query": "observatory (\"project lead\" OR lead OR handover OR \"taking over\" OR \"now run by\")"
+},
+"we005.0": {
+"query": "library \"ground floor\" (plan OR drawing OR layout) (latest OR final OR revision OR rev OR issued)"
+},
+"we006.0": {
+"query": "\"rowing club\" (noise OR \"working hours\" OR \"construction hours\" OR hours) (until OR till OR \"up to\")"
+},
+"we007.0": {
+"query": "bricks (cost OR price OR quote OR quoted OR rate) \"care home\""
+},
+"we008.0": {
+"query": "(lost OR unsuccessful OR \"not successful\" OR \"turned down\") year:2025"
+},
+"we009.0": {
+"query": "(\"planning permission\" OR \"permission granted\" OR \"appeal allowed\" OR approved) (council OR appeal OR \"town hall\")"
+},
+"we010.0": {
+"query": "(\"extra work\" OR variation OR \"additional work\" OR add-on) (phone OR verbal OR \"over the phone\") (agreed OR approved OR okayed)"
+},
+"we011.0": {
+"query": "aldersey (paid OR payment OR payments OR invoice OR received)"
+},
+"we012.0": {
+"query": "nerys (mileage OR \"own car\" OR \"car allowance\") year:2025 before:2025-10-01"
+},
+"we013.0": {
+"query": "(\"twelve houses\" OR \"12 houses\") after:2025-01-01"
+},
+"we013.1": {
+"query": "(\"twelve houses\" OR \"12 houses\") (paused OR stopped OR halted OR cancelled OR suspended)"
+},
+"we013.2": {
+"query": "(\"twelve houses\" OR \"12 houses\") (invoice OR final OR fee OR billed OR billing)"
+},
+"we013.3": {
+"query": "marlpit (contact OR \"project manager\" OR \"point of contact\" OR lead)"
+},
+"we014.0": {
+"query": "library (cheapest OR lowest OR \"lowest tender\" OR \"best price\") (contractor OR builder OR tender)"
+},
+"we014.1": {
+"query": "rooksby library"
+},
+"we014.2": {
+"query": "rooksby (\"start date\" OR start OR mobilise OR available OR \"could start\")"
+},
+"we014.3": {
+"query": "ambrose (holiday OR leave OR \"out of office\" OR cover)"
+},
+"we015.0": {
+"query": "regal (seats OR seating OR capacity OR \"seating capacity\")"
+},
+"we016.0": {
+"query": "hexley gym (fee OR price OR quote OR asked OR request)"
+},
+"we017.0": {
+"query": "brindle (\"door code\" OR \"gate code\" OR \"entry code\" OR \"access code\" OR keypad)"
+},
+"we018.0": {
+"query": "mossend vaccines (problem OR complaint OR defect OR expired OR spoiled OR recall)"
+},
+"we019.0": {
+"query": "forklift (repair OR repaired OR fixed OR fix OR service OR \"back on\")"
+},
+"we020.0": {
+"query": "mossend (\"payment terms\" OR \"credit terms\" OR \"days to pay\" OR \"pay within\") after:2025-01-01"
+},
+"we021.0": {
+"query": "petrichor (\"price increase\" OR \"price rise\" OR \"new price\" OR increase) (from OR effective)"
+},
+"we022.0": {
+"query": "stonecrop gloves (price OR \"per box\" OR cost OR rate)"
+},
+"we023.0": {
+"query": "willowbank (driver OR delivery OR delivers OR driving)"
+},
+"we024.0": {
+"query": "(application OR apply OR applied OR \"account request\") (declined OR refused OR rejected OR \"not accepted\") year:2025"
+},
+"we025.0": {
+"query": "(\"practice closed\" OR \"no longer\" OR closed OR left OR retired) year:2025"
+},
+"we026.0": {
+"query": "(damaged OR broken OR lost OR \"wrong order\" OR \"mixed up\" OR \"wrong item\" OR missing) delivery year:2025"
+},
+"we027.0": {
+"query": "willowbank gloves (boxes OR box OR cartons OR quantity OR units) year:2025"
+},
+"we028.0": {
+"query": "dashaway (credit OR refund OR compensation OR claim OR settled OR paid) (damaged OR lost OR ruined OR broken)"
+},
+"we029.0": {
+"query": "\"paws and hooves\" (orders OR order OR buyer OR purchasing OR contact)"
+},
+"we029.1": {
+"query": "\"paws and hooves\" (phone OR mobile OR number OR tel)"
+},
+"we029.2": {
+"query": "\"harrier hill\" (buyer OR orders OR ordering OR contact OR phone OR number)"
+},
+"we029.3": {
+"query": "norvane (driver OR visit OR visiting OR coming OR delivery OR collect) after:2025-12-01"
+},
+"we030.0": {
+"query": "fair (attended OR attend OR stand OR exhibition OR attendance) after:2025-08-15 before:2025-10-15"
+},
+"we030.1": {
+"query": "fair (refund OR refunded OR credit OR deposit OR \"money back\" OR cancelled) year:2025"
+},
+"we030.2": {
+"query": "fair (\"next year\" OR \"next show\" OR 2027 OR upcoming) (date OR dates OR when)"
+},
+"we030.3": {
+"query": "fair (attend OR attending OR going OR staff OR team OR booked) (next OR 2027)"
+},
+"we031.0": {
+"query": "warehouse lease (expire OR expires OR expiry OR ends OR end OR break OR renewal)"
+},
+"we032.0": {
+"query": "\"seal hospital\" (phone OR number OR tel OR contact OR mobile)"
+}
 }

@@ -49,7 +49,7 @@ GROUPS = ("sender", "sender_domain", "recipient", "recipient_domain", "cc", "day
 SERIES = ("day", "week", "month", "year")      # count's groups that are days, in date order
 ORDERS = ("best", "newest", "oldest")
 FILE_KINDS = ("resume", "tracker", "pdf", "word", "excel", "email")
-ARGS = ("query", "order", "group_by", "ids", "page", "kind", "part", "then_by", "brief", "also")  # a step's arguments
+ARGS = ("query", "order", "group_by", "ids", "page", "kind", "part", "then_by", "brief")  # a step's arguments
 FORMATS = ("none", "xlsx", "csv", "pdf", "docx", "json", "txt", "html", "md")
 # Safety ceilings only, far above any real answer: the AI's answer is shown whole, with no note (owner, 2026-12-17:
 # "dont cut the ai replies")
@@ -480,20 +480,17 @@ def _lookup_functions(three: bool = False) -> tuple:
     many = {"type": "array", "items": {"type": ["integer", "string"]} if three else {"type": "integer"}}
     kinds = {"type": ["string", "null"], "description": f"one of {', '.join(FILE_KINDS)}"} if three else \
         {"type": ["string", "null"], "enum": [*FILE_KINDS, None]}
-    also = {"type": ["array", "null"], "items": query}
-    said_also = {**also, "description": "3 to 5 short queries, the same matter as others would write it: what is said when it happens, its paper, slang"}
-    said_also, also = ({"also": said_also}, {"also": also}) if config.ASK_OTHER_WORDS else ({}, {})        # switched off, nobody is asked for them
     # no switches on a paid plan: gpt-oss fills in every optional one it sees ("order": "oldest", "brief": true in 28 of
     # 32 real searches, 2026-12-24), so it read the oldest subject lines where it wanted the best matches. The free plan
     # keeps the one function: its requests have no room for three
     searches = (
         fn("search", "Find emails: how many match, the most relevant first, with the words around what was found.",
-           {"query": query, **said_also, "page": page}, ["query"]),
-        fn("by_date", "The newest (or oldest) emails a query finds, by date.",
+           {"query": query, "page": page}, ["query"]),
+        fn("by_date", "The newest (or oldest) emails a query finds, in date order.",
            {"query": query, "first": {"type": ["string", "null"], "description": "newest or oldest"}, "page": page},
            ["query"]),
         fn("list_emails", "Every email a query finds, one short line each (date, who, subject).",
-           {"query": query, **also, "page": page}, ["query"]),
+           {"query": query, "page": page}, ["query"]),
     ) if three else (
         fn("search", "Find emails: how many match, and one page of them.",
            {"query": query, "order": {"type": ["string", "null"], "enum": [*ORDERS, None]}, "page": page,
@@ -892,8 +889,7 @@ SMALL_SEARCH = 8    # a search that finds no more: the ones not opened are named
 SHORT_EMAIL = 600       # characters: such an email is about one thing, and a number in it names that thing
 OTHER_ROOM = 5_000      # characters they may take at most; the page of a first search leaves them that much of its own room
 LINK_ROWS, LINKED_ROWS, LINKED_EACH = 6, 8, 3     # emails shown that name the same person or thing another way, and of each such name
-MAX_ALSO = 5    # other wordings of a search that are looked for with it
-OWN_ROWS, ALSO_ROWS, ALSO_LIST = 6, 10, 24      # emails shown for the user's own words, for other wordings, and beside a list
+OWN_ROWS = 6    # emails shown for the user's own words
 FEW = 3         # a search that finds no more than this also shows the emails closest to it
 _DAY_FIELDS = ("after", "since", "newer", "before", "older", "until", "on", "date", "day", "month", "year",
                "newer_than", "older_than")
@@ -2082,66 +2078,42 @@ class Mailbox:
                         "joined with OR.")
         return self._fit_rows(lambda n: "Closest emails, none holds all of it:", lines, snips, ids)
 
-    def _other_words(self, query: str = "", also: list[str] | None = None, brief: bool = False) -> str:
+    def _other_words(self, query: str = "", brief: bool = False) -> str:
         """The emails that say the same matter in other words and are in no RESULT yet: those nearest to the user's own words (once a
-        question) and to the other wordings the AI gave a search, as one list. A search holds every word of its query, so what somebody
-        wrote another way stayed out, and nothing said so: of 150 emails that saved questions needed, the first search showed 107; with
-        the six nearest to the user's own sentence 128. They are never counted as matches."""
+        question), and those that name what is asked by a number or a family name (_linked). A search holds every word of its query, so what
+        somebody wrote another way stayed out, and nothing said so: of 150 emails that saved questions needed, the first search showed 107;
+        with the six nearest to the user's own sentence 128. They are never counted as matches. The AI was also given a field for other
+        wordings of its query: it left it empty, or turned the same words round when it had to fill it (28 December 2026), so it is gone."""
         if not self.has_ix or self.size.steps <= _FREE_STEPS or not config.ASK_OTHER_WORDS:
             return ""
         said = "" if self._own_words_told else self.said
         if said and self.about and not self.names_someone(said):
             said = f"{said} {' '.join(self.about)}"         # "did she pay something upfront": whom the chat was about
         self._own_words_told = True
-        lists, how, rows = [], [], []
-        most = (ALSO_LIST if brief else ALSO_ROWS) if also else OWN_ROWS
-        parts_of: dict[int, list[closest.Part]] = {}
         try:
-            words = closest.Words(self.conn, True)
             leave = frozenset(self.ids)
-            if said and (parts := closest.sentence_parts(said, words)):
-                lists.append(self._nearest(parts, mails._BASE, [], most, leave))
-                how.append("the user's own words")
-                parts_of[0] = parts
-            filters, base, args = [], mails._BASE, []
-            if also:
-                mine, base, args = self._query_parts(query)
-                filters = [p for p in mine if p.sql]            # the days and the side the search was held to hold for its other wordings
-            for q in also or []:
-                parts, more, extra = self._query_parts(q)
-                parts = [x for p in parts for x in ([p] if p.sql or ":" in p.said or '"' in p.said or " OR " in p.said else closest.sentence_parts(p.said, words))]
-                if not any(p.ways for p in parts):
-                    continue
-                for p in filters if not any(p.sql for p in parts) else [p for p in parts if p.sql]:
-                    more, extra = f"{more} AND ({p.sql[0]})", [*extra, *p.sql[1]]
-                parts = [p for p in parts if not p.sql]
-                parts_of[len(lists)] = parts
-                lists.append(self._nearest(parts, f"{base} AND {more}", [*args, *extra], most, leave))
-                how.append(q)
-            found = self._each_once(closest.fused(lists, 2 * most))[:most]
-            linked = self._linked(f"{said} {_words_of(query)}", [i for i, _of in found], {*leave, *(i for i, _of in found)})
-            found += [(i, []) for i, _why in linked]
-            ids = [i for i, _of in found]
+            parts = closest.sentence_parts(said, closest.Words(self.conn, True)) if said else []
+            near = self._each_once(self._nearest(parts, mails._BASE, [], 2 * OWN_ROWS, leave))[:OWN_ROWS] if parts else []
+            linked = dict(self._linked(f"{said} {_words_of(query)}", near, {*leave, *near}))
+            ids = [*near, *linked]
             rows = {r["id"]: r for r in self._rows(ids)}
             recips, atts = self._recipients(ids), self._att_list(ids)
         except (sqlite3.Error, search.SearchError) as e:
-            log.info("other wordings not looked for (%s)", type(e).__name__)
+            log.info("the user's own words not looked for (%s)", type(e).__name__)
             return ""
         ids = [i for i in ids if i in rows]
         if not ids:
             return ""
         lines, snips = [], []
-        for i, of in found:
-            if i in rows:
-                why = "" if of else dict(linked)[i]
-                hits = [why[6:].partition(":")[0]] if why else [w for p in sorted((p for k in of for p in parts_of[k]), key=lambda p: -p.weight) for _worth, _how, expr in p.ways
-                        for w in re.findall(r'"([^"]+)"', expr)]
-                lines.append(self._line(rows[i], recips, atts) + (f" | [{self.mask(why)[:120].translate(_NO_BRACKETS)}]" if why else ""))
-                snips.append(self._places(rows[i], hits, 110 if brief else 240) or self._snippet(rows[i], "", 110 if brief else 240))
+        words = [w for p in sorted(parts, key=lambda p: -p.weight) for _worth, _how, expr in p.ways for w in re.findall(r'"([^"]+)"', expr)]
+        for i in ids:
+            why = linked.get(i, "")
+            lines.append(self._line(rows[i], recips, atts) + (f" | [{self.mask(why)[:120].translate(_NO_BRACKETS)}]" if why else ""))
+            hits = [why[6:].partition(":")[0]] if why else words
+            snips.append(self._places(rows[i], hits, 110 if brief else 240) or self._snippet(rows[i], "", 110 if brief else 240))
         self.app.append("The RESULT's last list holds no matches but emails that may say the same matter in other words, or name it by a number or a family name. Take "
                         "what belongs to the question, never count the rest.")
-        head = "Said in other words, perhaps the same matter (nearest to " + (
-            "the user's own words" if not also else "the other wordings" + (" and the user's own words" if said else "")) + "):"
+        head = "Said in other words, perhaps the same matter" + (" (nearest to the user's own words):" if near else ":")
         later = self._later(ids, conversations=3, each=1) if not brief else []
         if later:
             self._later_note()
@@ -2156,20 +2128,19 @@ class Mailbox:
     def _nearest(self, parts: list[closest.Part], base: str, args: list, most: int, leave: frozenset) -> list[int]:
         """The emails nearest to some words: those that hold the most of them, and those that are about them for their length, in turn."""
         held = [f.id for f in closest.find(self.conn, parts, base, args, files=True, limit=most, leave=leave)]
-        return [i for i, _of in closest.fused([held, closest.by_words(self.conn, parts, base, args, most, leave)], most)]
+        return closest.fused([held, closest.by_words(self.conn, parts, base, args, most, leave)], most)
 
-    def _each_once(self, found: list[tuple[int, list[int]]]) -> list[tuple[int, list[int]]]:
+    def _each_once(self, ids: list[int]) -> list[int]:
         """Of emails with the same words (a notice sent twice, one mail in two folders) the first one, and two of a conversation at most: the others
         take the place of something else."""
-        text = {r["id"]: hash((textutil.norm_subject(r["subject"] or ""), " ".join(self._start(r)[:OWN_CHARS].split()))) for r in self._rows([i for i, _of in found])}
-        conv = dict(self.conn.execute("SELECT item_id, conv FROM ix.item_flags WHERE item_id IN (SELECT value FROM json_each(?))",
-                                      (json.dumps([i for i, _of in found]),)).fetchall())
+        text = {r["id"]: hash((textutil.norm_subject(r["subject"] or ""), " ".join(self._start(r)[:OWN_CHARS].split()))) for r in self._rows(ids)}
+        conv = dict(self.conn.execute("SELECT item_id, conv FROM ix.item_flags WHERE item_id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)).fetchall())
         had: Counter = Counter()
         out = []
-        for i, of in found:
+        for i in ids:
             same, c = text.get(i, i), ("conversation", conv.get(i, i))
             if not had[same] and had[c] < 2:
-                out.append((i, of))
+                out.append(i)
             had.update((same, c))
         return out
 
@@ -3773,9 +3744,8 @@ class Mailbox:
         finally:
             self._room_kept = 0
         if tool in ("search", "files") and not out.startswith(_APP_MESSAGES) and _number(action.get("page")) == 1:
-            also = _wordings(action.get("also"), str(action.get("query") or ""), self.named) if tool == "search" else []
             if tool == "search" or not self._own_words_told:
-                out += self._mark(self._other_words(_plain_query(action.get("query"), self.named), also, _brief(action.get("brief"))))
+                out += self._mark(self._other_words(_plain_query(action.get("query"), self.named), _brief(action.get("brief"))))
         self._dates_note(out)
         self._same_names(str(action.get("query") or ""))
         self._two_addresses(out, str(action.get("query") or ""))
@@ -10080,8 +10050,7 @@ def _same(a: dict) -> str:
     brief = _brief(a.get("brief")) if tool == "search" else False
     if tool in WORK_TOOLS:
         return json.dumps([tool, a.get("args") or {}], sort_keys=True, default=str)
-    also = sorted(q.casefold() for q in _wordings(a.get("also"), query)) if tool == "search" else []
-    return json.dumps(key + ([then, brief] if then or brief or also else []) + ([also] if also else []))
+    return json.dumps(key + ([then, brief] if then or brief else []))
 
 
 def _shown_name(name) -> str:
@@ -10556,7 +10525,7 @@ def _log_bad(e: BadOutput) -> None:
 
 
 _SCHEMA_KEYS = ("step", "tool", "query", "order", "group_by", "ids", "page", "kind", "part", "answer", "columns",
-                "rows", "emails_query", "file", "then_by", "brief", "also")
+                "rows", "emails_query", "file", "then_by", "brief")
 
 
 def _normal(data, named: frozenset = frozenset()) -> dict:
@@ -10577,7 +10546,6 @@ def _normal(data, named: frozenset = frozenset()) -> dict:
     for k in ("query", "emails_query"):
         if out.get(k) is not None:
             out[k] = _plain_query(out[k], named)       # as the model means it, so a repeat is seen as one (_same)
-    out["also"] = _wordings(out.get("also"), str(out.get("query") or ""), named) or None
     # brief and then_by only when given (a step stored, and its STEP line, as before when they are not)
     out["brief"] = True if _brief(out.get("brief")) else None
     if str(out.get("then_by") or "").strip().lower() in ("", "none", "null"):
@@ -10599,13 +10567,6 @@ def _normal(data, named: frozenset = frozenset()) -> dict:
     if not out.get("ids") and a.get("id") is not None:
         out["ids"] = [a.get("id")]
     return out
-
-
-def _wordings(value, query: str, named: frozenset = frozenset()) -> list[str]:
-    """The other wordings a search was given, each read as a query is; never the query itself again."""
-    got = value if isinstance(value, (list, tuple)) else [value] if isinstance(value, str) else []
-    out = list(dict.fromkeys(q for x in got if isinstance(x, str) and (q := _plain_query(x, named)[:200])))
-    return [q for q in out if q.casefold() != query.casefold()][:MAX_ALSO]
 
 
 def _text_reply(text: str) -> dict:

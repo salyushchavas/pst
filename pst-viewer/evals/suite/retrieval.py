@@ -1,4 +1,4 @@
-"""What the first search of a question puts before the AI, with the other wordings (PSTV_ASK_OTHER_WORDS) and without. No AI, free, about 20 seconds.
+"""What the first search of a question puts before the AI, with the list of other words (PSTV_ASK_OTHER_WORDS) and without. No AI, free, about 20 seconds.
 
     cd pst-viewer; PYTHONPATH=.:tests .venv/bin/python evals/suite/retrieval.py dev|heldout
 
@@ -39,7 +39,7 @@ def shown(conn: sqlite3.Connection, q: str, search: dict, on: bool) -> str:
     config.ASK_OTHER_WORDS = on
     box = askagent.Mailbox(conn, askagent.sizes(True, 7_500, 1_500))
     box.said = q
-    return box.run(askagent._normal({"step": "search", **(search if on else {"query": search["query"]})}))
+    return box.run(askagent._normal({"step": "search", "query": search["query"]}))
 
 
 def main() -> int:

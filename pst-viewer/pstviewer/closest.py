@@ -309,15 +309,13 @@ def by_words(conn: sqlite3.Connection, parts: list[Part], base: str, args: list,
                                   "ORDER BY bm25(fts, 6.0, 4.0, 2.0, 1.0, 3.0, 2.0) LIMIT ?", [match, *args, limit + len(leave)]) if i not in leave][:limit]
 
 
-def fused(lists: list[list[int]], most: int) -> list[tuple[int, list[int]]]:
-    """Several ranked lists as one (reciprocal rank fusion): an email high in one, or in several, first; each with the lists it stood in."""
+def fused(lists: list[list[int]], most: int) -> list[int]:
+    """Several ranked lists as one (reciprocal rank fusion): an email high in one, or in several, first."""
     score: dict[int, float] = {}
-    of: dict[int, list[int]] = {}
-    for k, ids in enumerate(lists):
+    for ids in lists:
         for rank, i in enumerate(ids):
             score[i] = score.get(i, 0.0) + 1 / (60 + rank)
-            of.setdefault(i, []).append(k)
-    return [(i, of[i]) for i in sorted(score, key=lambda i: (-score[i], i))[:most]]
+    return sorted(score, key=lambda i: (-score[i], i))[:most]
 
 
 def _ids(conn: sqlite3.Connection, sql: str, args: list) -> list[int]:
