@@ -475,6 +475,27 @@
       if (!r) return { status: 0 };
       return { status: r.status, offset: parseInt(r.headers.get("Upload-Offset") || "0", 10) };
     },
+    // An upload can go in the order the server's reader needs, so the mailbox is read while it comes in: the server then
+    // says which parts of the file are next. Without an order the file goes from its first byte to its last.
+    async next(sid) {
+      const r = await fetch(`/api/uploads/${sid}/next`, { cache: "no-store" }).catch(() => null);
+      return r && r.ok ? r.json().catch(() => null) : null;
+    },
+    order(d) {
+      return d && Array.isArray(d.next) ? { at: d.offset, piece: d.piece, parts: d.next } : null;
+    },
+    // Bytes from..to of the upload: a part of the file itself, or several parts one after another.
+    cut(f, order, from, to) {
+      if (!order) return f.slice(from, to);
+      const out = [];
+      let at = order.at;
+      for (const [pos, n] of order.parts) {
+        const a = Math.max(from, at), b = Math.min(to, at + n);
+        if (b > a) out.push(f.slice(pos + a - at, pos + b - at));
+        at += n;
+      }
+      return out.length === 1 ? out[0] : new Blob(out);
+    },
     async run(u) {
       const f = u.file;
       const chunk = App.cfg.chunk_bytes || 16 * 1024 * 1024;
@@ -484,15 +505,16 @@
       try {
         let sid = Resume.get(f);
         let offset = 0;
+        let order = null;
         if (sid) {
           const hd = await this.head(sid);
-          if (hd.status === 200) offset = hd.offset;
+          if (hd.status === 200) { offset = hd.offset; order = this.order(await this.next(sid)); }
           else { sid = null; Resume.drop(f); }
         }
         if (!sid) {
           const create = () => fetch("/api/uploads", {
             method: "POST",
-            headers: { "X-PSTV": "1", "Tus-Resumable": "1.0.0", "Upload-Length": String(f.size), "Upload-Metadata": "filename " + b64utf8(f.name) },
+            headers: { "X-PSTV": "1", "X-PSTV-Order": "1", "Tus-Resumable": "1.0.0", "Upload-Length": String(f.size), "Upload-Metadata": "filename " + b64utf8(f.name) },
           });
           let r = await create();
           if (r.status === 401) r = await create(); // the server just replaced an old browser cookie
@@ -506,6 +528,7 @@
           }
           if (!r.ok) throw new Error(d.error || `The upload could not start (error ${r.status}).`);
           sid = d.id;
+          order = this.order(d);
           Resume.set(f, sid);
         }
         u.sid = sid;
@@ -519,31 +542,36 @@
         let poor = 0;
         let ahead = null; // { start, end, promise } the next piece, already being compressed
         const prepare = (start) => {
-          const end = Math.min(start + chunk, f.size);
-          return { start, end, promise: Gzip.compress(f.slice(start, end)).catch(() => null) };
+          const end = pieceEnd(start);
+          return { start, end, promise: Gzip.compress(this.cut(f, order, start, end)).catch(() => null) };
         };
+        // An order names the parts of about two pieces; near its end a piece is as long as what is named.
+        const pieceEnd = (start) => (order ? Math.min(start + order.piece, order.at + order.parts.reduce((n, p) => n + p[1], 0))
+          : Math.min(start + chunk, f.size));
         while (offset < f.size) {
           if (u.cancelled) return;
           const from = offset;
-          const end = Math.min(from + chunk, f.size);
-          let body = f.slice(from, end), packed = false;
+          const piece = ahead && ahead.start === from ? ahead : null;
+          const end = piece ? piece.end : pieceEnd(from);
+          let body = this.cut(f, order, from, end), packed = false;
           if (squeeze) {
-            const piece = ahead && ahead.start === from ? ahead : prepare(from);
+            const z = await (piece || prepare(from)).promise;
             ahead = null;
-            const z = await piece.promise;
             if (u.cancelled) return;
             if (z && z.size < (end - from) * 0.9) { body = z; packed = true; poor = 0; }
             else if (++poor >= 3) squeeze = false;
-            if (squeeze && end < f.size) ahead = prepare(end);
+            if (squeeze && pieceEnd(end) > end) ahead = prepare(end);
           }
           const headers = { "X-PSTV": "1", "Tus-Resumable": "1.0.0", "Upload-Offset": String(from), "Content-Type": "application/offset+octet-stream" };
           if (packed) headers["Content-Encoding"] = "gzip";
+          if (order) headers["X-PSTV-Order"] = "1";
           const sentAt = performance.now();
           let r = null;
           try {
             r = await fetch(`/api/uploads/${sid}`, { method: "PATCH", signal: u.ctrl.signal, headers, body });
           } catch (e) { if (u.cancelled) return; }
-          if (r && r.status === 204) {
+          if (r && (r.status === 204 || (order && r.status === 200))) {
+            if (order) order = this.order(await r.json().catch(() => null)) || this.order(await this.next(sid)) || order;
             offset = parseInt(r.headers.get("Upload-Offset") || String(end), 10);
             failures = 0;
             u.sent = offset;
@@ -562,6 +590,7 @@
             squeeze = false;
             ahead = null;
             const at = parseInt(r.headers.get("Upload-Offset") || "", 10);
+            if (order) order = this.order(await this.next(sid)) || order;
             if (!isNaN(at)) { offset = at; u.sent = at; continue; }
             const hd = await this.head(sid);
             if (hd.status === 200) { offset = hd.offset; continue; }
@@ -581,6 +610,7 @@
           await sleep(Math.min(30000, 1000 * 2 ** Math.min(failures, 5)));
           const hd = await this.head(sid);
           ahead = null;
+          if (hd.status === 200 && order) order = this.order(await this.next(sid)) || order;
           if (hd.status === 200) { offset = hd.offset; t0 = performance.now(); b0 = offset; u.error = ""; }
           else if (hd.status === 404) { Resume.drop(f); throw new Error("This upload is no longer on the server. Please start again."); }
         }
@@ -598,6 +628,9 @@
   window.addEventListener("beforeunload", (e) => {
     if (Uploads.active()) { e.preventDefault(); e.returnValue = ""; }
   });
+
+  // Can its emails be looked at? As soon as some are read, which can be while the file is still being uploaded.
+  const readable = (s) => s.state === "ready" || ((s.state === "processing" || s.state === "uploading") && !!s.progress && s.progress.done > 0);
 
   // ================================================================ home page
   const Home = {
@@ -900,6 +933,7 @@
       }
       if (u && (u.state === "uploading" || u.state === "waiting")) {
         this.fillUpload(c, u);
+        if (s && readable(s)) actions.append(h("a", { class: "btn", href: `#/f/${s.id}`, dataset: k("open") }, "Start looking"));
         actions.append(h("button", { class: "btn", type: "button", dataset: k("cancel"), "aria-label": `Cancel the upload of “${name}”`, onclick: () => Uploads.cancel(u) }, "Cancel"));
         return card;
       }
@@ -1033,7 +1067,7 @@
       let s;
       try { s = await api(`/api/sessions/${sid}`); } catch (e) { return this.gone(e.message); }
       this.s = s;
-      if (s.state === "ready" || (s.state === "processing" && s.progress && s.progress.done > 0)) {
+      if (readable(s)) {
         this.partial = s.state !== "ready";
         this.build();
         if (App.openChat === sid) { App.openChat = null; Chat.open(true); }
@@ -1092,7 +1126,7 @@
         h("p", null, h("a", { href: "#/" }, "Back to your files"))));
       const update = (x) => {
         if (x.state === "failed") { status.textContent = x.message || "This file could not be read."; progress.hidden = true; return true; }
-        if (x.state === "uploading") { status.textContent = "This file has not finished uploading. Go back to your files and choose it again to continue."; progress.hidden = true; return true; }
+        if (x.state === "uploading" && !readable(x)) { status.textContent = "This file has not finished uploading. Go back to your files and choose it again to continue."; progress.hidden = true; return true; }
         const p = x.progress || {};
         if (x.state === "queued") status.textContent = "Waiting for its turn to be read…";
         else if (p.phase === "reading" && p.total) {
@@ -1100,7 +1134,7 @@
           bar.style.width = Math.min(100, (p.done / p.total) * 100).toFixed(1) + "%";
           status.textContent = `Reading… ${num(p.done)} of ${num(p.total)} items`;
         } else status.textContent = "Opening the file…";
-        if (x.state === "ready" || (x.state === "processing" && p.done > 0)) { route(); return true; }
+        if (readable(x)) { route(); return true; }
         return false;
       };
       if (update(s)) return;

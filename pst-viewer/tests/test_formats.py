@@ -366,6 +366,7 @@ def test_ocr_time_limit_and_failure(monkeypatch, tmp_path):
     bad = tmp_path / "bad"
     ff.fake_tesseract(bad, "cat >/dev/null\nexit 3")
     monkeypatch.setenv("PATH", ff.path_with(bad))
+    monkeypatch.setattr(doctext, "OCR_IMAGE_SECONDS", 20)       # a new program can take a moment to start
     assert _x(ff.png_bytes(), "scan.png", ocr_seconds=30).note == "ocr_failed"
 
 
@@ -673,7 +674,7 @@ def _read_blob(tmp_path, name: str, data: bytes, answers, *, ocr_seconds=60.0):
     (tmp_path / digest[:2]).mkdir(parents=True, exist_ok=True)
     (tmp_path / digest[:2] / digest).write_bytes(data)
     opts = preindex.PreindexOptions(workers=1, doc_seconds=20, doc_memory_gb=0, pdf_pages=6, pdf_pages_max=60)
-    me = SimpleNamespace(blobs_dir=tmp_path, opts=opts, ocr_seconds=ocr_seconds)
+    me = SimpleNamespace(session_dir=tmp_path, blobs_dir=tmp_path, opts=opts, ocr_seconds=ocr_seconds)
     blob = preindex._Blob(blob=digest, ext=name.rsplit(".", 1)[-1], filename=name, size=len(data), items=[1])
     pool = _FakePool(answers)
     result = preindex._Builder._read_blob(me, pool, blob)

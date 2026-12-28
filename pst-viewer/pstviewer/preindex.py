@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
-from . import classify, conversations, cues, documents, docworker, doctext, emlbuild, indexdb, ocr, pdftables, search, sheetdates, sheets, skills
+from . import classify, conversations, cues, docsahead, documents, docworker, doctext, emlbuild, indexdb, ocr, pdftables, search, sheetdates, sheets, skills
 from .textutil import (EMAIL_RE, address_fits, email_date, emails_in, loose, name_key, name_tokens, norm,
                        phones_in, signature_lines, split_quoted, strip_boilerplate, strip_subject_prefixes,
                        title_case_caps)
@@ -525,7 +525,7 @@ class _Builder:
         # every attachment file gets an att_text row: one no reader here can open is stored with its status
         # (unsupported, image, ...) so it is counted and reported (readability.py), never left out quietly
         for r in rows:
-            ext = (r["ext"] or "").lower().lstrip(".") or Path(r["filename"] or "").suffix.lower().lstrip(".")
+            ext = ext_of(r["ext"], r["filename"])
             if ext in sheets.UNREADABLE_EXTS:
                 self.sheet_unreadable[r["blob"]] = ext
             b = self.blobs.get(r["blob"])
@@ -576,16 +576,17 @@ class _Builder:
         self.progress("attachments", total, total)
 
     def _read_blob(self, pool: docworker.DocPool, b: _Blob) -> doctext.DocResult:
-        """Runs on a pool thread. A PDF is read up to pdf_pages first; one that does not look like a resume,
-        is small enough and has more pages is read again up to pdf_pages_max."""
-        path = emlbuild.blob_path(self.blobs_dir, b.blob)
-        if path is None:
-            return doctext.DocResult("failed", "", 0, False, "missing")
-        o = self.opts
+        """Runs on a pool thread. What was read while the mailbox itself was still being read (docsahead.py) is not read again."""
+        return docsahead.kept(self.session_dir, b, self.opts)[0] or read_blob(pool, b, self.opts, self.ocr_seconds, self.blobs_dir)
+
+    @staticmethod
+    def _read_again(pool: docworker.DocPool, b: _Blob, o: PreindexOptions, ocr_limit: float, path: Path) -> doctext.DocResult:
+        """A PDF is read up to pdf_pages first; one that does not look like a resume, is small enough and has more pages is read again
+        up to pdf_pages_max."""
         # OCR time is given only to a file that may need it (a picture, a PDF, a file that may hold pictures), so
         # an ordinary file keeps the plain time limit. A PDF is first read without OCR; OCR runs in one read
         # only: the second one, when the first found scanned pages (or the PDF is read again for more pages).
-        ocr_seconds = self.ocr_seconds if self.ocr_seconds and doctext.may_use_ocr(path, b.ext) else 0.0
+        ocr_seconds = ocr_limit if ocr_limit and doctext.may_use_ocr(path, b.ext) else 0.0
         pdf_first = b.ext == "pdf" and ocr_seconds > 0
         result = pool.extract(path, b.ext, limit=o.max_doc_chars, pdf_pages=o.pdf_pages,
                               ocr_seconds=0.0 if pdf_first else ocr_seconds)
@@ -728,8 +729,7 @@ class _Builder:
         n = [0, 0, 0]
 
         def one(b: _Blob) -> tuple[_Blob, pdftables.Book]:
-            path = emlbuild.blob_path(self.blobs_dir, b.blob)
-            return b, pdftables.Book("failed", "missing") if path is None else pool.tables(path, seconds=self.opts.doc_seconds)
+            return b, docsahead.kept(self.session_dir, b, self.opts)[1] or read_tables(pool, b, self.opts, self.blobs_dir)
 
         for done, (b, book) in enumerate(_ordered_map(one, todo, workers), 1):
             for k, v in enumerate(self._store_tables(b, book)):
@@ -1056,6 +1056,22 @@ class _Builder:
 # ---------------------------------------------------------------------------------------------- helpers
 
 SAME_WORDS_CHARS = 60          # a PDF with fewer letters than this is not held to be another's copy
+
+
+def ext_of(ext: str | None, filename: str | None) -> str:
+    return (ext or "").lower().lstrip(".") or Path(filename or "").suffix.lower().lstrip(".")
+
+
+def read_blob(pool: docworker.DocPool, b: _Blob, opts: PreindexOptions, ocr_seconds: float, blobs_dir: Path) -> doctext.DocResult:
+    """The text of one attached file."""
+    path = emlbuild.blob_path(blobs_dir, b.blob)
+    return doctext.DocResult("failed", "", 0, False, "missing") if path is None else _Builder._read_again(pool, b, opts, ocr_seconds, path)
+
+
+def read_tables(pool: docworker.DocPool, b: _Blob, opts: PreindexOptions, blobs_dir: Path) -> pdftables.Book:
+    """The tables and fields of one PDF."""
+    path = emlbuild.blob_path(blobs_dir, b.blob)
+    return pdftables.Book("failed", "missing") if path is None else pool.tables(path, seconds=opts.doc_seconds)
 
 
 def _words_hash(text: str | None) -> str:

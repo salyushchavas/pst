@@ -69,6 +69,11 @@ way: it is the same web process on the person's own computer, with the same chil
 
 1. **Upload** (website mode). The browser sends the file in resumable chunks. `static/gzip-worker.js` compresses
    them on the fly. `app.py` stores them in the work folder (`workfolder.py`).
+   **It is read while it comes in** (`readalong.py`). The emails of a PST lie all over the file, so the server tells the browser which
+   part to send next: first the index of the file, then folder after folder, then the rest. Every byte is sent once. The reader (step 3)
+   starts as soon as the index is there; a part that is not there yet makes it wait and is asked for next, so it never reads
+   anything that has not arrived. The attached files are read at the same time (`docsahead.py`) and used in step 5. If the order cannot be
+   told (an old format, a damaged index) or this reader fails, the file is read after the upload, as every file was before.
 2. **Check.** `triage.py` reads the PST header before any parser runs (is it a PST or OST, is it damaged).
 3. **Extract.** A child process (`worker.py` → `extract.py`) reads every item with pypff into a new SQLite file,
    `mail.db`. `mapi.py` decodes Outlook's MAPI properties: categories, meeting places, contact fields and others.

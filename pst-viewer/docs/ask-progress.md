@@ -1681,7 +1681,7 @@ So in 16 of 22 finding the evidence was not what failed. (The table of the last 
 
 These go together; none of them is proved. No saved run can prove one, because effort, model and context never changed while the rest stayed the same. **More notes, rules or tools are not the next step**: where the note was there, it was not followed.
 
-### The comparison that can tell (ready, not run)
+### The comparison that can tell (run on 28 December, its result below)
 
 `evals/suite/compare.py` gives the same saved question with the same saved evidence to each arm. 26 cases, made-up mailboxes only: 13 that went wrong and 13, drawn by lot, that were right, so that an arm which mends some and breaks others shows it.
 
@@ -1713,3 +1713,46 @@ Each case three times. In 17 cases all the evidence is there and an answer is as
 **What it costs:** 387 requests; about $1.36 if nothing comes from the cache, less if it does; the spending limit is hard. Without the second model $0.99.
 
 **What it cannot show:** 8 of the failed cases are of the "all is there" kind, so only a large effect will show; all of these questions have been read before. Whatever wins must be tried on whole, unseen questions before it goes on the site.
+
+### What came out (28 December, $0.9696 in all, trials included)
+
+335 of 336 replies came. They were marked by hand, blind, before anyone looked which arm wrote them. "Read": all the evidence is in front of the AI and an answer is asked for (17 cases, three times each). "Look": it is not, and looking on is right (9 cases; only for the arms with tools).
+
+| Arm | Read, of the cases that had gone wrong | Read, of those that had been right | Read, all | Looked on instead of answering | Look | Cases mended / broken against base | $ per read question |
+|---|---|---|---|---|---|---|---|
+| base | 3 of 24 | 22 of 27 | 25 of 51 | 10 | 15 of 27 | | 0.0023 |
+| high | 6 of 24 | 21 of 27 | 27 of 51 | 15 | 15 of 27 | 1 / 1 | 0.0026 |
+| nonotes | 5 of 24 | 21 of 27 | 26 of 51 | 8 | 13 of 26 | 2 / 3 | 0.0021 |
+| clean | 9 of 24 | 25 of 27 | 34 of 51 | cannot | | 4 / 0 | 0.0010 |
+| clean-high | 13 of 24 | 26 of 27 | 39 of 51 | cannot | | 5 / 0 | 0.0018 |
+
+**By the rule written before the run:** the short request helps (clean and clean-high); more effort alone does not; taking only the notes out does not. So the limit is mostly the long request around the evidence, and more thinking helps on top of a short one.
+
+**What weakens this.** Four mended cases is exactly the bar. Two of the mended cases are partly ones where base looked something else up instead of answering; when base did answer it was right 25 of 40 times, clean 34 of 50, clean-high 39 of 50. All questions had been read before. Even the best arm got 11 of 24 replies wrong on the hard cases. A short request cannot look things up, so it could only write the last answer. The other model was never asked, so whether a stronger model does better is still open.
+
+**Seen on the way.** The app's own last line, "answer now, no more lookups", turned the thinking off completely in a trial: 0 of 17 replies had any thought, even at high effort. The site sends that line whenever the lookups run out, so those answers are written without thinking. In base, 0 of 9 answers with fewer than 50 tokens of thought were right, 25 of 31 of the others.
+
+**Next, not done:** write the last answer from a short request with the same evidence, and try it on whole questions nobody has seen, before it goes on the site.
+
+## 28 December: the mailbox is read while it is uploaded ($0 of AI)
+
+Before, an upload had to end before the first email was read. Now the website reads the mailbox and its attached files while they come in. How it works: section 4 of how-it-works.md. It can be switched off with `PSTV_READ_ALONG=0`.
+
+**Measured** with a real mailbox of 3 GB, the real server and real Chrome on one Mac, an upload line of 100 Mbps, one run each:
+
+| Seconds after the start | Read while uploading | As before |
+|---|---|---|
+| First emails read | 21 (7% uploaded) | 180 |
+| Upload ended | 206 | 179 |
+| All emails ready | 216 | 264 |
+| Questions ready | 262 | 357 |
+| Wait after the upload | 56 | 178 |
+
+- The upload itself takes 27 seconds longer: the parts no longer go in the order they lie in the file, and the computer reads at the same time.
+- Both ways give the same result: every table of emails, people and documents row by row, and every word of the search with its place. Only times and the way the word list is stored on the disk differ.
+- The slowest answer of the server was 2.2 seconds (before 0.06), while it works out which parts it needs first.
+- With a small mailbox (11 MB, 8 Mbps) questions were ready one second after the upload.
+
+**10 and 20 GB.** Working out the order was tried with a made-up file of 20 GB: 96 seconds in all, in steps of at most 1.9 seconds, about 240 MB of memory; meanwhile the upload goes on. No real mailbox of that size was at hand, so a whole run of 10 or 20 GB is **not measured**. Limits that stand: `PSTV_MAX_FILE_GB` (10 on the live site), free disk of about 2.2 times the file plus 2 GB, and a reading time of 10 minutes per GB.
+
+**Not shown:** the speed on Railway, where processor and disk are different, and several large uploads at the same time.

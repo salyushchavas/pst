@@ -298,6 +298,7 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_DISK_RESERVE_GB` | 2 | free space always kept on the disk |
 | `PSTV_SPACE_FACTOR` | 2.2 | disk space needed per byte of upload (file plus what is read from it) |
 | `PSTV_CHUNK_MB` | 16 | size of the upload pieces the browser sends |
+| `PSTV_READ_ALONG` | 2 (0 on Windows) | uploads that are read while they come in, at the same time (0 = every file is read after its upload) |
 | `PSTV_MAX_PARALLEL_JOBS` | 2 | files read at the same time; others wait their turn |
 | `PSTV_MAX_SESSIONS_PER_BROWSER` | 5 | files one browser can have open |
 | `PSTV_MAX_UPLOADS_PER_IP` | 10 | unfinished uploads from one address at the same time |
@@ -345,7 +346,7 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_COLLECT_PARALLEL` | 4 | its requests out at once (1 to 8), when the question's AI calls can be sent together |
 | `PSTV_PREINDEX_EARLY` | 1 | prepare a mailbox for Ask as soon as it is read (0, or when an Ask access code is set = when Ask is first opened) |
 | `PSTV_PREINDEX_PARALLEL` | 1 | mailboxes prepared for Ask at the same time (never ahead of a file being read) |
-| `PSTV_PREINDEX_WORKERS` | 0 | processes that read attachment text while preparing (0 = 2, or 1 on a one-CPU server) |
+| `PSTV_PREINDEX_WORKERS` | 0 | processes that read attachment text while preparing (0 = one less than the CPUs, 4 at most) |
 | `PSTV_DOC_SECONDS` | 20 | time allowed to read one attachment |
 | `PSTV_DOC_MEMORY_GB` | 1 | memory limit for reading one attachment (Linux only) |
 | `PSTV_PREINDEX_PDF_PAGES` | 6 | pages first read from each PDF (up to 60 for a PDF that is not a resume) |

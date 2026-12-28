@@ -139,15 +139,16 @@ def _disk_full(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.Error) and "full" in str(exc).lower()
 
 
-def ingest_main(session_dir: str, memory_gb: float, original: str | None = None) -> None:
+def ingest_main(session_dir: str, memory_gb: float, original: str | None = None, arriving: int = 0) -> None:
     """Read the file into mail.db. An uploaded copy (source.pst) is deleted afterwards (or by the server
-    once this process has ended, if Windows still holds it); an original opened in place is only read."""
+    once this process has ended, if Windows still holds it); an original opened in place is only read.
+    arriving: the size of an upload that is still coming in: it is read as it arrives, and left to the server, which still writes it."""
     _limit_resources(memory_gb)
     d = Path(session_dir)
     source = Path(original) if original else d / "source.pst"
 
     def drop_copy() -> None:
-        if not original:
+        if not original and not arriving:
             try:
                 source.unlink(missing_ok=True)
             except OSError:
@@ -163,7 +164,8 @@ def ingest_main(session_dir: str, memory_gb: float, original: str | None = None)
         write_json(d / "status.json", {"status": "failed", "message": "The file reader could not start."}, attempts=10)
         return
     try:
-        stats = Extractor(source, d, progress).run()
+        from .readalong import Arrived
+        stats = Extractor(source, d, progress, Arrived(d, arriving) if arriving else None).run()
     except UserFacingError as exc:
         drop_copy()
         write_json(d / "status.json", {"status": "failed", "message": str(exc)}, attempts=10)
@@ -265,29 +267,41 @@ def run_preindex(session_dir: str, opts: dict, debug: bool, *, on_pool: Callable
     return True
 
 
+def ahead_main(session_dir: str, opts: dict, debug: bool) -> None:
+    """Child process: read the attached files while the mailbox is still being read (docsahead.py). It only saves time: whatever goes
+    wrong here, the index is built all the same."""
+    from . import config
+    _limit_resources(config.WORKER_MEMORY_GB)
+    try:
+        from . import docsahead, preindex
+        docsahead.run(Path(session_dir), preindex.PreindexOptions(**opts), _own_pool)
+    except Exception as exc:
+        _report(exc, debug)
+
+
 def preindex_main(session_dir: str, opts: dict, debug: bool) -> None:
     """Child process: build the Ask pre-index of one mailbox (no AI)."""
     from . import config
     _limit_resources(config.WORKER_MEMORY_GB)
-
-    def own_pool(pool) -> None:
-        # The docworkers run in their own process groups: stop them when this child is told to stop or when the
-        # web server goes away, so no document reader outlives the mailbox it was reading. (preindex.build keeps
-        # index/preindex.json, the list of their live groups, up to date itself.)
-        ON_EXIT.append(pool.close)
-
-        def on_term(_signum, _frame) -> None:
-            try:
-                pool.close()
-            finally:
-                os._exit(0)
-
-        signal.signal(signal.SIGTERM, on_term)
-
     try:
-        run_preindex(session_dir, opts, debug, on_pool=own_pool)
+        run_preindex(session_dir, opts, debug, on_pool=_own_pool)
     except Exception as exc:          # run_preindex reports its own failures; this is the last resort
         _report(exc, debug)
+
+
+def _own_pool(pool) -> None:
+    # The docworkers run in their own process groups: stop them when this child is told to stop or when the
+    # web server goes away, so no document reader outlives the mailbox it was reading. (preindex.build keeps
+    # index/preindex.json, the list of their live groups, up to date itself.)
+    ON_EXIT.append(pool.close)
+
+    def on_term(_signum, _frame) -> None:
+        try:
+            pool.close()
+        finally:
+            os._exit(0)
+
+    signal.signal(signal.SIGTERM, on_term)
 
 
 def ask_main(ask_dir: str, session_dir: str, ledger: str, deadline: float, ai: dict | None, debug: bool,

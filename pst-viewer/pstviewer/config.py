@@ -61,6 +61,9 @@ MAX_PARALLEL_JOBS = max(1, _int("PSTV_MAX_PARALLEL_JOBS", 2))
 MAX_SESSIONS_PER_BROWSER = _int("PSTV_MAX_SESSIONS_PER_BROWSER", 5)
 MAX_UPLOADS_PER_IP = _int("PSTV_MAX_UPLOADS_PER_IP", 10)  # unfinished uploads from one network address
 UPLOAD_PROBES_PER_IP = _int("PSTV_UPLOAD_PROBES_PER_IP", 20)  # uploads refused for space or cancelled at once, per 15 min
+# Uploads that are read while they come in (readalong.py), at the same time; 0: a file is read once it is all there. Not on Windows, where a
+# file written out of order is filled with zeros first.
+READ_ALONG = 0 if os.name == "nt" else max(0, _int("PSTV_READ_ALONG", 2))
 CHUNK_MB = _int("PSTV_CHUNK_MB", 16)              # upload piece size used by the browser
 MAX_PATCH_MB = 512                                # largest single upload piece the server accepts
 MAX_JSON_BYTES = 64 * 1024                        # largest request body other than an upload piece
@@ -275,7 +278,7 @@ ASK_MIN_MINUTES = _bounded(_int("PSTV_ASK_MIN_MINUTES", 5), 0, 600)
 # Started as soon as the file is read, while the person looks at the mailbox (it uses no AI); 0: when Ask is opened.
 PREINDEX_EARLY = _int("PSTV_PREINDEX_EARLY", 1) != 0
 PREINDEX_PARALLEL = _bounded(_int("PSTV_PREINDEX_PARALLEL", 1), 1, 8)
-PREINDEX_WORKERS = _bounded(_int("PSTV_PREINDEX_WORKERS", 0), 0, 16)          # 0 = min(2, number of CPUs)
+PREINDEX_WORKERS = _bounded(_int("PSTV_PREINDEX_WORKERS", 0), 0, 16)          # 0 = one less than the CPUs, 4 at most
 DOC_SECONDS = _bounded(_float("PSTV_DOC_SECONDS", 20), 1.0, 600.0)             # per attachment
 DOC_MEMORY_GB = _bounded(_float("PSTV_DOC_MEMORY_GB", 1), 0.0, 64.0)           # Linux only; 0 = no limit
 PREINDEX_PDF_PAGES = _bounded(_int("PSTV_PREINDEX_PDF_PAGES", 6), 1, 60)

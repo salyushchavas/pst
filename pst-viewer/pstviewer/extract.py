@@ -142,8 +142,10 @@ def _ext(name: str) -> str:
 class Extractor:
     """Reads one PST/OST file into a mail.db in `work_dir`."""
 
-    def __init__(self, source: Path, work_dir: Path, progress: Callable[[dict], None] | None = None):
+    def __init__(self, source: Path, work_dir: Path, progress: Callable[[dict], None] | None = None, arriving=None):
+        """arriving: the file as it comes in (readalong.Arrived), when it is read while it is still being uploaded."""
         self.source = Path(source)
+        self.arriving = arriving
         self.work_dir = Path(work_dir)
         self.blobs = self.work_dir / "blobs"
         (self.blobs / "tmp").mkdir(parents=True, exist_ok=True)
@@ -179,7 +181,10 @@ class Extractor:
         self.pff = pypff.file()
         try:
             try:
-                self.pff.open(str(self.source))
+                if self.arriving is not None:
+                    self.pff.open_file_object(self.arriving)
+                else:
+                    self.pff.open(str(self.source))
             except Exception as exc:
                 raise UserFacingError(
                     "The file could not be opened. It may be damaged or not a complete Outlook data file.") from exc

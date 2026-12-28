@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Protocol
 
-from . import (askjob, askrules, askstore, config, indexdb, llm, memory, preindex, ratelimit, textutil, worker, workfolder,
+from . import (askjob, askrules, askstore, config, docsahead, indexdb, llm, memory, preindex, ratelimit, readalong, textutil, worker, workfolder,
                workspace)
 from .worker import DISK_FULL, export_main, ingest_main, read_json, write_json
 
@@ -229,7 +229,7 @@ def _debug() -> bool:
 
 def _preindex_opts() -> dict:
     """preindex.PreindexOptions fields, decided by the server."""
-    return {"workers": config.PREINDEX_WORKERS or min(2, os.cpu_count() or 1),
+    return {"workers": config.PREINDEX_WORKERS or max(1, min(4, (os.cpu_count() or 2) - 1)),
             "doc_seconds": float(config.DOC_SECONDS), "doc_memory_gb": float(config.DOC_MEMORY_GB),
             "pdf_pages": int(config.PREINDEX_PDF_PAGES),
             "ocr_seconds": float(config.OCR_SECONDS) if config.OCR else 0.0}
@@ -244,6 +244,10 @@ def _launch_ask(job: AskLaunch) -> ProcLike:
 def _launch_preindex(session_dir: Path, opts: dict, debug: bool) -> ProcLike:
     return _ctx.Process(target=worker.preindex_main, args=(str(session_dir), opts, debug),
                         name=f"pstv-index-{session_dir.name[:6]}", daemon=True)
+
+
+def _launch_ahead(session_dir: Path, opts: dict, debug: bool) -> ProcLike:
+    return _ctx.Process(target=worker.ahead_main, args=(str(session_dir), opts, debug), name=f"pstv-ahead-{session_dir.name[:6]}", daemon=True)
 
 
 def _stop_proc(p, wait: float) -> bool:
@@ -283,6 +287,13 @@ class Session:
     # Set when the original file is read where it is (local mode or the IT import folder).
     # Such a file belongs to the user: it is never written to, moved or deleted.
     original: Path | None = None
+    # An upload in the reader's order, so it can be read while it comes in (readalong.py); None: from first to last.
+    plan: readalong.Plan | None = None
+    marks: readalong.Marks | None = None
+    along: bool = False               # its reader was started before the upload was complete
+    along_failed: bool = False        # ... and failed: the file is read in the ordinary way once it is all there
+    read_whole: bool = False          # ... and has read everything already
+    ahead: ProcLike | None = None     # reads the attached files while the reader reads the emails (docsahead.py)
     # Ask: the pre-index (built the first time someone opens Ask) and the questions about this file.
     preindex: ProcLike | None = None
     index_wanted: bool = False
@@ -350,6 +361,7 @@ class Manager:
         self.ai_broken: str | None = None        # "auth" | "tls" once the AI service refused us; cleared by a restart
         self.ask_launcher: Callable[[AskLaunch], ProcLike] = _launch_ask
         self.preindex_launcher: Callable[[Path, dict, bool], ProcLike] = _launch_preindex
+        self.ahead_launcher: Callable[[Path, dict, bool], ProcLike] = _launch_ahead
         self._ai_running: dict[str, AiEntry] = {}   # ask id -> the entry whose child is running
         self._spent_seen: tuple[int, int] | None = None   # the ledger's spent counter, last charged to an ask
         self._static_builds: dict[str, str] = {}   # owner -> the ask whose list is being made for that browser
@@ -534,7 +546,7 @@ class Manager:
                 raise SessionError("Too many unfinished uploads are coming from your network right now. "
                                    "Wait for some to finish, or remove them, then try again.", 429)
 
-    def create(self, owner: str, filename: str, length: int, client: str = "") -> Session:
+    def create(self, owner: str, filename: str, length: int, client: str = "", ordered: bool = False) -> Session:
         if length <= 0:
             raise SessionError("The file is empty.")
         if self.draining():
@@ -551,6 +563,10 @@ class Manager:
             d.joinpath("source.pst").touch(mode=0o600)
             s = Session(id=sid, owner=owner, filename=filename[:255] or "mailbox.pst", length=length, dir=d,
                         client=client)
+            if ordered and config.READ_ALONG:
+                os.truncate(s.source, length)       # the size at once, no space: the parts are written where they belong
+                s.plan = readalong.Plan(s.source, length)
+                s.marks = readalong.Marks(d, s.plan)
             self.sessions[sid] = s
             log.info("session %s created (upload) size=%d", sid[:6], length)
             return s
@@ -624,16 +640,27 @@ class Manager:
 
     def upload_complete(self, s: Session) -> None:
         with self.lock:
-            if s.state == "uploading":
-                s.state = "queued"
-                self.queue.append(s.id)
-                log.info("session %s upload complete, queued", s.id[:6])
+            if s.state != "uploading":
+                return
+            if s.along and not s.along_failed:          # its reader is at work, or done
+                s.state = "processing"
+                s.started = s.progress_at = time.time()
+                log.info("session %s upload complete, %s", s.id[:6], "read already" if s.read_whole else "being read")
+                if s.read_whole:
+                    self._read(s)
+                return
+            s.state = "queued"
+            self.queue.append(s.id)
+            log.info("session %s upload complete, queued", s.id[:6])
 
     def fail(self, s: Session, message: str) -> None:
         with self.lock:
             self._failed(s, message, "rejected")
 
     def _failed(self, s: Session, message: str, why: str) -> None:
+        _stop_proc(s.proc, 3)
+        s.proc = None
+        self._stop_ahead(s)
         s.state = "failed"
         s.message = message
         s.finished = time.time()
@@ -671,6 +698,7 @@ class Manager:
         log.info("session %s deleted (%s)", s.id[:6], reason)
 
     def _kill(self, s: Session, wait: float = 5) -> None:
+        self._stop_ahead(s, wait)
         procs = [s.proc] + [e.get("proc") for e in s.exports.values()]
         for p in procs:
             _stop_proc(p, wait)
@@ -709,17 +737,81 @@ class Manager:
         s.proc = None
         st = read_json(s.dir / "status.json")
         if st.get("status") == "ready":
-            s.state = "ready"
-            s.finished = time.time()
-            s.last_seen = max(s.last_seen, s.finished)   # give the person time to come back to it
-            s.drop_copy()   # if Windows still held it when the reader tried
-            # Prepared for Ask now, not when Ask is first opened. With an access code only people who may use Ask
-            # start this heavy job (app.ask_status), so it waits for them.
-            if config.PREINDEX_EARLY and config.ask_enabled() and not config.ASK_CODE:
-                s.index_wanted = True
-            log.info("session %s ready items=%s", s.id[:6], (st.get("stats") or {}).get("items"))
+            self._read(s)
+        elif s.along and not s.along_failed:        # read as it came in, and something went wrong: once more in the ordinary way
+            self._start_over(s, code)
+            s.state = "queued"
+            self.queue.append(s.id)
         else:
             self._failed(s, st.get("message") or self._exit_message(code), f"reader exit code {code}")
+
+    def _read(self, s: Session) -> None:
+        """The mailbox is read whole."""
+        st = read_json(s.dir / "status.json")
+        s.state = "ready"
+        s.finished = time.time()
+        s.last_seen = max(s.last_seen, s.finished)   # give the person time to come back to it
+        s.drop_copy()   # if Windows still held it when the reader tried
+        # Prepared for Ask now, not when Ask is first opened. With an access code only people who may use Ask
+        # start this heavy job (app.ask_status), so it waits for them.
+        if config.PREINDEX_EARLY and config.ask_enabled() and not config.ASK_CODE:
+            s.index_wanted = True
+        log.info("session %s ready items=%s", s.id[:6], (st.get("stats") or {}).get("items"))
+
+    def _start_over(self, s: Session, code: int | None) -> None:
+        """What a reader of a file still coming in made is thrown away; the file itself stays."""
+        log.warning("session %s could not be read while it was uploaded (exit code %s): read after the upload", s.id[:6], code)
+        s.along_failed = True
+        self._stop_ahead(s)
+        for name in ("mail.db", "mail.db-wal", "mail.db-shm", "status.json", "progress.json", "blobs", "index"):
+            p = s.dir / name
+            try:
+                shutil.rmtree(p) if p.is_dir() else p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _start_reader(self, s: Session, arriving: int = 0) -> None:
+        s.started = s.progress_at = time.time()
+        s.progress_sig = None
+        p = _ctx.Process(target=ingest_main,
+                         args=(str(s.dir), config.WORKER_MEMORY_GB, str(s.original) if s.in_place else None, arriving),
+                         name=f"pstv-read-{s.id[:6]}", daemon=True)
+        p.start()
+        s.proc = p
+        self._start_ahead(s)
+
+    def _read_along(self, s: Session) -> None:
+        """An upload: its reader starts as soon as the parts that say where everything lies are here."""
+        if s.proc is not None and not s.proc.is_alive():
+            s.proc.join(0)
+            code, s.proc = s.proc.exitcode, None
+            if read_json(s.dir / "status.json").get("status") == "ready":
+                s.read_whole = True
+                log.info("session %s read before its upload ended", s.id[:6])
+            else:
+                self._start_over(s, code)
+        elif s.plan is not None and s.plan.ready and not s.along \
+                and sum(1 for x in self.sessions.values() if x.state == "uploading" and x.proc is not None) < config.READ_ALONG:
+            s.along = True
+            self._start_reader(s, arriving=s.length)
+            log.info("session %s reading started while it is uploaded", s.id[:6])
+
+    def _start_ahead(self, s: Session) -> None:
+        if not config.PREINDEX_EARLY or not config.ask_enabled() or config.ASK_CODE or s.ahead is not None:
+            return
+        if sum(1 for x in self.sessions.values() if x.ahead is not None and x.ahead.is_alive()) >= config.PREINDEX_PARALLEL:
+            return
+        try:
+            s.ahead = self.ahead_launcher(s.dir, _preindex_opts(), _debug())
+            s.ahead.start()
+        except Exception as exc:            # it only saves time
+            s.ahead = None
+            log.warning("session %s attached files are not read ahead (%s)", s.id[:6], type(exc).__name__)
+
+    def _stop_ahead(self, s: Session, wait: float = 3) -> None:
+        p, s.ahead = s.ahead, None
+        if _stop_proc(p, wait):
+            self._kill_docworkers(s)
 
     def _stop_job(self, s: Session, message: str, why: str) -> None:
         p = s.proc
@@ -777,6 +869,8 @@ class Manager:
             self._last_watch = now
         with self.lock:
             for s in list(self.sessions.values()):
+                if s.state == "uploading" and s.plan is not None:
+                    self._read_along(s)
                 if s.state == "processing" and s.proc is not None:
                     if not s.proc.is_alive():
                         self._finished(s)
@@ -805,13 +899,7 @@ class Manager:
                 if s is None or s.state != "queued":
                     continue
                 s.state = "processing"
-                s.started = s.progress_at = time.time()
-                s.progress_sig = None
-                p = _ctx.Process(target=ingest_main,
-                                 args=(str(s.dir), config.WORKER_MEMORY_GB, str(s.original) if s.in_place else None),
-                                 name=f"pstv-read-{sid[:6]}", daemon=True)
-                p.start()
-                s.proc = p
+                self._start_reader(s)
                 log.info("session %s reading started", sid[:6])
             self._start_preindex(now)
             if watch:
@@ -1567,6 +1655,7 @@ class Manager:
                     building += 1
 
     def _launch_preindex(self, s: Session, now: float) -> bool:
+        self._stop_ahead(s)             # what it has read is used; the rest is read here
         idx = indexdb.index_dir(s.dir)
         for stale in ("index.db.part", "preindex.json"):
             try:
@@ -1624,6 +1713,7 @@ class Manager:
             return
         if indexdb.ready(s.dir):
             s.index_ready = True
+            docsahead.forget(s.dir)
             log.info("session %s pre-index ready", s.id[:6])
             self._release_waiters(s)
             return

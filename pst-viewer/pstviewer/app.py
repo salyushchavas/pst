@@ -35,7 +35,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from . import (__version__, askagent, askchat, askexport, askjob, askplan, askstore, askwork, config, emlbuild, export,
-               files, indexdb, picker, ratelimit, refine, search, store, table, textutil, triage, workfolder)
+               files, indexdb, picker, ratelimit, readalong, refine, search, store, table, textutil, triage,
+               workfolder)
 from .sessions import (ASK_GONE, BROKEN_LABELS, FINAL_STATES, NOT_PST, Session, SessionError, index_failed_label,
                        index_label, index_stage_words, manager)
 from .worker import read_json
@@ -327,7 +328,7 @@ def _session(request: Request, sid: str) -> Session:
 
 @contextmanager
 def _db(s: Session):
-    if not s.db_path.exists() or s.state not in ("processing", "ready"):
+    if not s.db_path.exists() or not (s.state in ("processing", "ready") or s.state == "uploading" and s.along):
         raise SessionError("This file is not ready to view yet.", 409)
     conn = store.connect(s.db_path, readonly=True)
     try:
@@ -348,6 +349,8 @@ def _status(s: Session, full: bool = False) -> dict:
         "message": s.message, "created": s.created, "expires_at": s.expires_at(),
         "idle_minutes": config.IDLE_MINUTES, "in_place": s.in_place,
     }
+    if s.state == "uploading" and s.along:
+        d["progress"] = read_json(s.dir / "progress.json")
     if s.state in ("processing", "queued"):
         d["progress"] = read_json(s.dir / "progress.json")
         if s.state == "queued":
@@ -852,13 +855,38 @@ async def tus_create(request: Request):
     if _probes_over(key):
         return _err("Too many tries. Please wait a few minutes and try again.", 429, code="too_many_tries")
     try:
-        s = manager.create(owner, filename, length, client=key)
+        s = manager.create(owner, filename, length, client=key, ordered=request.headers.get("x-pstv-order") == "1")
     except SessionError as e:
         if e.status in (413, 507):
             _note_probe(key)
         raise
-    return JSONResponse({"id": s.id}, status_code=201, headers=_tus_headers(
+    return JSONResponse({"id": s.id, **_order(s)}, status_code=201, headers=_tus_headers(
         {"Location": f"/api/uploads/{s.id}", "Upload-Offset": "0"}))
+
+
+def _order(s: Session) -> dict:
+    """For an upload in the reader's order: which parts of the file come next, those of about two pieces. Nothing for one from first to last."""
+    if s.plan is None:
+        return {}
+    piece = min(config.CHUNK_MB, 8) * config.MB
+    if (want := readalong.wanted(s.dir)) is not None:
+        s.plan.wanted.append(want)
+    s.plan.more(s.offset, 2 * piece)
+    return {"offset": s.offset, "piece": piece, "next": s.plan.pieces(s.offset, 2 * piece)}
+
+
+@app.get("/api/uploads/{sid}/next")
+async def upload_next(request: Request, sid: str):
+    """Where an upload that was interrupted goes on."""
+    s = _session(request, sid)
+    if s.state != "uploading":
+        return _err("This upload is already complete.", 409)
+    if not s.lock.acquire(blocking=False):
+        return _err("This file is already being uploaded in another window.", 409)
+    try:
+        return JSONResponse(await run_in_threadpool(_order, s))
+    finally:
+        s.lock.release()
 
 
 @app.head("/api/uploads/{sid}")
@@ -902,6 +930,8 @@ async def tus_patch(request: Request, sid: str):
     packed = encoding == "gzip"
     if s.state != "uploading":
         return _err("This upload is already complete.", 409)
+    if s.plan is not None and request.headers.get("x-pstv-order") != "1":
+        return _err("Please reload the page and choose the file again.", 409)      # its bytes would go to the wrong places
     try:
         offset = int(request.headers.get("upload-offset", "-1"))
     except ValueError:
@@ -914,7 +944,9 @@ async def tus_patch(request: Request, sid: str):
             return Response(status_code=409, headers=_tus_headers({"Upload-Offset": str(s.offset)}))
         start = s.offset
         wire_limit = config.MAX_PATCH_MB * config.MB                 # bytes on the wire, packed or not
-        data_limit = min(s.length - start, gzip_piece_max() if packed else wire_limit)
+        if s.plan is not None and start >= s.plan.planned:
+            await run_in_threadpool(_order, s)
+        data_limit = min((s.length if s.plan is None else s.plan.planned) - start, gzip_piece_max() if packed else wire_limit)
         try:
             fh = open(s.source, "r+b")
         except OSError:
@@ -935,7 +967,14 @@ async def tus_patch(request: Request, sid: str):
             def flush() -> None:
                 nonlocal buf
                 if buf:
-                    fh.write(buf)
+                    if s.plan is None:
+                        fh.write(buf)
+                    else:
+                        done = 0
+                        for at, n in s.plan.pieces(s.offset, len(buf)):
+                            fh.seek(at)
+                            fh.write(memoryview(buf)[done:done + n])
+                            done += n
                     fh.flush()
                     s.offset += len(buf)
                     s.last_progress = time.time()
@@ -996,7 +1035,8 @@ async def tus_patch(request: Request, sid: str):
                 buf = bytearray()
             if stop is not None and stop.rollback:
                 s.offset = start          # nothing from this piece is kept
-                fh.truncate(start)
+                if s.plan is None:
+                    fh.truncate(start)
             elif buf:
                 if manager.has_room(len(buf)):
                     await run_in_threadpool(flush)
@@ -1004,6 +1044,10 @@ async def tus_patch(request: Request, sid: str):
                     stop = _Stop(507, NO_ROOM, "no_room")
         finally:
             fh.close()
+        order = None
+        if s.plan is not None:
+            await run_in_threadpool(s.marks.upto, s.offset)        # only now: a piece damaged on the way is not there for the reader
+            order = await run_in_threadpool(_order, s)
     finally:
         s.lock.release()
 
@@ -1018,6 +1062,8 @@ async def tus_patch(request: Request, sid: str):
             manager.fail(s, info.get("message", "This file cannot be opened."))
         else:
             manager.upload_complete(s)
+    if order is not None:
+        return JSONResponse(order, headers=_tus_headers({"Upload-Offset": str(s.offset)}))
     return Response(status_code=204, headers=_tus_headers({"Upload-Offset": str(s.offset)}))
 
 
