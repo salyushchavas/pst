@@ -592,3 +592,20 @@ def test_a_minus_leaves_out_what_a_year_date_type_or_category_filter_finds(tmp_p
         assert ids("alpha year:2025 -type:calendar") == [2]
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- the filter counts read the mailbox once (29 December, load test)
+@pytest.mark.parametrize("params", [{}, {"q": "march"}, {"type": "mail"}, {"hide_dups": "1"}, {"q": "march", "tzname": "America/New_York"}])
+def test_the_filter_counts_read_the_mailbox_once_and_write_nothing_to_it(day_conn, params):
+    """Twenty people searching at once waited over a second for the counts: each search was run ten times over."""
+    said: list[str] = []
+    day_conn.set_trace_callback(said.append)
+    try:
+        got = search.facets(day_conn, params)
+    finally:
+        day_conn.set_trace_callback(None)
+    whole = [s for s in said if "FROM items i" in s and "IS NOT NULL" not in s.split("WHERE")[-1]]
+    assert len(whole) == 1, whole
+    assert not [s for s in said if s.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))]
+    assert got["total"] == search.list_items(day_conn, params)["total"] == sum(got["types"].values())
+    assert search.facets(day_conn, params) == got                # the next count starts anew

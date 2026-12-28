@@ -701,6 +701,11 @@ _YEAR_IN_ZONE = ("CASE WHEN substr(i.date,6,5) BETWEEN '01-02' AND '12-30' THEN 
                  "ELSE substr(box_day(i.date, i.all_day, ?),1,4) END")
 
 
+_COUNTED = ", ".join("i." + c for c in (
+    "id", "item_type", "date", "all_day", "sender_email", "sender_name", "sender_domain", "tags", "topics", "categories",
+    "direction", "att_count", "is_read", "is_flagged", "importance", "dup_of", "provenance"))
+
+
 def facets(db: sqlite3.Connection, params: dict) -> dict:
     """The counts beside the filters. Each is the number of items the list shows when that filter is chosen too
     (the same rules, the user's days for the years)."""
@@ -709,14 +714,21 @@ def facets(db: sqlite3.Connection, params: dict) -> dict:
     day_function(db)
     zone = zone_of(params)
     where, args = _where(query)
+    # The items are found once and what is counted of them kept beside the connection (a temporary table: the mailbox
+    # is not written): every count below read the whole mailbox again, ten times for one search.
+    db.execute("DROP TABLE IF EXISTS temp.counted")
+    try:
+        db.execute(f"CREATE TEMP TABLE counted AS SELECT {_COUNTED} FROM items i WHERE {where}", args)
+    except sqlite3.OperationalError:            # a search the index cannot read: nothing to count (the list says so)
+        db.execute("CREATE TEMP TABLE counted AS SELECT " + _COUNTED + " FROM items i WHERE 0")
 
-    def rows(sql, extra=(), pre=()):
+    def rows(sql, pre=()):
         try:
-            return db.execute(sql, [*pre, *args, *extra]).fetchall()
+            return db.execute(sql, [*pre]).fetchall()
         except sqlite3.OperationalError:
             return []
 
-    base = f"FROM items i WHERE {where}"
+    base = "FROM temp.counted i WHERE 1"
     out: dict = {}
     out["types"] = {r[0]: r[1] for r in rows(f"SELECT i.item_type, COUNT(*) {base} GROUP BY 1")}
     year = _YEAR_IN_ZONE if zone else "substr(i.date,1,4)"
@@ -732,10 +744,10 @@ def facets(db: sqlite3.Connection, params: dict) -> dict:
         f"SELECT i.sender_domain, COUNT(*) n {base} AND i.sender_domain <> '' GROUP BY 1 ORDER BY n DESC LIMIT 12")]
     for name, col in (("tags", "tags"), ("topics", "topics"), ("categories", "categories")):
         out[name] = [[r[0], r[1]] for r in rows(
-            f"SELECT j.value, COUNT(*) n FROM items i, json_each(i.{col}) j WHERE {where} GROUP BY 1 ORDER BY n DESC LIMIT 20")]
+            f"SELECT j.value, COUNT(*) n FROM temp.counted i, json_each(i.{col}) j GROUP BY 1 ORDER BY n DESC LIMIT 20")]
     out["att_kinds"] = [[r[0], r[1]] for r in rows(
-        f"""SELECT a.kind, COUNT(DISTINCT a.item_id) n FROM attachments a JOIN items i ON i.id = a.item_id
-            WHERE a.inline = 0 AND {where} GROUP BY 1 ORDER BY n DESC""")]
+        f"""SELECT a.kind, COUNT(DISTINCT a.item_id) n FROM attachments a
+            WHERE a.inline = 0 AND a.item_id IN (SELECT id FROM temp.counted) GROUP BY 1 ORDER BY n DESC""")]
     out["direction"] = {r[0]: r[1] for r in rows(f"SELECT i.direction, COUNT(*) {base} AND i.direction <> '' GROUP BY 1")}
     flags = rows(f"""SELECT SUM(i.att_count > 0), SUM(i.is_read = 0 AND i.item_type IN {UNREAD_TYPES}),
                             SUM(i.is_flagged), SUM(i.importance = 2), SUM(i.dup_of IS NOT NULL),
