@@ -1755,4 +1755,19 @@ Before, an upload had to end before the first email was read. Now the website re
 
 **10 and 20 GB.** Working out the order was tried with a made-up file of 20 GB: 96 seconds in all, in steps of at most 1.9 seconds, about 240 MB of memory; meanwhile the upload goes on. No real mailbox of that size was at hand, so a whole run of 10 or 20 GB is **not measured**. Limits that stand: `PSTV_MAX_FILE_GB` (10 on the live site), free disk of about 2.2 times the file plus 2 GB, and a reading time of 10 minutes per GB.
 
-**Not shown:** the speed on Railway, where processor and disk are different, and several large uploads at the same time.
+**Three uploads of 3 GB at the same time**, three browsers and the server on the one Mac, 100 Mbps each, one run:
+
+| Seconds | First | Second | Third |
+|---|---|---|---|
+| Upload ended | 287 | 286 | 288 |
+| Emails ready | 315 | 315 | 390 |
+| Questions ready | 356 | 549 | 738 |
+| Wait after the upload | 69 | 263 | 450 |
+
+- All three came through. At most 1.4 GB of memory for the server with its helpers.
+- Two files are read while they are uploaded (`PSTV_READ_ALONG`), a third waits for its turn; files are prepared for questions one after the other.
+- Asked directly during the first 95 seconds of another such run, the server gave its list of files in 1 ms (95 of 100 within 5 ms); its health page once took 2.6 seconds. The pages themselves were slow at times (up to 10 seconds): the three browsers took about 3 processor cores on this computer, the server 0.2.
+
+**On Linux**, in the image the website is built from (`.github/workflows/tests-linux.yml`, at every change of the code): all tests pass that can run there; those that need a browser, Node or a sample file are left out. Four parts share a small machine, so a test that fails runs again alone and has to pass then; two tests with a stopwatch needed that.
+
+**Not shown:** the speed on Railway, where processor and disk are different.
