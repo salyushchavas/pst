@@ -1979,3 +1979,24 @@ Both worked through the app's functions with a brief of their own, not inside th
 asked before these changes.
 
 **Speed:** four critical questions at the same time reach the service's limit of 250,000 tokens a minute, and the app then waits up to a minute. Alone, a question takes 5 to 20 seconds.
+
+## The unseen critical questions: 2 of 20 right (28 December)
+
+**Written:** 505 critical questions in 705 messages, seven made-up mailboxes of some 600 emails, every answer proved from the raw emails (`check_tasks.py`: 2,416 values, no fault). 172 to find faults
+with, 333 kept unseen.
+
+**Asked of the app's own AI (gpt-oss-120b, commit c35051f, frozen):** 20 unseen ones, order drawn by seed before the first answer, whole answers read by hand, partly right counts as not right.
+**2 right** (sc032, sd038), 3 partly, 15 wrong. With the ten unseen ones before: **2 of 30**. In all 42 different critical questions were asked; of the 12 known ones worked on, 4 are right now.
+Ordinary questions are another matter: 9 of 10 on the same version.
+
+**Why:**
+- *Everything open and still wrong.* sc003 (9 of 9 needed emails open), sc012, sc059, sd006: it takes the older list, one date for another, adds up wrongly.
+- *Lists and totals over many emails are answered after a few.* sd001: 0 of 10 needed emails open, sd004: 1 of 12, sc007: 3 of 16.
+- *It passes over its own check.* In sc003 and sd054 the second look named the exact fault, and the same answer was sent again.
+
+**Tried and dropped:** the check writes the corrected answer itself. Of 17 saved wrong answers 1 was mended and 1 got an invented reason, 11 of 33 replies broke off. Not built in.
+
+**What follows.** More steps around this AI have stopped paying off on critical questions. The same questions through the same tools by a stronger AI: 47 of 52 (section above). The next gain is a stronger AI for
+hard questions. That means a new company would get mailbox text, so it is the owner's decision. Nothing was changed for it.
+
+**Money:** $3.43 of the $4 allowed, the first $0.48 included. The rest is kept: more questions to the same version would tell nothing new.

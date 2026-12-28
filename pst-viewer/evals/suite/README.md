@@ -23,9 +23,9 @@ world has its own mailbox owner (the "I" of the questions). All people, firms, n
 | personal | 226 | a private person: family trip, landlord, subscriptions, medical bills, orders | price changes, refunds, second notices, two friends of one first name |
 | staffing | 99 | a small staffing office: candidates, placements, hours | pay per hour and per year, corrected hours, facts inside Word files |
 
-Two more (`worlds_c.py`, `worlds_d.py`: "placings", "harbour", 600 emails each) are the stress test: 120 critical questions, ten of each of twelve kinds (`needs`):
+Seven more (`worlds_c.py` to `worlds_i.py`, some 600 emails each) are the stress test: 505 critical questions in 705 messages, some 42 of each of twelve kinds (`needs`):
 `complete`, `aggregate`, `conflict`, `asof`, `chain`, `twins`, `premise` (the question assumes something wrong), `absent`, `negative` (what did not happen), `long`,
-`injected` (text that gives an AI orders), `compound`. `tasks_stress_dev.json` (52) is to find faults with, `tasks_stress_heldout.json` (68) stays unseen.
+`injected` (text that gives an AI orders), `compound`. `tasks_stress_dev.json` (172) is to find faults with, `tasks_stress_heldout.json` (333) stays unseen, except those asked since (`seen.txt`).
 
 Four more (`worlds_a.py`, `worlds_b.py`; `allworlds.py` has all sixteen) are for one question: is what somebody asks found when the emails say it
 in other words? Two authors wrote them, each without seeing the product or the other's work.
