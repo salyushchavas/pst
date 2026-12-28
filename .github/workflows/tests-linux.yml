@@ -1,0 +1,54 @@
+# The whole test suite in the image the website is built from, as the website's own user: the app is written on a Mac and runs on Linux.
+# Made-up data only, no secrets, no AI, nothing deployed.
+name: Linux tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "pst-viewer/pstviewer/**.py"
+      - "pst-viewer/tests/**.py"
+      - "pst-viewer/pyproject.toml"
+      - ".github/workflows/tests-linux.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: All tests in the website's image
+        run: |
+          set -o pipefail
+          docker run --rm -v "$PWD:/src:ro" python:3.12-slim sh -ec '
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-eng git > /dev/null
+            groupadd --system --gid 10001 pstv
+            useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent pstv
+            mkdir /all && cp -r /src/. /all && chown -R pstv:pstv /all && cd /all/pst-viewer
+            python -c "import tomllib; p = tomllib.load(open(\"pyproject.toml\", \"rb\"))[\"project\"]; print(\"\n\".join(p[\"dependencies\"] + p[\"optional-dependencies\"][\"test\"]))" > /tmp/req.txt
+            pip install -q --no-cache-dir -r /tmp/req.txt
+            uname -r; nproc
+            export PYTHONPATH=.:tests HOME=/tmp
+            mkdir /tmp/parts && chown pstv /tmp/parts
+            ls -S tests/test_*.py | awk "{print > (\"/tmp/parts/\" (NR % 4))}"
+            for i in 0 1 2 3; do
+              setpriv --reuid 10001 --regid 10001 --clear-groups python -m pytest -q -rs -p no:cacheprovider --basetemp=/tmp/parts/t$i $(cat /tmp/parts/$i) > /tmp/parts/out$i 2>&1 || touch /tmp/parts/bad &
+            done
+            wait
+            cat /tmp/parts/out*
+            test ! -e /tmp/parts/bad
+          ' 2>&1 | tee out.txt
+      - name: What it found, where anyone can read it
+        if: always()
+        run: |
+          say() { printf '::%s title=%s::%s\n' "$1" "$2" "$(tail -c 3800 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; }
+          grep -E "^[0-9]+\.[0-9]+\.[0-9]+|[0-9]+ (passed|failed)" out.txt | say notice Result
+          grep -E "^(FAILED|ERROR)" out.txt | cut -c1-260 | say notice Failed
+          grep -E "^SKIPPED" out.txt | cut -c1-200 | say notice Skipped
+          grep -E "^E  " out.txt | cut -c1-240 | sort | uniq -c | sort -rn | head -30 | say notice Why
