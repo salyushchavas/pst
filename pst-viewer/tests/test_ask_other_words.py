@@ -138,3 +138,11 @@ def test_a_sentence_is_looked_for_by_its_telling_words(conn):
     said = lambda text: [p.said for p in closest.sentence_parts(text, words)]           # noqa: E731
     assert said("is the contract of the warehouse on the list?") == ["contract", "warehouse", "list"]
     assert "IT".lower() in [s.lower() for s in said("did IT sign the contract?")] and said("did it sign?") == ["sign"]
+
+
+def test_switched_off_the_ai_is_not_asked_for_other_wordings(monkeypatch):
+    size = askagent.sizes(True, 250_000, 8_000)
+    asked = lambda: [f["function"]["name"] for f in askagent.functions(size) if "also" in f["function"]["parameters"]["properties"]]      # noqa: E731
+    assert asked() == ["search", "list_emails"]
+    monkeypatch.setattr(config, "ASK_OTHER_WORDS", False)
+    assert asked() == []

@@ -482,17 +482,18 @@ def _lookup_functions(three: bool = False) -> tuple:
         {"type": ["string", "null"], "enum": [*FILE_KINDS, None]}
     also = {"type": ["array", "null"], "items": query}
     said_also = {**also, "description": "3 to 5 short queries, the same matter as others would write it: what is said when it happens, its paper, slang"}
+    said_also, also = ({"also": said_also}, {"also": also}) if config.ASK_OTHER_WORDS else ({}, {})        # switched off, nobody is asked for them
     # no switches on a paid plan: gpt-oss fills in every optional one it sees ("order": "oldest", "brief": true in 28 of
     # 32 real searches, 2026-12-24), so it read the oldest subject lines where it wanted the best matches. The free plan
     # keeps the one function: its requests have no room for three
     searches = (
         fn("search", "Find emails: how many match, the most relevant first, with the words around what was found.",
-           {"query": query, "also": said_also, "page": page}, ["query"]),
+           {"query": query, **said_also, "page": page}, ["query"]),
         fn("by_date", "The newest (or oldest) emails a query finds, by date.",
            {"query": query, "first": {"type": ["string", "null"], "description": "newest or oldest"}, "page": page},
            ["query"]),
         fn("list_emails", "Every email a query finds, one short line each (date, who, subject).",
-           {"query": query, "also": also, "page": page}, ["query"]),
+           {"query": query, **also, "page": page}, ["query"]),
     ) if three else (
         fn("search", "Find emails: how many match, and one page of them.",
            {"query": query, "order": {"type": ["string", "null"], "enum": [*ORDERS, None]}, "page": page,

@@ -1860,3 +1860,13 @@ Four new mailboxes by two authors who saw neither the product nor each other's w
 2. Whether the real AI writes the other wordings at all, and how good they are.
 3. The line "Answer now: no more lookups" made it answer without thinking (0 of 17 thought). Still there; test it in the same run.
 4. 64 new held-out tasks (`tasks_words_*_heldout.json`) are unseen by the AI and by whoever works on the product. The run needs the owner's yes.
+
+## Does the list of other wordings help the answers? ($0.50 at most, 28 December): said before the run
+
+**The question.** The same new questions, asked with the list (`PSTV_ASK_OTHER_WORDS=1`) and without (`0`; then the AI is not asked for other wordings either).
+
+**The questions.** The held-out tasks `tasks_words_*_heldout.json` with one message (56), drawn by lot, one of each kind in turn. The eight chats stay out: one costs as much as eight questions. Nobody who works on the product has read them. Each side has its own copy of the mailboxes, and which side goes first changes from group to group. It goes on until about $0.45 is spent; a question that only one side finished counts for neither.
+
+**Read by hand** against the truth, whole answers, both sides mixed and without their origin: right, partly, wrong. Partly is not right.
+
+**The rule.** The list stays on when it mends more questions than it breaks (right on one side and not on the other). Otherwise it goes off. About 18 pairs fit into the money: enough to see a large effect or harm, not a small one.
