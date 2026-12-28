@@ -18,6 +18,7 @@ RHEA, DANA, OMAR = ("Rhea Castellan", "rhea@northwind.test"), ("Dana Whitfield",
 @pytest.fixture()
 def root(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "ASK_NAMED", 20)
+    monkeypatch.setattr(config, "ASK_NAMED_FIRST", False)
     mb = Mailbox(tmp_path / "mb")
     mb.mail("Second one for the lab", "The paper for Priya Nair is signed, it is capped at 480 hours.", sender=RHEA, to=[DANA], date="2025-06-03T10:00:00Z", thread="t:lab")
     mb.mail("Re: Second one for the lab", "They love her there. A new paper adds 160 to the first number.", sender=RHEA, to=[DANA], date="2025-07-23T10:00:00Z", thread="t:lab")
@@ -107,3 +108,84 @@ def test_it_is_quick(root):
     for _ in range(20):
         _named(root, "How many hours has Priya left on the second one for the lab?")
     assert time.time() - t < 2
+
+
+def test_they_are_open_before_the_first_step(root, paid, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(config, "ASK_NAMED_FIRST", True)
+    more = _ids(root)["Re: Second one for the lab"]
+    prov = Script({"content": f"The cap is 480 hours, and a new paper adds 160 hours [#{more}]."})
+    _, a = _ask(root, "what is the cap on priyas hours?", prov)
+    told = prov.requests[0].user + "".join(str(t.get("content") or "") for t in prov.requests[0].turns or ())
+    assert "adds 160" in a["text"] and "A new paper adds 160" in told and "The app opened these emails" in told and not prov.replies
+
+
+def test_a_question_that_names_nobody_starts_as_before(root, paid, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(config, "ASK_NAMED_FIRST", True)
+    prov = Script({"content": "Hello, what would you like to know?"})
+    _ask(root, "good morning", prov)
+    assert "The app opened these emails" not in prov.requests[0].user
+
+
+def test_whom_the_answer_brings_in_is_looked_up_too(root):
+    conn = indexdb.open_mail(root)
+    try:
+        box = askagent.Mailbox(conn, askagent.sizes(True, 250_000, 8_000))
+        box.said = "who signs the hours?"
+        got = askagent._left_of_the_named(box, "Priya Nair does [#1].", set())
+        assert _ids(root)["June"] in got
+    finally:
+        conn.close()
+
+
+def _box(root, said=""):
+    box = askagent.Mailbox(indexdb.open_mail(root), askagent.sizes(True, 7500, 1500))
+    box.said, box.today = said, "2025-12-01"
+    box.ids = {i for (i,) in box.conn.execute("SELECT id FROM items")}
+    return box
+
+
+def test_an_address_like_a_known_one_is_pointed_out(tmp_path):
+    mb = Mailbox(tmp_path / "mb")
+    dana = ("Dana Whitfield", "dana@fabrikam.test")
+    for day in ("03", "04", "05"):
+        mb.mail("Paint", "The bill is on its way.", sender=("Rhea Castellan", "rhea@northwind.test"), to=[dana], date=f"2025-06-{day}T10:00:00Z")
+    fake = mb.mail("New bank", "Pay to 77-10 from now on.", sender=("Northwind Accounts", "pay@northwind-billing.test"), to=[dana], date="2025-07-01T10:00:00Z")
+    odd = mb.mail("New bank", "Pay to 77-11 from now on.", sender=("Rhea Castellan", "rhea@northvvind.test"), to=[dana], date="2025-07-02T10:00:00Z")
+    same = mb.mail("Hello", "From my other machine.", sender=("Rhea Castellan", "rhea@mail.northwind.test"), to=[dana], date="2025-07-03T10:00:00Z")
+    other = mb.mail("Quote", "Here is our quote.", sender=("Omar Haddad", "omar@bluepeak.test"), to=[dana], date="2025-07-04T10:00:00Z")
+    box = _box(mb.build())
+    read = str(box.run(askagent._normal({"step": "read", "ids": [1, 2, 3, fake, odd, same, other]})))
+    heads = {int(line.split(" ")[0][1:]): line for line in read.splitlines() if line.startswith("#")}
+    assert "not northwind.test, the address of 4 other emails" in heads[fake] and "not northwind.test" in heads[odd]
+    assert not any("the app:" in heads[i] for i in (1, 2, 3, same, other))
+
+
+@pytest.mark.parametrize("a, b, alike", [("northwind", "northwindbilling", True), ("northwind", "northwlnd", True), ("bluepeak", "contoso", False),
+                                         ("acme", "acmesupply", False), ("northwind", "northfield", False)])
+def test_what_counts_as_easily_taken_for(a, b, alike):
+    assert askagent._easily_taken_for(a, b) is alike
+
+
+def test_the_other_name_of_a_person_is_looked_for_too(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ASK_NAMED", 20)
+    mb = Mailbox(tmp_path / "mb")
+    dana, kenji = ("Dana Whitfield", "dana@fabrikam.test"), ("Kenji Sato", "kenji@fabrikam.test")
+    mb.mail("Paint", "The bill is on its way.", sender=("Rhea Castellan", "rhea@northwind.test"), to=[dana], date="2025-06-03T10:00:00Z")
+    by_first = mb.mail("Bank", "I rang Rhea, nothing has changed there.", sender=kenji, to=[dana], date="2025-07-03T10:00:00Z")
+    for n in range(8):
+        mb.mail(f"Lunch {n}", "Shall we go at noon?", sender=kenji, to=[dana], date=f"2025-08-0{n + 1}T10:00:00Z")
+    box = _box(mb.build(), "what do we owe castellan")
+    assert by_first in askagent._of_the_named(box, set())
+
+
+def test_a_long_conversation_an_answer_rests_on_is_opened_whole(tmp_path, monkeypatch, paid):  # noqa: F811
+    monkeypatch.setattr(config, "ASK_NAMED", 0)
+    mb = Mailbox(tmp_path / "mb")
+    for n in range(30):
+        said = {3: "My client offers 90,000.", 14: "I can go to 120,000.", 25: "Our last offer: 187,500."}.get(n, f"Exhibit {n} is on the shelf.")
+        mb.mail("Halden case" if not n else "Re: Halden case", said, sender=OMAR if n % 2 else RHEA, to=[DANA], date=f"2025-04-{n + 1:02d}T10:00:00Z", thread="t:case")
+    ai = Script({"step": "search", "query": "offer"}, {"step": "read", "ids": [4]}, {"content": "They offered 90,000 [#4]."}, {"content": "They offered 90,000 [#4], 120,000 [#15] and 187,500 [#26]."})
+    _, a = _ask(mb.build(), "List the offers in the Halden case", ai)
+    assert "120,000" in a["text"] and not ai.replies
+    last = ai.requests[-1].user + str(ai.requests[-1].turns)
+    assert "I can go to 120,000" in last and "Exhibit 7 is on the shelf" in last and "the last RESULT is all of it" in last

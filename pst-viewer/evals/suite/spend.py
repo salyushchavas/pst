@@ -124,7 +124,8 @@ class Metered:
             for k in self.tokens:
                 self.tokens[k] += getattr(u, k)
             self.purse.write({"label": self.label, "schema": req.schema_name, "prompt": u.prompt, "cached": u.cached, "completion": u.completion,
-                              "usd": round(cost, 6), "ms": int((time.time() - t0) * 1000)})
+                              "usd": round(cost, 6), "ms": int((time.time() - t0) * 1000),
+                              **({"said": str(r.data)[:2000]} if self.keep_refused and req.schema_name == "check" else {})})
         return r
 
     __call__ = chat

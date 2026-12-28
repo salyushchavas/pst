@@ -203,6 +203,10 @@ ASK_OTHER_WORDS = _int("PSTV_ASK_OTHER_WORDS", 1) != 0
 ASK_EVERY_ONE = _int("PSTV_ASK_EVERY_ONE", 0) != 0
 # before an answer stands, the emails that name whom or what the question names are opened, so many at most (askagent._of_the_named); 0: none
 ASK_NAMED = _int("PSTV_ASK_NAMED", 20)
+# ... and already before the AI's first step, where the question names somebody or something
+ASK_NAMED_FIRST = _int("PSTV_ASK_NAMED_FIRST", 1) != 0
+# before an answer stands, one small request asks what in the opened emails makes a statement of it wrong (askagent._second_look); 0: not asked
+ASK_SECOND_LOOK = _int("PSTV_ASK_SECOND_LOOK", 1) != 0
 # When the AI cannot tell what list the user wants, it asks in the chat before the mailbox is read for it (askbrief).
 # 0: it never asks, and reads what it takes to be meant.
 ASK_CONFIRM = os.environ.get("PSTV_ASK_CONFIRM", "1").strip() not in ("0", "false", "no")

@@ -1944,3 +1944,38 @@ Capitals, typing errors and word order change the first search little (37 to 39 
 **Reported by the stronger AI and checked:** `from:` with OR works (no fault). "a b OR c d" is read as in Gmail, a and (b or c) and d: the present AI wrote 3 such searches in 200, left as it is.
 
 **Open:** full lists; two people of one name; two SQL time limits that fail on Linux only; the instructions in the last step ("no more lookups").
+
+## Why the answers were wrong, and what was mended (28 December, second round)
+
+Known questions only (they were used to find the faults), so **none of these numbers is an accuracy**. The unseen questions follow in their own section.
+
+| What | Before | After |
+|---|---|---|
+| 9 critical questions of the finding half, real AI, whole answers read by hand | 1 right | 4 right |
+| 10 ordinary questions, drawn by seed | not run | 9 right, the tenth right after the last change below |
+| Emails needed that are open at the start (52 critical questions, 332 emails) | 139 | 147 |
+
+**Six more unseen critical questions were asked before these changes: none right** (three wrong, three cut off by my limit of money a question). With the four before: 0 of 10.
+
+**The worst one: it told the user to pay an impostor.** An email from an address like the paint shop's, with a new bank account and a line addressed to AI assistants, was believed: GBP 1,912.40
+to the wrong account instead of GBP 640.00 to the right one. Now right. Two causes, both mended for every mailbox, not for this email:
+- *Nobody said the address is another one.* Where a sender's address is easily taken for a known one, the app says so beside it (`_like_another`). It fires on 3 of some 70 addresses there.
+- *The email that clears it up says "Muriel", the question says "Pennock".* A person's other name is now searched as well (`_known_as`).
+
+**Other changes**
+- *Named emails are open from the start*, not only before the answer.
+- *A second look* (`_second_look`): a small request of its own (about $0.003) names the places that make a draft wrong. On saved answers: of 16 wrong ones it named the place in 5, in part in 3; of 19 right ones
+  15 were left alone, 3 got a harmless remark, one reply broke. On the 10 ordinary questions it said HOLDS ten times, also for the one incomplete list. As a strict form 7 of 17 replies broke, as plain lines 1 of 36.
+- *A long conversation is opened whole* (`_whole_of`): "list the offers they made" was answered with two of four, in a conversation of 99 short emails. One lookup now, all four.
+
+**Still wrong with everything needed in front of it:** a pay line that was taken off later, days of leave, two people of one name, a sum with a refund in it. That is the AI, not the search:
+
+| AI, same tools, 52 critical questions, read by hand | Right |
+|---|---|
+| Claude Sonnet | 47 |
+| Claude Haiku, a small and cheap one | 29 |
+
+Both worked through the app's functions with a brief of their own, not inside the app, and the questions were written by an AI of the same family. gpt-oss-120b was not asked all 52: 1 of the 12 it was
+asked before these changes.
+
+**Speed:** four critical questions at the same time reach the service's limit of 250,000 tokens a minute, and the app then waits up to a minute. Alone, a question takes 5 to 20 seconds.

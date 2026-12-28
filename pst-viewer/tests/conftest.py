@@ -63,6 +63,8 @@ def _no_real_groq(request, monkeypatch):
     monkeypatch.setattr(config, "ASK_EVERY_ONE", False, raising=False)
     # nor does the app open the emails of whom a question names (askagent._of_the_named): test_ask_named.py switches it on
     monkeypatch.setattr(config, "ASK_NAMED", 0, raising=False)
+    # nor is an answer checked by a request of its own (askagent._second_look): test_ask_second_look.py switches it on
+    monkeypatch.setattr(config, "ASK_SECOND_LOOK", False, raising=False)
     # Questions answered in words: most tests check the reading by conversations (answer_step, as In depth still
     # does); tests marked agent check the AI looking things up itself (askagent), as the site does by default
     monkeypatch.setattr(config, "ASK_AGENT", "agent" in request.keywords, raising=False)

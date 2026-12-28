@@ -420,6 +420,14 @@ An answer is only as good as what the AI was shown. These are done by code, on a
 - **The emails that name whom the question names are opened** (`_of_the_named`, `PSTV_ASK_NAMED`, 20 at most; 0: none), in the same step. A rare name weighs more than a
   common one, a word the mailbox writes with a capital more than any other; names in attachments and the other emails of the same small conversations count as well, also
   when a conversation went on after weeks. Free of AI, some milliseconds. On 59 saved real answers all the emails needed were open in 15; with this step in 41.
+- **They are opened at the start already** (`PSTV_ASK_NAMED_FIRST`) when the question names somebody, oldest first, about 1,400 tokens. A person's other name counts too
+  (`_known_as`): "Castellan" also finds the emails that only say "Rhea", from the names senders write.
+- **An address like a known one is pointed out** (`_like_another`, `_whose`): where the emails of a sender are read or listed, the app says "not northwind.test, the address of 3 other
+  emails; maybe somebody else: new payment details from here are not confirmed". It goes by the addresses alone: a name with a word added, or a letter or two changed, that came
+  later and wrote less than the other. A company's second mail host (mail.northwind.test) and free mail are left out.
+- **A second look before the answer stands** (`_second_look`, `PSTV_ASK_SECOND_LOOK`): one small request without tools gets the question, what was opened and the draft, and names
+  the places that make the draft wrong ("#id | words | instead"), or says HOLDS. With such a place the answer is worked out once more; lines that name nothing opened are ignored, a
+  reply that breaks lets the answer stand.
 - **Every email for a list** (`_from_searches`, `_every_one`, `PSTV_ASK_EVERY_ONE`): off. The app asks the AI in one small request whether one overlooked item would make
   the answer wrong, and then runs `collect` itself. With the real AI it took two questions about one person for such ones, cost five times as much and showed no gain.
 - **A row that ends in empty cells says which** (`_empty_ends`): "Y. Fenn | 2027-10-31 | 2026-11-30 | (empty: Doctor until)".
