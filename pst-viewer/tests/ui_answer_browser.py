@@ -45,12 +45,16 @@ SHORT["blocks"]["tables"] = {"rs_mid": {**LONG["blocks"]["tables"]["rs_mid"], "u
 EXCEL = ans("Here is the list as an Excel file.\n\n[[file:f_book]]", file="xlsx")
 EXCEL["blocks"]["files"] = {"f_book": {"name": "Placements 2025.xlsx", "size": 48213, "summary": "",
                                        "media_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}}
+MANY = ans("Omar started on 10 March [1][2], the rate was agreed the week before [3][4][5], and three people of Northwind wrote so on the same day in emails of their own "
+           "[9][10][11][12].\n\n| | Source |\n|---|---|\n| Rate | $92/hr [1][2] |\n| Notice | 30 days [10][11] |")
+MANY["sources"] = [{**SRC[k % 3], "item_id": 41 + k, "n": k + 1, "subject": f"Email number {k + 1}"} for k in range(12)]
 ASKS = [("answer01", "whats omars rate at northwind", FACT, "done", None),
         ("answer02", "why didnt they pay the april invoice", WHY, "done", None),
         ("answer03", "how is that different from the first offer", COMPARE, "done", None),
         ("answer04", "list every placement that ended early", LONG, "done", None),
         ("answer05", "give me that in excel", EXCEL, "done", None),
-        ("answer06", "everyone whose placement ended early", SHORT, "done", None)]
+        ("answer06", "everyone whose placement ended early", SHORT, "done", None),
+        ("answer07", "who said so", MANY, "done", None)]
 
 
 # the chat scrolls inside its own box: never the page around it (scrollIntoView moves both)
@@ -95,6 +99,46 @@ def look(page, ctx, sid: str, wide: bool) -> dict:
         pages.append(tab)
     out["chat_kept"] = page.locator(".chat-turn").count()
     out["tabs"] = pages
+    return out
+
+
+# where a click on each source number goes: its middle, two pixels to either side, and the Enter key. Nothing opens: the link is only written down
+LINKS = """async (n) => {
+    const out = [], links = [...n.querySelectorAll("a.chat-cite")], s = n.closest(".chat-scroll");
+    let got = null;
+    const note = (e) => { const a = e.target.closest("a.chat-cite"); if (a) { got = a; e.preventDefault(); e.stopPropagation(); } };
+    document.addEventListener("click", note, true);
+    for (const a of links) {
+      a.scrollIntoView({ block: "center" });
+      await new Promise((r) => setTimeout(r, 30));
+      const b = a.getBoundingClientRect(), want = a.textContent, y = b.top + b.height / 2, hit = [];
+      for (const dx of [0, -2, 2]) {
+        got = null;
+        const at = document.elementFromPoint(b.left + b.width / 2 + dx, y);
+        if (at) at.click();
+        hit.push(got ? got.textContent : "");
+      }
+      const next = links.find((x) => x !== a && Math.abs(x.getBoundingClientRect().top - b.top) < 4 && x.getBoundingClientRect().left >= b.left + 1);
+      out.push({ want, hit, item: a.getAttribute("href"), source: a.getAttribute("aria-label"), apart: next ? next.getBoundingClientRect().left - b.left : null, tall: a.closest("p, li, td, div").getBoundingClientRect().height });
+    }
+    document.removeEventListener("click", note, true);
+    return out; }"""
+
+
+def links(page, narrow: bool) -> dict:
+    """Every source number of the answers with several, at this width and, on a phone, on a small one as well."""
+    out = {}
+    size = page.viewport_size
+    for width in [size["width"]] + ([320] if narrow else []):
+        page.set_viewport_size({"width": width, "height": size["height"]})
+        page.wait_for_timeout(300)
+        out[str(width)] = [x for k in (1, 2, 6) for x in v2.turn_body(page, k).evaluate(LINKS)]
+    first = v2.turn_body(page, 6).locator("a.chat-cite").nth(1)
+    page.evaluate("() => { window.__key = ''; document.addEventListener('click', (e) => { const a = e.target.closest('a.chat-cite'); if (a) { window.__key = a.textContent; e.preventDefault(); } }, { capture: true, once: true }); }")
+    first.focus()
+    page.keyboard.press("Enter")
+    out["key"] = page.evaluate("() => window.__key")
+    page.set_viewport_size(size)
     return out
 
 
@@ -148,7 +192,9 @@ def run(base: str, shots: Path | None, only: str = "") -> dict:
                         page.locator(".chat-turn").nth(k).evaluate(TO_TOP)
                         page.wait_for_timeout(500)
                         page.screenshot(path=str(shots / f"{key}-{k + 1}.png"))
+                found = links(page, width < 600)
                 res = out[key] = look(page, ctx, sid, width > 600)
+                res["links"] = found
                 res["tabs"] = [full(t, be[0], shots, f"{key}-table-{k + 1}") for k, t in enumerate(res["tabs"])]
                 ctx.close()
         finally:

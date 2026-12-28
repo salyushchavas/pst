@@ -85,10 +85,10 @@ def test_a_file_that_was_asked_for_stays_the_one_clear_button(found):
 def test_every_table_opens_whole_in_a_tab_of_its_own(found):
     for k in SCREENS:
         d = found[k]
-        assert [len(t["open"]) for t in d["turns"]] == [0, 0, 1, 1, 0, 1]
+        assert [len(t["open"]) for t in d["turns"]] == [0, 0, 1, 1, 0, 1, 1]
         for t in d["turns"][2:4]:
             assert t["open"][0][0] == "Open full table" and t["open"][0][1] == "_blank"
-        assert d["chat_kept"] == 6                                 # the chat stays as it was
+        assert d["chat_kept"] == 7                                 # the chat stays as it was
         saved, words, _ = d["tabs"]
         assert saved["head"] == "Placements that ended early" and saved["foot"].startswith("All 172 rows")
         assert saved["columns"] == ["S.No", "Name", "Company", "Email", "Rate", "Start date", "Notes"]
@@ -111,3 +111,17 @@ def test_the_answer_is_read_comfortably(found):
         p = found[k]["turns"][1]["prose"]
         size, line = float(p["size"][:-2]), float(p["line"][:-2])
         assert size >= 16 and 1.5 <= line / size <= 1.75 and p["width"] <= 720
+
+
+def test_a_click_on_a_source_number_opens_that_source(found):
+    """Two numbers side by side: the invisible click area of the second lay over the middle of the first, so "1" opened the second email."""
+    for k in SCREENS:
+        d = found[k]["links"]
+        for width, seen in d.items():
+            if width == "key":
+                assert seen == "2"
+                continue
+            assert len(seen) >= 18 and {"1", "10", "12"} <= {x["want"] for x in seen}
+            assert [x for x in seen if x["hit"] != [x["want"]] * 3] == [], (k, width)
+            assert all(x["item"].endswith(str(40 + int(x["want"]))) or f"{40 + int(x['want'])}" in x["item"] for x in seen), seen[0]["item"]
+            assert all(x["apart"] is None or x["apart"] >= 24 for x in seen), (k, width)

@@ -776,8 +776,10 @@ dialog[open]::backdrop { animation: fade .2s var(--ease); }
   font-variant-numeric: tabular-nums; position: relative; transition: background-color .12s var(--ease);
 }
 .chat-cite + .chat-cite { margin-left: 1px; }
-/* a 24 px target (WCAG 2.5.8) without changing the line's height */
-.chat-cite::after { content: ""; position: absolute; left: 50%; top: 50%; min-width: 24px; width: 100%; height: 26px; transform: translate(-50%, -50%); }
+/* a 24 px target (WCAG 2.5.8) without changing the line's height. Each number has its own 24 px of the line: when only the
+   invisible area was that wide, the second number's lay over the first and a click on "1" opened email 2 */
+.chat-cite { min-width: 24px; margin-left: 0; }
+.chat-cite::after { content: ""; position: absolute; left: 50%; top: 50%; width: 100%; height: 26px; transform: translate(-50%, -50%); }
 .chat-cite:hover { background: var(--accent-soft); text-decoration: underline; }
 .chat-code .chat-row { display: flex; gap: 8px; margin-top: 10px; max-width: 420px; }
 .chat-code input { flex: 1; min-width: 0; }
