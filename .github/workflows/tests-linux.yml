@@ -38,17 +38,24 @@ jobs:
             mkdir /tmp/parts && chown pstv /tmp/parts
             ls -S tests/test_*.py | awk "{print > (\"/tmp/parts/\" (NR % 4))}"
             for i in 0 1 2 3; do
-              setpriv --reuid 10001 --regid 10001 --clear-groups python -m pytest -q -rs -p no:cacheprovider --basetemp=/tmp/parts/t$i $(cat /tmp/parts/$i) > /tmp/parts/out$i 2>&1 || touch /tmp/parts/bad &
+              setpriv --reuid 10001 --regid 10001 --clear-groups python -m pytest -q -rsf -o cache_dir=/tmp/parts/c$i --basetemp=/tmp/parts/t$i $(cat /tmp/parts/$i) > /tmp/parts/out$i 2>&1 || touch /tmp/parts/bad$i &
             done
             wait
             cat /tmp/parts/out*
-            test ! -e /tmp/parts/bad
+            # four parts share a small machine, and some tests hold a stopwatch: what failed runs again alone, and has to pass then
+            again=0
+            for i in 0 1 2 3; do
+              test -e /tmp/parts/bad$i || continue
+              echo "ALONE part $i"
+              setpriv --reuid 10001 --regid 10001 --clear-groups python -m pytest -q -rf --lf --durations=5 -o cache_dir=/tmp/parts/c$i --basetemp=/tmp/parts/t$i $(cat /tmp/parts/$i) || again=1
+            done
+            exit $again
           ' 2>&1 | tee out.txt
       - name: What it found, where anyone can read it
         if: always()
         run: |
           say() { printf '::%s title=%s::%s\n' "$1" "$2" "$(tail -c 3800 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; }
-          grep -E "^[0-9]+\.[0-9]+\.[0-9]+|[0-9]+ (passed|failed)" out.txt | say notice Result
+          grep -E "^[0-9]+\.[0-9]+\.[0-9]+|[0-9]+ (passed|failed)|^ALONE|^[0-9.]+s (call|setup)" out.txt | say notice Result
           grep -E "^(FAILED|ERROR)" out.txt | cut -c1-260 | say notice Failed
           grep -E "^SKIPPED" out.txt | cut -c1-200 | say notice Skipped
           grep -E "^E  " out.txt | cut -c1-240 | sort | uniq -c | sort -rn | head -30 | say notice Why

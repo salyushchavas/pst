@@ -233,7 +233,7 @@ ESCAPES = [
     ("VACUUM INTO '/tmp/copy.db'", "Only one SELECT"),
     ("SELECT readfile('/etc/passwd')", "no such function"),
     ("SELECT writefile('/tmp/x', 'y')", "no such function"),
-    ("SELECT * FROM sqlite_dbpage", "no such table"),
+    ("SELECT * FROM sqlite_dbpage", ("no such table", "sqlite_dbpage.pgno is prohibited")),    # Debian's SQLite has this table: refused
     ("SELECT fts3_tokenizer('simple')", "fts3_tokenizer"),
     ("SELECT zeroblob(100000000)", "grew past"),
     ("SELECT 1 WHERE 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab' REGEXP '(a+)+$'", "repeats inside repeats"),
@@ -254,7 +254,7 @@ def test_every_escape_is_refused_and_nothing_changes(box, ws, query, says):
     listing = sorted(p.name for p in box["dir"].iterdir())
     outside = [Path(x).exists() for x in ("/tmp/x.db", "/tmp/copy.db", "/tmp/x")]
     r = W.run_sql(ws, query, seconds=5)
-    assert not r.ok and says in r.error, r.error
+    assert not r.ok and any(s in r.error for s in ((says,) if isinstance(says, str) else says)), r.error
     assert [digest(p) for p in sources] == before
     assert sorted(p.name for p in box["dir"].iterdir()) == listing
     assert ws.catalog() == []
