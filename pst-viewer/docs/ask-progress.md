@@ -1771,3 +1771,33 @@ Before, an upload had to end before the first email was read. Now the website re
 **On Linux**, in the image the website is built from (`.github/workflows/tests-linux.yml`, at every change of the code): all tests pass that can run there; those that need a browser, Node or a sample file are left out. Four parts share a small machine, so a test that fails runs again alone and has to pass then; two tests with a stopwatch needed that.
 
 **Not shown:** the speed on Railway, where processor and disk are different.
+
+## The last answer from a short request ($1 at most, 28 December): said before the run
+
+**Built** (`asklast.py`, `PSTV_ASK_LAST`, off): when the lookups are done and the AI has its answer, the question is put once more in a short request with high effort: today's date, whose mailbox it is, the chat so far, what each lookup gave word for word, what the app could not read, ten lines of rules. It does not see its first answer. The first answer stays when the second fails, or states a date, a currency or a contact nothing shows. Not used for tables, charts and files the app draws, lists of emails, and letters the user asks for.
+
+**The test.** Questions of the held-out set nobody has read an answer of, without the groups chart_or_file and small_talk (the short request is not used there), in an order drawn by lot, asked the way the site asks them, until $0.98 is spent, trials included. Every message gives two answers to the same finds: the one the site would have shown so far, and the new one. All are read by hand against the truth, in mixed order and without their origin. A later message of a chat rests on the new answers before it.
+
+**The rule.** The short request is switched on when, over the messages where both exist, it mends at least four more than it breaks. Otherwise it stays off. A message the money cut off counts for neither.
+
+### What came out: it stays off, and is out of the app again ($0.9708 in all, trials included)
+
+74 tasks drawn, 80 messages begun, 32 of them cut off by the money: 48 answered. In 41 there are two answers to the same finds, in 7 only one (something drawn by the app, a letter, or a second answer that did not come).
+
+| 41 messages, whole answers read by hand | Right | Partly | Wrong |
+|---|---|---|---|
+| As the site answers today | 34 | 2 | 5 |
+| From the short request | 30 | 7 | 4 |
+
+It mended 3 and broke 7; the rule asked for at least four more mended than broken. **The earlier result (39 of 51 against 25 of 51 with a short request) did not hold on new questions.** Those cases had been picked half from answers that had gone wrong, which makes any other way of asking look better than it is.
+
+- Most of what it broke was no wrong value but a false doubt put beside a right one: "an attachment that could not be read may say otherwise", "no corrected invoice appears in the records". Part of that came from telling it what had not been read, which the comparison had not done. If a right value with a false doubt counts as right, the two are about even; still no gain.
+- It cost $0.0027 and 3.6 seconds (middle) more for each question. In 3 cases it thought until its room was used up and gave no answer.
+- The marks were given before the key was opened, but the two ways of writing can often be told apart, so the reading was not fully blind.
+- The code is taken out again; no rule or request of the site changed.
+
+**The site as it is, on these new questions: 39 of 48 right, 3 partly, 6 wrong.** Made-up mailboxes; some tasks are other wordings of one question; the later messages of three chats rest on answers of the short request; the 32 cut messages say nothing. Not to be set against earlier rounds, whose questions were others.
+
+**A fault of the app found on the way, mended:** when two or more lists were opened in one step, each was given only the room of its text as kept, but is shown with every column's name, about twice as long. Two rent lists of 20 rows were each cut after ten, and both answers named four of eight flats. Now they are measured as shown (`Mailbox.read_file`; test in `test_ask_nowhere.py`). The other wrong answers were the AI's own: a refused and a returned leave counted as days off, a double charge not taken off, three helpers of nine named.
+
+74 more tasks are used up (`seen.txt`); 15 are left unseen, too few for another round. New ones have to be written first.

@@ -3256,8 +3256,11 @@ class Mailbox:
         new = [i for i in known if i not in self.files_read]
         if len(new) < 2:
             return self._one_file(new or known[:1], part)
-        size = dict(self.conn.execute("SELECT a.id, coalesce(length(t.text), 0) FROM attachments a LEFT JOIN ix.att_text t ON "
-                                      "t.blob = a.blob WHERE a.id IN (SELECT value FROM json_each(?))", (json.dumps(new),)))
+        # as long as it will be shown: a list's rows are given with their columns' names, twice as long as they are kept. Measured as kept, two
+        # rent lists of twenty rows were each cut in the middle, with most of the room left, and an answer named half of the flats
+        size = {i: len(self.mask("\n".join(units._tracker_lines(text)) if tracker else text)) for i, text, tracker in self.conn.execute(
+            "SELECT a.id, coalesce(t.text, ''), t.is_tracker FROM attachments a LEFT JOIN ix.att_text t ON t.blob = a.blob "
+            "WHERE a.id IN (SELECT value FROM json_each(?))", (json.dumps(new[:FILES_A_STEP]),))}
         take, room = new[:FILES_A_STEP], self.room() - 600
         while True:                     # each an equal share of the room, a short one whole; too many: the last wait
             share = _share([size.get(i, 0) for i in take], room - 120 * len(take))

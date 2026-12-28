@@ -145,6 +145,25 @@ def test_every_file_of_a_list_is_opened_in_one_step(tmp_path):
     c.close()
 
 
+def test_two_short_lists_are_opened_whole(tmp_path):
+    """A list's rows are shown with their columns' names, longer than they are kept: the room was shared out by the kept length, and each list
+    was cut in the middle though both fit many times."""
+    mb = Mailbox(tmp_path / "mb")
+    for k, month in enumerate(("January", "September")):
+        mb.mail(f"Rent roll {month}", "Attached.", sender=OMAR, date=f"2024-0{k + 1}-05T10:00:00Z", files=[("Rent roll.xlsx", "xlsx", xlsx(sheet(
+            "Harbour Court", [["Unit", "Tenant name", "Rent", "Per", "Start date", "End date", "Email", "Phone", "Status"],
+                              *[[f"{r}A", f"Person {k} {r}", str(900 + 10 * r + k), "month", "2024-01-01", "2024-12-31", f"p{r}@renter.example", f"555-01{r:02d}", "Let"]
+                                for r in range(1, 21)]])))])
+    c = indexdb.open_mail(mb.build())
+    assert c.execute("SELECT count(*) FROM ix.att_text WHERE is_tracker = 1").fetchone()[0] == 2
+    box = _box(c)
+    box.run(askagent._normal({"step": "files", "query": "rent"}))
+    out = box.run(askagent._normal({"step": "read_file", "ids": sorted(box.atts)}))
+    assert "its start only" not in out and len(box.files_read) == 2
+    assert all(f"Rent: {900 + 10 * r + k} " in out for k in range(2) for r in range(1, 21))
+    c.close()
+
+
 def test_files_too_long_for_one_step_say_so_and_none_is_lost(tmp_path):
     c = _bills(tmp_path, 9, rows=900)
     box = _box(c)
