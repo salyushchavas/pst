@@ -413,6 +413,12 @@ An answer is only as good as what the AI was shown. These are done by code, on a
   (`closest.subject_match`): "Overdue invoices of" listed 12 of 35 people chased, and 32 with "Overdue Invoice of" beside it.
 - **What a count counted.** Replies and forwards first; the rest split into our side's and others'; then the rest by subject without its
   numbers ("9 Reminder: invoice …", "4 New invoice …"). Each group adds up to the whole, so one line can be the answer.
+- **What was written later is opened** (`_came_later`). When an answer cites somebody's email and a RESULT also showed a later one of the same person, or
+  of the same conversation, that nobody opened, the app opens it before the answer stands (five at most, those nearest to the question) and asks for a second
+  look. Once a question, one request more. No new search is made for it.
+- **A list put together from searches is sent back once** (`_put_together`): three entries or more, each citing its own email, and nothing that sees everything
+  (`collect`, `sql`, `count`, `read_all` …) was used. The AI is told that a search misses who says it in other words, and to call `collect` if the user wants all of
+  something. Told by the form of the answer, never by words of the question. The AI may send its answer again as it is.
 - **What it cites is opened.** An answer that cites an email the AI saw only as a line of a list is checked against the whole email: the
   program opens it.
 - **Every way the AI cites an email becomes a link** (`_loose_cites`): `[#52 → @16]`, "email #52", a file's number, a file's name. Never a

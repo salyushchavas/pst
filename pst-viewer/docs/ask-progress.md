@@ -1897,3 +1897,19 @@ It mended one and broke none. By the rule it stays on. One question is no proof:
 **What follows for the work:** the next gain is not in finding more. It is that an email which is on the screen and bears on the answer gets opened before the answer, above all a later one, and that a question for everybody goes to `collect`. Both can be built and tried without cost on saved runs first.
 
 47 one-message tasks and the eight chats of the new held-out set are still unseen.
+
+## Two checks before an answer stands (28 December, $0 of AI)
+
+**Not yet tried with the real AI.** What is measured is when the checks step in and what they put in front of it, on 77 saved answers of real runs.
+
+- **The later email on the screen.** The three wrong answers above did not only list the deciding email: its sentence could be read in the RESULT ("it is 26 September 2025", "take 80 off
+  what I told you on Monday", "from Monday they are in band A"), each written after the emails the answer rests on, by the same person. The app now opens such emails before
+  the answer stands. It would have done so for 32 of 77 answers, mostly with one to three short emails (171 characters in the middle case), and in all five runs of those three questions
+  the deciding one is among them. In 16 of the 32 at least one opened email is one the truth rests on.
+- **Lists put together from searches.** None of the 77 answers used `collect`, though the instructions ask for it. Four were lists or sums put together from three emails or more, and all
+  four questions asked for all of something. Such an answer goes back once with the hint to use `collect`.
+
+**What it costs:** one request more where a check steps in (about 0.2 cents, for two answers in five). A list that then uses `collect` costs what `collect` costs: some cents in a small mailbox, and in a large
+one up to its automatic limit, after which the user is asked.
+
+**What can go wrong, and only a run with the AI can tell:** a right answer changed by a later email that has nothing to do with it; a list that `collect` makes worse.

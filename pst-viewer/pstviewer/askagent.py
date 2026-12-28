@@ -2130,6 +2130,14 @@ class Mailbox:
         held = [f.id for f in closest.find(self.conn, parts, base, args, files=True, limit=most, leave=leave)]
         return closest.fused([held, closest.by_words(self.conn, parts, base, args, most, leave)], most)
 
+    def nearest_of(self, ids: list[int]) -> list[int]:
+        """Of some emails those that hold words of the question, the nearest first."""
+        try:
+            parts = closest.sentence_parts(self.said, closest.Words(self.conn, True))
+            return self._nearest(parts, f"{mails._BASE} AND i.id IN (SELECT value FROM json_each(?))", [json.dumps(ids)], len(ids), frozenset()) if parts else []
+        except sqlite3.Error:
+            return []
+
     def _each_once(self, ids: list[int]) -> list[int]:
         """Of emails with the same words (a notice sent twice, one mail in two folders) the first one, and two of a conversation at most: the others
         take the place of something else."""
@@ -9589,6 +9597,7 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
     shrunk = 0              # compactions this round
     asked = False           # an answer given before any lookup was sent back once
     checked = False         # an answer read off a line of a list: what it cites was opened by the app, once
+    came = gathered = False         # what the same people wrote later was opened (_came_later); a list put together from searches was sent back (_put_together); once each
     dated = False           # an answer with a date nothing holds was sent back once
     weighed = False         # an answer with figures nothing shows, or of a name two people have, was sent back once
     mended: list[str] = []  # the values it was sent back for
@@ -9909,7 +9918,23 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
                 asked, note = True, again
                 continue
             draft_ = str(action.get("answer") or "")
+            if not gathered and (n_ := _put_together(steps, box, draft_)):
+                gathered = True
+                note = (f"Your answer so far:\n<<<\n{prompts.fenced_text(draft_, 1500)}\n>>>\nIt is put together from {n_} emails that searches "
+                        "showed. A search shows what holds its words; who says it in other words is missing, and nothing tells you. If the user wants all of "
+                        "something (who, which, how many, how much altogether), call collect now: it reads every email and every sheet for it. If the "
+                        "answer is not meant to be everything there is, send it again as it is.")
+                continue
             unopened = [] if checked else _never_opened(steps, box, draft_)
+            later = [] if came or unopened else _came_later(box, draft_)
+            if later:
+                came = True
+                take(_normal({"step": "read", "ids": later}))
+                note = (f"Your answer so far:\n<<<\n{prompts.fenced_text(draft_, 3000)}\n>>>\nAfter the emails it rests on, the same people wrote "
+                        f"{_ids(later)}: the RESULTs showed {'it' if len(later) == 1 else 'them'} and you had not opened {'it' if len(later) == 1 else 'them'}, "
+                        "so the app did (the last RESULT). What was written later counts: another day, price or amount, money back, a refusal. If one of them "
+                        "changes the answer, put it right and cite it; if none does, send the answer again as it is and do not mention them.")
+                continue
             if unopened:
                 checked = True
                 take(_normal({"step": "read", "ids": unopened}))
@@ -10245,6 +10270,46 @@ def _never_opened(steps: list[dict], box: Mailbox, answer: str) -> list[int]:
         return []
     cited = [i for i in _cite_ids(_loose_cites(answer, box)) if i in box.ids]
     return cited if 0 < len(cited) <= 3 and not set(cited) & ({*box.opened} | box._row_items) else []
+
+
+MOST_LATER = 5      # later emails the app opens before an answer stands
+
+
+def _came_later(box: Mailbox, answer: str) -> list[int]:
+    """The emails a RESULT showed and nobody opened that the people whose emails an answer cites wrote after those, or that follow in their
+    conversations: the nearest to the question, five at most. "The party is on 20 June" was cited from the invitation, with "so it is 26 September" of
+    the same headmistress in the same RESULT. Three of the four wrong answers of the paid run of 28 December 2026 were of this kind."""
+    if "[[" in answer or not box.has_ix:
+        return []
+    cited = {i for i in _cite_ids(_loose_cites(answer, box)) if i in box.ids}
+    left = box.ids - cited - set(box.texts)
+    if not cited or not left:
+        return []
+    rows = {r[0]: r[1:] for r in box.conn.execute(
+        "SELECT i.id, COALESCE(i.date, ''), lower(COALESCE(i.sender_email, '')), COALESCE(f.conv, '') FROM items i LEFT JOIN ix.item_flags f ON f.item_id = i.id "
+        "WHERE i.id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(cited | left)),))}
+    newest: dict[tuple, str] = {}
+    for i in cited & rows.keys():
+        day, who, conv = rows[i]
+        for k in (("who", who), ("conv", conv)):
+            newest[k] = max(newest.get(k, ""), day)
+    after = [i for i in left & rows.keys() if any(k[1] and k in newest and rows[i][0] > newest[k] for k in (("who", rows[i][1]), ("conv", rows[i][2])))]
+    after.sort(key=lambda i: (rows[i][0], i), reverse=True)
+    if len(after) > MOST_LATER:
+        near = box.nearest_of(after)
+        after = [*near, *(i for i in after if i not in near)][:MOST_LATER]
+    return sorted(after, key=lambda i: (rows[i][0], i))
+
+
+def _put_together(steps: list[dict], box: Mailbox, answer: str) -> int:
+    """How many emails an answer of three entries or more is put together from, each entry citing its own, when only searches found them; 0 for any
+    other. Told by its form, never by the question's words. In 77 saved runs four were so, all four asked for all of something, and none had
+    called collect, though the instructions say to."""
+    if box.work is None or "[[" in answer or _reads_for_itself(steps):
+        return 0
+    entries = [ids for line in _loose_cites(answer, box).splitlines() if (ids := {i for i in _cite_ids(line) if i in box.ids})]
+    cited = set().union(*entries) if entries else set()
+    return len(cited) if len(entries) >= 3 and len(cited) >= 3 else 0
 
 
 def _look_first_or_again(steps: list[dict], box: Mailbox, answer: str, seen: bool, said: str = "") -> str:

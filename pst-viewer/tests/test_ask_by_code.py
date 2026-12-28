@@ -166,7 +166,8 @@ def _loop(conn, *answers):
     return final, prov.requests
 
 
-def test_the_ai_is_told_once_and_only_the_value_is_put_right(conn):
+def test_the_ai_is_told_once_and_only_the_value_is_put_right(conn, monkeypatch):
+    monkeypatch.setattr(askagent, "_came_later", lambda *_a: [])        # another check, with tests of its own
     wrong, right = "Contoso, 8 an hour, 02/19/2024 [#].", "Contoso, 75 an hour, 02/19/2024 [#]."      # the sheet gives no currency
     final, reqs = _loop(conn, wrong, right)
     said = reqs[-1].turns[-1]["content"] if reqs[-1].turns else reqs[-1].user

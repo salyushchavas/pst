@@ -99,7 +99,8 @@ def test_a_phone_number_or_address_nobody_wrote_is_found_and_nothing_else():
     assert askagent.contacts_not_in("", seen) == [] and askagent.contacts_not_in("Ref 2025-000412-77", seen) == []
 
 
-def test_a_draft_signed_with_a_made_up_phone_number_is_put_right_once(mailbox, paid):  # noqa: F811
+def test_a_draft_signed_with_a_made_up_phone_number_is_put_right_once(mailbox, paid, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(askagent, "_came_later", lambda *_a: [])        # another check, with tests of its own
     draft = "Dear Ravi,\n\nplease pay invoice 2207, $900 [#?].\n\nDana Whitfield\n+44 20 1234 5678"
     prov = Cites(ASKED, {"content": draft}, {"content": draft}, {"content": draft.replace("+44 20 1234 5678", "[phone]")})
     _, a = _ask(mailbox, "draft a mail to ravi asking for the payment of 2207", prov)
