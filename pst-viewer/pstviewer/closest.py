@@ -207,6 +207,8 @@ _SMALL = frozenset("about after again also and any are been being but can come c
                    "into its just may more most not now off only our out over regarding same she should some than that the their them "
                    "then there these they this those under until update was were what when where which who will with would you "
                    "your".split())
+# the words a sentence is held together by, which a search query seldom has: "is the lease of the flat signed" is about a lease, a flat and signing
+_GRAMMAR = frozenset("a am an and as at be by do go he i if in is it me my no of ok on or so to up us we yes".split())
 
 
 def subject_match(conn: sqlite3.Connection, query: str) -> str:
@@ -283,6 +285,39 @@ def word_part(said: str, options: list[tuple[str, bool, str]], words: Words) -> 
         return None
     part.files = " OR ".join(files)
     return part
+
+
+def sentence_parts(text: str, words: Words, most: int = MAX_PARTS) -> list[Part]:
+    """A sentence as the parts of a query: each telling word by itself, in the forms the mailbox writes, the rarest first where
+    there are more than find() looks at."""
+    telling = (t.lower() for t in tokens(text) if t.lower() not in _GRAMMAR or len(t) > 1 and t.isupper() and not text.isupper())      # "IT", "US" are names
+    parts = [p for w in dict.fromkeys(telling) if w not in _SMALL and len(w) > 1
+             and (p := word_part(w, [(w, False, "")], words)) is not None]
+    if len(parts) > most:
+        for p in parts:
+            p.n = words.conn.execute("SELECT COUNT(*) FROM fts WHERE fts MATCH ?", (p.match(),)).fetchone()[0]
+        parts = sorted((p for p in parts if p.n or p.files), key=lambda p: (p.n == 0, p.n))[:most]
+    return parts
+
+
+def by_words(conn: sqlite3.Connection, parts: list[Part], base: str, args: list, limit: int, leave: frozenset = frozenset()) -> list[int]:
+    """The emails that hold any of the parts, by bm25: a short email about the matter before a long one that happens to hold more of its words."""
+    match = " OR ".join(p.match() for p in parts if p.ways)
+    if not match:
+        return []
+    return [i for i in _ids(conn, f"SELECT fts.rowid FROM fts JOIN items i ON i.id = fts.rowid WHERE fts MATCH ? AND {base} "
+                                  "ORDER BY bm25(fts, 6.0, 4.0, 2.0, 1.0, 3.0, 2.0) LIMIT ?", [match, *args, limit + len(leave)]) if i not in leave][:limit]
+
+
+def fused(lists: list[list[int]], most: int) -> list[tuple[int, list[int]]]:
+    """Several ranked lists as one (reciprocal rank fusion): an email high in one, or in several, first; each with the lists it stood in."""
+    score: dict[int, float] = {}
+    of: dict[int, list[int]] = {}
+    for k, ids in enumerate(lists):
+        for rank, i in enumerate(ids):
+            score[i] = score.get(i, 0.0) + 1 / (60 + rank)
+            of.setdefault(i, []).append(k)
+    return [(i, of[i]) for i in sorted(score, key=lambda i: (-score[i], i))[:most]]
 
 
 def _ids(conn: sqlite3.Connection, sql: str, args: list) -> list[int]:

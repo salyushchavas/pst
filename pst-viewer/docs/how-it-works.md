@@ -355,6 +355,23 @@ only one to three, the AI is also shown the closest ones:
 **Plurals.** A plain plural also finds its singular (`invoices` finds `invoice`), in the list, the counts, the exports and the Ask alike.
 The word as typed ranks first. Quotes keep a search exact, and a family name is not taken for a plural (`Williams`, `William`).
 
+**In other words.** The closest emails still hold the query's own words. What somebody wrote another way ("Bluepeak awarded us the
+contract" for "who got a project") stood in none of them, and nothing said so. A search on a paid plan therefore ends with a second list,
+*Said in other words, perhaps the same matter* (`Mailbox._other_words`), put together here without another AI request:
+
+- **Other wordings.** The AI may write three to five of them with a search (`also`). No list of synonyms is kept anywhere: which words mean
+  the same is the AI's to say, for each question anew. The days and the side the search was held to hold for them as well.
+- **The user's own sentence** is looked for once a question by its telling words; when it names nobody ("did she sign?"), with the people and
+  things the chat is about.
+- **One list of several** (`closest.fused`, reciprocal rank fusion): an email that stands high in one list, or in several, comes first. Emails
+  with the same words take one place, a conversation two at most.
+- **Another name for the same thing** (`_linked`): a row says that the lighthouse stairs are job J-2506, and the email that settles it says only
+  "J-2506"; somebody the user calls Kenji is "Mr Sato" in the email that counts. Such an email is shown with where the name was learnt:
+  `[names J-2506: a row of @1 with lighthouse]`. Names and numbers are read from masked text: a passport or account number is never one.
+- **What came later** in the conversations of the first of them stands under the list, so an award that was taken back shows both.
+- These are **no matches**: never counted, never added to `count`, and an APP NOTE says so. The list is 5,000 characters at most.
+  `PSTV_ASK_OTHER_WORDS=0` switches it off.
+
 ### 7.2d Rules the user states (`askrules.py`)
 
 "Non-active counts as current" or "amount means the pay rate" used to hold in one chat only. When the user says such a thing, the AI

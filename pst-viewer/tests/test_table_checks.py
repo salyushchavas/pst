@@ -157,7 +157,7 @@ def test_the_ai_is_told_of_the_wrong_amount_the_id_column_and_the_left_out_remin
     assert 'Columns holding only the app\'s own numbers for each row\'s email or file: "email_id"' in told
     assert askwork.NOTE_IDS in told
     assert f"#{ids['e']} 2024-11-16" in told and f"#{ids['d']} 2024-11-02" in told and askwork.NOTE_LOOK in told
-    assert f"#{ids['f']} " not in told                       # the team lunch is not a look-alike
+    assert f"#{ids['f']} " not in told.partition("\nSaid in other words")[0]      # the team lunch is not a look-alike
     # shown anyway: the chat leaves the id column out, rows still open their email, the wrong amount is said
     t = answer["blocks"]["tables"]["inv"]
     assert t["columns"] == ["recipient", "amount", "status"] and t["hide"] == ["email_id"]

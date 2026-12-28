@@ -31,11 +31,12 @@ from xml.etree import ElementTree
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import worlds  # noqa: E402
+import allworlds as worlds  # noqa: E402
 
 GROUPS = ["fact", "count", "total", "compare", "list", "thread", "absent", "ambiguous", "unreadable", "chart_or_file", "followup", "history", "explain", "small_talk"]
 AT_LEAST = {"fact": 12, "count": 10, "total": 12, "compare": 10, "list": 14, "thread": 10, "absent": 10, "ambiguous": 6, "unreadable": 5, "chart_or_file": 6, "followup": 15}
 TALK = {"longest": 6, "long chat": 5, "long chats": 10, "turns": 55}              # tasks_talk.json: its own counts
+WORDS = ["words_a_dev", "words_a_heldout", "words_b_dev", "words_b_heldout"]                # other wordings: tasks with "needs" and, a turn, "mails"
 GOLD_KEYS = {"must", "must_not", "records", "absent", "either", "file", "sources", "note"}
 MONTHS = "january february march april may june july august september october november december".split()
 _TOTAL = re.compile(r"^\s*(grand total|sub-?total|total)\b", re.I)
@@ -328,7 +329,7 @@ def check_turn(w: World, group: str, turn: dict) -> list[str]:
 def main() -> int:
     t0 = time.time()
     only = set(sys.argv[1:])
-    sets = {n: json.loads((HERE / f"tasks_{n}.json").read_text()) for n in ("dev", "heldout", "talk")}
+    sets = {n: json.loads((HERE / f"tasks_{n}.json").read_text()) for n in ("dev", "heldout", "talk", *WORDS)}
     bad: list[str] = []
     ids = Counter(t["id"] for ts in sets.values() for t in ts)
     bad += [f"{i}: the id is used {n} times" for i, n in ids.items() if n > 1]
@@ -355,7 +356,8 @@ def main() -> int:
     bad += [f"{t['id']} has the same answer as the dev task {dev[told(t)]}" for t in base["heldout"] if told(t) in dev]
     bad += [f"{t['id']} has the same answer as the dev task {dev[told(t)]}" for t in base["talk"] if told(t) in dev]
     secret = {told(t) for t in base["heldout"]}                 # developers read the talk tasks; which held-out task it is, is not said
-    bad += [f"{t['id']} has the same answer as a held-out task" for t in base["talk"] if (t["turns"][0]["gold"]["must"] or t["turns"][0]["gold"]["records"]) and told(t) in secret]
+    secret |= {told(t) for n in WORDS if n.endswith("_heldout") for t in base[n]}
+    bad += [f"{t['id']} has the same answer as a held-out task" for t in base["talk"] + [t for n in WORDS if n.endswith("_dev") for t in base[n]] if (t["turns"][0]["gold"]["must"] or t["turns"][0]["gold"]["records"]) and told(t) in secret]
     have = Counter(t["group"] for t in base["heldout"])
     if not only:
         bad += [f"heldout: {have[g]} tasks of the group {g}, at least {n} wanted" for g, n in AT_LEAST.items() if have[g] < n]
@@ -383,6 +385,9 @@ def main() -> int:
                     n_proofs += len(turn.get("proof") or [])
                     n_facts += len(turn["gold"]["must"]) + len(turn["gold"]["must_not"]) + len((turn["gold"]["records"] or {"rows": []})["rows"])
                     bad += [f"{t['id']} turn {i} ({name}): {x}" for x in check_turn(w, t["group"], turn)]
+                    have = {(m["when"][:16].replace("T", " "), m["subject"]) for m in w.mails}
+                    have |= {(when[:10], s) for when, s in have}
+                    bad += [f"{t['id']} turn {i} ({name}): a needed email is not there" for when, s in turn.get("mails") or [] if (when[:16].replace("T", " "), s) not in have]
             print(f"{name:9} {len(w.mails):5} emails, {sum(map(len, w.files.values())):3} different files, {n:3} tasks")
     for n, ts in base.items():
         print(f"{n}: {len(ts)} independent tasks, {len(sets[n]) - len(ts)} rewordings, {sum(len(t['turns']) > 1 for t in ts)} chats, {sum(len(t['turns']) for t in ts)} turns; " + ", ".join(f"{g} {c}" for g in GROUPS if (c := sum(t['group'] == g for t in ts))))

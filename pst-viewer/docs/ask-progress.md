@@ -1801,3 +1801,62 @@ It mended 3 and broke 7; the rule asked for at least four more mended than broke
 **A fault of the app found on the way, mended:** when two or more lists were opened in one step, each was given only the room of its text as kept, but is shown with every column's name, about twice as long. Two rent lists of 20 rows were each cut after ten, and both answers named four of eight flats. Now they are measured as shown (`Mailbox.read_file`; test in `test_ask_nowhere.py`). The other wrong answers were the AI's own: a refused and a returned leave counted as days off, a double charge not taken off, three helpers of nine named.
 
 74 more tasks are used up (`seen.txt`); 15 are left unseen, too few for another round. New ones have to be written first.
+
+## Finding what is said in other words (28 December, $0 of AI)
+
+**Everything below measures the search: do the emails an answer needs reach the AI. It is not accuracy.** The real AI has not been asked since the change. In 16 of 22 answers read earlier that were not right, finding the evidence was not what had failed, so more found does not mean as many more right.
+
+**First, the step before (PDF tables, sums, evidence line), checked again:** 393 tests of it pass, the offline evaluation 19 of 19.
+
+### What failed, and why
+
+- **A search shows the emails that hold its words, all of them.** Somebody "awarded us the contract" and the AI looked for "got a project": nothing, or something else, and no sign that anything was missing. The closest emails (7.2c) help with a missing word or another form of it, not with another way to say it.
+- **The AI's query is not the user's question.** It leaves words out and puts its own in. On 150 emails that saved questions of real runs needed, the AI's first search showed 107. Its next page added none. The six emails nearest to the user's own sentence, looked for beside it, made it 128.
+- **A thing has two names.** The list says that the stairs are job J-2506; the email that settles it says "J-2506" and nothing else. Or the user says Kenji and the email "Mr Sato". A second search could find it only if the AI thought of it.
+- **An offer was found without its end.** "They took it back" shares no word with the question.
+
+### What was built
+
+One place in the code (`Mailbox._other_words`, `_linked`; how-it-works 7.2c): the AI may give three to five other wordings with a search; the program looks for these and for the user's own sentence, joins the lists into one, follows numbers and family names it learns on the way, leaves out copies, and shows what came later in the same conversations. No synonyms in the code, nothing about any mailbox or trade, no further AI request. The list is told apart from the matches and never counted.
+
+### Measured
+
+Four new mailboxes by two authors who saw neither the product nor each other's work, in which people never use the question's words. The searches were written by a small model from the questions alone, not by the real AI. First search only:
+
+| | needed emails | shown before | shown now | turns with all of them before | now |
+|---|---|---|---|---|---|
+| dev half, 82 turns | 199 | 54 | 101 | 27 | 47 |
+| held-out half, 80 turns | 213 | 74 | 115 | 24 | 41 |
+
+| kind, held-out half | needed | before | now |
+|---|---|---|---|
+| status (offered, agreed, taken back) | 15 | 7 | 12 |
+| from one email to the next | 22 | 8 | 15 |
+| a question of a chat | 41 | 13 | 26 |
+| other wording | 16 | 9 | 12 |
+| totals | 31 | 25 | 27 |
+| lists of everybody | 88 | 12 | 23 |
+
+- The held-out half was measured twice, sums only: when the design was final (114), and again after the two faults below were mended (115). Nothing was chosen by it. One simpler way of ranking did slightly better there (116); it was left as it was for that reason.
+- Real questions of earlier runs, whose searches the real AI wrote without other wordings: 108 of 133 needed emails in the first search before, 120 now.
+- 86 and 88 searches; the small model had not been told the date and wrote a wrong year in 30 of them. The year was put right in both columns. As written, the dev half was 51 before.
+- **Tried and left out:** an embedding model. A small one found no more than a few more word matches did (100 to 101 against 99), a large one 107 of 199 with a gigabyte of libraries. Following every email of a person found: no gain.
+
+**What it costs:** 1,600 to 3,300 more characters a search (5,000 at most), by calculation up to a tenth of a cent a question. Up to 0.4 seconds a search in a mailbox of 6,261 emails.
+
+**Two faults of the new code, found on real mail and by its own tests, mended before it was pushed:** a passport number in an email was taken for the number of a job and shown (masked elsewhere); it is read from masked text now, on both ways it could get in. And words like "is" and "of" in the user's sentence brought emails that share nothing else with it.
+
+### What it does not do
+
+- **Lists of everybody** are still not found by one search: 23 of 88, no turn complete. That is what `collect` is for, which reads every email. The AI has to choose it.
+- Half of the needed emails are still not in the first search. Later searches bring more; how many more with the new list is not known.
+- The added emails can be beside the point, most of all when the mailbox holds no answer. Whether that misleads the AI only a run with it can tell.
+- Whether something was offered, agreed or called off is still the AI's to read; the program shows the later email, not a status.
+- The mailboxes are small and invented.
+
+### Before the next run with the real AI
+
+1. The question to settle: more right answers with the list than without (`PSTV_ASK_OTHER_WORDS=1` against `0`), on the same new questions, read by hand. If it breaks as many as it mends, it goes off.
+2. Whether the real AI writes the other wordings at all, and how good they are.
+3. The line "Answer now: no more lookups" made it answer without thinking (0 of 17 thought). Still there; test it in the same run.
+4. 64 new held-out tasks (`tasks_words_*_heldout.json`) are unseen by the AI and by whoever works on the product. The run needs the owner's yes.

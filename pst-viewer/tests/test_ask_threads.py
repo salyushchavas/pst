@@ -56,7 +56,7 @@ def test_a_page_by_date_shows_twice_the_emails_with_their_own_words(conn):
     box = _box(conn)
     out = _run(box, step="by_date", query="lena moreau", first="newest")
     assert "Showing 1-50, the newest first" in out and "We received the deposit of $6,300" in out and "same conversation as #" in out
-    assert "Table row" not in out.split("The best matches")[0]
+    assert "Table row" not in out.split("The best matches")[0].split("\nSaid in other words")[0]
     old = askagent.Mailbox(conn, askagent.sizes(False, 8_000, 1_000))                 # a free plan's small page as it was
     assert "same conversation as" not in _run(old, step="by_date", query="lena moreau", first="newest")
 

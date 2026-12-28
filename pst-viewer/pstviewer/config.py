@@ -196,6 +196,8 @@ if ASK_EFFORT not in ("low", "medium", "high"):
 # Each step of a question sent as the conversation the model was trained on (its own call and reasoning, then the
 # result), on a paid plan. 0: the steps as one text, its reasoning thrown away at every step (as before).
 ASK_TURNS = _int("PSTV_ASK_TURNS", 1) != 0
+# a search also shows the emails that say the matter in other words, or name it by a number or a family name (askagent.Mailbox._other_words)
+ASK_OTHER_WORDS = _int("PSTV_ASK_OTHER_WORDS", 1) != 0
 # When the AI cannot tell what list the user wants, it asks in the chat before the mailbox is read for it (askbrief).
 # 0: it never asks, and reads what it takes to be meant.
 ASK_CONFIRM = os.environ.get("PSTV_ASK_CONFIRM", "1").strip() not in ("0", "false", "no")

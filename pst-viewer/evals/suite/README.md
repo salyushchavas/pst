@@ -23,6 +23,27 @@ world has its own mailbox owner (the "I" of the questions). All people, firms, n
 | personal | 226 | a private person: family trip, landlord, subscriptions, medical bills, orders | price changes, refunds, second notices, two friends of one first name |
 | staffing | 99 | a small staffing office: candidates, placements, hours | pay per hour and per year, corrected hours, facts inside Word files |
 
+Four more (`worlds_a.py`, `worlds_b.py`; `allworlds.py` has all fourteen) are for one question: is what somebody asks found when the emails say it
+in other words? Two authors wrote them, each without seeing the product or the other's work.
+
+| world | emails | what it holds |
+|---|---|---|
+| bench | 243 | a small IT consulting office |
+| stagecraft | 219 | a builder of stages and sets |
+| drafting | 255 | a drafting office |
+| vetsupply | 234 | a supplier of animal clinics |
+
+Their tasks are `tasks_words_a_*.json` and `tasks_words_b_*.json` (56 dev, 64 held out). A task has beside the usual keys `needs` (`wording`, `status`: offered, agreed,
+cancelled or changed; `hops`: from one email or file to the next; `list`, `total`, `talk`, `absent`), a turn has `mails`: the emails, `[when, subject]`, that a right answer
+rests on. **The held-out ones are held out like the others.** The real AI has not been asked any of them.
+
+## Is the evidence found at all? (`retrieval.py`, free)
+
+    PYTHONPATH=.:tests .venv/bin/python evals/suite/retrieval.py dev       # or heldout: sums only
+
+How many of the needed emails the first search shows, with the other wordings and without. The searches (`searches_words_*.json`) come from a small model that saw
+only the questions; the real one writes its own. **This is no accuracy**: in most of the not-right answers read so far, finding the evidence was not what had failed.
+
 ## How the truth was set
 
 The facts of a world stand in upper-case tables in `worlds.py`; emails and files are written from them. The gold

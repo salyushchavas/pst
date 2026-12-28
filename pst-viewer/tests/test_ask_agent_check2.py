@@ -297,7 +297,7 @@ def test_a_misplaced_rate_repeated_after_the_repair_is_left_out(indexed_small):
     said = {"content": "Kavya Raghunathan joined Northwind Bank on 2024‑06‑03 at **$69/hr C2C** 【#24】."}
     prov = _scripted({"step": "search", "query": "joined northwind", "order": "newest"}, said)
     final = _run(_box(indexed_small), prov, "What rate did Kavya Raghunathan join Northwind at?")
-    assert any('"$69" is in #36, not in #24' in n for n in _notes(prov))
+    assert any(re.search(r'"\$69" is in #(?:36|89), not in #24', n) for n in _notes(prov))      # both are other people's, at $69
     assert "$69" not in final.text and final.dropped == 1
 
 
