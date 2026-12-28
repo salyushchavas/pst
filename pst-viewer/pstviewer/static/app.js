@@ -2971,7 +2971,9 @@
    *  under the answer, its words left as written. */
   function askUnsettledNotes(ans) {
     const said = ans && ans.checks && Array.isArray(ans.checks.unsettled) ? ans.checks.unsettled : [];
-    return said.slice(0, 8).map((t) => h("p", { class: "chat-stats chat-check" }, `Check before you use it. ${String(t)}`));
+    const notes = ans && ans.checks && Array.isArray(ans.checks.notes) ? ans.checks.notes : [];
+    return [...said.slice(0, 8).map((t) => `Check before you use it. ${String(t)}`), ...notes.slice(0, 5).map((t) => plainDates(String(t)))]
+      .map((t) => h("p", { class: "chat-stats chat-check" }, t));
   }
   function askLink(words, href, ans) {
     const unseen = ans && ans.checks && Array.isArray(ans.checks.links_not_in_results) ? ans.checks.links_not_in_results : [];

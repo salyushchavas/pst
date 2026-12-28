@@ -2869,7 +2869,7 @@ def earlier_answer(store: AskStore) -> tuple[str, list[str], list[int]]:
     short = list(dict.fromkeys(str(b["unfinished"])[:300] for b in tables.values() if isinstance(b, dict) and b.get("unfinished")))[:3]
     if short:
         text = f"({' '.join(short)}) {text}"
-    doubt = [str(x)[:300] for x in (checks.get("unsettled") or []) if str(x).strip()][:5]
+    doubt = [str(x)[:500] for x in [*(checks.get("unsettled") or []), *(checks.get("notes") or [])] if str(x).strip()][:5]
     if doubt:
         text = f"{askagent.UNSETTLED.format(' '.join(doubt))} {text}"
     items = [i for i in (answer.get("items") or []) if isinstance(i, int) and not isinstance(i, bool)]

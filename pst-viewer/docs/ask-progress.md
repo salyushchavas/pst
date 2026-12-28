@@ -2005,3 +2005,49 @@ hard questions. That means a new company would get mailbox text, so it is the ow
 
 Two tests failed on GitHub's Linux machine only: a query with a limit of 1 second ended after 6 to 7. Results were saved in blocks of 256 MB, and a block cannot be stopped half way: half a second on a Mac,
 some 6 seconds on a slow disk. Blocks of 64 MB now; a million rows are saved as fast as before (6.3 s).
+
+## Correctness and load, without the AI (29 December)
+
+Asked for: source links, answers held against single emails, totals and lists, load, in this order, with no money for the AI. **So nothing here says how often the real AI is right now**: what a change does to
+real answers has not been measured, and is marked so.
+
+**1. Source numbers.** A click on a number could open its neighbour (the touch areas lay over each other). Now each number opens its own source: tested in a real browser on a desktop and on two phones,
+with two-digit numbers, line breaks and table cells, by click and by Enter.
+
+**2. An answer is held against single emails** (`claims.py`): person, matter, amount, date and paid or not must stand together in one opened email.
+
+| Check | Result |
+|---|---|
+| 10 wrong statements of the review report | 10 found |
+| the 10 right ones beside them | 0 doubted |
+| 214 right answers saved from real runs | 0 doubted |
+| some 60 to 110 wrong answers saved from real runs | 1 found |
+
+The last line matters most: real wrong answers seldom swap a value within an email the AI has read. In about two of three the email that decides was never opened. That is why the next point does more.
+
+**3. Lists and totals.**
+- *The emails that the searches showed are opened* before a list stands (16 at most, some 700 tokens). On 53 saved critical questions 59% of the needed emails were open; this makes it 73%. Whether more
+  answers are right: not measured.
+- *A list from searches says so* under the answer, in its files and in follow-ups: how many emails were opened, and that one may be missing.
+- *Not built:* adding up the answer's own tables again. Of 502 saved answers one showed such a sum, and it was right. Exact counts and sums stay with the tools that have them (`sql`, `python`, `collect`).
+  Program code cannot know that an email in other words belongs to a list; "read every email for this" is the way to be sure.
+
+**4. Load** (`evals/load.py`: the real website, its real question processes, a stand-in for the AI with the service's limit of 250,000 tokens a minute; on a Mac with 8 cores). 20 people, each with a mailbox of
+60,000 emails, all searching every 1 to 3 seconds while all ask (the stand-in was made slower and more like the service between the two columns; the pages were asked for in the same way):
+
+| | Before | Now |
+|---|---|---|
+| Filter counts beside a search, middle / 95 in 100 | 0.91 s / 1.50 s | 0.19 s / 0.28 s |
+| Search, middle / 95 in 100 | 0.29 s / 0.46 s | 0.15 s / 0.27 s |
+| Failed requests | 0 | 0 |
+| Answers from one's own mailbox | 20 of 20 | 20 of 20 |
+| Memory, server and its question processes | 232 + 222 MB | 257 + 219 MB |
+
+- *Mended:* the counts beside a search ran the search ten times over. Now once; on 3 mailboxes and 20 kinds of search the counts are the same as before.
+- *Answers wait for the AI service, not for this program.* All 20 asking in the same moment: the middle one has its answer after 96 s, the last after 171 s; alone 13 s. Six questions at a time instead of three:
+  88 s and 167 s with twice the memory, so it stays at three. A real question counts some 27,000 tokens (79 saved ones), so some 8 a minute is the most the service takes with this key.
+  Who waits sees how many questions are ahead.
+- *While somebody else's mailbox of 60,000 emails is prepared* (6 people): searches as fast as before, answers after 55 s instead of 35 s.
+- These are this Mac's numbers. The office server has not been measured; with fewer processors it is slower.
+
+**5. Wording of the answers:** not touched. It was to come after the facts are more often right, and without the AI neither can be measured.

@@ -428,6 +428,13 @@ An answer is only as good as what the AI was shown. These are done by code, on a
 - **A second look before the answer stands** (`_second_look`, `PSTV_ASK_SECOND_LOOK`): one small request without tools gets the question, what was opened and the draft, and names
   the places that make the draft wrong ("#id | words | instead"), or says HOLDS. With such a place the answer is worked out once more; lines that name nothing opened are ignored, a
   reply that breaks lets the answer stand.
+- **The emails the searches showed are opened** (`_shown_only`, `PSTV_ASK_REST`, 16 at most): when an answer lists several things with sources of their own, or goes back for a later
+  or a named email anyway, the nearest emails that were only seen as a line of a list are opened too. On 53 saved critical questions 59% of the needed emails were open; with this step 73%.
+- **An answer is held against single emails** (`claims.py`, `PSTV_ASK_RECORDS`): who, what, when, how much and whether it was paid must stand together in one opened email. A value
+  that the emails give to somebody else, a part said to be the whole, a payment said to be made that is still to come: sent back once, then said under the answer. Plain code, no AI, no
+  list of trade words. It says nothing where the emails say nothing.
+- **A list from searches says so** (`SEARCHED`, `PSTV_ASK_SAY_SEARCHED`): how many of the emails were opened and that one in other words may be missing. The notes are also in the
+  downloaded files and in what a follow-up question gets.
 - **Every email for a list** (`_from_searches`, `_every_one`, `PSTV_ASK_EVERY_ONE`): off. The app asks the AI in one small request whether one overlooked item would make
   the answer wrong, and then runs `collect` itself. With the real AI it took two questions about one person for such ones, cost five times as much and showed no gain.
 - **A row that ends in empty cells says which** (`_empty_ends`): "Y. Fenn | 2027-10-31 | 2026-11-30 | (empty: Doctor until)".

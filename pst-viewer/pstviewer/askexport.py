@@ -1158,6 +1158,7 @@ def document(store: AskStore, v: int, *, limit: int | None = None) -> Doc:
     if agent and is_v2(answer):
         # its words and every block it places: each table's every row from the chat's saved result
         blocks = _v2_blocks(store, answer, limit)
+        blocks += [Block(_days_in(t), "note", md=_md_plain(_days_in(t))) for t in askagent.answer_notes(answer.get("checks"))]     # a file is passed on without the chat that said it
     elif text and agent:
         if _own_words(store):          # never the "12 rows." line the program leads a table alone with
             split = askjob.split_at_table(answer) if main is not None else None
@@ -1189,7 +1190,7 @@ def document(store: AskStore, v: int, *, limit: int | None = None) -> Doc:
         at = blocks.index(main) + 1
         blocks.insert(at, Block(f"The first {len(main.rows):,} of {main.total:,} rows are shown here; the Excel and "
                                 "CSV files have every row.", "note"))
-    # no status line: what the reading left out is said in the chat, in grey; a file holds the answer only
+    # no status line: how far a reading came is said in the chat, in grey
     if not blocks:
         empty = ("The answer was not finished when this file was made. Download it again once it is."
                  if is_partial(store) else str(store.get("empty_label") or "Nothing in the emails matched."))

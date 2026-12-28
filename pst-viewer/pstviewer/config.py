@@ -207,6 +207,12 @@ ASK_NAMED = _int("PSTV_ASK_NAMED", 20)
 ASK_NAMED_FIRST = _int("PSTV_ASK_NAMED_FIRST", 1) != 0
 # before an answer stands, one small request asks what in the opened emails makes a statement of it wrong (askagent._second_look); 0: not asked
 ASK_SECOND_LOOK = _int("PSTV_ASK_SECOND_LOOK", 1) != 0
+# emails a search showed and nobody opened that are opened before a list or a changed answer stands (0: none)
+ASK_REST = _int("PSTV_ASK_REST", 16)
+# a value that the emails read give to another person, matter or time than the answer does: sent back once, then said under the answer
+ASK_RECORDS = _int("PSTV_ASK_RECORDS", 1) != 0
+# under an answer that needs every one of something and rests on searches: that it does (one small request finds out whether it does)
+ASK_SAY_SEARCHED = _int("PSTV_ASK_SAY_SEARCHED", 1) != 0
 # When the AI cannot tell what list the user wants, it asks in the chat before the mailbox is read for it (askbrief).
 # 0: it never asks, and reads what it takes to be meant.
 ASK_CONFIRM = os.environ.get("PSTV_ASK_CONFIRM", "1").strip() not in ("0", "false", "no")

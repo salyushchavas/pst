@@ -27,9 +27,9 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Callable
+from typing import Callable, Iterable
 
-from . import askbrief, askchat, askwork, classify, closest, config, docrows, documents, doctext, evidence, funnel, indexdb, llm, mails, prompts, rowfind, search, sheetdates, textutil, units, values
+from . import askbrief, askchat, askwork, claims, classify, closest, config, docrows, documents, doctext, evidence, funnel, indexdb, llm, mails, prompts, rowfind, search, sheetdates, textutil, units, values
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
 from .files import _EXTS as _FILE_EXTS
 from .llm import estimate_tokens
@@ -10016,17 +10016,21 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
                         "the last RESULT is all of it. Work the answer out again with it: go through it in the order of the dates; for a list or a sum take everything that belongs, "
                         "else the last word that speaks of the matter counts, also when it names it with other words. Do not mention what changes nothing.")
                 continue
-            if later or named:
+            rest_ = [] if came or unopened or gathered or not (later or named or claims.several(draft_)) else _shown_only(box, [*later, *named])
+            if later or named or rest_:
                 came, whole_ = True, False
-                both = later + named
+                whose_ = "of the same people or things" if named else "written later by the same people" if later else "which your searches showed"
+                both, rest_ = (later + named, rest_) if later or named else (rest_, [])
                 days = dict(box.conn.execute("SELECT id, COALESCE(date, '') FROM items WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(both),)).fetchall())
                 later = sorted(both, key=lambda i: (days.get(i, ""), i))
                 box.ids.update(later)           # found by the app: read opens only what a RESULT named
                 take(_normal({"step": "read", "ids": later}))
+                if rest_ and left > 1:          # in a RESULT of their own: they take no room from those
+                    take(_normal({"step": "read", "ids": sorted(rest_, key=lambda i: _day_of(box, i))}))
+                    later = later + rest_
                 # never "send it again as it is": with that offer it wrote no word of thought and copied the wrong answer, the right date in front of it
                 # (4 of 6 replies of 28 December 2026); told to work it out again it thought in 9 of 9
-                note = (f"Before the last RESULT you were about to answer:\n<<<\n{prompts.fenced_text(draft_, 3000)}\n>>>\nThat leaves out {_ids(later)}, "
-                        f"{'of the same people or things' if named else 'written later by the same people'} and opened just now. Work the answer out again with them: go through them in the order of their "
+                note = (f"Before the last RESULT you were about to answer:\n<<<\n{prompts.fenced_text(draft_, 3000)}\n>>>\nThat leaves out {_ids(later)}, {whose_} and opened just now. Work the answer out again with them: go through them in the order of their "
                         "dates, each may change the one before (another day, price or amount, money back, a refusal). The last one that speaks of the matter "
                         "counts, also when it names it with other words. Do not mention those that change nothing.")
                 continue
@@ -10111,6 +10115,12 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
                     final.checks = {**final.checks, "links_not_in_results": unseen}
                 if ran_out:
                     final.checks = {**final.checks, "out_of_steps": True}
+                notes = [_record_note(d, box) for d in other_record(final.text, box)]
+                if config.ASK_SAY_SEARCHED and size.steps > _FREE_STEPS and not final.failed and (gathered or _from_searches(steps, box, str(action.get("answer") or ""))) and (
+                        _every_one(call, box, question, final.text)):
+                    notes.append(SEARCHED.format(n=len(set(box.texts)), of=box.conn.execute(f"SELECT COUNT(*) FROM items i WHERE {mails._BASE}").fetchone()[0]))
+                if notes:
+                    final.checks = {**final.checks, "notes": notes}
             return final
         stated = "\n".join([final.text, *(" | ".join(cells) for cells, _ in final.rows)])
         if not seen and _states(stated) and not _no_lookup_needed(head_text, stated) and not _from_earlier(
@@ -10121,6 +10131,53 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             final.text = (f"{NOT_LOOKED_UP}\n\n{final.text}" if _request_words(*_asked_now(head_text)) else
                           f"{final.text}\n\n{NOT_LOOKED_UP}").strip()
         return final
+
+
+_AGAINST = {"whose": "there the value belongs to somebody else", "when": "there the value is for another time", "what": "there the value is of something else", "part": "there it is the whole, and the parts stand beside it: which of them does the question ask for?",
+            "turned": "there it is the other way round, who did it to whom", "not": "there it was not done", "to come": "there it is only planned or promised"}
+
+
+def other_record(draft: str, box: Mailbox) -> list[claims.Doubt]:
+    """Where an answer gives a value to another person, matter or time than the emails read do, says a thing was done that they say was not, or turns
+    round who did it (claims.py). Of 210 right answers it doubts none; it cannot see what was never opened."""
+    ids = [i for i in dict.fromkeys(box.texts) if isinstance(i, int)][:MOST_RECORDS]
+    if not config.ASK_RECORDS or not ids or not draft or len(draft) > 6000:
+        return []
+    emails = [(r["id"], r["date"] or "", units.email_body(r)) for r in box.conn.execute(f"SELECT * FROM items WHERE id IN ({','.join('?' * len(ids))})", ids)]
+    return claims.doubts(re.sub(r"\[\s*\d+(?:\s*,\s*\d+)*\s*\]", " ", _loose_cites(draft, box)), emails, _common, _date_hits)
+
+
+def _record_note(d: claims.Doubt, box: Mailbox) -> str:
+    """The same for the user, under an answer that kept it: both sides, never which is right."""
+    r = box.conn.execute("SELECT subject, substr(COALESCE(date, ''), 1, 10) FROM items WHERE id = ?", (d.where,)).fetchone() or ("", "")
+    def short(t: str, n: int) -> str:
+        return t if len(t) <= n else t[:n].rsplit(" ", 1)[0] + " …"
+    return f"The answer says: “{short(d.claim, 200)}” The email “{short(r[0] or '(no subject)', 80)}” of {r[1]} says: “{short(d.quote, 260)}”"
+
+
+SEARCHED = ("Put together from searching, not from reading every email: {n:,} of {of:,} were opened, and one that says it in other words may be missing. "
+            "To be sure, reply: read every email for this.")
+
+
+def answer_notes(checks: dict | None) -> list[str]:
+    """What stands under an answer in the chat, for its files: the same facts, one line each (app.js says them in the same words)."""
+    c = checks if isinstance(checks, dict) else {}
+    def some(key: str, most: int = 5) -> list[str]:
+        v = c.get(key)
+        return [str(x) for x in v[:most]] if isinstance(v, list) else []
+    out = []
+    if (n := c.get("numbers_not_in_results")) and isinstance(n, int) and n > 0:
+        ex = some("examples", 3)
+        out.append(f"Check before you use it: {'1 number' if n == 1 else f'{n:,} numbers'} in this answer {'(' + ', '.join(ex) + (', …' if n > len(ex) else '') + ') ' if ex else ''}"
+                   f"{'is' if n == 1 else 'are'} not in what Ask read. The AI may have worked {'it' if n == 1 else 'them'} out, or got {'it' if n == 1 else 'them'} wrong.")
+    out += [f"Check before you use it. {t}" for t in some("unsettled", 8)]
+    if made := some("contacts_not_in_results"):
+        out.append(f"Nothing Ask read holds {', '.join(made)}: check it before you use it.")
+    if signs := some("signs_not_in_results"):
+        out.append(f"Nothing Ask read gives a currency for {', '.join(signs)}: check the source.")
+    if c.get("out_of_steps"):
+        out.append("Ask used every lookup it has for one question, so this answer may leave something out.")
+    return out + some("notes")
 
 
 def weigh(draft: str, steps: list[dict], box: Mailbox, head_text: str) -> str:
@@ -10138,6 +10195,9 @@ def weigh(draft: str, steps: list[dict], box: Mailbox, head_text: str) -> str:
         out.append(f"No RESULT holds {prompts._plain('; '.join(figures[:6]), 200)}, and it does not follow from the values you name. If you added it up yourself: calculate it with sql or python over "
                    "every record the question means (one page of a list, or the files opened so far, are not all of them), leave out what was paid back, cancelled or replaced, and name the values it is "
                    "made of. If a RESULT says it another way, write it as it stands there.")
+    for d in other_record(draft, box):
+        out.append(f"Your sentence {prompts.quoted(box.mask(d.claim), 240)} does not agree with #{d.where}, which says {prompts.quoted(box.mask(d.quote), 300)}: {_AGAINST[d.why.split('/')[0]]}. Read it there "
+                   "again. Correct the sentence, or where another email settles it as you wrote, keep it and name that email.")
     if box.same_named:
         out.append(f"Two or more may share the name {'; '.join(x for x, _ids in box.same_named[:3])}. Unless a RESULT shows that they are one, your first sentence says that there are several of "
                    "that name, each one's facts stay their own, told apart by that address or number, and nothing is added up over them. If a RESULT does show it, send the same answer.")
@@ -10375,6 +10435,7 @@ def _never_opened(steps: list[dict], box: Mailbox, answer: str) -> list[int]:
     return cited if 0 < len(cited) <= 3 and not set(cited) & ({*box.opened} | box._row_items) else []
 
 
+MOST_RECORDS = 60   # emails read whose values an answer is held against
 MOST_LATER = 5      # later emails the app opens before an answer stands
 
 
@@ -10402,6 +10463,16 @@ def _came_later(box: Mailbox, answer: str) -> list[int]:
         near = box.nearest_of(after)
         after = [*near, *(i for i in after if i not in near)][:MOST_LATER]
     return sorted(after, key=lambda i: (rows[i][0], i))
+
+
+def _shown_only(box: Mailbox, leave: Iterable[int] = ()) -> list[int]:
+    """The emails the searches showed as a line and nobody opened, the nearest to the question first. Of the emails 53 critical questions needed 59 in 100
+    were opened, and with the 16 nearest of these 73, for some 700 tokens (29 December 2026)."""
+    left = sorted(box.ids - set(box.texts) - set(leave))
+    if not left or config.ASK_REST <= 0:
+        return []
+    near = box.nearest_of(left)
+    return [*near, *(i for i in left if i not in near)][:config.ASK_REST]
 
 
 def _whole_of(box: Mailbox, answer: str, steps: list[dict]) -> int:
