@@ -146,12 +146,57 @@ def test_a_document_only_sent_again_is_settled_by_code(tmp_path):
         mb.mail(name, "Attached.", date=f"2025-05-{10 + n}T10:00:00Z", sender=RAVI, to=[OWNER], files=[(name, "pdf", data)])
     w = workspace.Workspace.open(mb.build(), "again1")
     try:
-        _t, said = sql(w, "SELECT SUM(num(total)) AS t FROM pdf_documents")
-        assert "emailed more than once unchanged" in said and "repeat = 0" in said and "in more than one version" not in said
+        text, said = sql(w, "SELECT SUM(num(total)) AS t FROM pdf_documents")
+        assert "\n350" in text and "counted once: 1 copy emailed again unchanged" in text and "unchanged" not in said and "in more than one version" not in said
         text, said = sql(w, "SELECT SUM(num(total)) AS t FROM pdf_documents WHERE repeat = 0")
         assert "\n350" in text and "unchanged" not in said and "another version" not in said
     finally:
         w.close()
+
+
+@pytest.fixture(scope="module")
+def sent_again(tmp_path_factory):
+    """BP-7 of $300 sent three times unchanged (once to another customer's name), BP-8 of $50 once, BP-9 first $90, then corrected to $70."""
+    mb = Mailbox(tmp_path_factory.mktemp("again") / "mb")
+    for n, (name, data) in enumerate((
+            ("BP-7.pdf", bill("Bluepeak Lighting", "BP-7", "May 2, 2025", "USD 300.00")), ("BP-7 again.pdf", bill("Bluepeak Lighting", "BP-7", "May 2, 2025", "USD 300.00", "Northwind Ltd", "Reminder copy")),
+            ("BP-7 other.pdf", bill("Bluepeak Lighting", "BP-7", "May 2, 2025", "USD 300.00", "Contoso Ltd")), ("BP-8.pdf", bill("Bluepeak Lighting", "BP-8", "May 9, 2025", "USD 50.00")),
+            ("BP-9.pdf", bill("Bluepeak Lighting", "BP-9", "May 9, 2025", "USD 90.00")), ("BP-9 corrected.pdf", bill("Bluepeak Lighting", "BP-9", "May 9, 2025", "USD 70.00")))):
+        mb.mail(name, "Attached.", date=f"2025-05-{10 + n}T10:00:00Z", sender=RAVI, to=[OWNER], files=[(name, "pdf", data)])
+    w = workspace.Workspace.open(mb.build(), "again2")
+    yield w
+    w.close()
+
+
+@pytest.mark.parametrize("query,value", [
+    ("SELECT SUM(num(total)) AS t FROM pdf_documents", "510"),                                    # 300 + 50 + 90 + 70: the corrected one is another figure, not a copy
+    ("SELECT COUNT(*) AS n FROM pdf_documents WHERE number = 'BP-7'", "1"),
+    ("SELECT SUM(t) AS t FROM (SELECT num(total) AS t FROM pdf_documents WHERE number IN ('BP-7', 'BP-8'))", "350"),
+    ("WITH d AS (SELECT number, total FROM pdf_documents) SELECT COUNT(*) AS n FROM d", "4"),
+    ("SELECT letterhead, COUNT(*) AS n FROM pdf_documents WHERE number = 'BP-7' GROUP BY letterhead", " | 1"),
+    # a filter that tells the copies apart keeps the copy it wants
+    ("SELECT SUM(num(total)) AS t FROM pdf_documents WHERE billed_to LIKE '%Contoso%'", "300"),
+    ("SELECT COUNT(*) AS n FROM pdf_documents WHERE file_date = '2025-05-12'", "1"),
+    # and a question about the copies themselves counts them
+    ("SELECT COUNT(*) AS n FROM pdf_documents WHERE repeat = 1", "2"), ('SELECT COUNT(*) AS n FROM pdf_documents WHERE "repeat" = 1', "2"),
+    ("SELECT COUNT(DISTINCT file_id) AS n FROM pdf_documents WHERE number = 'BP-7'", "3"),
+    ("SELECT number, MAX(versions) AS v, COUNT(*) AS n FROM pdf_documents WHERE number = 'BP-7' GROUP BY number", "BP-7 | 3 | 3"),
+    # a word in quotes is a value, never a column
+    ("SELECT SUM(num(total)) AS t FROM pdf_documents WHERE letterhead <> 'repeat version file_id'", "510")])
+def test_copies_are_added_once_wherever_the_query_cannot_mean_them(sent_again, query, value):
+    text, _n = sql(sent_again, query)
+    assert text.split("All rows:")[1].splitlines()[2].endswith(value)
+
+
+def test_a_list_of_documents_keeps_its_copies(sent_again):
+    text, said = sql(sent_again, "SELECT number, total FROM pdf_documents")
+    assert "6 rows" in text and "counted once:" not in text and "repeat = 0" in said
+
+
+def test_nothing_is_said_of_copies_where_none_was_left_out(sent_again):
+    assert "counted once" not in sql(sent_again, "SELECT SUM(num(total)) AS t FROM pdf_documents WHERE number = 'BP-8'")[0]
+    text = sql(sent_again, "SELECT COUNT(*) AS n FROM pdf_documents WHERE number = 'BP-7'")[0]
+    assert "2 copies emailed again unchanged" in text
 
 
 def lookups(box, said, paid=True):
@@ -276,6 +321,18 @@ def test_the_chat_is_named_when_a_follow_up_looks_at_everything(box, monkeypatch
     assert sum("This message goes on with the chat" in u for u in asked[1:2]) == 1 and '"BP-1002"' in asked[1]
     _d, _a, asked = _chat(box, monkeypatch, {"step": "search", "query": "bluepeak reminder"}, *[{"content": "None."}] * 3, said="how many reminders did we send", earlier=first)
     assert not any("This message goes on with the chat" in u for u in asked)
+
+
+@pytest.mark.agent
+def test_a_wide_search_says_which_of_it_the_chat_is_about(box, monkeypatch):
+    first, _a, _r = _chat(box, monkeypatch, {"step": "search", "query": "bluepeak BP-1002"}, *[{"content": "Bluepeak sent bill BP-1002 twice [#2]."}] * 3, said="did bluepeak send bill BP-1002 again")
+    _d, _a, asked = _chat(box, monkeypatch, {"step": "search", "query": "attached"}, *[{"content": "Two [#2]."}] * 3, said="how many did we get", earlier=first)
+    m = lookups(box, "x")
+    every, some = (m._total(*m._where(q)[:2]) for q in ("attached", 'attached "BP-1002"'))
+    assert 0 < some < every and f"Of these {every}, those about what the chat is about:\n{some} emails match with \"BP-1002\": #" in asked[1]
+    assert "its RESULT says at its end which emails are about them" in asked[1] and "look again with them" not in asked[1]
+    # nothing found, or no search: nothing to split
+    assert m.of_these({"tool": "search", "query": "zzyzx"}, ["BP-1002"]) == "" == m.of_these({"tool": "sql", "args": {"query": "SELECT 1"}}, ["BP-1002"])
 
 
 @pytest.mark.agent

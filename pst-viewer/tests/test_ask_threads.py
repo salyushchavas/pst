@@ -69,3 +69,40 @@ def test_a_very_long_conversation_has_pages(conn, monkeypatch):
     two = _run(box, step="thread", id=i, page=2)
     assert "page 2 of 3" in two and "We received the deposit" in two and two.count("\n#") == 30
     assert askagent._same(askagent._normal({"step": "thread", "id": i, "page": 2})) != askagent._same(askagent._normal({"step": "thread", "id": i}))
+
+
+# ------------------------------------------------------------------------------- an email that is there only as others quote it
+def _quoted(who: str, day: str, text: str) -> str:
+    return f"\n\nFrom: {who}\nSent: {day}\nTo: Rhea Castellan\nSubject: Rates\n\n{text}"
+
+
+@pytest.fixture(scope="module")
+def lost(tmp_path_factory):
+    """Omar's first email, with the rate, is not in the mailbox: Rhea's answer and Omar's next one quote it. Rhea's own answer is there."""
+    mb = Mailbox(tmp_path_factory.mktemp("lost") / "mb")
+    rate = "The rate we agreed for Lena Moreau is $78.50 an hour, starting on 4 March."
+    own = "Thank you, that is fine with us and we will send the papers tomorrow."
+    mb.mail("RE: Rates", own + SIGN + _quoted("Omar Haddad", "1 March 2024", rate), sender=RHEA, to=[OMAR], date="2024-03-02T10:00:00Z", thread="rates")
+    wrapped = "> Thank you, that is fine with us and we\n> will send the papers tomorrow."          # the same words, wrapped by the other's program
+    mb.mail("RE: Rates", "Papers received." + _quoted("Rhea Castellan", "2 March 2024", wrapped + _quoted("Omar Haddad", "1 March 2024", rate)),
+            sender=OMAR, to=[RHEA], date="2024-03-03T10:00:00Z", thread="rates")
+    c = indexdb.open_mail(mb.build())
+    yield c
+    c.close()
+
+
+def test_what_stands_only_in_a_quoted_text_is_shown_once_in_its_conversation(lost):
+    box = _box(lost, "what rate did we agree?")
+    _run(box, step="search", query="papers")
+    out = _run(box, step="thread", id=lost.execute("SELECT min(id) FROM items").fetchone()[0])
+    assert "This conversation has 2 emails" in out and out.count("$78.50") == 1 and out.count("it quotes an older email that is not in this conversation") == 1
+    assert "Sent: 1 March 2024\n" in out                                     # of which day, and from whom
+    assert out.count("we will send the papers tomorrow") == 1 and "we\nwill send" not in out          # what an email there says itself is not told twice
+
+
+def test_a_conversation_whose_quoted_emails_are_all_there_shows_none(conn):
+    box = _box(conn)
+    rows = box._rows([i for (i,) in conn.execute("SELECT id FROM items ORDER BY id LIMIT 5")])
+    assert "tablerow" in "".join(box._quoted_only(rows).values()).lower().replace(" ", "")      # text that is nowhere else is shown
+    whole = [r for r in rows if "Table row" not in (r["body_text"] or "")]
+    assert box._quoted_only(whole) == {}

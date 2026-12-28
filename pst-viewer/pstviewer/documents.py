@@ -280,6 +280,39 @@ def _dicts(conn: sqlite3.Connection, sql: str, args, mail: str = "main.") -> lis
     return [dict(zip(names, tuple(r))) for r in cur.fetchall()]
 
 
+# columns in which two copies of one document may differ: a query that names one asks about the copies or their files
+_OF_A_COPY = re.compile(r"\b(?:repeat|versions?|family|said|file_id|file_name|file_date|email_id)\b", re.I)
+_ADDS = re.compile(r"\b(?:count|sum|avg|total)\s*\(", re.I)
+_SAME = ("kind", "number", "letterhead", "billed_to", "sent_by", "direction")
+
+
+def once(query: str) -> str:
+    """The condition under which a row of pdf_documents is left out of a query that counts or adds them up: a copy of an earlier
+    one, with the same number, issuer, date and total, that the query itself cannot tell from it (each column it names is the
+    same in both), so no filter of it can want the one and not the other. "" where the query does not add up, or asks about
+    the copies."""
+    bare = re.sub(r"'(?:[^']|'')*'", "''", query)
+    if not re.search(r"\bpdf_documents\b", bare, re.I) or not _ADDS.search(bare) or _OF_A_COPY.search(bare):
+        return ""
+    same = "".join(f" AND p.{c} IS h.{c}" for c in _SAME if re.search(rf"\b{c}\b", bare, re.I))
+    return ("EXISTS (SELECT 1 FROM ix.doc_heads p WHERE p.family = h.family AND p.version < h.version AND p.total = h.total "
+            f"AND p.doc_date IS h.doc_date{same})")
+
+
+def left_out(conn: sqlite3.Connection, query: str, blobs: set[str]) -> str:
+    """What a count or a sum says of the copies it left out (once): how many, among the documents it read. blobs: those; none when that cannot be told."""
+    if not (copy := once(query)) or not has(conn):
+        return ""
+    of = "" if not blobs else " AND EXISTS (SELECT 1 FROM ix.doc_heads k WHERE k.family = h.family AND k.total = h.total AND k.doc_date IS h.doc_date AND k.blob IN (SELECT value FROM json_each(?)))"
+    n = conn.execute(f"SELECT count(*) FROM ix.doc_heads h WHERE {copy}{of}", (json.dumps(sorted(blobs)),) if blobs else ()).fetchone()[0]
+    if not n:
+        return ""
+    if not blobs:
+        return "\nA document emailed again unchanged (the same number, date and total) is counted once here."
+    return (f"\nEach document is counted once: {n:,} {'copies' if n > 1 else 'copy'} emailed again unchanged (the same number, date and total) "
+            f"{'are' if n > 1 else 'is'} not added a second time.")
+
+
 VERSIONS_NOTE = ("One of these documents stands in several versions. The later may replace the earlier, may only repeat it, or two may stand for one that was split: read each version and "
                  "the words of the email that sent it before you say what holds; never count each version as one more, nor take the newest for right only because it is.")
 
@@ -321,4 +354,4 @@ def told(conn: sqlite3.Connection, blobs: set[str], mail: str = "mail.") -> str:
     return " ".join(said)
 
 
-__all__ = ["Head", "SCHEMA", "VERSIONS_NOTE", "beside", "has", "head_of", "key_of", "kinds", "others", "store", "told"]
+__all__ = ["Head", "SCHEMA", "VERSIONS_NOTE", "beside", "has", "head_of", "key_of", "kinds", "left_out", "once", "others", "store", "told"]

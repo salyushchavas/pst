@@ -917,6 +917,8 @@ _CUT_LIST = ('A To, Cc or Bcc list above that ends "+N more" is cut: count with 
 _NAMESAKE_LINES = ('Lines of a count that share a name ("1 of 2 lines with this name") are different addresses, '
                    "often different people: give each line's count with its address or company, never their sum as "
                    "one person's.")
+QUOTED_LEAST = 12           # letters and digits: fewer, quoted and said nowhere else, are a name or a greeting
+OF_THESE = ("search", "count", "list_emails")       # the lookups whose emails can be parted by what the chat is about
 _MAX_NAMED = 15
 
 
@@ -1145,6 +1147,14 @@ def _chunks(text: str, room: int) -> list[str]:
     if cur or not out:
         out.append(cur)
     return out
+
+
+_QUOTE_HEAD = re.compile(r"\*?(?:From|Sent|Date|To|Cc|Bcc|Subject|Importance|Reply-To)\*?\s*:|On\b.{4,200}\bwrote:|-{2,}\s*(?:Original|Forwarded)|_{5,}\s*$", re.I)
+
+
+def _letters(text: str) -> str:
+    """A text's words alone, one space between: the same words, however they were wrapped, marked or cased, are the same text."""
+    return " ".join(re.findall(r"[^\W_]+", text.casefold()))
 
 
 class Mailbox:
@@ -1763,6 +1773,32 @@ class Mailbox:
             self.ids.update(left)
             out.append(f"[{_ids(left)} on this page did not fit here: read them by id]")
         return "\n".join(out)
+
+    def _quoted_only(self, rows: list) -> dict[int, str]:
+        """What a conversation's emails quote that none of its emails says itself: {email: those lines}, each with the head of the older
+        email they stand under, in the first email that quotes them. That older email was deleted, or never in this mailbox; its words are
+        nowhere else, and a rate that stood only there was "not in the conversation"."""
+        bodies = {r["id"]: textutil.split_quoted(_body(r)) for r in rows}
+        held = " ".join(_letters(own) for own, _q in bodies.values())
+        out: dict[int, str] = {}
+        for r in rows:
+            lines, seen, head_, in_head = [], [], [], False
+            for line in textutil.strip_boilerplate(bodies[r["id"]][1]).split("\n"):
+                line = re.sub(r"^[\s>|]+", "", line).rstrip()
+                if _QUOTE_HEAD.match(line):
+                    head_, in_head = [*(head_ if in_head else []), _cut(line, 200)], True
+                    continue
+                if not (said := _letters(line)):
+                    continue
+                in_head = False
+                if f" {said} " not in f" {held} ":
+                    lines += [*head_, line]
+                    seen.append(said)
+                    head_ = []
+            if sum(len(x) for x in seen) >= QUOTED_LEAST:
+                out[r["id"]] = "\n".join(lines)
+                held += " " + " ".join(seen)
+        return out
 
     def _email_parts(self, r, recips: dict, atts: dict, quotes: bool = True) -> tuple[str, str, str]:
         """(the header line, the text masked whole, the attachments line) of one email. With its older quoted text only the
@@ -3105,8 +3141,14 @@ class Mailbox:
         recips, atts = self._recipients(picked), self._att_list(picked)
         found = [i for i in picked if i in rows]
         first = f"This conversation has {len(members)} emails, oldest first."
-        text, shown, _ = self._fit_emails([self._email_parts(rows[i], recips, atts, quotes=False) for i in found],
-                                          found, first_line=first, middle=True)
+        only, parts = self._quoted_only([rows[i] for i in found]) if self.size.steps > _FREE_STEPS else {}, []
+        for i in found:
+            head_, text, att = self._email_parts(rows[i], recips, atts, quotes=False)
+            if older := self.mask(only.get(i, "")).strip():
+                cut = units.clip(older, max(300, self.size.email_chars // 3))
+                text += f"\n[it quotes an older email that is not in this conversation]\n{cut}" + (f" [… read #{i} for the rest]" if len(cut) < len(older) else "")
+            parts.append((head_, text, att))
+        text, shown, _ = self._fit_emails(parts, found, first_line=first, middle=True)
         out = f"{first}\n\n{text}"
         left = [i for i in members if i not in shown]
         if left and self.size.steps > _FREE_STEPS:
@@ -3686,6 +3728,27 @@ class Mailbox:
                 "SELECT 1 FROM ix.people p, json_each(?) w WHERE ' ' || lower(p.name) || ' ' LIKE '% ' || w.value || ' %' LIMIT 1", (json.dumps([w.casefold() for w in words]),)).fetchone())
         except sqlite3.Error:
             return False
+
+    def of_these(self, action: dict, about: list[str]) -> str:
+        """How many of the emails a lookup matched name what the chat is about, and which: the narrower lookup, made here, where the AI
+        was only told to look again and answered for the whole mailbox. "" where that parts nothing: none or all of them name it."""
+        query = str(action.get("query") or "").strip()
+        if action.get("tool") not in OF_THESE or not query:
+            return ""
+        out = []
+        try:
+            where, args, _ = self._where(_plain_query(query, self.named))
+            total = self._total(where, args)
+            for x in about[:3] if total else []:
+                of, more, _ = self._where(closest._quoted(x))
+                ids = [i for (i,) in self.conn.execute(f"SELECT i.id FROM items i WHERE {where} AND i.id IN (SELECT i.id FROM items i WHERE {of}) "
+                                                       "ORDER BY i.date DESC, i.id DESC", [*args, *more])]
+                if 0 < len(ids) < total:
+                    self.ids.update(ids[:_MAX_NAMED])
+                    out.append(f"{len(ids):,} emails match with {prompts.quoted(self.mask(x), 60)}: {_ids(ids)}")
+        except (sqlite3.Error, ValueError):
+            return ""
+        return f"\nOf these {total:,}, those about what the chat is about:\n" + ".\n".join(out) + "." if out else ""
 
     def first_look(self) -> str:
         """The search to make before the AI is asked: the names in the question; "" when it names nothing known."""
@@ -4338,7 +4401,11 @@ _PERSON_HDR = re.compile(rf"\b(?:From|To|Cc|Bcc):[ \t]*({_WORD}(?:[ \t]+{_WORD})
 _PERSON_HEAD = re.compile(r"\b(?:name|candidate|consultant|employee|resource|contact|recruiter|manager)\b", re.I)
 _PERSON_LABEL = re.compile(rf"\b(?:Name|Candidate|Consultant|Employee|Resource|Contact)(?: name)?:[ \t]*"
                            rf"({_WORD}(?:[ \t]+{_WORD}){{1,3}})(?=[ \t]*(?:\||,|$))", re.M | re.I)
-_CITE = re.compile(r"\[\s*[#@]?\d{1,12}(?:\s*[,;]?\s*[#@]?\d{1,12})*\s*\]")
+# Numbers in one bracket: "#12, #15; 18". Between two numbers something must stand: with everything between them
+# optional, "2573" could be read as 1, 2, 3 or 4 numbers, so a list with no right end was tried in 8 ways a number
+# (3 s for 8 numbers, hours for 12, and the process did nothing else). It takes exactly the same texts as before.
+_NUMBERS = r"\d+(?:(?:\s*[,;]\s*[#@]?|\s+[#@]?|[#@])\d+)*"
+_CITE = re.compile(rf"\[\s*[#@]?{_NUMBERS}\s*\]")
 # where a name's first word may be an ordinary word written with a capital: a sentence's, line's or label's start
 _LEAD = re.compile(r"(?:\A|[\n.!?:;|(\"“])[ \t]*(?:(?:[-*•>+]|\d+[.)])[ \t]+)?(?:\*\*|__|\*)?[ \t]*\Z")
 _LABEL = re.compile(r"^[ \t]*(?:(?:[-*•+]|\d+[.)])[ \t]+)?(?:\*\*|__)?([^:\n]{1,40}?)(?:\*\*|__)?[ \t]*:"
@@ -5066,7 +5133,7 @@ def _earlier_evidence(lines: list[str], counts: set | None = None) -> list[str]:
 
 _HEAD_EARLIER = 2000        # the characters of the earlier chat head() keeps
 # a sentence's end before CUT_SHORT: a full stop (its bold or quote closed), or a fact's cite
-_WHOLE_END = re.compile(r"(?:[.!?][)\]*_\"'”]*|\[\s*[#@]?\d{1,12}(?:\s*[,;]?\s*[#@]?\d{1,12})*\s*\])\s*\Z")
+_WHOLE_END = re.compile(rf"(?:[.!?][)\]*_\"'”]*|{_CITE.pattern})\s*\Z")
 
 
 def _uncut(unit: str) -> str | None:
@@ -7935,7 +8002,7 @@ def _norm_cites(text: str) -> str:
         return m.group(1) + "[" + ", ".join(dict.fromkeys(got)) + "]" if got else ""
 
     text = re.sub(r"([ \t]*)【([^】]{0,80})】", lens, plain_chars(text))
-    return re.sub(r"\(\s*([#@]\d{1,12}(?:\s*[,;]?\s*[#@]?\d{1,12})*)\s*\)", one, text)
+    return re.sub(rf"\(\s*([#@]{_NUMBERS})\s*\)", one, text)
 
 
 def _cap(text: str, limit: int | None = None) -> tuple[str, bool]:
@@ -7968,7 +8035,7 @@ def _clean_answer(text: str, limit: int | None = MAX_ANSWER_CHARS) -> str:
     return text if limit is None else _cap(text, limit)[0]
 
 
-_AFTER_STOP = re.compile(r"([.!?])((?:[ \t]*\[\s*[#@]?\d{1,12}(?:\s*[,;]?\s*[#@]?\d{1,12})*\s*\])+)")
+_AFTER_STOP = re.compile(rf"([.!?])((?:[ \t]*{_CITE.pattern})+)")
 
 
 def _cites_first(text: str) -> str:
@@ -9436,7 +9503,10 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             result = box.run(run_)
             if about and tool in askchat.LOOKS:
                 if not box.names_someone(question) and askchat.dropped(question, about, run_, _named, codes_of):
-                    box.app.insert(0, askchat.scope_note([box.mask(x) for x in about], lambda x: prompts.quoted(x, 60)))
+                    part = box.of_these(run_, about)
+                    result += part
+                    if part or tool not in OF_THESE:        # of a search that none or all of it is about them, there is nothing to say
+                        box.app.insert(0, askchat.scope_note([box.mask(x) for x in about], lambda x: prompts.quoted(x, 60), bool(part)))
                 about.clear()
             step["action"] = _kept(run_)
             if result.startswith(_APP_MESSAGES):

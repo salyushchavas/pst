@@ -80,6 +80,37 @@ def _exit_with_parent() -> None:
     threading.Thread(target=watch, name="pstv-parent-watch", daemon=True).start()
 
 
+FREEZE_SECONDS = 90.0
+_freeze_out = None          # the file the guard writes to: faulthandler keeps only its number
+
+
+def _end_when_frozen(seconds: float = FREEZE_SECONDS) -> None:
+    """End this process when no other line of Python has run for `seconds`: one search of a text pattern that tries for
+    ever, for example, lets no thread run, so a Stop, the turn of another question and a check of the time all wait for it.
+    The clock is C's own thread and needs no Python; a thread puts it back every few seconds for as long as it can run.
+    Waiting (for the AI, a file, a database, a sandbox) lets threads run and is no freeze. The names of the functions it
+    stood in go to the log, never a text."""
+    global _freeze_out
+    import faulthandler
+    try:
+        _freeze_out = sys.stderr if sys.stderr is not None and sys.stderr.fileno() >= 0 else None
+    except (AttributeError, OSError, ValueError):
+        _freeze_out = None
+    try:
+        if _freeze_out is None:
+            _freeze_out = open(os.devnull, "w")         # noqa: SIM115 - held for the life of the process
+        faulthandler.dump_traceback_later(seconds, exit=True, file=_freeze_out)
+    except (OSError, RuntimeError, ValueError):
+        return
+
+    def alive() -> None:
+        while True:
+            time.sleep(seconds / 6)
+            faulthandler.dump_traceback_later(seconds, exit=True, file=_freeze_out)
+
+    threading.Thread(target=alive, name="pstv-freeze-guard", daemon=True).start()
+
+
 def _run_on_exit() -> None:
     for fn in list(ON_EXIT):
         try:
@@ -269,6 +300,7 @@ def ask_main(ask_dir: str, session_dir: str, ledger: str, deadline: float, ai: d
         from . import config
         config.MODE = mode
         _limit_resources(config.WORKER_MEMORY_GB)
+        _end_when_frozen()
         from . import askjob, llm
         provider = llm.make_provider(ai) if ai else None
         ai = None                     # the key now lives only inside the provider

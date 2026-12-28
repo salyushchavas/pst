@@ -337,7 +337,7 @@ _BLOCK = re.compile(r"\nEarlier in this chat[^\n]*\n<<<\n(.*?)\n>>>(?:\n|$)", re
 _UNPROVED = re.compile(r"\(not confirmed: these numbers in it are in nothing it read: ([^)]*)\)")
 _NUMBER = re.compile(r"(?<![\w#@.,-])\d[\d,]*(?:\.\d+)?(?![\w%])")
 _ID = re.compile(r"\bfile_id\b|\bemail_id\b|\bthread\b|[#@]\d")
-_NO_SUBJECT = frozenset("the and for from with this that yes no re fw fwd date total amount status email emails invoice invoices bill bills file files page sheet row rows "
+_NO_SUBJECT = frozenset("usd eur gbp inr cad aud the and for from with this that yes no re fw fwd date total amount status email emails invoice invoices bill bills file files page sheet row rows "
                     "january february march april may june july august september october november december monday tuesday wednesday thursday friday saturday sunday".split())
 
 
@@ -388,7 +388,12 @@ def dropped(said: str, about: list[str], action: dict, names, codes) -> bool:
     return not any(w in held for x in about for w in fold(x).split() if len(w) > 2 and w not in _NO_SUBJECT)
 
 
-def scope_note(about: list[str], quoted) -> str:
+def scope_note(about: list[str], quoted, counted: bool = False) -> str:
+    """counted: the RESULT itself says how much of it is about them (askagent.Mailbox.of_these), so there is nothing to look up again."""
+    if counted:
+        return (f"This message goes on with the chat, whose last question and answer were about {', '.join(quoted(x) for x in about)}; this lookup went over the whole mailbox, and its RESULT says "
+                "at its end which emails are about them. If the message means them (\"we\", \"they\", \"it\" or nothing at all said), answer for those only; if it asks about everything, say "
+                "in a few words that it is for all.")
     return (f"This message goes on with the chat, whose last question and answer were about {', '.join(quoted(x) for x in about)}, and this lookup names none of them: its RESULT is for the whole "
             "mailbox. If the message means them (\"we\", \"they\", \"it\" or nothing at all said), look again with them and answer for them only. If it does ask about everything, "
             "answer that and say in a few words that it is for all.")

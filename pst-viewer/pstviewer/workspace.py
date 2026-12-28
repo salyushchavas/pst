@@ -1674,9 +1674,10 @@ def _set_heap_limit(conn: sqlite3.Connection) -> None:
             _HEAP_SET[0] = True
 
 
-def open_query_connection(ws: Workspace, guard: _Guard, tz_min: int = 0) -> tuple[sqlite3.Connection, list[str]]:
+def open_query_connection(ws: Workspace, guard: _Guard, tz_min: int = 0, query: str = "") -> tuple[sqlite3.Connection, list[str]]:
     """A connection for one query (see the module notes): the sources attached read-only, the dataset views and
-    one view per result set, helpers, limits, then the authorizer and the time limit. Returns (conn, views)."""
+    one view per result set, helpers, limits, then the authorizer and the time limit. Returns (conn, views). query: the
+    one it is for; one that adds up documents gets each document once (documents.once)."""
     # URI mode: the databases are attached by read-only URIs (a plain connection would take "file:..." as a name)
     conn = sqlite3.connect("file::memory:", uri=True, check_same_thread=False, isolation_level=None, factory=_Conn)
     try:
@@ -1706,8 +1707,11 @@ def open_query_connection(ws: Workspace, guard: _Guard, tz_min: int = 0) -> tupl
         body_fn = _register(conn, guard, tz_min)
         views = available_views(conn)
         have_flags = indexdb.has_index(conn)
+        copy = documents.once(query)
         for name in views:
             sql = DATASET_VIEWS[name][2].replace("{body_fn}", body_fn)
+            if name == "pdf_documents" and copy:
+                sql += f" WHERE NOT {copy}"
             if name == "emails":
                 sql = sql.replace("{conv}", "coalesce(g.conv, i.thread_key)" if have_flags else "i.thread_key")
                 sql = sql.replace("{conv_join}", "LEFT JOIN ix.item_flags g ON g.item_id = i.id" if have_flags else "")
@@ -2492,6 +2496,16 @@ def _rests_on(ws: "Workspace", conn: sqlite3.Connection, query: str, info: "Resu
     return "\n" + said if said else ""
 
 
+def _copies_left_out(conn: sqlite3.Connection, query: str) -> str:
+    """What a count or sum over the documents says of the copies it left out. "" when there were none."""
+    if not documents.once(query):
+        return ""
+    try:
+        return documents.left_out(conn, query, docrows._files(conn, query))
+    except sqlite3.Error:
+        return "\nA document emailed again unchanged (the same number, date and total) is counted once here."
+
+
 def _added_up(conn: sqlite3.Connection, query: str) -> str:
     """The sheets whose rows a sum adds, each with a row of it: a total alone does not say what it is a total of (asked for
     one vendor's invoices, the AI added the Amount column of an incentive sheet, and said it was the invoices)."""
@@ -2845,7 +2859,8 @@ def _money_beside(conn: sqlite3.Connection, before: str, x: str, rest: str) -> d
 
 
 _FILE_IS = re.compile(r"(\bfile_id\s*(?:==?|!=|<>)\s*)'?@?(\d{1,9})'?(?![\w.'])", re.I)
-_FILE_IN = re.compile(r"(\bfile_id\s+(?:NOT\s+)?IN\s*\()((?:\s*'?@?\d{1,9}'?\s*,?)+)(\))", re.I)
+# each number ends with a comma or the bracket: with the comma optional, a long list that ends otherwise was tried for ever
+_FILE_IN = re.compile(r"(\bfile_id\s+(?:NOT\s+)?IN\s*\()((?:\s*'?@?\d{1,9}'?\s*(?:,|(?=\))))+)(\))", re.I)
 
 
 def _file_numbers(ws: Workspace, query: str) -> str:
@@ -2983,7 +2998,7 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
              title: str, mask, ask: str, tz_min: int, preview_rows: int, should_stop, max_rows: int,
              max_bytes: int) -> SqlResult:
     try:
-        conn, _views = open_query_connection(ws, guard, tz_min)
+        conn, _views = open_query_connection(ws, guard, tz_min, query)
     except (sqlite3.Error, OSError) as exc:
         log.warning("workspace %s: query connection not opened (%s)", ws.chat_id[:6], type(exc).__name__)
         text = "The data could not be opened for reading right now."
@@ -3074,7 +3089,7 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
         none = evidence.explain(conn, query, info, _of_select(query), _quoted_name)
         added = _added_up(conn, query) if info.n_rows and not none else ""
         text = hide(_ai_text(info, preview, summaries, took, prov, capped) + (f"\n{none.result}" if none and none.result else "") + _repeat_warning(conn, query) +
-                    _column_hint(conn, query) + added + _rests_on(ws, conn, query, info))
+                    _column_hint(conn, query) + added + _rests_on(ws, conn, query, info) + _copies_left_out(conn, query))
         notes = [hide(n) for n in [none.note if none else "", whole, *(_checked(make, conn, *what) if info.n_rows else "" for make, *what in (
             (_summed_note, query), (_text_math_note, query), (_twice_joined_note, query), (_names_put_together_note, query),
             (_each_period_note, written, query), (docrows.notes, query))), *_sheet_notes(conn, query),

@@ -1599,9 +1599,9 @@ the user doubted it in 2 of 3; the third time ("are you sure") it threw away its
 
 **Same question, other words:** 1 of 3 pairs right both times. A list of who owes over 300 was wrong in one wording and right in the other; a supplier's yearly total was wrong in one, and in the other froze once and was right when repeated.
 
-**New and critical: an answer can freeze the whole app.** The pattern that finds citations (`_CITE`, and `_WHOLE_END` with the same part) lets every number be split in many ways. A list of about eight or more emails in
-one bracket that does not end as expected, such as `[#101, #102, … and more]`, takes eight times longer for each further number: 3 s for 8, about half a minute for 9, hours for 12. Python runs nothing else meanwhile,
-so on the website everyone waits until it is started anew. The first question of this round stood still like that for ten minutes until it was stopped; the same freeze was then brought about in the frozen app without AI, by a
+**New and critical: an answer can freeze its question** (first written here as "the whole app", which was wrong: see the correction in the next section). The pattern that finds citations (`_CITE`, and `_WHOLE_END` with the same part) lets every number be split in many ways. A list of about eight or more emails in
+one bracket that does not end as expected, such as `[#101, #102, … and more]`, takes eight times longer for each further number: 3 s for 8, about half a minute for 9, hours for 12. Python runs nothing else in that process meanwhile,
+and each question has a process of its own: that question never ends, and Stop does nothing. The first question of this round stood still like that for ten minutes until it was stopped; the same freeze was then brought about in the frozen app without AI, by a
 made-up reply of this kind (the reply that did it first was not kept). In the code since 17 December. That question counts as "no answer"; asked once more to find the cause, it was right, which is not counted.
 
 **What the steps show (17 wrong answers)**
@@ -1630,3 +1630,86 @@ questions last time: middle 2.2 s, now 2.1 s.
 drawn, ended by the limit); lists over hundreds of emails; several users at once with the real AI.
 
 **To do first, in this order:** the freeze; repeats and later payments settled by code; follow-ups held to their subject; quoted text shown when it is the only copy.
+
+## The freeze mended, three fixes, and where the wrong answers come from (27 December, evening)
+
+No AI was asked and nothing was spent; not deployed. Measured on saved runs, made-up mailboxes and, locally, the real one.
+
+**Correction.** The last section said a freeze stops the whole website. It does not. Tried with the real server, real question processes and a pretend AI that sends the reply that froze:
+
+| | Before | Now | Now, with the old pattern put back (the guard alone; its 90 s set to 20) |
+|---|---|---|---|
+| The question with the freezing reply | never ended (watched for 45 s), Stop did nothing, one processor core kept busy | answered in 0.6 s | ended after 20.5 s with "Something went wrong" |
+| Three other people asking at the same moment | answered within 1.1 s | within 1.1 s | within 1.1 s |
+| Longest the server itself was busy | 0.02 s | 0.02 s | 0.01 s |
+
+What was lost was that question and one of the three places for questions; three of them at once would have stopped Ask for everybody until they were ended.
+
+**The freeze, mended three times over.**
+- The citation pattern reads a list of numbers in one way only. It accepts exactly what it accepted before (415,977 random texts compared). 2,000 numbers take about a millisecond.
+- A search of all 1,588 patterns of the app, with texts built from each pattern to make it try for ever, found two more of the kind (`evidence._names_in`, `workspace._FILE_IN`); both mended. 44 more are only slow on thousands of blanks in a row and were left as they are.
+- A question's process that runs no line of Python for 90 seconds ends itself, so the question fails instead of standing still. Its log names functions, never text.
+- `tests/test_freeze.py` keeps all of it, the search of every pattern included.
+
+**The three fixes: only what code can be certain of.**
+
+| Fix | What is done now | What was left out, and why |
+|---|---|---|
+| Repeated documents | A count or a sum leaves out a copy that has the same number, issuer, date and total as an earlier one, unless the query itself can tell the two apart or asks about copies; the result says how many it left out. On the real mailbox the failed question's own query gives the true total now, and another vendor's total falls by nearly half to what its bills really add up to. | A corrected version with another total: which one holds is a matter of reading, so it is told as before. |
+| Later payments | Not built. | They stood in front of the AI in all four wrong answers of this kind. Telling "arrived", "forget it" and a reminder apart is reading, not arithmetic; code that guessed would be wrong in other mailboxes. These answers are test cases of the comparison below. |
+| Follow-ups | Where a search went over the whole mailbox, the app itself says which of the emails found name what the chat is about ("2 of these 4: #192, #179"). | Rewriting the AI's lookup: "how many did we send" may mean everybody. The old warning came in 10 saved follow-ups and helped to tell something in 2; for searches it is now left out where it tells nothing. A follow-up that starts with a table query about something else (patients in place of bills) is not caught. |
+| Quoted text | A conversation shows, once, what its emails quote and none of them says itself, with who wrote it and when. In the real mailbox that was hidden in 722 of 3,002 conversations. | Conversations of more than 40 emails, shown one line an email. |
+
+### What keeps the answers from being right?
+
+All 22 answers of the last round that were not right, each read again beside the request the AI had when it wrote them. The request is built again from the saved steps, letter for letter (a test compares it with the one sent).
+
+| What the AI had in front of it when it answered | Answers |
+|---|---|
+| Everything the right answer needs, and it was read or put together wrongly | 10 |
+| Not all, but the next step was named there (a note, a file, an email), and it answered without taking it | 6 |
+| Not all, and nothing said so | 5 |
+| The app's fault alone (the freeze) | 1 |
+
+So in 16 of 22 finding the evidence was not what failed. (The table of the last section put this at "at least 8"; it had one of them down as evidence missing that was there, and one the other way round.) What the saved runs show about the three suspects:
+
+| Suspect | What speaks for it | What speaks against it |
+|---|---|---|
+| **How hard it thinks** | Before an answer that was right it wrote 122 tokens of thought (middle), before the others 58. With fewer than 50: 12 of 22 right; with more: 40 of 51 (chance alone would do this one time in twenty). After at most one lookup 7 of 14 were right, after two or more 45 of 59. | Easy questions need less thought, so this may go with the question and not cause anything. |
+| **What the app puts in front of it** | Of a request of about 39,000 characters 22,000 are rules and tools, the same every time, about 7,000 more explain the tables, and 4,000 are what was found for the question: one tenth. In t004.1 it had the right total, and the app's note about later payments led it away from it. | Requests of right and wrong answers are equally large (39,400 and 39,700), and the third with the largest was right as often as the others (17 of 25, 19 of 24, 16 of 24). The notes that were ignored were short and stood last. |
+| **The model** | It adds up two people right after "never add their values together", leaves out one of five payments in a list of five. | Never compared with another on the same evidence. |
+
+These go together; none of them is proved. No saved run can prove one, because effort, model and context never changed while the rest stayed the same. **More notes, rules or tools are not the next step**: where the note was there, it was not followed.
+
+### The comparison that can tell (ready, not run)
+
+`evals/suite/compare.py` gives the same saved question with the same saved evidence to each arm. 26 cases, made-up mailboxes only: 13 that went wrong and 13, drawn by lot, that were right, so that an arm which mends some and breaks others shows it.
+
+| Arm | Model | Effort | Context |
+|---|---|---|---|
+| base | gpt-oss-120b | medium | as the site sends it |
+| high | gpt-oss-120b | high | the same |
+| nonotes | gpt-oss-120b | medium | the same without the app's notes |
+| clean | gpt-oss-120b | medium | the evidence letter for letter, nine lines of rules, no tools |
+| clean-high | gpt-oss-120b | high | as clean |
+| qwen-clean | qwen3.8-27b, the other reasoning model with a public price at the same service | high | as clean |
+
+Each case three times. In 17 cases all the evidence is there and an answer is asked for; in 9 it is not, and the right thing is to look on (these need the tools, so only the first three arms get them). A person marks the replies without seeing which arm wrote them. Every reply counts, a failed one as wrong.
+
+**Said beforehand, so the numbers are not explained afterwards.** An arm helps when, of its cases against base, it mends at least four more than it breaks.
+
+| If | then the limit is | and the next step |
+|---|---|---|
+| high helps | the effort | one setting; measure time and cost on whole questions |
+| nonotes or clean helps | the context | take notes and rules out, not add any |
+| only clean-high helps | both together | shorter context first, then effort |
+| none of these, but qwen-clean | the model | another model, whole questions |
+| none at all | the model as far as these two go | one stronger model on the made-up mailboxes, before any more work on the app |
+
+**The limit set for the run (28 December, written before it):** all six arms under one dollar in all, so the hard limit is $0.98. The cases are asked in rounds, every arm in each, so where the money ends the arms are still even. A third round that is not complete counts only for the cases that every arm of theirs answered in it.
+
+**Changed after the first replies, before any was judged** (with the trials after them they cost at most $0.096, are kept, and count in the limit but not in the result): Qwen is blocked in the project settings of the key, so that arm is left out; the clean arms were still asked for the app's own JSON form and are asked for words now; every request goes out letter for letter as the site sent it. For 13 replies the app's own "Answer now: no more lookups" stood in place of "Steps left: 14": not one of them held a token of thought, at high effort either, so they said nothing about effort. A lookup in place of an answer is counted, and is not a right answer.
+
+**What it costs:** 387 requests; about $1.36 if nothing comes from the cache, less if it does; the spending limit is hard. Without the second model $0.99.
+
+**What it cannot show:** 8 of the failed cases are of the "all is there" kind, so only a large effect will show; all of these questions have been read before. Whatever wins must be tried on whole, unseen questions before it goes on the site.

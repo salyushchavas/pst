@@ -185,9 +185,9 @@ def _rows_of(conn: sqlite3.Connection, before: str, source: str, conditions: lis
 def _names_in(conditions: list[str]) -> list[str]:
     """The names and words the conditions look for: no date, no name of a column (cell(…, 'Amount')), no single letter."""
     out: list[str] = []
-    for c in conditions:
-        c = re.sub(r"\bcell\s*\((?:[^()']|'(?:[^']|'')*')*\)", " ", c, flags=re.I)
-        for raw in _LITERAL.findall(re.sub(r"\blabel\b[^']{0,40}(?:'(?:[^']|'')*'\s*,?\s*)+\)?", " ", c, flags=re.I)):
+    for c in conditions:        # a doubled quote inside a text reads as two texts side by side: one way to read it, so nothing to try again
+        c = re.sub(r"\bcell\s*\((?:[^()']|'[^']*')*\)", " ", c, flags=re.I)
+        for raw in _LITERAL.findall(re.sub(r"\blabel\b[^']{0,40}(?:'[^']*'(?:\s*,)?\s*)+\)?", " ", c, flags=re.I)):
             w = " ".join(re.sub(r"[%_*]+", " ", raw.replace("''", "'")).split())
             if len(w) >= 3 and re.search(r"[^\W\d_]{2}|\d{3}", w) and not _DATED.match(raw) and w.casefold() not in (x.casefold() for x in out):
                 out.append(w)

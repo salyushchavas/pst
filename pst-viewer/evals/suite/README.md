@@ -89,5 +89,9 @@ chat from turn to turn, one saved mailbox. It never calls the model by itself.
 - Try a new command with a pretend AI first (a `--factory` that answers without a network): an evaluation that stops half-way
   costs as much as one that ends.
 
+**Which part is to blame?** `compare.py` gives one saved question with one saved evidence to several models, efforts and forms of the context (its
+first lines say how; `plan` tells the cost and asks nothing). The cases are in `compare_cases.json`. Its `freeze` needs the folder of a run made by
+`run.py` and, with `--code`, the version of the app that made it.
+
 What the made-up mailboxes cannot show: they are clean and small (99 to 1,980 emails). A real office's mailbox is larger, its lists
 are messier and its owners use words of their own, so a score here is an upper bound for one.
