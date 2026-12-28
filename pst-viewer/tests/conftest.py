@@ -58,6 +58,11 @@ def _no_real_groq(request, monkeypatch):
     # Most tests check the word rules, which read a question when the AI is off; tests marked ai_first check
     # the AI reading every message first, as the site does when the AI is on (config.ASK_AI_FIRST)
     monkeypatch.setattr(config, "ASK_AI_FIRST", "ai_first" in request.keywords, raising=False)
+    # one small request more before an answer from searches stands (askagent._every_one): scripted AIs have a reply for each request they
+    # expect, so only the tests of it (test_ask_every_one.py) switch it on, as the site has it
+    monkeypatch.setattr(config, "ASK_EVERY_ONE", False, raising=False)
+    # nor does the app open the emails of whom a question names (askagent._of_the_named): test_ask_named.py switches it on
+    monkeypatch.setattr(config, "ASK_NAMED", 0, raising=False)
     # Questions answered in words: most tests check the reading by conversations (answer_step, as In depth still
     # does); tests marked agent check the AI looking things up itself (askagent), as the site does by default
     monkeypatch.setattr(config, "ASK_AGENT", "agent" in request.keywords, raising=False)

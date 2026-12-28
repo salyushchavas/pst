@@ -551,7 +551,7 @@ MAX_QUERY = 500          # characters of a search: a longer one is refused and s
 def fitted_query(q) -> str:
     """The query with its spaces made single; SearchError when it is longer than MAX_QUERY (cutting it would search
     for something other than what was written, and say nothing)."""
-    text = " ".join(str(q or "").split())
+    text = " ".join(str(q or "").replace("\0", " ").split())       # a NUL (pasted text can hold one) ends the text for SQLite
     if len(text) > MAX_QUERY:
         raise SearchError(f"the search is {len(text)} characters long; it can be at most {MAX_QUERY}: search for "
                           "fewer words (the ones that matter), or run several searches")
@@ -581,7 +581,7 @@ def ask_clause(q: str, *, has_index: bool, db: sqlite3.Connection | None = None)
 
 def ask_check(q: str, *, has_index: bool = True) -> str:
     """The query as the search box reads it, or "" when it reads nothing (no word, no filter) or cannot be read."""
-    text = " ".join(str(q or "").split())
+    text = " ".join(str(q or "").replace("\0", " ").split())
     if not text or len(text) > MAX_QUERY:
         return ""
     query = Query()

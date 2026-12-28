@@ -198,6 +198,11 @@ if ASK_EFFORT not in ("low", "medium", "high"):
 ASK_TURNS = _int("PSTV_ASK_TURNS", 1) != 0
 # a search also shows the emails that say the matter in other words, or name it by a number or a family name (askagent.Mailbox._other_words)
 ASK_OTHER_WORDS = _int("PSTV_ASK_OTHER_WORDS", 1) != 0
+# an answer that needs every one of something (a list, a count, a total) and rests on searches alone: every email is read for it first. Off: it took
+# questions about one person for such ones and cost five times as much, and no gain was ever measured (28 December 2026)
+ASK_EVERY_ONE = _int("PSTV_ASK_EVERY_ONE", 0) != 0
+# before an answer stands, the emails that name whom or what the question names are opened, so many at most (askagent._of_the_named); 0: none
+ASK_NAMED = _int("PSTV_ASK_NAMED", 20)
 # When the AI cannot tell what list the user wants, it asks in the chat before the mailbox is read for it (askbrief).
 # 0: it never asks, and reads what it takes to be meant.
 ASK_CONFIRM = os.environ.get("PSTV_ASK_CONFIRM", "1").strip() not in ("0", "false", "no")

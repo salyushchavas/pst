@@ -1913,3 +1913,34 @@ It mended one and broke none. By the rule it stays on. One question is no proof:
 one up to its automatic limit, after which the user is asked.
 
 **What can go wrong, and only a run with the AI can tell:** a right answer changed by a later email that has nothing to do with it; a list that `collect` makes worse.
+
+## The stress test: 120 critical questions (28 December, $0.48 of real AI)
+
+**Written:** 120 questions, 168 messages, on two new made-up mailboxes of 600 emails, each with proof in the raw emails (`check_tasks.py`: all right). 52 are for finding faults, 68 stay
+unseen. The kinds follow what research names as hard: questions that assume something wrong, answers that are not there, later emails that overrule, two people of one
+name, orders to an AI hidden in emails, sums over many emails.
+
+**The app's own AI (gpt-oss-120b): 0 of 4 unseen ones right**, read by hand. Four is a small number and no percentage, but all four failed in one way: two to five requests, then an answer,
+with the email that changes it never opened. More could not be asked: the approved amount went into trials of fixes (below).
+
+**A stronger AI with the same tools: 47 of 52 right**, read by hand (26 of 28 and 21 of 24), on the half for finding faults, before anything was changed for them. It worked through the app's own
+functions, with up to 14 calls a question, and saw no answers. The wrong ones: three lists with one name missing, one with a wrong name, one chat with a part left out. The questions
+were written by an AI of the same family, which may flatter it. **What follows: the app finds and hands over what is needed; the weak part is how little the present AI looks.**
+
+**Tried and kept**
+- *Emails that name whom the question names* are opened before an answer stands. All needed emails open: 15 of 59 saved real answers before, 41 with it. **Not proved with the real AI:** in its
+  only runs a fault of mine kept the emails no search had shown closed (found by the test for it, mended), and the money ended before another run.
+- A later email of the same people: the note no longer offers to send the same answer again. Two of three known wrong answers became right with it.
+- An empty last cell of a spreadsheet row is named. A null character in pasted text broke every search. One bare number where a list is meant is taken.
+
+**Tried and dropped**
+- Every email read for a list (`_every_one`): switched off. It fired on two questions about one person, ran them into the limit of $0.05 and never made a list right.
+- An example email written by the AI as the query: 6 of 59 missing emails.
+- Two wordings to make the AI go through a list again: no thought written in either.
+
+**Broken on purpose:** 12,000 random lookups and 862 data calls (attacks, endless loops, file access): no crash, nothing got out; the faults found are those above.
+Capitals, typing errors and word order change the first search little (37 to 39 percent of the needed emails in each form).
+
+**Reported by the stronger AI and checked:** `from:` with OR works (no fault). "a b OR c d" is read as in Gmail, a and (b or c) and d: the present AI wrote 3 such searches in 200, left as it is.
+
+**Open:** full lists; two people of one name; two SQL time limits that fail on Linux only; the instructions in the last step ("no more lookups").

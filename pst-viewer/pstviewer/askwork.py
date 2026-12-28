@@ -189,7 +189,9 @@ def _text_arg(args: dict, *names: str, limit: int = 20_000) -> str:
 def _names(v: Any) -> list[str]:
     if isinstance(v, str):
         v = [x for x in re.split(r"[,\s]+", v) if x]
-    return [str(x).strip() for x in v or [] if isinstance(x, (str, int)) and str(x).strip()][:50]
+    if not isinstance(v, (list, tuple)):            # one number where a list is meant
+        v = [v]
+    return [str(x).strip() for x in v if isinstance(x, (str, int)) and str(x).strip()][:50]
 
 
 def _spec(args: dict, keys: tuple[str, ...]) -> dict:

@@ -186,7 +186,7 @@ def test_an_answer_with_a_date_nothing_holds_is_sent_back_once(box, built):
 
 
 def test_the_answer_is_asked_for_after_three_calls_for_a_name_that_is_nowhere(box):
-    looks = [_call("search", query=q) for q in ("lena moreau", "lena moreau pay", "moreau", "lena")]
+    looks = [_call("search", query=q) for q in ("lena moreau", "moreau lena", "moreau", "lena")]
     final, reqs, kept = _ask(box, [*looks, _call("answer", answer="Nothing in the mailbox names Lena Moreau.")], "lena moreau pay")
     assert "Nothing in the mailbox" in final.text and [r.tool_choice for r in reqs] == ["auto"] * 4 + ["none"]
     assert sum("stands in no email" in str(s.get("result")) for s in kept) == 3 and not final.checks.get("out_of_steps")

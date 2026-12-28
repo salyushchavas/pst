@@ -1,8 +1,6 @@
-"""Before an answer stands: what the same people wrote later is opened, and a list put together from searches is sent back, once each.
+"""Before an answer stands: what the same people wrote later is opened, once.
 Made-up mailbox, a scripted AI, no cost."""
 from __future__ import annotations
-
-import re
 
 import pytest
 
@@ -74,7 +72,9 @@ def test_the_app_opens_it_and_the_answer_is_put_right(root, paid):  # noqa: F811
     _, a = _ask(root, "when is the gala?", prov)
     last = prov.requests[-1]
     told = last.user + "".join(str(t.get("content") or "") for t in last.turns or ())
-    assert "26 September 2025" in a["text"] and f"the same people wrote #{roof}" in told and "it is on 26 September 2025" in told
+    assert "26 September 2025" in a["text"] and f"leaves out #{roof}, written later by the same people" in told and "it is on 26 September 2025" in told
+    # offered to send the answer again as it is, the AI copied the wrong one without a thought: it is told to work it out again
+    assert "Work the answer out again" in told and "as it is" not in told.split("written later by the same people")[1].split("Steps left")[0]
     assert not prov.replies
 
 
@@ -84,34 +84,3 @@ def test_it_is_asked_once_and_an_answer_sent_again_stands(root, paid):  # noqa: 
     prov = Script({"step": "search", "query": "gala"}, {"step": "read", "ids": [first]}, same, same)
     _, a = _ask(root, "when was the gala first planned for?", prov)
     assert "first planned for 20 June 2025" in a["text"] and not prov.replies
-
-
-# ------------------------------------------------------------------------------------------------ a list put together from searches
-def _entries(root, *steps, text=None, work=True):
-    conn = indexdb.open_mail(root)
-    box = askagent.Mailbox(conn, askagent.sizes(True, 250_000, 8_000))
-    box.ids = {r[0] for r in conn.execute("SELECT id FROM items")}
-    box.work = object() if work else None
-    ids = [_id(root, f"Badge {n}") for n in range(3)]
-    got = askagent._put_together([{"action": {"tool": t}, "result": "x"} for t in ("search", *steps)], box,
-                                 text.format(*ids) if text else "\n".join(f"- somebody left [#{i}]" for i in ids))
-    conn.close()
-    return got
-
-
-def test_a_list_from_searches_alone_is_known_by_its_form(root):
-    assert _entries(root) == 3
-    assert _entries(root, "collect") == _entries(root, "sql") == _entries(root, "read_all") == 0          # a tool that sees everything made it
-    assert _entries(root, text="- Omar [#{0}]\n- Kenji [#{1}]") == 0                                        # two are no list
-    assert _entries(root, text="He left on Friday [#{0}], as agreed [#{1}] and confirmed [#{2}].") == 0     # one statement with three proofs
-    assert _entries(root, text="- a [#{0}]\n- b [#{0}]\n- c [#{0}]") == 0                                   # one email's own list
-    assert _entries(root, work=False) == 0                                                                  # no collect to send it to
-
-
-def test_the_ai_is_told_once_and_may_keep_its_answer(root, paid):  # noqa: F811
-    ids = [_id(root, f"Badge {n}") for n in range(3)]
-    same = {"content": "\n".join(f"- number {n} [#{i}]" for n, i in enumerate(ids))}
-    prov = Script({"step": "search", "query": "badge"}, {"step": "read", "ids": ids}, *[same] * 3)
-    _, a = _ask(root, "who handed in a badge?", prov)
-    asked = [r for r in prov.requests if "call collect now" in r.user + "".join(str(t.get("content") or "") for t in r.turns or ())]
-    assert asked and "number 2" in a["text"] and len(re.findall("call collect now", prov.requests[-1].user)) <= 1

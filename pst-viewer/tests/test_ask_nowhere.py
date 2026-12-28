@@ -200,6 +200,25 @@ def test_a_name_found_to_be_nowhere_is_not_looked_for_again(conn):
         assert box._in_vain(act["tool"], act) == "", act
 
 
+def test_a_search_with_a_word_nobody_writes_still_runs_when_another_word_in_it_is_new(tmp_path):
+    """"Omar accommodation June" was refused because all say "room", and the total went out without June."""
+    mb = Mailbox(tmp_path / "rooms")
+    for m, name in ((5, "May"), (6, "June"), (7, "July")):
+        mb.mail(f"The room in {name}", f"I paid $64{m} for the room in {name}.", sender=("Omar Haddad", "omar@contoso.test"), date=f"2026-0{m}-28T10:00:00Z")
+    c = indexdb.open_mail(mb.build())
+    box = _box(c, "what did omars accommodation cost?")
+    search = lambda q: box.run(askagent._normal({"step": "search", "query": q}))        # noqa: E731
+    search("Omar accommodation May")
+    june = search("Omar accommodation June")
+    assert "$646" in june and box.vain == 0 and "Not looked up" not in june
+    again = search("accommodation June")                                                # nothing new in it: not run
+    assert again.startswith("Not looked up: accommodation") and "call it something else" in again and box.vain == 1
+    for word in ("July", "invoice", "hotel", "landlord", "receipt"):
+        search(f"Omar accommodation {word}")
+    assert box._let_through == askagent.MOST_VAIN and box.vain >= 2                      # three such searches, then no more
+    c.close()
+
+
 ROW = "Name: Priya Nair | Start Date: 05/23/2024 | Invoice Date14 Feb 2024 Due Date14 Mar 2024"
 
 

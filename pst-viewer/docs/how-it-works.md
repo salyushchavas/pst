@@ -414,11 +414,17 @@ An answer is only as good as what the AI was shown. These are done by code, on a
 - **What a count counted.** Replies and forwards first; the rest split into our side's and others'; then the rest by subject without its
   numbers ("9 Reminder: invoice …", "4 New invoice …"). Each group adds up to the whole, so one line can be the answer.
 - **What was written later is opened** (`_came_later`). When an answer cites somebody's email and a RESULT also showed a later one of the same person, or
-  of the same conversation, that nobody opened, the app opens it before the answer stands (five at most, those nearest to the question) and asks for a second
-  look. Once a question, one request more. No new search is made for it.
-- **A list put together from searches is sent back once** (`_put_together`): three entries or more, each citing its own email, and nothing that sees everything
-  (`collect`, `sql`, `count`, `read_all` …) was used. The AI is told that a search misses who says it in other words, and to call `collect` if the user wants all of
-  something. Told by the form of the answer, never by words of the question. The AI may send its answer again as it is.
+  of the same conversation, that nobody opened, the app opens it before the answer stands (five at most, those nearest to the question) and has the answer
+  worked out again with them. Once a question, one request more. The AI is never offered to "send the answer again as it is": with that offer it wrote no
+  word of thought and copied the wrong answer, the right date in front of it.
+- **The emails that name whom the question names are opened** (`_of_the_named`, `PSTV_ASK_NAMED`, 20 at most; 0: none), in the same step. A rare name weighs more than a
+  common one, a word the mailbox writes with a capital more than any other; names in attachments and the other emails of the same small conversations count as well, also
+  when a conversation went on after weeks. Free of AI, some milliseconds. On 59 saved real answers all the emails needed were open in 15; with this step in 41.
+- **Every email for a list** (`_from_searches`, `_every_one`, `PSTV_ASK_EVERY_ONE`): off. The app asks the AI in one small request whether one overlooked item would make
+  the answer wrong, and then runs `collect` itself. With the real AI it took two questions about one person for such ones, cost five times as much and showed no gain.
+- **A row that ends in empty cells says which** (`_empty_ends`): "Y. Fenn | 2027-10-31 | 2026-11-30 | (empty: Doctor until)".
+- **A search with a word nobody writes** is run when another word in it is new ("Omar accommodation June", where all say "room"), three times at most a
+  question; before, it was refused and June was missing in the total.
 - **What it cites is opened.** An answer that cites an email the AI saw only as a line of a list is checked against the whole email: the
   program opens it.
 - **Every way the AI cites an email becomes a link** (`_loose_cites`): `[#52 → @16]`, "email #52", a file's number, a file's name. Never a

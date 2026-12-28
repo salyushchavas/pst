@@ -317,6 +317,8 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_ASK_EFFORT` | `medium` | how hard the AI thinks at each step on a paid plan: `low`, `medium` or `high` (slower and a little dearer) |
 | `PSTV_ASK_TURNS` | `1` | the AI keeps what it thought between its steps (paid plan); `0`: each step starts without it, as before |
 | `PSTV_ASK_OTHER_WORDS` | `1` | a search also shows emails that say the matter in other words, or name it by a number or a family name (paid plan); `0`: only what holds the words |
+| `PSTV_ASK_EVERY_ONE` | `0` | `1`: a list, count or total that rests on searches alone is answered only after every email was read for it (costs more, no gain measured) |
+| `PSTV_ASK_NAMED` | `20` | before an answer stands, so many emails at most that name whom the question names are opened; `0`: none |
 | `PSTV_ASK_CODE` | none | if set, people must type this code once per browser session to use Ask (recommended on public sites) |
 | `PSTV_AI_PROVIDER` | groq | the AI service; only `groq` works in this version (anything else switches Ask off) |
 | `PSTV_GROQ_MODEL` | openai/gpt-oss-120b | the Groq model (`openai/gpt-oss-20b` also works; Qwen models are not supported) |
