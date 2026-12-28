@@ -1943,7 +1943,7 @@ Capitals, typing errors and word order change the first search little (37 to 39 
 
 **Reported by the stronger AI and checked:** `from:` with OR works (no fault). "a b OR c d" is read as in Gmail, a and (b or c) and d: the present AI wrote 3 such searches in 200, left as it is.
 
-**Open:** full lists; two people of one name; two SQL time limits that fail on Linux only; the instructions in the last step ("no more lookups").
+**Open:** full lists; two people of one name; the instructions in the last step ("no more lookups").
 
 ## Why the answers were wrong, and what was mended (28 December, second round)
 
@@ -2000,3 +2000,8 @@ Ordinary questions are another matter: 9 of 10 on the same version.
 hard questions. That means a new company would get mailbox text, so it is the owner's decision. Nothing was changed for it.
 
 **Money:** $3.43 of the $4 allowed, the first $0.48 included. The rest is kept: more questions to the same version would tell nothing new.
+
+## The time limit of a query on a slow disk (29 December)
+
+Two tests failed on GitHub's Linux machine only: a query with a limit of 1 second ended after 6 to 7. Results were saved in blocks of 256 MB, and a block cannot be stopped half way: half a second on a Mac,
+some 6 seconds on a slow disk. Blocks of 64 MB now; a million rows are saved as fast as before (6.3 s).
