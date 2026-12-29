@@ -878,6 +878,8 @@ _PICTURE_LINK = re.compile(r"<https?://[^>\s]{20,}>")     # "Logo <https://…/x
 # "RE2:- ", "[EXTERNAL EMAIL] Fwd: ": the same matter asked again, for the overview of a list's subjects
 _RESENT = re.compile(r"^(?:\s*(?:\[[^\]]{0,12}\bexternal\b[^\]]{0,20}\]|(?:re|fwd?|aw)\s*\d{0,2}\s*[:\-]+))+\s*", re.I)
 SUBJECT_KINDS = 8           # what the emails of a count say in their subject, most first
+MONTH_ROWS = 8              # emails sent in a month that a search only named as a word
+_MONTH_NAMES = {**{calendar.month_name[n].lower(): n for n in range(1, 13)}, **{calendar.month_abbr[n].lower(): n for n in range(1, 13)}, "sept": 9}
 FILES_A_STEP = 20           # files one read_file opens together (a paid plan), each at least …
 _MIN_FILE_CHARS = 700
 OWN_LOOK = 200              # of the newest emails, how many are looked through for the words in their own text
@@ -2339,7 +2341,7 @@ class Mailbox:
         self._in_attachments_only(query, parsed)
         if not total:
             gone = self._nowhere(_words_of(query))
-            near = "\n".join(x for x in (self._closest(query), self._sheet_rows(query) if page == 1 else "", self._pdf_rows(query) if page == 1 else "") if x)
+            near = "\n".join(x for x in (self._sent_in_month(query, []), self._closest(query), self._sheet_rows(query) if page == 1 else "", self._pdf_rows(query) if page == 1 else "") if x)
             if gone:
                 self.app.append(gone)
             elif not near or _required_terms(query) == 1:   # one word: its other forms are searched with OR too
@@ -2427,7 +2429,8 @@ class Mailbox:
         if page == 1 and words and not brief and self.size.steps > _FREE_STEPS and (alone := self._family_name_alone(query)):
             near = f"{near}\n{alone}" if near else alone
         held = [self._sheet_rows(query), self._pdf_rows(query)] if page == 1 and words and not brief else []
-        return self._mark("\n".join(x for x in (text, near, *held, note) if x))
+        month = self._sent_in_month(query, ids) if page == 1 and words else ""
+        return self._mark("\n".join(x for x in (text, month, near, *held, note) if x))
 
     def _dated_lines(self, rows, parsed=None, chars: int = 260) -> tuple[list[str], list[str]]:
         """Emails in date order, one line each: who, what about, and what the email says itself, without the thread it carries, its
@@ -2804,6 +2807,41 @@ class Mailbox:
             return f"from {first.isoformat()}"
         return f"up to {last.isoformat()}" if last is not None else ""
 
+    def _sent_in_month(self, query: str, shown: list[int]) -> str:
+        """The emails SENT in a month that a query only names as words. "project confirmation september 2026" looks for the word September: it
+        found 105 emails and none of the six sent then, which write no month. Of a month without a year: the last one the mailbox reaches."""
+        span = _month_said(query)
+        if span is None:
+            return ""
+        rest, year, first, last = span
+        try:
+            if year is None:
+                newest = self.conn.execute(f"SELECT max(i.date) FROM items i WHERE {mails._BASE}").fetchone()[0] or ""
+                if not re.match(r"\d{4}-\d{2}", newest):
+                    return ""
+                year = int(newest[:4]) - (last > int(newest[5:7]))
+            end = date(year + last // 12, last % 12 + 1, 1)
+            dates = f"after:{date(year, first, 1).isoformat()} before:{end.isoformat()}"
+            where, args, parsed = self._where(f"{rest} {dates}")
+            total = self._total(where, args)
+            if parsed is None or not parsed.match or not total:
+                return ""
+            plain, pargs, _ = self._where(f"{rest} {dates}", match=False)
+            order, oargs = search.rank_sql(self.conn, parsed, has_index=self.has_ix)
+            rows = self.conn.execute(f"SELECT i.id, i.date, i.sender_name, i.sender_email, i.subject FROM fts JOIN items i ON i.id = fts.rowid WHERE fts MATCH ? AND {plain} "
+                                     f"AND i.id NOT IN (SELECT value FROM json_each(?)) ORDER BY {order}, i.date DESC, i.id DESC LIMIT ?",
+                                     [parsed.match, *pargs, json.dumps(shown), *oargs, MONTH_ROWS]).fetchall()
+        except (sqlite3.Error, search.SearchError, ValueError):
+            return ""
+        if not rows:
+            return ""
+        name = (f"{calendar.month_name[first]} to " if first != last else "") + f"{calendar.month_name[last]} {year}"
+        self.app.append(f"A month among the words finds emails that WRITE that month, not those sent in it. Sent in {name}, with the other words: {rest} {dates}. "
+                        "Take the one the question means: when something was sent or happened, or the month a text speaks of (hours or a bill for it, often sent later).")
+        return (f"Sent in {name} and holding the other words ({prompts.quoted(self.mask(rest), 80)}): {total:,} email{'s' * (total != 1)}; not shown above, the best matches first:\n" + "\n".join(
+            f"- #{r['id']} {self._day(r['date'])} from {self.mask(r['sender_name'] or r['sender_email'] or '?')[:50]} {prompts.quoted(self.mask(r['subject'] or ''), 90)}" for r in rows)
+            + (f"\n  {total:,} in all: the search with these dates shows every one" if total > len(rows) else ""))
+
     def _short_period(self, query: str) -> None:
         """An APP NOTE when a query's own dates keep exactly a calendar month, quarter or year but its last day, and
         the query finds an email on that day (Gmail's before:<the month's last day>, which leaves it out): the
@@ -2892,7 +2930,8 @@ class Mailbox:
                 self.app.append(gone)
             else:
                 self._none_found(query)
-            return lines[0]
+            month = self._sent_in_month(query, [])
+            return self._mark(f"{lines[0]}\n{month}") if month else lines[0]
         if then_by:
             return self.fits("\n".join(lines + self._by_two(query, where, args, group_by, then_by)),
                              "count with a narrower query")
@@ -2908,6 +2947,8 @@ class Mailbox:
                             f"{total - again:,}.")
             if resent:
                 lines.append(resent)
+            if month := self._sent_in_month(query, []):
+                lines.append(month)
             note = self._namesakes(query)
             if note:
                 lines.append(note)
@@ -4357,6 +4398,30 @@ def _me(term: str) -> str:
 
 def _negated(term: str) -> str:
     return term[1:] if term.startswith("-") else "-" + term
+
+
+def _month_said(query: str) -> tuple[str, int | None, int, int] | None:
+    """(the other words, the year or None, the first and the last month) of a query that names a month, or months in a row, as plain words and has no
+    date of its own. None otherwise: a phrase, words joined with OR, a day ("17 May"), a month alone. A short name ("sep") only beside a year."""
+    terms = list(_TERM.finditer(query))
+    if any(m.group(0) == "OR" or (m.group(2) or "").lower() in _DAY_FIELDS for m in terms):
+        return None
+    word = [(m.group(4) or "").strip(",.").lower() if not m.group(1) and not m.group(2) and m.group(3) is None else "" for m in terms]
+    at = [k for k, w in enumerate(word) if w in _MONTH_NAMES]
+    if not at or any(b - a > 2 or (b - a == 2 and word[a + 1] not in ("and", "to", "-", "&")) for a, b in zip(at, at[1:])):
+        return None
+    through = len(at) == 2 and at[1] - at[0] == 2 and word[at[0] + 1] in ("to", "-")
+    near = [k for k in (at[0] - 1, at[-1] + 1) if 0 <= k < len(word) and word[k].isdigit()]
+    years = [k for k in near if re.fullmatch(r"(?:19|20)\d\d", word[k])]
+    if len(years) != len(near) or len(years) > 1:
+        return None                                 # "17 May", "May 3 2026": a day
+    months = [_MONTH_NAMES[word[k]] for k in at]
+    if not years and (any(len(word[k]) < 4 and word[k] != "may" for k in at) or any(word[k] == "may" and terms[k].group(0)[:1] != "M" for k in at)):
+        return None
+    if any(b != a + 1 and not (through and b > a) for a, b in zip(months, months[1:])):
+        return None
+    rest = " ".join(m.group(0) for k, m in enumerate(terms) if not (at[0] <= k <= at[-1] or k in years))
+    return (rest, int(word[years[0]]) if years else None, months[0], months[-1]) if _words_of(rest).strip() else None
 
 
 def _words_of(query: str) -> str:

@@ -2127,3 +2127,14 @@ too, are no clean measurement. (Who is on the list is decided before that reques
 **Not known:** how it does on another mailbox (all of this was found on one), and lists from larger mailboxes, which are not read this way.
 
 **Also:** when the AI account reaches its own spending limit, the page says so. It said "refused this request" before.
+
+## A month among a search's words (29 December, tried on the large mailbox, 6,256 emails)
+
+**Found without the AI:** "project confirmation september 2026" looked for the word September. It found 105 emails and none of the six confirmations sent in August and September, four of them in September. With dates (`after:` `before:`) the same search
+finds all. Of 1,002 different searches the AI wrote in earlier runs 43 had a month in words and no dates.
+
+**Now:** a search or count that names a month also shows the emails sent in it with the other words, the best matches first, and says the dates to search with. The same search shows the four, with "august september" all six.
+Whether the AI then lists them right is not measured.
+
+**Two questions with the real AI on this mailbox** ($0.05) were ended by the limit of the test, so neither counts as an answer. The first (somebody's rate, since when, vendor, client) had all four right in its last draft and one wrong
+sentence beside them: a company that only got the paperwork, called an earlier vendor. The second (what is owed to one firm) had both open invoices before it.
