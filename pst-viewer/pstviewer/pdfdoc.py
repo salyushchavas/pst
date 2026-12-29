@@ -1296,13 +1296,14 @@ class _Writer:
         return _assemble(self.pages, title, self.pw, self.ph)
 
 
-def render(title: str, blocks: list) -> bytes:
+def render(title: str | None, blocks: list) -> bytes:
     """The PDF as bytes: the title, then each block (a Para or a Grid) in order."""
     blocks = prepare(blocks)
     grids = [b for b in blocks if isinstance(b, Grid)]
     pw, ph = page_for(grids)
     w = _Writer(pw, ph)
-    w.title(title or "Answer")
+    if title is not None:           # None: a file of data alone, with nothing on top
+        w.title(title or "Answer")
     kinds = [b.kind if isinstance(b, Para) else "table" for b in blocks]
     for k, b in enumerate(blocks):
         if w.cut:
@@ -1316,7 +1317,7 @@ def render(title: str, blocks: list) -> bytes:
             keep = (w.keep(nxt) if isinstance(nxt, Grid) else nxt.height + TABLE_GAP if isinstance(nxt, Figure)
                     else 0.0) if b.kind == "h" else 0.0
             w.para(b, kinds[k - 1] if k else None, kinds[k + 1] if k + 1 < len(kinds) else None, keep)
-    return w.finish(title or "Answer")
+    return w.finish("" if title is None else title or "Answer")
 
 
 def build(title: str, meta: list[str] | None = None, columns: list[str] | None = None,
@@ -1449,7 +1450,7 @@ def _assemble(pages: list[_Page], title: str, page_w: float, page_h: float) -> b
     put(catalog, f"<< /Type /Catalog /Pages {tree} 0 R >>".encode())
     put(tree, f"<< /Type /Pages /Kids [{' '.join(f'{k} 0 R' for k in kids)}] /Count {len(kids)} >>".encode())
     stamp = time.strftime("D:%Y%m%d%H%M%SZ", time.gmtime())
-    info = put(number(), b"<< /Title (" + _encode(_clean(title)[:200]) + b") /Producer (PST Viewer) /CreationDate ("
+    info = put(number(), b"<< " + (b"/Title (" + _encode(_clean(title)[:200]) + b") " if title else b"") + b"/Producer (PST Viewer) /CreationDate ("
                + stamp.encode() + b") >>")
     xref = len(out)
     out += f"xref\n0 {count[0] + 1}\n0000000000 65535 f \n".encode()

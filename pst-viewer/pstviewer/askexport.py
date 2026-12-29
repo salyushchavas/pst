@@ -1,6 +1,10 @@
 """Download an answer as Excel, CSV, PDF, Word, a web page, Markdown, plain text or JSON.
 
-Every file holds what the chat shows, in the same order: the question as its title, the answer's words (headings,
+A file holds the data and nothing else (config.FILES_DATA_ONLY, the owner's wish of 2026-12-29; _data_only): the
+answer's tables, or its words when it has none. No question on top, no notes, no Sources, no sheets of their own for
+them; the chat says all that. Excel: a sheet per table; CSV: the tables one under the other.
+
+With PSTV_FILES_DATA_ONLY=0 a file is the answer as the chat shows it, as follows. Every file holds what the chat shows, in the same order: the question as its title, the answer's words (headings,
 paragraphs, bold, lists), every table where it stands, then the emails the answer cites as a numbered Sources list
 (S.No, Date, From, To, Subject; in the order of its [1] [2]). Every table starts with one S.No column: a column the
 AI numbered its rows with ("#", "No.", "S.No" holding 1, 2, 3 …) is left out, never shown beside it. Nothing the
@@ -25,7 +29,7 @@ import json
 import re
 import textwrap
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from html import escape
 
@@ -318,6 +322,7 @@ class Block(str):
     marker = ""
     body = ""
     md = ""
+    must = False         # said in a file of data alone too (_data_only)
 
     def __new__(cls, text: str, kind: str = "p", *, level: int = 0, depth: int = 0, marker: str = "",
                 body: str | None = None, md: str | None = None):
@@ -610,6 +615,7 @@ class Doc:
     blocks: list = field(default_factory=list)
     sources: list[dict] = field(default_factory=list)
     extra: list[Table] = field(default_factory=list)
+    bare: bool = False            # data alone (config.FILES_DATA_ONLY): no title, no Sources
 
     @property
     def tables(self) -> list[Table]:
@@ -985,7 +991,9 @@ def _result_blocks(store: AskStore, bid: str, block: dict, limit: int | None) ->
         if ws is not None:
             ws.close()
         gone = f"The table {title} is no longer in this chat's saved results."
-        return [Block(gone, "note", md=_md_plain(gone))]
+        lost = Block(gone, "note", md=_md_plain(gone))
+        lost.must = True
+        return [lost]
     columns = list(info.columns)
     checks: list[list[str]] = []          # the cells the chat marks: S.No of the row, column, value, why
     counts: dict[str, int] = {}
@@ -1196,7 +1204,48 @@ def document(store: AskStore, v: int, *, limit: int | None = None) -> Doc:
                  if is_partial(store) else str(store.get("empty_label") or "Nothing in the emails matched."))
         blocks.append(Block(_days_in(empty), md=_md_plain(_days_in(empty))))
     _name_tables(blocks)
-    return Doc(title, blocks, sources, _extra(store, v))
+    doc = Doc(title, blocks, sources, _extra(store, v))
+    return _data_only(doc) if config.FILES_DATA_ONLY else doc
+
+
+def _data_only(doc: Doc) -> Doc:
+    """The data of an answer and nothing beside it (the owner: "just the data, not other extra data"): its tables, each
+    under its name when there are two or more; the words of an answer that has no table. No question, no notes, no
+    Sources, so no [1] either. Kept: the line under a table of which a PDF or Word file holds only the first rows
+    (it would be taken for all of them), and the line that a table is gone."""
+    cites = len(doc.sources)
+    tables = [b for b in doc.blocks if isinstance(b, Table) and not b.aside]
+    blocks: list = []
+    if tables:
+        for b in doc.blocks:
+            if isinstance(b, Block):
+                if b.must:
+                    blocks.append(b)
+                continue
+            if b.aside:
+                continue
+            title = str(_uncite(str(b.title), cites)) if len(tables) > 1 else ""
+            if title:
+                blocks.append(Block(title, "h", level=2, md=_md_plain(title)))
+            blocks.append(replace(b, title=title, columns=[_bare(c, cites) for c in b.columns],
+                                  rows=[[_bare(c, cites) for c in r] for r in b.rows]))
+            if b.total > len(b.rows):
+                said = (f"The first {len(b.rows):,} of {b.total:,} rows are shown here; the Excel and CSV files have "
+                        "every row.")
+                blocks.append(Block(said, "note", md=said))
+    else:
+        words = [b for b in doc.blocks if isinstance(b, Block)]
+        blocks = [_bare(b, cites) for b in ([b for b in words if b.kind != "note" or b.must] or words)]
+    return Doc("", blocks, bare=True)
+
+
+def _bare(x, cites: int):
+    """A cell or a block without the [1] of a Sources list the file does not have. Only words the AI wrote cite."""
+    if isinstance(x, Block):
+        b = Block(_uncite(str(x), cites), x.kind, level=x.level, depth=x.depth, marker=x.marker,
+                  body=_uncite(x.body, cites), md=_uncite(x.md, cites))
+        return b if x.kind != "code" else x
+    return Rich(_uncite(x.md, cites)) if isinstance(x, Rich) else x
 
 
 def _sources_table(sources: list[dict]) -> Table:
@@ -1240,8 +1289,16 @@ def build_xlsx(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     """The workbook: Answer (the answer laid out like a document), each of its tables on a sheet of its own when it
     has two or more, Needs a look and Outside the dates when they hold rows, and Sources."""
     doc = document(store, v)
+    if doc.bare and doc.tables:
+        # data alone: each table on a sheet of its own, from its first row, to sort and filter
+        sheets = []
+        for k, t in enumerate(doc.tables, 1):
+            sheets.append(xlsx.Sheet(_sheet_title(t.title) or ("Data" if len(doc.tables) == 1 else f"Table {k}")))
+            _sheet_table(sheets[-1], t, autofilter=True)
+        return xlsx.workbook(sheets)
     answer = xlsx.Sheet("Answer", document=True)
-    answer.title(doc.title)
+    if not doc.bare:
+        answer.title(doc.title)
     primary = doc.primary
     # an answer with one table keeps its header in view (and prints it on every page) under the words above it;
     # an answer with more has each on a sheet of its own for that
@@ -1339,7 +1396,15 @@ def build_csv(store: AskStore, v: int, tab: str = "answer") -> bytes:
         w.writerow([csv_cell(x) for x in t.columns])
         for r in t.rows:
             w.writerow([csv_cell(_csv_value(c, k, cites)) for c, k in zip(r, t.kinds, strict=False)])
-    if tab == "answer" and t is not None:
+    if tab == "answer" and t is not None and doc.bare:
+        # data alone: the answer's other tables under it, each after an empty line, never left out without a word
+        for o in doc.tables:
+            if o is not t:
+                w.writerow([])
+                w.writerow([csv_cell(x) for x in o.columns])
+                for r in o.rows:
+                    w.writerow([csv_cell(_csv_value(c, k, cites)) for c, k in zip(r, o.kinds, strict=False)])
+    elif tab == "answer" and t is not None:
         # a CSV holds one table: the answer's others are named under it, never left out without a word
         others = [o for o in doc.tables if o is not t and not o.aside]
         if others:
@@ -1406,12 +1471,12 @@ def _paper(doc: Doc) -> list:
 
 def build_pdf(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     doc = document(store, v, limit=MAX_DOC_ROWS)
-    return pdfdoc.render(doc.title, _paper(doc))
+    return pdfdoc.render(None if doc.bare else doc.title, _paper(doc))
 
 
 def build_docx(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     doc = document(store, v, limit=MAX_DOC_ROWS)
-    return docxdoc.render(doc.title, _paper(doc))
+    return docxdoc.render(None if doc.bare else doc.title, _paper(doc))
 
 
 # ------------------------------------------------------------------------------------------------ Markdown
@@ -1603,7 +1668,7 @@ def build_md(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     """Markdown: the question as the heading, the answer as it was written (its headings, lists, quotes and bold,
     every table where it stands, each with its S.No), then the Sources as a table."""
     doc = document(store, v)
-    out = [f"# {_md_cell(doc.title)}", ""] + _md_blocks(doc.blocks)
+    out = ([] if doc.bare else [f"# {_md_cell(doc.title)}", ""]) + _md_blocks(doc.blocks)
     if doc.sources:
         out += ["## Sources", ""] + _md_table(_sources_table(doc.sources)) + [""]
     return ("\n".join(out).rstrip() + "\n").encode("utf-8")
@@ -1732,7 +1797,7 @@ def build_txt(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     sources = _sources_table(doc.sources) if doc.sources else None
     layouts = {id(t): _txt_layout(t) for t in doc.tables + ([sources] if sources else [])}
     spaced = any(w for _, w in layouts.values())
-    out = _underlined(doc.title, "=") + [""]
+    out = [] if doc.bare else _underlined(doc.title, "=") + [""]
     blocks = doc.blocks
     for k, b in enumerate(blocks):
         if isinstance(b, Table):
@@ -1765,6 +1830,14 @@ def build_json(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     """The answer as data: the question, its words as Markdown (its tables where they stand), every table (title,
     columns, rows; dates as YYYY-MM-DD, numbers as numbers) and the Sources."""
     doc = document(store, v)
+    if doc.bare:
+        if not doc.tables:
+            return json.dumps({"answer": "\n".join(_md_blocks(doc.blocks, escape_md=False)).strip()}, ensure_ascii=False,
+                              indent=2).encode("utf-8")
+        return json.dumps({"tables": [({"title": t.title} if t.title else {}) | {
+            "columns": list(t.columns),
+            "rows": [[_json_value(c, k) for c, k in zip(r, t.kinds, strict=False)] for r in t.rows]}
+            for t in doc.tables]}, ensure_ascii=False, indent=2).encode("utf-8")
     data = {"question": doc.title,
             "answer": "\n".join(_md_blocks(doc.blocks, escape_md=False)).strip(),
             "tables": [{"title": t.title, "columns": list(t.columns),
@@ -1895,8 +1968,8 @@ def build_html(store: AskStore, v: int, *, tz_offset_min: int = 0) -> bytes:
     parts = ["<!DOCTYPE html>", '<html lang="en"><head><meta charset="utf-8">',
              '<meta name="viewport" content="width=device-width, initial-scale=1">',
              "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">",
-             f"<title>{escape(doc.title)}</title><style>{_HTML_CSS}{wide}</style></head><body><main>",
-             f"<h1>{escape(doc.title)}</h1>"]
+             f"<title>{escape(doc.title or 'Data')}</title><style>{_HTML_CSS}{wide}</style></head><body><main>",
+             ] + ([] if doc.bare else [f"<h1>{escape(doc.title)}</h1>"])
     parts += _html_blocks(doc.blocks)
     if doc.sources:
         parts += ["<h2>Sources</h2>"] + _html_table(_sources_table(doc.sources))

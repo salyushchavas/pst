@@ -209,6 +209,8 @@ ASK_NAMED_FIRST = _int("PSTV_ASK_NAMED_FIRST", 1) != 0
 ASK_SECOND_LOOK = _int("PSTV_ASK_SECOND_LOOK", 1) != 0
 # emails a search showed and nobody opened that are opened before a list or a changed answer stands (0: none)
 ASK_REST = _int("PSTV_ASK_REST", 16)
+# a downloaded file holds the data and nothing else: no question on top, no notes, no list of sources (owner, 2026-12-29); 0: as the chat shows the answer
+FILES_DATA_ONLY = _int("PSTV_FILES_DATA_ONLY", 1) != 0
 # a mailbox whose every email fits in so many tokens is put before the AI whole at its first lookup, instead of the hits of a search (0: never)
 ASK_WHOLE = _int("PSTV_ASK_WHOLE", 30_000)
 # a value that the emails read give to another person, matter or time than the answer does: sent back once, then said under the answer

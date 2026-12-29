@@ -284,7 +284,7 @@ def _chart_run(k: int, f: Figure, usable_pt: float) -> str:
             "</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>")
 
 
-def render(title: str, blocks: list) -> bytes:
+def render(title: str | None, blocks: list) -> bytes:
     """The .docx as bytes: the title, then each block (a pdfdoc Para, Grid or Figure) in order."""
     blocks = pdfdoc.prepare(blocks)
     grids = [b for b in blocks if isinstance(b, Grid)]
@@ -295,7 +295,8 @@ def render(title: str, blocks: list) -> bytes:
     charts = [b for b in blocks if isinstance(b, Figure) and b.chart is not None]
 
     def body():
-        yield f'<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr>{_runs(title or "Answer")}</w:p>'
+        if title is not None:
+            yield f'<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr>{_runs(title or "Answer")}</w:p>'
         k_chart = 0
         for k, b in enumerate(blocks):
             nxt = kinds[k + 1] if k + 1 < len(kinds) else None
@@ -324,7 +325,7 @@ def render(title: str, blocks: list) -> bytes:
     core = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
             'xmlns:dc="http://purl.org/dc/elements/1.1/">'
-            f"<dc:title>{escape(_clean(title)[:200])}</dc:title></cp:coreProperties>")
+            f"<dc:title>{escape(_clean(title or '')[:200])}</dc:title></cp:coreProperties>")
     types, rels = _CONTENT_TYPES, _DOC_RELS
     if charts:
         types = types.replace("<Override ", '<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-'

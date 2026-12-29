@@ -2074,3 +2074,9 @@ reminders for monthly invoices and in a screenshot of a letter. No search for "p
 - *Pictures pasted into an email were never read*, not even counted as unread. Now they are, and one that cannot be read is said. The third person's vendor stands only there.
 
 **Not measured:** whether the AI then names all three. The larger mailboxes are not helped by the first point: there a list still rests on searches or on "read every email for this".
+
+## Downloads hold the data only (29 December, $0 of AI)
+
+**Asked:** no question on top of a downloaded file, and nothing beside the data. **Before:** the question as the title, the answer's words, the notes, a list of sources, and in Excel up to three
+sheets more. **Now**, in all eight file types: the tables alone, or the words of an answer with no table. Two things are still said, for the data would be misread without them: that a PDF or Word file
+holds only the first rows of a very long table, and (not in Excel, CSV and JSON) that a table is no longer there. An unfinished answer still has "partial" in its file name. `PSTV_FILES_DATA_ONLY=0` brings the old files back.

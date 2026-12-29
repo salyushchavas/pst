@@ -132,7 +132,9 @@ def done_ask(indexed_small, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def workbook(done_ask):
-    with AskStore(done_ask) as st:
+    # the whole answer, as conftest sets it for each test (this fixture is made before that)
+    with pytest.MonkeyPatch.context() as mp, AskStore(done_ask) as st:
+        mp.setattr(askexport.config, "FILES_DATA_ONLY", False)
         return st.current_v(), askexport.build_xlsx(st, st.current_v(), tz_offset_min=-300)
 
 

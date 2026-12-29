@@ -437,8 +437,8 @@ An answer is only as good as what the AI was shown. These are done by code, on a
 - **An answer is held against single emails** (`claims.py`, `PSTV_ASK_RECORDS`): who, what, when, how much and whether it was paid must stand together in one opened email. A value
   that the emails give to somebody else, a part said to be the whole, a payment said to be made that is still to come: sent back once, then said under the answer. Plain code, no AI, no
   list of trade words. It says nothing where the emails say nothing.
-- **A list from searches says so** (`SEARCHED`, `PSTV_ASK_SAY_SEARCHED`): how many of the emails were opened and that one in other words may be missing. The notes are also in the
-  downloaded files and in what a follow-up question gets.
+- **A list from searches says so** (`SEARCHED`, `PSTV_ASK_SAY_SEARCHED`): how many of the emails were opened and that one in other words may be missing. The notes are also in
+  what a follow-up question gets, not in the downloaded files.
 - **Every email for a list** (`_from_searches`, `_every_one`, `PSTV_ASK_EVERY_ONE`): off. The app asks the AI in one small request whether one overlooked item would make
   the answer wrong, and then runs `collect` itself. With the real AI it took two questions about one person for such ones, cost five times as much and showed no gain.
 - **A row that ends in empty cells says which** (`_empty_ends`): "Y. Fenn | 2027-10-31 | 2026-11-30 | (empty: Doctor until)".
@@ -513,7 +513,8 @@ Each chat (a question and its follow-ups) has one `workspace.db`. Every table a 
 - `s:<file>:<sheet>:<table>:<row>`: one spreadsheet row.
 
 `askexport.py` downloads a whole answer (Excel, CSV, PDF, Word, HTML, Markdown, text, JSON) in the order the chat
-shows it.
+shows it: the data only (`_data_only`, `PSTV_FILES_DATA_ONLY`). That is every table, or the words of an answer with no table; no question on top, no notes, no sources. Excel has a
+sheet per table, a CSV the tables one under the other. A file the AI makes (`make_file`) has its title on top only when it holds words of its own.
 
 **What `sql` checks.** Two kinds of query are refused before they run, each with a one-line way to write it:
 - `iso_year()` compared with a year in quotes (`= '2024'`): it gives a number, and SQL never finds a number equal

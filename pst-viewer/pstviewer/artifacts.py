@@ -35,7 +35,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Iterable, Iterator, Protocol, Sequence, runtime_checkable
 
-from . import askexport, charts, docxdoc, formulas, pdfdoc, values, xlsx
+from . import askexport, charts, config, docxdoc, formulas, pdfdoc, values, xlsx
 from .charts import NumberFormat, SpecError
 from .export import csv_cell
 from .pdfdoc import Figure, Grid, Para
@@ -1527,7 +1527,7 @@ def _xlsx(spec: _Spec, built: dict) -> tuple[bytes, str, list]:
         words = [built[id(p)] for p in spec.parts if built[id(p)].kind in ("text", "chart")]
         if words:
             overview = add(OVERVIEW, document=True)
-            if spec.title:
+            if spec.title and _titled(spec):
                 overview.title(spec.title)
             document(overview, words)
         for p in spec.parts:
@@ -1661,6 +1661,12 @@ def _chart_blocks(chart: charts.Chart) -> list:
     return out
 
 
+def _titled(spec: _Spec) -> bool:
+    """Is the file's title written on top? Only of a file with words of its own (a report); one of data alone holds
+    the data and nothing else (config.FILES_DATA_ONLY), and the title still names the file."""
+    return not config.FILES_DATA_ONLY or any(p.kind == "text" for p in spec.parts)
+
+
 def _paper(spec: _Spec, built: dict) -> tuple[bytes, str, list]:
     """A PDF or a Word document: the parts in order; a split table as a section per value, each under its own
     heading."""
@@ -1689,7 +1695,7 @@ def _paper(spec: _Spec, built: dict) -> tuple[bytes, str, list]:
                 blocks.append(g.written)
                 listing.append({"section": g.label or ts.title or ts.source_name, "rows": g.data_rows,
                                 "label": g.label})
-    title = spec.title or "Report"
+    title = (spec.title or "Report") if _titled(spec) else None
     data = pdfdoc.render(title, blocks) if spec.fmt == "pdf" else docxdoc.render(title, blocks)
     return data, spec.fmt, listing
 

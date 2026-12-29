@@ -447,7 +447,7 @@ def _work_functions() -> tuple:
              "y": {"anyOf": [text, names]}, "series": text,
              "agg": {"type": ["string", "null"], "enum": ["none", "sum", "count", "mean", None]},
              "title": text, "format": text, "sort": text, "top": {"type": "integer"}}, ["source", "type", "x"]),
-        _fn("make_file", "A file built by code from saved results and your words. spec: {format: xlsx|csv|pdf|docx, "
+        _fn("make_file", "A file built by code from saved results: the data only; words in it only when the user asks for them. spec: {format: xlsx|csv|pdf|docx, "
                          "title, parts: [markdown text | {type: table, source, columns, computed: [{name, formula: "
                          "\"=[Qty]*[Price]\"}], filter: [{column, op, value}], sort, split_by, totals, highlight: "
                          "[{column, rule}]} | {type: chart, source, chart: {type, x, y}}]} (xlsx may use sheets: "

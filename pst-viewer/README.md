@@ -50,7 +50,8 @@ JSON, plain text, a web page, Markdown, a zip of the emails behind it (`.eml` fi
 (a zip is offered only when it holds something); typing "as json" or "make it a text file" in the chat gives just
 that file, with no AI. "How many by client" (or by any column, or "per month") under a table counts its rows by
 that column, with no AI; "show me those emails" under an answer lists exactly the emails it cites. A download made before reading has
-finished says "partial" in its file name and on its "How this was made" sheet. "Everyone in this mailbox" (the
+finished says "partial" in its file name. A downloaded file holds the data and nothing else: the tables, or the
+words of an answer that has none; the question, the notes and the sources stay in the chat. "Everyone in this mailbox" (the
 directory) is built from email headers and attachments only, with no AI.
 
 Attachments can be asked for too: "resumes we received from Rhea in 2024", "all PDFs", "attachments named
@@ -322,6 +323,7 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_ASK_NAMED_FIRST` | `1` | those emails are opened at the start already, when the question names somebody; `0`: only before the answer |
 | `PSTV_ASK_SECOND_LOOK` | `1` | before an answer stands, one small request asks what in the opened emails makes a statement of it wrong (about $0.003); `0`: not asked |
 | `PSTV_ASK_WHOLE` | `30000` | a mailbox whose every email fits in so many tokens is put before the AI whole at its first lookup (paid plan; about 2 cents a question for a full 25,000); `0`: always searched |
+| `PSTV_FILES_DATA_ONLY` | `1` | a downloaded file holds the data alone: the tables, or the words of an answer with none; `0`: also the question, all the words, the notes and the sources |
 | `PSTV_ASK_REST` | `16` | before a list, or an answer that goes back for more, stands, so many emails at most that a search showed and nobody opened are opened (some 700 tokens); `0`: none |
 | `PSTV_ASK_RECORDS` | `1` | an amount, date or payment status that the opened emails give to another person or matter is sent back once, and said under the answer if it stays (no AI in the check); `0`: off |
 | `PSTV_ASK_SAY_SEARCHED` | `1` | under a list, count or total that rests on searches: how many emails were opened, and that one may be missing (one small request); `0`: not said |
