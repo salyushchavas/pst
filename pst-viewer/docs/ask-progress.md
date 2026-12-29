@@ -2096,7 +2096,34 @@ with no source to open, and every check of an answer passes over saved tables. R
 
 **Not measured:** how often the real AI now gets it right. A list read from the mailbox by `collect` or by a query over the data is drawn as before.
 
-**A list is read for again, three times at once** (small mailboxes; `PSTV_ASK_READ_AGAIN`, 10 at most). The check of an answer starts from that answer, and in earlier paid runs the AI sent the same answer
-again although the check had named the fault. So for a list three more requests read every email, each in another way and order, without seeing the first answer; where they differ from it, their votes and the words that
-decide go back to the AI. Some 1 cent for each reading by the price of the tokens. Ten readings are 250,000 tokens, all that the AI service takes in a minute: nobody else could ask meanwhile. The gain is
-**not measured**. Searching again in other words was measured before and helped nothing; it stays out.
+## A list is put together from proof (29 December, $2.93 of AI, $3.00 allowed)
+
+**Seen on the site:** three people were placed, the answer had one. **Measured on that one mailbox** (107 emails, a private copy, real AI), every saved answer read against what had been found by hand. "Right" is all three by name and nobody else:
+
+| | The long question with its columns | "Who got a job", in poor English | "Like a table" after it |
+|---|---|---|---|
+| Before this work | 0 of 1 (two of three) | not run | not run |
+| While it was built, the program changed between the runs | 8 of 12 | 3 of 5 | 1 of 1, one row with empty cells |
+| Proof first, a passage kept only word for word | 0 of 2 (two of three, twice) | 2 of 2 | not run |
+| Proof first, a loosely copied passage kept in the email's own words (now) | 2 of 2 | 2 of 2 | 1 of 1 |
+
+The four wrong ones of the twelve: one person missing; the owner of the mailbox as a fourth person; two companies named too; two rows without the name.
+
+**The last row is five runs on the mailbox the design was made on.** That is not a rate for other mailboxes. Of these five: one wrong date (the day of an offer for the first day of work; mended after it, right in the two later runs that show it),
+and the first day that was billed stood as a starting day without a word (now marked by the program, seen in the last run). One vendor stands only in a screenshot; that copy was read without picture reading, so its cell is empty.
+
+**A mistake in the measuring:** from the ninth long run on, the request that chooses the cells had two amounts as examples of how to write one, and they were two of the right amounts of this mailbox. So the amounts of those runs, the last five
+too, are no clean measurement. (Who is on the list is decided before that request, without these examples; and an amount must stand in an email of that person.) The examples are made up now. With them that request has not been run with the real AI yet.
+
+**What was wrong, step by step:**
+- *Whoever judged somebody by all their emails* kept the newest matter (an unpaid bill) and forgot that the project had begun and ended. So one reader copies the proof, another one decides.
+- *Everybody in one request:* the reader stopped at the first who belonged. Five at most now, and the reply has a place for each: told to leave nobody out, it left out half.
+- *What proved it stood at the end of long forwarded emails*, behind notices that everybody got. What three or more got alike is sent once.
+- *The program's own check threw out right proof* that was not copied word for word. Now it looks up the place and takes the email's words.
+- *Putting three meanings together by AI* gave names of people for columns, or nothing, in some runs. The program does it now.
+
+**Cost and time:** 6 to 7 cents and 16 to 24 seconds a list; before, 7 to 12 cents and up to 73 seconds. Two such questions within a minute reach the AI service's limit: the second one took 63 seconds.
+
+**Not known:** how it does on another mailbox (all of this was found on one), and lists from larger mailboxes, which are not read this way.
+
+**Also:** when the AI account reaches its own spending limit, the page says so. It said "refused this request" before.

@@ -24,7 +24,7 @@ from . import __version__, config
 from .aitypes import *  # noqa: F401,F403  (re-exported for convenience)
 from .aitypes import (AIError, AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated,
                       ProviderUnavailable, QuotaExhausted, RateHeaders, RateLimited, Refused, RequestTooLarge,
-                      Stopped, TlsFailed, UnsupportedParam, Usage)
+                      SpendLimit, Stopped, TlsFailed, UnsupportedParam, Usage)
 from .ratelimit import Limiter
 
 log = logging.getLogger("pstviewer.ask")
@@ -362,6 +362,8 @@ class GroqProvider:
 
     def _error_for(self, status: int, code: str, message: str, raw_headers) -> AIError:
         now = time.time()
+        if code == "spend_limit_reached":       # (Groq sends it with 400, as if the request were wrong)
+            return SpendLimit()
         if status == 429 and _TOO_LARGE.search(message):
             # Waiting never helps a request larger than a per-minute limit: say how much output is allowed.
             m = _OUTPUT_LIMIT.search(message)

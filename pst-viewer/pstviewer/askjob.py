@@ -27,7 +27,7 @@ from typing import Callable
 from . import (askagent, askbrief, askchat, askplan, askread, askrules, askwork, config, files, funnel, indexdb, llm, mails, people,
                prompts, refine, search, skills, table, textutil, units, verify, workspace)
 from .aitypes import (AuthFailed, BadOutput, ChatRequest, ChatResult, OutputTruncated, ProviderUnavailable,
-                      QuotaExhausted, Refused, RequestTooLarge, Stopped, TlsFailed)
+                      QuotaExhausted, Refused, RequestTooLarge, SpendLimit, Stopped, TlsFailed)
 from .askstore import AskStore, JobLimits, Plan, Row, Task, Unit
 from .mask import Masker
 from .ratelimit import MINUTE_SHARE, Ledger, Limiter, holder_key
@@ -51,6 +51,8 @@ LABEL_PAUSED_LIMIT = ("Paused: the AI service's daily limit is used up for now. 
 LABEL_PAUSED_CAP = ("Paused: this site's daily limit on AI use is reached. Continues by itself at {time} (in {d}). "
                     "Keep this tab open; results so far are below.")
 LABEL_PAUSED_BUSY = "The AI service is busy; trying again at {time}."
+LABEL_SPEND = ("No question can be answered now: the AI account has reached its spending limit. Whoever runs this site can raise it "
+               "on the AI service's billing page; then ask again.")
 LABEL_AUTH = "Ask is switched off: the AI service refused this site's key. Tell whoever runs this site."
 LABEL_TLS = "Ask cannot check the AI service's certificate from this computer. Tell whoever runs this site."
 LABEL_INTERNAL = "Something went wrong while answering. Your partial results are kept."
@@ -369,7 +371,8 @@ class _Job:
                 fut, started = sent
                 result = fut.result()
             else:
-                limiter = self.ahead.limiter if self.ahead is not None else self.limiter
+                # (behind the lock too while readers are out at the same time: asklist)
+                limiter = self.ahead.limiter if self.ahead is not None else self._shared_limiter or self.limiter
                 result = llm.call(self.provider, limiter, req, should_stop=self.should_stop, on_wait=self.on_wait)
         except (BadOutput, OutputTruncated, Refused, RequestTooLarge) as e:
             self.store.add_usage(req.purpose, model, getattr(e, "usage", None),
@@ -391,14 +394,18 @@ class _Job:
     _busy_cleared = False
     _shared_limiter = None
 
+    def share_limiter(self) -> None:
+        """One lock for all, also when several ask for it at once."""
+        if self._shared_limiter is None and self.limiter is not None:
+            self.__dict__.setdefault("_shared_limiter", _Locked(self.limiter))
+
     def call_parallel(self, req: ChatRequest) -> ChatResult:
         """call() for requests that are out several at once (collect on a paid plan): the limiter behind a lock,
         no waiting note written (the ask's state belongs to the main thread), usage counted in the store (which
         locks itself)."""
         if self.provider is None:
             raise _Fail("ai_off", LABEL_AI_OFF)
-        if self._shared_limiter is None:
-            self._shared_limiter = _Locked(self.limiter)
+        self.share_limiter()
         model = getattr(self.provider, "model", "") or ""
         started = time.monotonic()
         try:
@@ -455,6 +462,9 @@ class _Job:
         except _Fail as e:
             self.requeue()
             return self.fail(e.code, e.label)
+        except SpendLimit:
+            self.requeue()
+            return self.fail("spend", LABEL_SPEND)
         except QuotaExhausted as e:
             return self.pause("quota", e.resume_at, source=getattr(e, "source", None))
         except ProviderUnavailable:
@@ -614,6 +624,8 @@ class _Job:
         self.current, self.answered = task, False
         try:
             self.dispatch(task)
+        except SpendLimit:
+            return self.list_change_failed(LABEL_SPEND)
         except QuotaExhausted as e:
             resume = float(e.resume_at or 0) or (self.clock() + 600)
             cause = self.quota_cause(getattr(e, "source", None))
@@ -923,6 +935,7 @@ class _Job:
                     done.update({"agreed": work.approved_left or 0} if "agreed" in last else {})
                 steps[-1] = done
                 self.store.put("agent_steps", steps[-askagent.MAX_STORED_STEPS:])
+            self.share_limiter()
             try:
                 return askagent.run(self.call, box, question=request, head_text=head, steps=steps,
                                     save=lambda st: self.store.put("agent_steps", st), label=label,

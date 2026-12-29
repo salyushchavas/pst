@@ -12,8 +12,8 @@ import fake_ai
 import synth
 from conftest import TODAY
 from fake_ai import FakeClock, OracleProvider, ScriptedProvider
-from pstviewer import askjob, askplan, prompts, refine, table, verify
-from pstviewer.aitypes import AuthFailed, OutputTruncated, ProviderUnavailable, TlsFailed, Usage
+from pstviewer import askjob, askplan, prompts, refine, sessions, table, verify
+from pstviewer.aitypes import AuthFailed, OutputTruncated, ProviderUnavailable, SpendLimit, TlsFailed, Usage
 from pstviewer.askstore import AskStore
 
 KEY_FIELDS = ("event_date", "end_client", "vendor", "rate")
@@ -590,6 +590,15 @@ def test_auth_and_tls_fail_the_ask(indexed_small, ask_runner, err, code):
     st = state(ask_dir)
     assert st["state"] == "failed" and st["error"] == code
     assert st["label"] == (askjob.LABEL_AUTH if code == "auth" else askjob.LABEL_TLS)
+
+
+def test_a_reached_spending_limit_is_told_in_plain_words(indexed_small, ask_runner):
+    """It was "The AI service refused this request": nobody could know that the account's own limit had to be raised. Nothing waits for it, and Ask stays on."""
+    prov = ScriptedProvider([None, fake_ai.make_error(SpendLimit)], fallback=OracleProvider(indexed_small.truth))
+    rc, ask_dir = ask_runner(indexed_small, synth.Q_JAVA_2024, prov)
+    st = state(ask_dir)
+    assert rc == askjob.EXIT_DONE and st["state"] == "failed" and st["error"] == "spend" and st["label"] == askjob.LABEL_SPEND
+    assert "spending limit" in st["label"] and st["error"] not in sessions.BROKEN_LABELS
 
 
 def test_internal_error_keeps_partial_results(indexed_small, ask_runner, capsys):

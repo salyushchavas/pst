@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 __all__ = [
     "ChatRequest", "Usage", "RateHeaders", "ChatResult",
-    "AIError", "QuotaExhausted", "RequestTooLarge", "OutputTruncated", "BadOutput", "AuthFailed", "TlsFailed",
+    "AIError", "QuotaExhausted", "SpendLimit", "RequestTooLarge", "OutputTruncated", "BadOutput", "AuthFailed", "TlsFailed",
     "ProviderUnavailable", "Refused", "UnsupportedParam", "Stopped", "RateLimited",
 ]
 
@@ -107,6 +107,13 @@ class QuotaExhausted(AIError):
         super().__init__(message)
         self.resume_at = float(resume_at)
         self.source = source        # groq|ledger|headers
+
+
+class SpendLimit(QuotaExhausted):
+    """The spending limit set on the AI service's billing page is reached: no request is answered until somebody
+    raises it there, so nothing waits for it. What a run has done is kept, as when the allowance is used up."""
+    code = "spend"
+    default_message = "The AI account's spending limit is reached."
 
 
 class RequestTooLarge(AIError):

@@ -11,7 +11,7 @@ import pytest
 from fake_ai import FakeClock, FakeGroqServer
 from pstviewer import config, llm, prompts
 from pstviewer.aitypes import (AuthFailed, BadOutput, ChatRequest, OutputTruncated, ProviderUnavailable,
-                               QuotaExhausted, RateHeaders, RateLimited, Refused, RequestTooLarge, Stopped, TlsFailed)
+                               QuotaExhausted, RateHeaders, RateLimited, Refused, RequestTooLarge, SpendLimit, Stopped, TlsFailed)
 from pstviewer.ratelimit import DAY, PROBE_SECONDS, Ledger, Limiter
 
 KEY = "gsk_TEST_fake_key_0123456789abcdef"
@@ -177,6 +177,13 @@ def test_one_stray_403_is_retried(server, provider, limiter):
 def test_other_client_errors_refused(server, provider, limiter, status):
     server.error(status, message="something else")
     with pytest.raises(Refused):
+        go(provider, limiter)
+    assert len(server.requests) == 1
+
+
+def test_a_reached_spending_limit_is_told_as_that_and_not_sent_again(server, provider, limiter):
+    server.error(400, code="spend_limit_reached", message="Organization has blocked API access because a spend alert threshold was met.")
+    with pytest.raises(SpendLimit):
         go(provider, limiter)
     assert len(server.requests) == 1
 
