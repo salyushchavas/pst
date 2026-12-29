@@ -1,0 +1,105 @@
+# The downloads people use on their own computers, tried on the systems they are for: the app is written on a Mac, most of the office has Windows.
+# "download" builds the real download and uses it as a person would (pst-viewer/packaging/try_download.py), with a mailbox from the public Enron
+# collection (EDRM / FERC release, CC BY 3.0 US). "tests" runs the whole test suite on Windows, in four parts at once.
+# No mail of ours, no secrets, no AI, nothing deployed.
+name: Desktop app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "pst-viewer/pstviewer/**"
+      - "pst-viewer/tests/**.py"
+      - "pst-viewer/packaging/**"
+      - "pst-viewer/pyproject.toml"
+      - ".github/workflows/desktop.yml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: pst-viewer
+
+env:
+  PYTHONUTF8: "1"
+  MAILBOX: https://huggingface.co/datasets/intellekthq/enron-ferc-pst/resolve/1c6490b25d3a16b71a070cbbef87d8fe394c3df3/data/zl_quenet-j_000.pst
+  MAILBOX_SHA256: e0b36b165bc11862cfda4e64be36af4514e367e9b0d0ffdb3411c01f218072ed
+
+jobs:
+  download:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, system: windows}
+          - {os: windows-2022, system: windows}
+          - {os: macos-latest, system: mac}
+          - {os: macos-15-intel, system: mac}
+          - {os: ubuntu-latest, system: linux}
+    name: Download on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build it
+        run: |
+          python -m pip install -q uv
+          python packaging/build_bundles.py ${{ matrix.system }} --out out
+      - name: Use it as a person would
+        run: |
+          set -o pipefail
+          curl -fsSL --retry 3 -o mailbox.pst "$MAILBOX"
+          python -c "import hashlib,os; assert hashlib.sha256(open('mailbox.pst','rb').read()).hexdigest() == os.environ['MAILBOX_SHA256']"
+          python packaging/try_download.py out/PST-Viewer-* mailbox.pst --items 409 2>&1 | tee out.txt
+      - name: What it found, where anyone can read it
+        if: always()
+        run: |
+          say() { printf '::%s title=%s::%s\n' "$1" "$2" "$(tail -c 3800 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; }
+          test -e out.txt || echo "it was not built" > out.txt
+          cat out.txt | cut -c1-300 | say notice "Download ${{ matrix.os }}"
+
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    name: Tests on Windows, part ${{ matrix.part }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tests
+        env:
+          PYTHONPATH: ".;tests"
+        run: |
+          set -o pipefail
+          python -c "import tomllib; p = tomllib.load(open('pyproject.toml', 'rb'))['project']; print('\n'.join(p['dependencies'] + p['optional-dependencies']['test']))" > req.txt
+          python -m pip install -q -r req.txt
+          ls -S tests/test_*.py | awk "NR % 4 == ${{ matrix.part }}" > part.txt
+          python -m pytest -q -rsf --tb=short --durations=8 $(cat part.txt) 2>&1 | tee out.txt || { echo ALONE; python -m pytest -q -rf --tb=short --lf $(cat part.txt) 2>&1 | tee again.txt; }
+      - name: What it found, where anyone can read it
+        if: always()
+        run: |
+          say() { printf '::%s title=%s::%s\n' "$1" "$2" "$(tail -c 3800 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; }
+          f=again.txt; test -e $f || f=out.txt
+          grep -hE "[0-9]+ (passed|failed)|^[0-9.]+s (call|setup)" out.txt $f | sort -u | say notice "Result ${{ matrix.part }}"
+          grep -E "^(FAILED|ERROR)" $f | cut -c1-190 > bad.txt || true
+          head -n 20 bad.txt | say notice "Failed ${{ matrix.part }} a"
+          sed -n 21,40p bad.txt | say notice "Failed ${{ matrix.part }} b"
+          sed -n 41,60p bad.txt | say notice "Failed ${{ matrix.part }} c"
+          grep -E "^E  " $f | cut -c1-230 | sort | uniq -c | sort -rn | head -16 | say notice "Why ${{ matrix.part }} a"
+          grep -E "^E  " $f | cut -c1-230 | sort | uniq -c | sort -rn | sed -n 17,34p | say notice "Why ${{ matrix.part }} b"
+          grep -E "^SKIPPED" out.txt | cut -c1-170 | say notice "Skipped ${{ matrix.part }}"
