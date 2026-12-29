@@ -2061,3 +2061,16 @@ What was not:
 | The two new notes under an answer | – | shorter and in plainer words |
 
 The instructions for the wording were not made longer: they ask for the right things, and what more would do cannot be measured without the AI.
+
+## One of three people found (29 December, $0 of AI)
+
+**Asked on the site:** a table of everybody who got a job, three times in three wordings. **Got:** one person. **Right:** three, read by hand (a mailbox of 107 emails).
+
+**Why.** One had an email "congratulations on securing employment". The second stands in a list of project details that a forwarded email quotes, and in monthly invoices; the third only in
+reminders for monthly invoices and in a screenshot of a letter. No search for "placed", "job" or "got" finds the last two, and nothing told the AI that it had seen a tenth of the mailbox.
+
+**Mended, for any question:**
+- *A small mailbox is read whole* (30,000 tokens at most). This one is 25,000, some 2 cents a question. All three people and their details then stand before the AI.
+- *Pictures pasted into an email were never read*, not even counted as unread. Now they are, and one that cannot be read is said. The third person's vendor stands only there.
+
+**Not measured:** whether the AI then names all three. The larger mailboxes are not helped by the first point: there a list still rests on searches or on "read every email for this".

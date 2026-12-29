@@ -308,6 +308,9 @@ DATA) come from the app: follow them; a name or value they give in quotes is the
 you what the data means and what to look at; how to say it to the user is yours."""
 
 REPEAT_TEXT = "Already done above: use that RESULT, or answer."
+WHOLE_EMAILS = 600          # emails of a mailbox that is put before the AI whole, at most (config.ASK_WHOLE)
+WHOLE_SAME_LINE = 80        # characters from which a line that stands in two emails is sent once
+WHOLE_FILE_CHARS = 1_500    # and of each of its files
 APP_NOTE_CHARS = 2400       # the app's own notes on one step, together (a saved table can add 3 checks)
 # a call repeated again: the same call gives the same RESULT, so the AI is turned to another way of looking
 REPEAT_AGAIN = ("Already done above ({n} repeats): the same call gives the same RESULT. Do something different now: "
@@ -1242,6 +1245,7 @@ class Mailbox:
         self.same_named: list[tuple[str, set[int]]] = []     # what was said of two people of one name, and the emails of each (weigh)
         self._pairs: set[tuple[str, str]] = set()   # names looked for in lists of people (_same_names)
         self._beside_told: set[str] = set()         # files whose newer emails were named under a query's rows (_beside_rows)
+        self._entire: tuple[str, list[int]] | None = None      # the whole of a small mailbox (entire)
         self._opened_conv: dict[str, int] = {}      # conversations opened email by email: how many steps (_around)
         self._file_words: str | None = None  # the words of the last search, count or files list (FTS,
                                             # as attachment text is searched): _unread_matches
@@ -1649,17 +1653,20 @@ class Mailbox:
 
     def _att_list(self, item_ids: list[int]) -> dict[int, list[str]]:
         out: dict[int, list[str]] = {}
-        sql = ("SELECT a.id, a.item_id, a.filename, a.embedded_item_id, a.note{st} FROM attachments a{join} "
-               "WHERE a.item_id IN (SELECT value FROM json_each(?)) AND a.inline = 0 ORDER BY a.item_id, a.position")
-        sql = sql.format(st=(", t.status" if self.has_ix else ", NULL") + self._part_cols(),
+        sql = ("SELECT a.id, a.item_id, a.filename, a.embedded_item_id, a.note, a.inline{st} FROM attachments a{join} "
+               "WHERE a.item_id IN (SELECT value FROM json_each(?)) AND {which} ORDER BY a.item_id, a.position")
+        # a picture in the email's text: the ones that were read or tried (preindex._pasted), never the logos
+        sql = sql.format(st=(", t.status" if self.has_ix else ", NULL") + self._part_cols(), which="(a.inline = 0 OR t.blob IS NOT NULL)" if self.has_ix else "a.inline = 0",
                          join=" LEFT JOIN ix.att_text t ON t.blob = a.blob" if self.has_ix else "")
-        for att_id, item_id, name, child, att_note, status, pages_read, pages_total in self.conn.execute(
+        for att_id, item_id, name, child, att_note, pasted, status, pages_read, pages_total in self.conn.execute(
                 sql, (json.dumps(item_ids),)):
             self._att_ids.setdefault(item_id, []).append(int(att_id))
             part = "; ".join(x for x in (_in_part(status, pages_read, pages_total),
                                          SHORT_COPY if _short_copy(att_note) and not child else "") if x)
             note = (" (attached email: read_file opens it)" if child else f" ({part})" if part else
                     "" if status in doctext.OK_STATUSES else (" (no text)" if status else ""))
+            if pasted:
+                note = " (a picture in the email's text" + (")" if status in doctext.OK_STATUSES else ": what it shows could not be read)")
             out.setdefault(item_id, []).append(f"@{att_id} {self.mask(name or 'file')[:80]}{note}")
         if self.size.steps > _FREE_STEPS:
             for lines in out.values():      # a line shows three files: never three logos before the invoice
@@ -3199,6 +3206,66 @@ class Mailbox:
             notes += self._around(shown)
         return self._mark(self.fits("\n\n".join([text or "Those emails are not in this mailbox.", *notes])))
 
+    def entire(self) -> list[int]:
+        """Every email, oldest first, when the whole mailbox can be put before the AI at once (config.ASK_WHOLE tokens, a file's beginning included); []
+        when it is too large. Searched word by word, a mailbox of 107 emails gave one of the three people who got a job: the others stood in invoices
+        and in a list of project details, which no search for "placed" finds."""
+        if self._entire is None:
+            most = int(min(config.ASK_WHOLE, 0.4 * self.size.request_tokens) * self.cpt) if self.size.steps > _FREE_STEPS else 0
+            n, chars = self.conn.execute(f"SELECT COUNT(*), COALESCE(SUM(length(body_text)), 0) FROM items i WHERE {indexdb.eligible_sql('i')}").fetchone()
+            self._entire = ("", [])
+            if 0 < n <= WHOLE_EMAILS and most and chars <= 8 * most:         # (quoted text is left out: longer than what is shown)
+                text, ids = self._entire_text(most)
+                self._entire = (text, ids) if len(text) <= most else ("", [])
+        return self._entire[1]
+
+    def _entire_text(self, most: int) -> tuple[str, list[int]]:
+        """Every email with its own words and what it alone quotes; the beginning of each file once, under the first email that brought it."""
+        ids = [i for (i,) in self.conn.execute(f"SELECT i.id FROM items i WHERE {indexdb.eligible_sql('i')} ORDER BY COALESCE(i.date, ''), i.id")]
+        rows = {x["id"]: x for x in self._rows(ids)}
+        recips, atts, quoted = self._recipients(ids), self._att_list(ids), self._quoted_only([rows[i] for i in ids if i in rows])
+        files: dict[int, list[str]] = {}
+        if self.has_ix:
+            for name, item, text in self.conn.execute(
+                    f"""SELECT a.filename, a.item_id, substr(t.text, 1, {WHOLE_FILE_CHARS + 1}) FROM attachments a JOIN ix.att_text t ON t.blob = a.blob JOIN items i ON i.id = a.item_id
+                        WHERE {indexdb.eligible_sql('i')} AND length(t.text) > 0 GROUP BY a.blob HAVING i.date = MIN(i.date) ORDER BY a.id"""):
+                body = " ".join(self.mask(text[:WHOLE_FILE_CHARS]).split())
+                files.setdefault(item, []).append(f"[{self.mask(name or 'file')[:80]} begins: {body}{' … (read_file shows the rest)' if len(text) > WHOLE_FILE_CHARS else ''}]")
+        out, said, size = [], {}, 0
+        for i in ids:
+            if i not in rows:
+                continue
+            head_, text, att = self._email_parts(rows[i], recips, atts, quotes=False)
+            lines: list[str] = []
+            for line in (" ".join(x.split()) for x in text.split("\n")):
+                # a long line another email holds word for word is named, not sent again: fifty notices, each with the same three paragraphs
+                if len(line) >= WHOLE_SAME_LINE and (first := said.setdefault(line, i)) != i:
+                    line = f"[the same paragraph as in #{first}]"
+                    if lines and lines[-1] == line:
+                        continue
+                if line:
+                    lines.append(line)
+            text = "\n".join(lines)
+            if quoted.get(i):
+                text += "\n[quoted, from an email that is not in this mailbox]\n" + self.mask(quoted[i])
+            out.append("\n".join(x for x in (head_, text.strip(), att, *files.get(i, ())) if x))
+            size += len(out[-1]) + 2
+            if size > most:
+                return "\n\n".join(out), []
+        return "\n\n".join(out), ids
+
+    def read_entire(self) -> str:
+        """The RESULT of the app's own first step in a small mailbox (entire)."""
+        ids = self.entire()
+        self.took = ids
+        self.ids.update(ids)
+        self._showed(ids)
+        self.app.append(f"This is the whole mailbox: every one of its {len(ids)} emails, oldest first, each with its own words, and the beginning of each file. Nothing has to be "
+                        "searched or collected. For a list, a count or a total go through all of it from the first email to the last before you answer, and take everybody and "
+                        "everything that belongs: also what is said in other words, and what only follows from something else (work that is billed for was begun). What is known "
+                        "of one only in part is in the list too, with what is missing left blank and said.")
+        return self._mark(self._entire[0])
+
     def _later(self, ids: list[int], conversations: int = LATER_OF, each: int = 2) -> list[str]:
         """What came after these emails in their conversations and is not among them, nor opened: one line a conversation, its newest
         emails with their own words. An answer from the email that asks ("you charged me twice") must know of the one that settles it,
@@ -3768,6 +3835,8 @@ class Mailbox:
         self.took = []
         self.app = []
         self.partial = ""
+        if action.get("whole"):
+            return self.read_entire()
         if gone := self._in_vain(tool, action):
             self.vain += 1
             return (f"Not looked up: {gone} stands in no email, file or spreadsheet row, as was found above, so this call can find "
@@ -9996,6 +10065,10 @@ def run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: st
             return Final(failed=True, sources=box.opened[:12], steps=len(steps))
         if tool in STEPS:
             grow, room_cuts = False, 0
+            if not old and tool in _FINDS and not any(s.get("whole") for s in steps) and not (set(box.entire()) <= set(box.texts)):
+                take({**_normal({"step": "read", "ids": box.entire()}), "whole": True})      # in place of its call: all it could find
+                steps[-1]["whole"] = True
+                continue
             take(action, _call_made(data, offered), why)
             queued = more
             continue
@@ -10637,15 +10710,15 @@ def _second_look(call: Callable[[ChatRequest], ChatResult], box: Mailbox, questi
     def tool(s: dict) -> str:
         return (s.get("action") or {}).get("tool") or ""
     good = [s for s in steps if not s.get("note") and not s.get("draft") and s.get("result")]
-    text, room = [], MOST_CHECKED
+    text, room = [], max(MOST_CHECKED, *(len(str(s["result"])) + 8_000 for s in good if s.get("whole")), 0)
     for s in [s for s in good if tool(s) not in ("search", "files", "count")] + [s for s in good if tool(s) in ("search", "files", "count")]:
-        piece = str(s["result"])[:min(16_000, room)]
+        piece = str(s["result"])[:room if s.get("whole") else min(16_000, room)]
         if len(piece) < 200 and len(piece) < len(str(s["result"])):
             break
         text.append(piece)
         room -= len(piece)
     before = "\n".join(f"The chat before: {part}" for part in askchat.last_turn(head_text)[:1] if part)[:600] if head_text else ""
-    user = (f"Today is {box.today}.\n{before}\nQUESTION: {question[:2000]}\n\nEVIDENCE\n<<<\n" + "\n\n".join(prompts.fenced_text(t, 16_000) for t in text) +
+    user = (f"Today is {box.today}.\n{before}\nQUESTION: {question[:2000]}\n\nEVIDENCE\n<<<\n" + "\n\n".join(prompts.fenced_text(t, max(16_000, len(t))) for t in text) +
             f"\n>>>\n\nDRAFT ANSWER\n<<<\n{prompts.fenced_text(draft, 6000)}\n>>>")
     try:
         got = call(ChatRequest(purpose="agent", system=_SECOND_LOOK, user=user, schema_name="check", schema=_EVERY_FORM, max_output_tokens=4000, effort="medium",
@@ -10658,6 +10731,10 @@ def _second_look(call: Callable[[ChatRequest], ChatResult], box: Mailbox, questi
         if line.count("|") >= 2 and any(i in box.ids or i in box.atts for i in ids):
             lines.append(line.strip()[:500])
     return "\n".join(lines[:5])
+
+
+# the calls that look for emails: in a mailbox shown whole they find nothing more
+_FINDS = frozenset(("search", "read", "thread", "read_all", "collect"))
 
 
 def _looks_up(step: dict) -> bool:

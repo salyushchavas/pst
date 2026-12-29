@@ -67,6 +67,8 @@ def _no_real_groq(request, monkeypatch):
     monkeypatch.setattr(config, "ASK_SECOND_LOOK", False, raising=False)
     # nor are the emails its searches showed opened, nor is it asked whether a question needs all of something: test_ask_records.py
     monkeypatch.setattr(config, "ASK_REST", 0, raising=False)
+    # nor is a small mailbox put before the AI whole at its first lookup (every made-up one is small): test_ask_whole.py
+    monkeypatch.setattr(config, "ASK_WHOLE", 0, raising=False)
     monkeypatch.setattr(config, "ASK_SAY_SEARCHED", False, raising=False)
     # Questions answered in words: most tests check the reading by conversations (answer_step, as In depth still
     # does); tests marked agent check the AI looking things up itself (askagent), as the site does by default

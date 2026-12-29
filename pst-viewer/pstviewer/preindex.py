@@ -26,6 +26,8 @@ from .textutil import (EMAIL_RE, address_fits, email_date, emails_in, loose, nam
                        phones_in, signature_lines, split_quoted, strip_boilerplate, strip_subject_prefixes,
                        title_case_caps)
 
+PASTED_BYTES, PASTED_EMAILS, PASTED_MOST = 40_000, 3, 150        # a picture in an email's text that is read: its size, in how many emails at most, how many
+
 
 @dataclass(slots=True)
 class PreindexOptions:
@@ -517,11 +519,26 @@ class _Builder:
         return cur if cur is not it else None
 
     # ---------------------------------------------------------------------------------------- attachments
+    def _pasted(self, have: set[str]) -> list:
+        """Pictures that stand in an email's text and may say something: a screenshot of a letter ("see my details here"), not the logo under every
+        email (small, or in many emails). The newest PASTED_MOST: reading one takes a second or two."""
+        rows = self.db.execute(
+            f"""SELECT a.blob, a.ext, a.filename, a.size, a.item_id, i.date FROM m.attachments a JOIN m.items i ON i.id = a.item_id
+                WHERE a.blob IS NOT NULL AND a.inline = 1 AND a.kind = 'image' AND a.size >= ? AND {indexdb.eligible_sql('i')}""", (PASTED_BYTES,)).fetchall()
+        where: dict[str, dict[int, object]] = {}
+        for r in rows:
+            where.setdefault(r["blob"], {}).setdefault(r["item_id"], r)
+        some = [list(x.values()) for blob, x in where.items() if blob not in have and len(x) <= PASTED_EMAILS]
+        some.sort(key=lambda x: max(str(r["date"] or "") for r in x), reverse=True)
+        self.stats["pasted_pictures"] = len(some)
+        return [r for x in some[:PASTED_MOST] for r in x]
+
     def _attachments(self) -> None:
         rows = self.db.execute(
             f"""SELECT a.blob, a.ext, a.filename, a.size, a.item_id FROM m.attachments a JOIN m.items i ON i.id = a.item_id
                 WHERE a.blob IS NOT NULL AND a.inline = 0 AND {indexdb.eligible_sql('i')}
                 ORDER BY a.blob, a.item_id""").fetchall()
+        rows += self._pasted({r["blob"] for r in rows})
         # every attachment file gets an att_text row: one no reader here can open is stored with its status
         # (unsupported, image, ...) so it is counted and reported (readability.py), never left out quietly
         for r in rows:

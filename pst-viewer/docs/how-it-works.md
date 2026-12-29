@@ -428,6 +428,10 @@ An answer is only as good as what the AI was shown. These are done by code, on a
 - **A second look before the answer stands** (`_second_look`, `PSTV_ASK_SECOND_LOOK`): one small request without tools gets the question, what was opened and the draft, and names
   the places that make the draft wrong ("#id | words | instead"), or says HOLDS. With such a place the answer is worked out once more; lines that name nothing opened are ignored, a
   reply that breaks lets the answer stand.
+- **A small mailbox is read whole** (`Mailbox.entire`, `PSTV_ASK_WHOLE`, 30,000 tokens): at the AI's first lookup it gets every email with its own words, oldest first, and the
+  beginning of each file, instead of the hits of a search. A long paragraph that stands in many emails is sent once and named after that. A greeting brings nothing. Larger mailboxes are searched as before.
+- **Pictures pasted into an email are read** (`preindex._pasted`): from 40 KB, in three emails at most (so no logos), the newest 150, with the server's OCR. One that cannot be read is
+  named as such under its email.
 - **The emails the searches showed are opened** (`_shown_only`, `PSTV_ASK_REST`, 16 at most): when an answer lists several things with sources of their own, or goes back for a later
   or a named email anyway, the nearest emails that were only seen as a line of a list are opened too. On 53 saved critical questions 59% of the needed emails were open; with this step 73%.
 - **An answer is held against single emails** (`claims.py`, `PSTV_ASK_RECORDS`): who, what, when, how much and whether it was paid must stand together in one opened email. A value
