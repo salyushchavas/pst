@@ -2050,4 +2050,14 @@ The last line matters most: real wrong answers seldom swap a value within an ema
 - *While somebody else's mailbox of 60,000 emails is prepared* (6 people): searches as fast as before, answers after 55 s instead of 35 s.
 - These are this Mac's numbers. The office server has not been measured; with fewer processors it is slower.
 
-**5. Wording of the answers:** not touched. It was to come after the facts are more often right, and without the AI neither can be measured.
+**5. How the answers read.** 180 answers saved from real runs were looked through, no AI asked. Most are fine: half of them have 42 words or fewer, none opens with "Based on" or ends with an offer to help.
+What was not:
+
+| Fault | Saved answers | Now |
+|---|---|---|
+| A stiff ending ("No newer records modify this total") | 9 of 88 before the change of 28 December that tells the AI not to mention what changes nothing, 1 of 61 after it | was mended already, left alone |
+| Sources in brackets of their own: "[[1] [2] [3]]", "[#204, [2][3], #78]" | 4 | read as plain sources (`_open_nested`) |
+| One source number twice in a row | few | shown once |
+| The two new notes under an answer | – | shorter and in plainer words |
+
+The instructions for the wording were not made longer: they ask for the right things, and what more would do cannot be measured without the AI.

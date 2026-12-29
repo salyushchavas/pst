@@ -8275,7 +8275,7 @@ def _number_cites(text: str, seen: set[int], atts: dict[int, int] | None = None,
             return m.group(0)
         return "".join(dict.fromkeys(out)) or _GAP
 
-    text = _CITE.sub(sub, text.replace(_GAP, ""))
+    text = re.sub(r"(\[\d+\])(?:[ \t]*\1)+", r"\1", _CITE.sub(sub, text.replace(_GAP, "")))      # "[1][1]": one link is enough
     # a bare #12 of an email it was shown is a cite too ("as #12 says"); other #numbers stay as written
     text = re.sub(r"(?<![\w\[#])#(\d{1,12})\b",
                   lambda m: sub(m) if int(m.group(1)) in seen else m.group(0), text)
@@ -8924,6 +8924,22 @@ def _result_cites(text: str, box: "Mailbox") -> str:
     return _RESULT_CITE.sub(sub, text)
 
 
+# brackets around whole cites: "[[#6]]", "[[#1] [#2]]", "[#204, [#12][#13], #78]"
+_CITES_IN_BRACKETS = re.compile(r"\[((?:[^\[\]\n]{0,60}\[[^\[\]\n]{1,80}\]){1,30}[^\[\]\n]{0,200})\](?!\()")
+
+
+def _open_nested(text: str) -> str:
+    """Cites the model put in brackets once more, as one cite: left alone, the brackets stood round the source numbers and the ids outside the
+    inner ones stayed ids. Only where nothing but ids stands in them ("[[table:x]]" and "[see [#4]]" are something else)."""
+    def sub(m: re.Match) -> str:
+        inner = m.group(1).replace("[", " ").replace("]", " ")
+        rest = re.sub(r"[#@]\s*\d{1,12}", " ", inner)
+        if rest == inner or re.sub(r"[\s,;&|]", "", rest):
+            return m.group(0)
+        return "[" + ", ".join(dict.fromkeys(p + n for p, n in re.findall(r"([#@])\s*(\d{1,12})", inner))) + "]"
+    return _CITES_IN_BRACKETS.sub(sub, text) if "[" in text else text
+
+
 def _loose_cites(text: str, box: "Mailbox") -> str:
     """The model's other ways to cite, as [#id]: "[#52 → @16]", an invisible character in the brackets, a file's number
     written as an email's ([#16]), "email #52", a list of ids ("#52, #40") or an id with its email's own day. Only ids it was
@@ -8945,7 +8961,7 @@ def _loose_cites(text: str, box: "Mailbox") -> str:
         known = [x for x in got if int(x[1:]) in (box.ids if x[0] == "#" else box.atts) or int(x[1:]) > STEP_NUMBERS]
         return "[" + ", ".join(known) + "]" if known else _GAP
 
-    text = _IN_BRACKETS.sub(bracket, _UNSEEN.sub("", text))
+    text = _IN_BRACKETS.sub(bracket, _open_nested(_UNSEEN.sub("", text)))
     text = re.sub(rf"[ \t]*{_GAP}(?:[ \t]*,?[ \t]*{_GAP})*", "", text)
     out, last = [], 0                       # what stands in brackets is a cite already
     for m in _CITE.finditer(text):
@@ -10152,11 +10168,10 @@ def _record_note(d: claims.Doubt, box: Mailbox) -> str:
     r = box.conn.execute("SELECT subject, substr(COALESCE(date, ''), 1, 10) FROM items WHERE id = ?", (d.where,)).fetchone() or ("", "")
     def short(t: str, n: int) -> str:
         return t if len(t) <= n else t[:n].rsplit(" ", 1)[0] + " …"
-    return f"The answer says: “{short(d.claim, 200)}” The email “{short(r[0] or '(no subject)', 80)}” of {r[1]} says: “{short(d.quote, 260)}”"
+    return f"Check this one: the answer says “{short(d.claim, 200)}” but the email “{short(r[0] or '(no subject)', 80)}” of {r[1]} says “{short(d.quote, 260)}”"
 
 
-SEARCHED = ("Put together from searching, not from reading every email: {n:,} of {of:,} were opened, and one that says it in other words may be missing. "
-            "To be sure, reply: read every email for this.")
+SEARCHED = "This comes from searching: {n:,} of the {of:,} emails were opened, so some may be missing. To be sure, reply: read every email for this."
 
 
 def answer_notes(checks: dict | None) -> list[str]:

@@ -2,6 +2,8 @@
 and what is said under an answer that rests on searches. Made-up mailboxes, a scripted AI, no cost."""
 from __future__ import annotations
 
+import time
+
 import pytest
 
 import fake_ai
@@ -144,8 +146,33 @@ def test_a_list_from_searches_says_so_under_it_and_in_its_files(root, paid, monk
     ai = Sorter("every", {"step": "search", "query": "crates"}, {"step": "read", "ids": [2, 3]}, FIRST)
     where, a = _ask(root, LIST, ai)
     note, = a["checks"]["notes"]
-    assert ai.asked == 1 and "2 of 5 were opened" in note and "not from reading every email" in note
+    assert ai.asked == 1 and "2 of the 5 emails were opened" in note and "some may be missing" in note
     with AskStore(where) as st:
-        assert any("2 of 5 were opened" in str(b) for b in askexport.document(st, st.get("version") or 1).blocks)
+        assert any("2 of the 5 emails were opened" in str(b) for b in askexport.document(st, st.get("version") or 1).blocks)
     ai = Sorter("one", SEARCH, READ, GOOD)
     assert not (_ask(root, ASK, ai)[1].get("checks") or {}).get("notes") and ai.asked == 1
+
+
+# ---------------------------------------------------------------------------- how the sources stand in the answer (29 December)
+@pytest.mark.parametrize("written, shown", [
+    ("They pay after 45 days [[#6]].", "They pay after 45 days [1]."),
+    ("40 days on average [[#6] [#7] [#8]]", "40 days on average [1][2][3]"),
+    ("Ten emails [#6, [#7][#8], #9] name it.", "Ten emails [1][2][3][4] name it."),
+    ("The rent is 3,880 [#6][[#6]].", "The rent is 3,880 [1]."),
+    ("The rent is 3,880 [#6] and the fee 40 [#6].", "The rent is 3,880 [1] and the fee 40 [1]."),
+])
+def test_sources_in_brackets_of_their_own_are_plain_source_numbers(written, shown):
+    """Two of 180 saved answers showed "[[1] [2] [3]]" and "[#204, [2][3], #78]"."""
+    assert askagent._number_cites(askagent._open_nested(written), {6, 7, 8, 9})[0] == shown
+
+
+@pytest.mark.parametrize("text", ["[[table:paid]]", "[see [#4]]", "[[#4](https://x.test)]", "[[#4], 2024]", "[a [b] c]"])
+def test_other_brackets_stay_as_written(text):
+    assert askagent._open_nested(text) == text
+
+
+def test_many_brackets_are_read_at_once():
+    began = time.monotonic()
+    for t in ("[" * 20_000, "[a" * 20_000, "[[#1]" * 8_000, "[[#1] " * 8_000 + "x"):
+        askagent._open_nested(t)
+    assert time.monotonic() - began < 1
