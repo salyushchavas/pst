@@ -17,6 +17,7 @@ fetch, the memory brief, collect's and read_all's text. Logs carry counts and id
 from __future__ import annotations
 
 import hashlib
+import ast
 import json
 import logging
 import math
@@ -104,6 +105,51 @@ def segments(text: str) -> list:
     if words:
         out.append("\n".join(words))
     return out
+
+
+MOST_TYPED = 80             # rows of a table the AI typed that are written out in its reply
+
+_SQL_TOKEN = re.compile(r"--[^\n]*|/\*.*?\*/|'((?:[^']|'')*)'|\"[^\"]*\"|[A-Za-z_]\w*|[()]", re.S)
+_SQL_GIVES = {"select": True, "values": True, "from": False, "where": False, "on": False, "having": False, "group": False, "order": False, "limit": False}
+
+
+def sql_values(query: str) -> set[str]:
+    """The texts a query itself puts into its rows (SELECT 'x', VALUES ('x')), never those it only looks for (WHERE, IN, ON)."""
+    out: set[str] = set()
+    gives, outer = False, []
+    for m in _SQL_TOKEN.finditer(query or ""):
+        t = m.group(0)
+        if t == "(":
+            outer.append(gives)
+        elif t == ")":
+            gives = outer.pop() if outer else False
+        elif t[0] == "'":
+            if gives:
+                out.add(_plain_value(m.group(1).replace("''", "'")))
+        else:
+            gives = _SQL_GIVES.get(t.lower(), gives)
+    return out - {""}
+
+
+def python_values(code: str) -> set[str]:
+    """The texts written in a program."""
+    try:
+        return {_plain_value(n.value) for n in ast.walk(ast.parse(code)) if isinstance(n, ast.Constant) and isinstance(n.value, str)} - {""}
+    except (SyntaxError, ValueError, RecursionError):
+        return set()
+
+
+def _plain_value(v: Any) -> str:
+    return " ".join(str("" if v is None else v).split()).casefold()
+
+
+def typed_by_hand(rows: list, words: set[str]) -> bool:
+    """Do the rows hold what the call that made them typed? One column names the rows (most values different, all typed), and another
+    differs from row to row and is typed too, or nothing in the rows is read. A label the query gives to what it counts ("May", "June") is none."""
+    columns = [[_plain_value(v) for v in c] for c in zip(*rows, strict=False)]
+    typed = [set(c) - {""} for c in columns if any(c) and all(not v or v in words for v in c)]
+    naming = [c for c in typed if len(c) >= 2 and 2 * len(c) > len(rows) and any(ch.isalpha() for v in c for ch in v)]
+    return bool(naming) and (sum(len(c) >= 2 for c in typed) >= 2 or len(typed) == sum(any(c) for c in columns))
 
 
 def markers(text: str) -> list[tuple[str, str]]:
@@ -454,6 +500,7 @@ class AgentWork:
             except (memory.MemoryStoreError, memory.MemoryBusy, memory.MemoryFull) as e:
                 log.info("calculation not logged: %s", type(e).__name__)
         if name:
+            self._mark_typed(name, sql_values(query))
             self._show_table_note(name)
             self._label("Running a query…", rows=int(res.info.n_rows))
         # the app's own notes on the data read (outside DATA), kept with the result for when it is used again
@@ -560,8 +607,49 @@ class AgentWork:
         self.remember_step("compare", args, {"text": text, "result": info.name}, preview=text)
         return text
 
+    def _mark_typed(self, name: str, words: set[str]) -> None:
+        """Marks a saved result whose values stand in the query or the code itself (words: its literals): the AI typed them, nothing
+        was read. Such a list was drawn like any table of the mailbox, with no source and past every check: people prepared for an
+        interview stood in it as placed (29 December 2026)."""
+        info = self.ws.info(name)
+        if info is not None and 2 <= int(info.n_rows) <= MOST_TYPED and words and typed_by_hand([r.values for r in self.ws.iter_rows(name)], words):
+            self.ws.mark(name, typed=True)
+
+    def typed(self, name: str, depth: int = 6) -> bool:
+        """Is a saved result typed by the AI (_mark_typed), or made from such a one with no source of its own?"""
+        info = self.ws.info(name)
+        if info is None or depth <= 0:
+            return False
+        stats = info.stats or {}
+        return bool(stats.get("typed")) or not stats.get("rows_with_src") and any(self.typed(p, depth - 1) for p in info.parents)
+
+    def written_out(self, text: str) -> str:
+        """A reply with each table the AI typed itself as rows in its words, where its marker stands: there it is held against the
+        emails like all else the AI writes, and it is no table of the mailbox."""
+        if "[[table:" not in text:
+            return text
+        out = []
+        for seg in segments(text):
+            if not isinstance(seg, tuple):
+                out.append(seg)
+                continue
+            kind, name = seg
+            if kind != "table" or not self.typed(name) or int(self.ws.info(name).n_rows) > MOST_TYPED:
+                out.append(f"[[{kind}:{name}]]")
+                continue
+            info = self.ws.info(name)
+
+            def line(cells) -> str:
+                return "| " + " | ".join(" ".join(str("" if c is None else c).split()).replace("|", "\\|") for c in cells) + " |"
+            out += ["", line(info.columns), "|" + "---|" * len(info.columns), *(line(r.values) for r in self.ws.iter_rows(name)), ""]
+        return "\n".join(out).strip("\n")
+
     def _show_table_note(self, name: str) -> None:
         info = self.ws.info(name)
+        if self.typed(name):
+            self.app.append(f"The values of {name} are typed into your own call, read from nothing: it is no table of the mailbox, and is not shown as one. To give this list, "
+                            "write it in your reply as a table: each row with the [#id] of the email that shows that this person or thing belongs in it, a cell the emails do not say left empty.")
+            return
         if info is not None and int(info.n_rows) <= 1:
             # told how to show it, the AI put a table of one row under the sentence that said the same
             self.app.append(f"Saved as {name}: {'one row' if int(info.n_rows) else 'no row'}, so what it shows is said in your words, with no table.")
@@ -822,6 +910,7 @@ class AgentWork:
         lines = [self.mask(out.text)]          # masked whole again here, like every other tool's result
         names = [getattr(i, "name", "") for i in out.results if getattr(i, "name", "")]
         for n in names:
+            self._mark_typed(n, python_values(code))
             self._show_table_note(n)
             checks = self._table_checks(n)
             if checks:

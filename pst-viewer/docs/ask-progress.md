@@ -2080,3 +2080,18 @@ reminders for monthly invoices and in a screenshot of a letter. No search for "p
 **Asked:** no question on top of a downloaded file, and nothing beside the data. **Before:** the question as the title, the answer's words, the notes, a list of sources, and in Excel up to three
 sheets more. **Now**, in all eight file types: the tables alone, or the words of an answer with no table. Two things are still said, for the data would be misread without them: that a PDF or Word file
 holds only the first rows of a very long table, and (not in Excel, CSV and JSON) that a table is no longer there. An unfinished answer still has "partial" in its file name. `PSTV_FILES_DATA_ONLY=0` brings the old files back.
+
+## A table the AI typed itself (29 December, $0 of AI)
+
+**Seen on the site:** a list of placed people held four, of whom one was placed. The other three had been prepared for an interview; the day of the interview stood under "Date". For the
+one who was placed the date was that of a row in a list of opportunities, not the start date two later emails give. Two placed people were missing (see the section above).
+
+**Why nothing stopped it.** The AI can type values into a query or a program (`SELECT 'name', 'client' …`) and save them as a table. The app drew such a table like one read from the mailbox,
+with no source to open, and every check of an answer passes over saved tables. Repeated offline with invented people: drawn without a word.
+
+**Mended, for any question:**
+- *Such a table is known for what it is* (`typed_by_hand`, `_mark_typed`): its rows go into the answer's words and back to the AI once, to put the email beside each row, keep only those for whom it came about, and keep a row
+  whose cells are partly empty. Then all checks of an answer hold for it.
+- *A step towards a thing is not the thing* (asked, quoted, applied, interviewed), *nor is its day the day asked for*: said in the rules, and in the request that checks a finished answer.
+
+**Not measured:** how often the real AI now gets it right. A list read from the mailbox by `collect` or by a query over the data is drawn as before.

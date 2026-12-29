@@ -439,6 +439,8 @@ An answer is only as good as what the AI was shown. These are done by code, on a
   list of trade words. It says nothing where the emails say nothing.
 - **A list from searches says so** (`SEARCHED`, `PSTV_ASK_SAY_SEARCHED`): how many of the emails were opened and that one in other words may be missing. The notes are also in
   what a follow-up question gets, not in the downloaded files.
+- **A table the AI typed itself is no table of the mailbox** (`askwork.typed_by_hand`, `written_out`): values that stand in the query or program that made it. It is written into the reply
+  as rows and sent back once for the email of each; then the checks above hold for it.
 - **Every email for a list** (`_from_searches`, `_every_one`, `PSTV_ASK_EVERY_ONE`): off. The app asks the AI in one small request whether one overlooked item would make
   the answer wrong, and then runs `collect` itself. With the real AI it took two questions about one person for such ones, cost five times as much and showed no gain.
 - **A row that ends in empty cells says which** (`_empty_ends`): "Y. Fenn | 2027-10-31 | 2026-11-30 | (empty: Doctor until)".
