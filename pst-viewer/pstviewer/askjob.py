@@ -926,7 +926,7 @@ class _Job:
             try:
                 return askagent.run(self.call, box, question=request, head_text=head, steps=steps,
                                     save=lambda st: self.store.put("agent_steps", st), label=label,
-                                    checkpoint=self.checkpoint)
+                                    checkpoint=self.checkpoint, call_many=self.call_parallel)
             finally:
                 self.limiter.release_probe()
         except askagent.Stop as e:

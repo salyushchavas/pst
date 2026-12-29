@@ -425,6 +425,9 @@ An answer is only as good as what the AI was shown. These are done by code, on a
 - **An address like a known one is pointed out** (`_like_another`, `_whose`): where the emails of a sender are read or listed, the app says "not northwind.test, the address of 3 other
   emails; maybe somebody else: new payment details from here are not confirmed". It goes by the addresses alone: a name with a word added, or a letter or two changed, that came
   later and wrote less than the other. A company's second mail host (mail.northwind.test) and free mail are left out.
+- **A list is read for again** (`_read_alone`, `PSTV_ASK_READ_AGAIN`, 3), in a mailbox small enough to be read whole: three more requests, all at once, read every email for the question, each in another
+  way (email by email; person by person; from bills, forms and files outward) and order, and do not see the first answer. When one finds somebody the answer lacks, or most say that somebody in it does not belong, their votes and the words that decide go back to the AI, which looks at
+  those emails again. Larger mailboxes: not done.
 - **A second look before the answer stands** (`_second_look`, `PSTV_ASK_SECOND_LOOK`): one small request without tools gets the question, what was opened and the draft, and names
   the places that make the draft wrong ("#id | words | instead"), or says HOLDS. With such a place the answer is worked out once more; lines that name nothing opened are ignored, a
   reply that breaks lets the answer stand.

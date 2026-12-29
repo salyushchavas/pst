@@ -321,6 +321,7 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_ASK_EVERY_ONE` | `0` | `1`: a list, count or total that rests on searches alone is answered only after every email was read for it (costs more, no gain measured) |
 | `PSTV_ASK_NAMED` | `20` | before an answer stands, so many emails at most that name whom the question names are opened; `0`: none |
 | `PSTV_ASK_NAMED_FIRST` | `1` | those emails are opened at the start already, when the question names somebody; `0`: only before the answer |
+| `PSTV_ASK_READ_AGAIN` | `3` | a list from a small mailbox is read for so many times more, all at once, by requests that do not see the first answer; where they differ the AI looks again (about 1 cent a list for each reading of a full 25,000 tokens; the gain is not measured yet). `10` at most, which is all the AI service takes in a minute; `0`: read once |
 | `PSTV_ASK_SECOND_LOOK` | `1` | before an answer stands, one small request asks what in the opened emails makes a statement of it wrong (about $0.003); `0`: not asked |
 | `PSTV_ASK_WHOLE` | `30000` | a mailbox whose every email fits in so many tokens is put before the AI whole at its first lookup (paid plan; about 2 cents a question for a full 25,000); `0`: always searched |
 | `PSTV_FILES_DATA_ONLY` | `1` | a downloaded file holds the data alone: the tables, or the words of an answer with none; `0`: also the question, all the words, the notes and the sources |

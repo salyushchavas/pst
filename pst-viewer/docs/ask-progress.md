@@ -2095,3 +2095,8 @@ with no source to open, and every check of an answer passes over saved tables. R
 - *A step towards a thing is not the thing* (asked, quoted, applied, interviewed), *nor is its day the day asked for*: said in the rules, and in the request that checks a finished answer.
 
 **Not measured:** how often the real AI now gets it right. A list read from the mailbox by `collect` or by a query over the data is drawn as before.
+
+**A list is read for again, three times at once** (small mailboxes; `PSTV_ASK_READ_AGAIN`, 10 at most). The check of an answer starts from that answer, and in earlier paid runs the AI sent the same answer
+again although the check had named the fault. So for a list three more requests read every email, each in another way and order, without seeing the first answer; where they differ from it, their votes and the words that
+decide go back to the AI. Some 1 cent for each reading by the price of the tokens. Ten readings are 250,000 tokens, all that the AI service takes in a minute: nobody else could ask meanwhile. The gain is
+**not measured**. Searching again in other words was measured before and helped nothing; it stays out.

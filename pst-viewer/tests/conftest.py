@@ -65,6 +65,8 @@ def _no_real_groq(request, monkeypatch):
     monkeypatch.setattr(config, "ASK_NAMED", 0, raising=False)
     # nor is an answer checked by a request of its own (askagent._second_look): test_ask_second_look.py switches it on
     monkeypatch.setattr(config, "ASK_SECOND_LOOK", False, raising=False)
+    # nor is a list from a mailbox read whole read for again: test_ask_read_again.py
+    monkeypatch.setattr(config, "ASK_READ_AGAIN", 0, raising=False)
     # nor are the emails its searches showed opened, nor is it asked whether a question needs all of something: test_ask_records.py
     monkeypatch.setattr(config, "ASK_REST", 0, raising=False)
     # nor is a small mailbox put before the AI whole at its first lookup (every made-up one is small): test_ask_whole.py

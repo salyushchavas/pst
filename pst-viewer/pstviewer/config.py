@@ -207,6 +207,9 @@ ASK_NAMED = _int("PSTV_ASK_NAMED", 20)
 ASK_NAMED_FIRST = _int("PSTV_ASK_NAMED_FIRST", 1) != 0
 # before an answer stands, one small request asks what in the opened emails makes a statement of it wrong (askagent._second_look); 0: not asked
 ASK_SECOND_LOOK = _int("PSTV_ASK_SECOND_LOOK", 1) != 0
+# a list from a mailbox read whole is read for so many times more, all at once, by requests that do not see the first answer; where they differ from it the AI
+# looks again (askagent._read_alone). 0: read once; 10 at most: ten readings of 25,000 tokens are all the AI service takes in a minute
+ASK_READ_AGAIN = max(0, min(10, _int("PSTV_ASK_READ_AGAIN", 3)))
 # emails a search showed and nobody opened that are opened before a list or a changed answer stands (0: none)
 ASK_REST = _int("PSTV_ASK_REST", 16)
 # a downloaded file holds the data and nothing else: no question on top, no notes, no list of sources (owner, 2026-12-29); 0: as the chat shows the answer
