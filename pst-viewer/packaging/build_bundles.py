@@ -93,7 +93,7 @@ if not exist "%PSTV_PY%" (
   exit /b 1
 )
 if not defined PSTV_UNATTENDED (
-  echo Starting PST Viewer. Your browser opens in a moment.
+  echo Starting PST Viewer. Your browser opens in a moment. The very first time it can take up to a minute.
   echo.
   echo Keep this window open while you use it. Close it to stop the viewer.
   echo It also stops by itself a few minutes after you close the browser tab.
@@ -117,7 +117,7 @@ xattr -dr com.apple.quarantine "$DIR" 2>/dev/null
 RT="$DIR/runtime/mac-x64"
 if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ]; then RT="$DIR/runtime/mac-arm64"; fi
 clear 2>/dev/null || true
-echo "Starting PST Viewer. Your browser opens in a moment."
+echo "Starting PST Viewer. Your browser opens in a moment. The very first time it can take up to a minute."
 echo
 echo "Keep this window open while you use it. Close it to stop the viewer."
 echo "It also stops by itself a few minutes after you close the browser tab."
@@ -266,13 +266,15 @@ def prepare_runtime(name: str, assets, cache: Path, dest: Path) -> Path:
             + list(dest.glob("python/bin/pip*")) + list(dest.glob("python/Scripts/pip*")):
         shutil.rmtree(p, ignore_errors=True) if p.is_dir() and not p.is_symlink() else p.unlink(missing_ok=True)
     _compile(dest / site)
+    _compile(dest / site.rsplit("/", 1)[0], skip=r"site-packages|[/\\](test|idlelib|lib2to3|tkinter|turtledemo)[/\\]")   # Python itself
     return dest
 
 
-def _compile(folder: Path) -> None:
-    # compile once so the first start is quick; "unchecked" because unzipping changes file times
+def _compile(folder: Path, skip: str = "") -> None:
+    # compile once so the first start is quick; "unchecked" because unzipping changes file times. Where the folder cannot be
+    # written to (a shared drive), what is not compiled here is compiled again at every start.
     subprocess.run([sys.executable, "-W", "ignore", "-m", "compileall", "-q", "-j", "0", "--invalidation-mode", "unchecked-hash",
-                    str(folder)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    *(["-x", skip] if skip else []), str(folder)], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def build_runtime(name: str, assets, cache: Path, stage: Path, prepared: Path | None = None) -> Path:

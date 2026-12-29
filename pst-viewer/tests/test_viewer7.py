@@ -367,6 +367,8 @@ class _ShortAttachment:
 
 
 class _Props:
+    entries: dict = {}
+
     def int(self, code):
         return 1 if code == 0x3705 else None          # attach method: a file
 

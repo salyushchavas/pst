@@ -39,6 +39,7 @@ from . import (__version__, askagent, askchat, askexport, askjob, askplan, askst
                workfolder)
 from .sessions import (ASK_GONE, BROKEN_LABELS, FINAL_STATES, NOT_PST, Session, SessionError, index_failed_label,
                        index_label, index_stage_words, manager)
+from .presence import pages
 from .worker import read_json
 
 log = logging.getLogger("pstviewer.web")
@@ -484,6 +485,8 @@ async def guard(request: Request, call_next):
             return _secure_headers(request, _err("access_code_required", 401, code="access_code_required"))
     if path != "/healthz":
         _activity["last"] = time.monotonic()
+        if config.MODE == "local" and path.startswith("/api/") and path != "/api/bye":
+            pages.heard(request.headers.get("x-pstv-page"))
     response = await call_next(request)
     _secure_headers(request, response)
     if _owner(request) is None and path not in ("/healthz",):
@@ -1077,6 +1080,13 @@ async def tus_delete(request: Request, sid: str):
 
 
 # ---------------------------------------------------------------------- sessions
+@app.post("/api/bye")
+async def bye(request: Request):
+    """Desktop app: a page says that it is being closed (presence.py)."""
+    pages.closed(request.headers.get("x-pstv-page"))
+    return {"ok": True}
+
+
 @app.get("/api/sessions")
 async def list_sessions(request: Request):
     owner = _owner(request)
@@ -1105,7 +1115,7 @@ async def delete_session(request: Request, sid: str):
 
 # ---------------------------------------------------------------------- viewer data
 _PARAM_KEYS = ("q", "folder", "type", "sender", "domain", "year", "month", "after", "before", "has_att",
-               "att_kind", "unread", "flagged", "important", "recovered", "direction", "tag", "topic",
+               "att_kind", "unread", "flagged", "important", "recovered", "damaged", "direction", "tag", "topic",
                "category", "hide_dups", "thread", "sort",
                "tz", "tzname")     # the browser's time zone: dates are the user's days (search.zone_of)
 

@@ -20,7 +20,8 @@ from typing import Callable
 
 import pypff
 
-from . import classify, htmlsafe, store, triage
+from . import blockcheck, classify, htmlsafe, store, triage
+from .blockcheck import FILE_DAMAGED, ITEM_DAMAGED
 from .mapi import (PS_PUBLIC_STRINGS, PSETID_ADDRESS, PSETID_APPOINTMENT, PSETID_COMMON,
                    PSETID_NOTE, PSETID_TASK, NamedMap, Props, Recurrence, TimeZone, codec_for, date_only,
                    decode_bytes, fmt_day, minutes_to_datetime, parse_iso, parse_one_off, wrapped_entry_nid,
@@ -35,6 +36,10 @@ MAX_BODY_TEXT = 1_000_000      # characters of the body kept in the search index
 MAX_EXCEPTION_LINES = 50       # changed/cancelled occurrences listed in words per recurring event
 MAX_RTF_FOR_HTML = 8_000_000   # bytes; very large RTF bodies fall back to plain text
 MAX_SIGNED_MIME = 50_000_000   # bytes of a clear-signed S/MIME container we unpack
+SIZE_SLACK = 4096              # an attached file's stated size counts its name and other details too, a few hundred bytes
+
+SOURCE_GONE = ("The file could not be reached any more while it was read: the drive or network folder it is on may have been "
+               "disconnected. Connect it again, then open the file again.")
 
 SKIP_CLASS_PREFIXES = (
     "ipm.microsoft.scheduledata", "ipm.configuration", "ipm.extendedrule", "ipm.rule",
@@ -155,6 +160,9 @@ class Extractor:
         self.errors = 0
         self.skipped = 0
         self.unreadable = 0
+        self.damaged = 0        # items shown that say something of them could not be read whole
+        self.blocks: blockcheck.Blocks | None = None
+        self._own_file = None
         self.search_folder_items = 0
         self.orphans_unreadable = 0
         self._pending_members: list[tuple[int, int]] = []
@@ -187,9 +195,13 @@ class Extractor:
                     self.pff.open(str(self.source))
             except Exception as exc:
                 raise UserFacingError(
-                    "The file could not be opened. It may be damaged or not a complete Outlook data file.") from exc
+                    triage.cut_short(info) or "The file could not be opened. It may be damaged or not a complete Outlook data file.") from exc
+            self._open_check()
             return self._run(info)
         finally:
+            if self._own_file is not None:
+                self._own_file.close()
+                self._own_file = self.blocks = None
             # Release the file at once: on Windows an open handle stops the uploaded copy being deleted.
             try:
                 self.pff.close()
@@ -200,6 +212,46 @@ class Extractor:
                 self.db.close()
             except Exception:
                 pass
+
+    def _open_check(self) -> None:
+        """The checksums of what is read are compared as well (blockcheck), where the format allows it."""
+        try:
+            if self.arriving is not None:
+                again = getattr(self.arriving, "again", None)
+                if again is None:
+                    return
+                self._own_file = again()
+            else:
+                self._own_file = open(self.source, "rb", buffering=0)       # noqa: SIM115 - closed by run()
+            self.blocks = blockcheck.Blocks(self._own_file)
+        except (blockcheck.CannotTell, OSError):
+            self.blocks = None
+
+    def _source_there(self) -> bool:
+        """Can the file itself still be read? A drive that was pulled out gives errors for every item that is left."""
+        if self.arriving is not None:
+            return True
+        try:
+            with open(self.source, "rb", buffering=0) as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 512))
+                return len(f.read(512)) > 0
+        except OSError:
+            return False
+
+    def _mark_damage(self, rec: dict) -> None:
+        """Say on an item, and on its attached files, what of them is damaged in the file."""
+        bad = self.blocks.damaged(rec["node_id"]) if self.blocks is not None and rec["node_id"] else None
+        for att in rec["attachments"]:
+            if bad and att.pop("node", None) in bad and not att.get("damaged"):
+                att["damaged"] = True
+                att["note"] = f"{att['note']} {FILE_DAMAGED}" if att.get("note") else FILE_DAMAGED
+        if bad and (0 in bad or not any(a.get("damaged") for a in rec["attachments"])):
+            note = rec["details"].get("note")
+            rec["details"]["note"] = f"{note} {ITEM_DAMAGED}" if note else ITEM_DAMAGED
+            rec["damaged"] = 1
+        elif _any_damaged(rec):
+            rec["damaged"] = 1
+        self.damaged += rec.get("damaged", 0)
 
     def _run(self, info: dict) -> dict:
         # The database is temporary (deleted if reading fails), so skip disk syncs while building.
@@ -390,11 +442,16 @@ class Extractor:
                 if rec is None:
                     skipped += 1
                 else:
+                    self._mark_damage(rec)
+                    if rec.get("damaged") and not self._source_there():
+                        raise UserFacingError(SOURCE_GONE)
                     self._insert(rec, folder_id, None, "normal")
                     read += 1
             except UserFacingError:
                 raise
             except Exception as exc:
+                if not self._source_there():
+                    raise UserFacingError(SOURCE_GONE) from exc
                 failed += 1
                 self._error(folder_id, f"item {i}", str(exc)[:300])
             self.done += 1
@@ -440,6 +497,7 @@ class Extractor:
                     self.db.execute(
                         "INSERT INTO folders(id,parent_id,name,path,depth,kind,position,done) VALUES(?,?,?,?,?,?,?,1)",
                         (recovered_id, 1, "Recovered items", "Recovered items", 1, "recovered", pos))
+                self._mark_damage(rec)
                 self._insert(rec, recovered_id, None, "orphan")
             except Exception:
                 # Orphans are leftovers of deleted items; damaged ones are expected and not an error.
@@ -561,13 +619,13 @@ class Extractor:
                 n_att = item.number_of_attachments
             except Exception as exc:
                 n_att = 0
-                attachments.append({"filename": "attachments", "method": "file", "size": 0, "mime": "",
+                attachments.append({"filename": "attachments", "method": "file", "size": 0, "mime": "", "damaged": True,
                                     "note": f"The attachment list of this item could not be read: {str(exc)[:120]}"})
         for a in range(n_att):
             try:
                 attachments.append(self._attachment(item.get_attachment(a), a, depth))
             except Exception as exc:
-                attachments.append({"filename": f"attachment-{a + 1}", "method": "file", "size": 0,
+                attachments.append({"filename": f"attachment-{a + 1}", "method": "file", "size": 0, "damaged": True,
                                     "note": f"Could not be read: {str(exc)[:120]}"})
 
         # S/MIME, IRM, PGP
@@ -823,6 +881,7 @@ class Extractor:
             "size": 0,
             "blob": None,
             "note": None,
+            "node": _safe(lambda: at.identifier),
         }
         if method in ("file", "ole"):
             size = _safe(lambda: at.size) or 0
@@ -830,8 +889,16 @@ class Extractor:
                 att["blob"], att["size"] = self._save_stream(at, size)
                 if att["size"] < size:
                     # the mailbox gave less than the file's size: the stored copy (and its download) is short
+                    att["damaged"] = True
                     att["note"] = (f"Only {att['size']:,} of {size:,} bytes of this file could be read from the "
                                    "mailbox: it may be incomplete.")
+            if not att["note"]:
+                # where its content is damaged libpff gives nothing, or less, and no error: the stated size tells
+                stated = (ap.int(0x0E20) or 0) - sum(len(ap.raw(e) or b"") for e in ap.entries if e != 0x3701)
+                if stated - att["size"] > SIZE_SLACK:
+                    att["damaged"] = True
+                    att["note"] = (f"Only {att['size']:,} of about {stated:,} bytes of this file could be read from the "
+                                   "mailbox: it is damaged there.")
         elif method == "email":
             att["size"] = _safe(lambda: at.size) or 0
             sub = None
@@ -846,6 +913,7 @@ class Extractor:
                 except Exception:
                     child = None
                 if child is not None:
+                    child["damaged"] = 1 if _any_damaged(child) else 0
                     att["embedded"] = child
                     if not att["filename"].lower().endswith((".msg", ".eml")):
                         att["filename"] = (child.get("subject") or "Attached email")[:200]
@@ -953,8 +1021,8 @@ class Extractor:
                sent_at,received_at,date,size,importance,sensitivity,is_read,is_flagged,att_count,att_names,
                categories,message_id,in_reply_to,thread_key,body_kind,body_text,body_full,body_html,raw_html,
                remote_images,preview,headers,crypto,tags,topics,start_at,end_at,location,recurrence,all_day,
-               details,extra_text,cal_data,dup_key,quality)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               details,extra_text,cal_data,dup_key,quality,damaged)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (folder_id, rec["node_id"], parent_id, provenance, rec["item_type"], rec["message_class"],
              rec["subject"], rec["sender_name"], rec["sender_email"], rec["sender_domain"], sender_text,
              rec["to_text"], rec["cc_text"], rec["bcc_text"], recipients_text,
@@ -967,7 +1035,7 @@ class Extractor:
              json.dumps(rec["tags"]), json.dumps(rec["topics"]),
              rec.get("start_at"), rec.get("end_at"), rec.get("location"), rec.get("recurrence"),
              rec.get("all_day", 0), json.dumps(rec["details"]), rec.get("extra_text", ""),
-             json.dumps(rec["cal_data"]) if rec.get("cal_data") else None, dup_key, quality))
+             json.dumps(rec["cal_data"]) if rec.get("cal_data") else None, dup_key, quality, rec.get("damaged", 0)))
         item_id = cur.lastrowid
         self.db.execute(
             "INSERT INTO fts(rowid,subject,sender_text,recipients_text,body_text,att_names,extra_text) VALUES(?,?,?,?,?,?,?)",
@@ -1055,6 +1123,8 @@ class Extractor:
             "read": read,
             "skipped": self.skipped,
             "unreadable": self.unreadable,
+            "damaged": self.damaged,
+            "checked": self.blocks is not None,     # were the file's own checksums compared?
             "search_folder_items": self.search_folder_items,
             "duplicates": db.execute("SELECT COUNT(*) FROM items WHERE dup_of IS NOT NULL").fetchone()[0],
             "recovered_items": db.execute("SELECT COUNT(*) FROM items WHERE provenance='orphan'").fetchone()[0],
@@ -1090,6 +1160,10 @@ class UserFacingError(Exception):
 
 
 # ---------------------------------------------------------------------- helpers
+def _any_damaged(rec: dict) -> bool:
+    return any(a.get("damaged") or (a.get("embedded") or {}).get("damaged") for a in rec["attachments"])
+
+
 def _safe(fn):
     try:
         return fn()

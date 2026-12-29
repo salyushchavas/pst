@@ -169,6 +169,7 @@ class ProviderUnavailable(AIError):
     default_message = "The AI service is busy or cannot be reached."
 
     reason = ""                        # an exception type name or "HTTP 503", for logs
+    offline = False                    # the request never left this computer: it has no internet connection
 
     def __init__(self, message: str = "", *, retry_at: float = 0.0):
         super().__init__(message)

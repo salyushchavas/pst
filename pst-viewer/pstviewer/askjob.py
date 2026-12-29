@@ -51,6 +51,8 @@ LABEL_PAUSED_LIMIT = ("Paused: the AI service's daily limit is used up for now. 
 LABEL_PAUSED_CAP = ("Paused: this site's daily limit on AI use is reached. Continues by itself at {time} (in {d}). "
                     "Keep this tab open; results so far are below.")
 LABEL_PAUSED_BUSY = "The AI service is busy; trying again at {time}."
+LABEL_PAUSED_OFFLINE = "This computer cannot reach the internet. Your question goes on by itself when it can: next try at {time}."
+OFFLINE_PAUSE = 30                  # seconds until the next try
 LABEL_SPEND = ("No question can be answered now: the AI account has reached its spending limit. Whoever runs this site can raise it "
                "on the AI service's billing page; then ask again.")
 LABEL_AUTH = "Ask is switched off: the AI service refused this site's key. Tell whoever runs this site."
@@ -69,6 +71,7 @@ NOW_QUOTA = {"free": "The free AI allowance is used up for now.",
              "cap": "This site's daily limit on AI use is reached for now.",
              "service": "The AI service's daily limit is used up for now."}
 NOW_BUSY = "The AI service is busy."
+NOW_OFFLINE = "This computer cannot reach the internet."
 NOW_INTERNAL = "Something went wrong."
 AGAIN_LATER = "Type it again later."
 AGAIN_SOON = "Type it again in a few minutes."
@@ -114,6 +117,7 @@ WHY_CAP = "This site's daily limit on AI use will not allow more before this fil
 BUSY_PAUSES = (60, 120, 300)
 WAIT_MINUTE = "Waiting {s} s for the per-minute limit"
 WAIT_BUSY = "The AI service is busy; trying again in {s} s"
+WAIT_OFFLINE = "This computer cannot reach the internet; trying again in {s} s"
 LABEL_NO_INDEX = "Could not prepare this mailbox for questions: its search data is missing."
 MAY_PAUSE = " · may pause when the free allowance runs out"
 MAY_PAUSE_CAP = " · may pause at this site's daily limit on AI use"
@@ -431,7 +435,7 @@ class _Job:
 
     def on_wait(self, seconds: float, why: str) -> None:
         s = max(1, round(seconds))
-        note = (WAIT_MINUTE if why == "minute_limit" else WAIT_BUSY).format(s=s)
+        note = {"minute_limit": WAIT_MINUTE, "offline": WAIT_OFFLINE}.get(why, WAIT_BUSY).format(s=s)
         AskStore.write_state(self.dir, note=note)
         self.noted = True
         self.store.event("wait", seconds=s, why=why)
@@ -467,7 +471,9 @@ class _Job:
             return self.fail("spend", LABEL_SPEND)
         except QuotaExhausted as e:
             return self.pause("quota", e.resume_at, source=getattr(e, "source", None))
-        except ProviderUnavailable:
+        except ProviderUnavailable as e:
+            if e.offline:
+                return self.pause("offline", self.clock() + OFFLINE_PAUSE)
             return self.pause("busy", self.busy_pause())
         except AuthFailed:
             self.requeue()
@@ -640,7 +646,7 @@ class _Job:
             resume = float(e.retry_at or 0) or (self.clock() + 600)      # as pause() reads it
             if first and resume < self.deadline - SAFETY_MARGIN_S:
                 raise           # tried again by itself when the service answers
-            return self.list_change_failed(NOW_BUSY, AGAIN_SOON)
+            return self.list_change_failed(NOW_OFFLINE if e.offline else NOW_BUSY, AGAIN_SOON)
         except AuthFailed:
             self.broke = "auth"
             return self.list_change_failed(LABEL_AUTH)
@@ -2315,7 +2321,7 @@ class _Job:
             label = {"free": LABEL_PAUSED_QUOTA, "cap": LABEL_PAUSED_CAP, "service": LABEL_PAUSED_LIMIT}[cause]
         else:
             cause = None
-            label = LABEL_PAUSED_BUSY
+            label = LABEL_PAUSED_OFFLINE if why == "offline" else LABEL_PAUSED_BUSY
         if self.narrowing:              # nothing is shown below until the list is narrowed
             label = label.replace(KEEP_OPEN_BELOW, " Keep this tab open.")
         self.set_state("paused", label, why=why, cause=cause, resume_at=resume_at, note=None, **self.progress())

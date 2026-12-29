@@ -50,13 +50,19 @@ PORT = _int("PSTV_PORT", 8080)
 
 # Automatic deletion.
 IDLE_MINUTES = _int("PSTV_IDLE_MINUTES", 30)      # deleted this long after the browser tab is closed
-MAX_HOURS = _int("PSTV_MAX_HOURS", 12)            # hard limit, even if the tab stays open
+MAX_HOURS = _int("PSTV_MAX_HOURS", 12)            # hard limit, even if the tab stays open (0 = none: the desktop app,
+                                                  # unless PSTV_MAX_HOURS says otherwise)
+SILENT_HOURS = _int("PSTV_SILENT_HOURS", 24)      # desktop app: a page that is open but asleep keeps its file this long
 UPLOAD_STALL_MINUTES = _int("PSTV_UPLOAD_STALL_MINUTES", 30)  # unfinished upload with no new data: deleted
 
 # Size and capacity.
 MAX_FILE_GB = _float("PSTV_MAX_FILE_GB", 0)       # 0 = no fixed limit, only free disk space
 DISK_RESERVE_GB = _float("PSTV_DISK_RESERVE_GB", 2)
 SPACE_FACTOR = _float("PSTV_SPACE_FACTOR", 2.2)   # file + extracted attachments, text and index
+# A file opened where it lies: only what is read from it takes space. Measured on two real mailboxes: 0.36 and 0.52 of the file.
+# A cached mailbox of Outlook 2013 and later (.ost) is stored packed, so what is read from it can be larger than the file.
+SPACE_FACTOR_IN_PLACE = SPACE_FACTOR - 1 if os.environ.get("PSTV_SPACE_FACTOR") else 0.7
+SPACE_FACTOR_PACKED = max(1.2, SPACE_FACTOR_IN_PLACE)
 MAX_PARALLEL_JOBS = max(1, _int("PSTV_MAX_PARALLEL_JOBS", 2))
 MAX_SESSIONS_PER_BROWSER = _int("PSTV_MAX_SESSIONS_PER_BROWSER", 5)
 MAX_UPLOADS_PER_IP = _int("PSTV_MAX_UPLOADS_PER_IP", 10)  # unfinished uploads from one network address
@@ -84,7 +90,7 @@ SANDBOX_STRICT = {"1": True, "true": True, "yes": True, "on": True, "0": False, 
 # Optional shared access code (for example, an office-wide code). Empty = open to anyone
 # who can reach the server, so protect it with your network or a reverse proxy.
 ACCESS_CODE = os.environ.get("PSTV_ACCESS_CODE", "")
-ACCESS_HOURS = _int("PSTV_ACCESS_HOURS", MAX_HOURS)         # how long an entered code stays valid in a browser
+ACCESS_HOURS = _int("PSTV_ACCESS_HOURS", MAX_HOURS or 12)         # how long an entered code stays valid in a browser
 ACCESS_TRIES_PER_IP = _int("PSTV_ACCESS_TRIES_PER_IP", 20)  # wrong codes allowed per address per 15 minutes
 ACCESS_TRIES_TOTAL = _int("PSTV_ACCESS_TRIES_TOTAL", 200)   # wrong codes allowed from everyone per 15 minutes
 ACCESS_WINDOW_SECONDS = 15 * 60

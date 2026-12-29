@@ -7,11 +7,13 @@ purpose, HTTP status, error codes, token counts, durations and Groq request ids.
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import logging
 import math
 import re
+import socket
 import ssl
 import time
 import urllib.error
@@ -34,6 +36,7 @@ MAX_ERROR_BODY = 64 * 1024          # largest error answer read (in memory only,
 # Seconds between tries when the service is busy or unreachable: growing short waits (each shown in the chat line),
 # so an outage of a minute or so is waited out within the request, never with a long pause.
 BACKOFF = (2, 10, 30, 60)
+OFFLINE_TRIES = 2                   # without internet: this many more tries (a computer just woken up), then the ask pauses
 BUSY_PAUSE = 60                     # then the ask pauses: this long at first (askjob.busy_pause makes it grow)
 MAX_RATE_TRIES = 5                  # per-minute 429s allowed for one call
 ASK_AGAIN = 2.0                     # a request waiting for the minute's room looks again this often
@@ -276,11 +279,11 @@ class GroqProvider:
             # the handshake, an alert from a proxy) is a network blip and is retried like any other.
             if isinstance(e.reason, ssl.SSLCertVerificationError):
                 raise TlsFailed() from None
-            raise _unavailable(type(e.reason).__name__ if e.reason is not None else "URLError") from None
+            raise _unavailable(type(e.reason).__name__ if e.reason is not None else "URLError", _no_connection(e.reason)) from None
         except ssl.SSLCertVerificationError:
             raise TlsFailed() from None
         except (TimeoutError, http.client.HTTPException, OSError) as e:
-            raise _unavailable(type(e).__name__) from None
+            raise _unavailable(type(e).__name__, _no_connection(e)) from None
         except ValueError:
             raise Refused("The AI service address is not valid.") from None
         out = self._result(raw, headers, int((time.monotonic() - started) * 1000), tools=bool(req.tools))
@@ -546,8 +549,20 @@ def _mended_call(raw: str) -> dict | None:
         return None
 
 
-def _unavailable(reason: str) -> ProviderUnavailable:
+_NO_ROUTE = frozenset(getattr(errno, name) for name in (
+    "ENETUNREACH", "ENETDOWN", "EHOSTUNREACH", "EADDRNOTAVAIL", "EPERM", "EACCES",
+    "WSAENETUNREACH", "WSAENETDOWN", "WSAEHOSTUNREACH", "WSAEADDRNOTAVAIL", "WSAEACCES") if hasattr(errno, name))
+
+
+def _no_connection(e: object) -> bool:
+    """Did the request never leave this computer: no address found for the service, no way to it, or not let out? The desktop
+    app is used offline: "the AI service is busy" was said of a computer without internet."""
+    return isinstance(e, socket.gaierror) or isinstance(e, OSError) and e.errno in _NO_ROUTE
+
+
+def _unavailable(reason: str, offline: bool = False) -> ProviderUnavailable:
     error = ProviderUnavailable(retry_at=time.time() + BUSY_PAUSE)
+    error.offline = offline
     error.reason = reason      # an exception type name or "HTTP 503": never text from the service
     return error
 
@@ -634,9 +649,11 @@ def _call(provider: Provider, limiter: Limiter, req: ChatRequest, chars: int, es
             continue
         except ProviderUnavailable as e:
             _log_failure(req, e)
-            if busy_tries >= len(BACKOFF):
-                raise ProviderUnavailable(retry_at=limiter.clock() + BUSY_PAUSE) from None
-            _wait(limiter, BACKOFF[busy_tries], "server_busy", should_stop, on_wait)
+            if busy_tries >= (OFFLINE_TRIES if e.offline else len(BACKOFF)):
+                last = ProviderUnavailable(retry_at=limiter.clock() + BUSY_PAUSE)
+                last.offline = e.offline
+                raise last from None
+            _wait(limiter, BACKOFF[busy_tries], "offline" if e.offline else "server_busy", should_stop, on_wait)
             busy_tries += 1
             continue
         except AuthFailed as e:

@@ -52,11 +52,11 @@ _PEOPLE_FIELDS = ("sender_text", "recipients_text")     # where a word is a name
 SORTS = {
     "newest": "i.date DESC, i.id DESC",
     "oldest": "i.date ASC, i.id ASC",
-    "sender": "lower(i.sender_name) ASC, i.date DESC",
-    "subject": "lower(i.subject) ASC, i.date DESC",
-    "largest": "i.size DESC, i.date DESC",
-    "attachments": "i.att_count DESC, i.date DESC",
-    "conversation": "i.thread_size DESC, i.thread_key, i.date DESC",
+    "sender": "lower(i.sender_name) ASC, i.date DESC, i.id DESC",
+    "subject": "lower(i.subject) ASC, i.date DESC, i.id DESC",
+    "largest": "i.size DESC, i.date DESC, i.id DESC",
+    "attachments": "i.att_count DESC, i.date DESC, i.id DESC",
+    "conversation": "i.thread_size DESC, i.thread_key, i.date DESC, i.id DESC",
 }
 
 UNREAD_TYPES = "('mail','meeting','post','report')"
@@ -520,7 +520,8 @@ def build(params: dict, *, has_index: bool = False, db: sqlite3.Connection | Non
     # Unread: the messages the count beside it counts (facets), so ticking it lists that many (a calendar item or a
     # contact has no unread state a person sets)
     for flag, cond in (("unread", f"i.is_read = 0 AND i.item_type IN {UNREAD_TYPES}"), ("flagged", "i.is_flagged = 1"),
-                       ("important", "i.importance = 2"), ("recovered", "i.provenance = 'orphan'")):
+                       ("important", "i.importance = 2"), ("recovered", "i.provenance = 'orphan'"),
+                       ("damaged", "i.damaged = 1")):
         if params.get(flag) in ("1", 1, True, "true"):
             query.where.append(cond)
     if params.get("direction") in ("sent", "internal", "external"):
@@ -676,7 +677,9 @@ def list_items(db: sqlite3.Connection, params: dict, offset: int = 0, limit: int
                           WHERE fts MATCH ? AND {jwhere} ORDER BY {order} LIMIT ? OFFSET ?"""
                 rows = db.execute(sql, [query.match, *jargs, limit, offset]).fetchall()
             else:
-                sql = f"SELECT {LIST_COLUMNS}, NULL AS snip FROM items i WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?"
+                # which ones first, then what is shown of them: far down a list of 300,000 everything before them was fetched too
+                sql = f"""SELECT {LIST_COLUMNS}, NULL AS snip FROM items i WHERE i.id IN
+                          (SELECT i.id FROM items i WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?) ORDER BY {order}"""
                 rows = db.execute(sql, [*args, limit, offset]).fetchall()
     except sqlite3.OperationalError as exc:
         if "fts5" in str(exc).lower() or "syntax" in str(exc).lower() or "match" in str(exc).lower():

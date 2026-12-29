@@ -7,7 +7,7 @@ name = "pst-viewer"
 dynamic = ["version"]
 description = "Open old Outlook .pst and .ost files in a browser: read, search, filter and download, with nothing kept."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 # Compatible ranges here; packaging/build_bundles.py pins the exact tested versions for the downloads.
 dependencies = [
     "fastapi>=0.110,<1",

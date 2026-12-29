@@ -74,5 +74,20 @@ def inspect(path: str | os.PathLike) -> dict:
             "This old-format file is close to its 2 GB limit, so its end may be damaged. "
             "Some emails might be missing."
         )
+    if wver in (23, 36):
+        # the file says how long it is: a copy or download that was broken off is shorter
+        stated = struct.unpack_from("<Q", hdr, 184)[0]
+        if size < stated < 1 << 50:
+            info["stated_size"] = stated
     info["ok"] = True
     return info
+
+
+def cut_short(info: dict) -> str:
+    """What to say of a file that is shorter than it says itself; "" for a whole one."""
+    size, stated = info.get("size") or 0, info.get("stated_size") or 0
+    if stated <= size:
+        return ""
+    unit, name = (1024 ** 3, "GB") if stated >= 1024 ** 3 else (1024 ** 2, "MB")
+    return (f"Only {size / unit:.1f} of {stated / unit:.1f} {name} of this file are here: it was probably not copied or downloaded "
+            "to the end. Copy it again from where it came from.")

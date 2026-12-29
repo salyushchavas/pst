@@ -78,7 +78,8 @@ CREATE TABLE IF NOT EXISTS items(
     extra_text TEXT NOT NULL DEFAULT '',  -- searchable contact/calendar/task fields
     cal_data TEXT,                        -- JSON: recurrence rule, exceptions, time zone (for .ics)
     dup_key TEXT,
-    quality TEXT
+    quality TEXT,
+    damaged INTEGER NOT NULL DEFAULT 0    -- something of it could not be read whole (its notes say what)
 );
 CREATE INDEX IF NOT EXISTS ix_items_folder_date ON items(folder_id, date);
 CREATE INDEX IF NOT EXISTS ix_items_date ON items(date);

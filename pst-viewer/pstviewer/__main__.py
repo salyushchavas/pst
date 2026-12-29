@@ -190,6 +190,8 @@ def main(argv: list[str] | None = None) -> None:
 
     config.MODE = "server" if server_mode else "local"
     config.LOCAL_FILES = config.MODE == "local" and host in LOOPBACK
+    if config.MODE == "local" and not os.environ.get("PSTV_MAX_HOURS"):
+        config.MAX_HOURS = 0          # a person's own file on their own computer: kept as long as they have it open
     config.BIND_HOST = host
     config.PROXY = proxy
     if args.proxy_ip:
@@ -240,6 +242,7 @@ def main(argv: list[str] | None = None) -> None:
 
     import uvicorn
     from .app import app, last_activity
+    from . import presence
     from .sessions import manager
 
     run = workfolder.start_run(app_dir)
@@ -253,7 +256,9 @@ def main(argv: list[str] | None = None) -> None:
     _say(f"PST Viewer {__version__}  ({'office server' if config.MODE == 'server' else 'on this computer only'})")
     _say(f"  Address:         {url}")
     _say(f"  Temporary files: {run.path}  (deleted when it stops)")
-    _say(f"  Auto-delete:     {config.IDLE_MINUTES} min after the page is closed, {config.MAX_HOURS} h at most")
+    keep = min(config.IDLE_MINUTES, config.EXIT_WHEN_IDLE_MINUTES or config.IDLE_MINUTES) if config.MODE == "local" \
+        else config.IDLE_MINUTES
+    _say(f"  Auto-delete:     {keep} min after the page is closed" + (f", {config.MAX_HOURS} h at most" if config.MAX_HOURS else ""))
     if config.MODE == "server":
         names = sorted(h for h in config.ALLOWED_HOSTS if h not in config.LOOPBACK_NAMES)
         _say(f"  Host names:      {', '.join(names) or '-'}, IP addresses and localhost (more: PSTV_ALLOWED_HOSTS)")
@@ -283,10 +288,18 @@ def main(argv: list[str] | None = None) -> None:
 
     if config.MODE == "local" and config.EXIT_WHEN_IDLE_MINUTES > 0:
         def watch() -> None:
-            # Stop after the last browser tab has been closed for a while (open pages check in every minute).
+            # Stop after the last browser tab has been closed for a while. An open page checks in every minute; one the
+            # browser has put to sleep does not, and is still open (presence.py). Time the computer was asleep does not count.
             limit = config.EXIT_WHEN_IDLE_MINUTES * 60
+            beat, slept = time.time(), float("-inf")
             while not server.should_exit:
                 time.sleep(15)
+                now, before = time.time(), beat
+                beat = now
+                if now - before > 15 + presence.SLEEP_GAP:
+                    slept = time.monotonic()
+                if presence.pages.open() or time.monotonic() - slept < limit:
+                    continue
                 busy = any(s.state in ("uploading", "queued", "processing") for s in list(manager.sessions.values()))
                 if not busy and time.monotonic() - last_activity() > limit:
                     _say("No open pages for a while: stopping and deleting temporary files.")
@@ -301,6 +314,8 @@ def main(argv: list[str] | None = None) -> None:
             threading.Thread(target=_open_when_ready, args=(start_url, port, url), daemon=True).start()
     try:
         server.run()
+    except KeyboardInterrupt:       # Ctrl+C has stopped it already: nothing went wrong
+        pass
     finally:
         manager.shutdown_now()
 

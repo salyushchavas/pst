@@ -284,7 +284,7 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_PORT` | `PORT` (server mode), then 8080 | port to listen on |
 | `PSTV_WORK_DIR` | user's cache folder | the viewer makes its own `pst-viewer-work` folder in it; give it plenty of space |
 | `PSTV_ACCESS_CODE` | none | if set, people must type this code (use 8 or more characters) |
-| `PSTV_ACCESS_HOURS` | `PSTV_MAX_HOURS` | how long an entered code stays valid in a browser |
+| `PSTV_ACCESS_HOURS` | `PSTV_MAX_HOURS`, or 12 | how long an entered code stays valid in a browser |
 | `PSTV_ACCESS_TRIES_PER_IP` | 20 | wrong codes allowed per address in 15 minutes |
 | `PSTV_ACCESS_TRIES_TOTAL` | 200 | wrong codes allowed from everyone together in 15 minutes |
 | `PSTV_ALLOWED_HOSTS` | none | extra host names the site answers to (see above) |
@@ -292,12 +292,13 @@ never delete each other's files, and leftovers of copies that crashed are remove
 | `PSTV_PROXY_IPS` | 127.0.0.1,::1 | addresses or ranges of the reverse proxy (`--proxy-ip`); `*` = any (only if nothing else can reach the port) |
 | `PSTV_CLIENT_IP_HEADER` | none (X-Forwarded-For) | a header that holds the visitor's address, set by the proxy (e.g. `X-Real-IP`) |
 | `PSTV_SECURE_COOKIES` | 0 | 1 forces Secure cookies even if the proxy does not send `X-Forwarded-Proto` |
-| `PSTV_IDLE_MINUTES` | 30 | a file is deleted this long after its browser tab is closed |
-| `PSTV_MAX_HOURS` | 12 | a file is always deleted after this long |
+| `PSTV_IDLE_MINUTES` | 30 | a file is deleted this long after its browser tab is closed. Time the computer was asleep does not count |
+| `PSTV_MAX_HOURS` | 12 on the website, none in the desktop app | a file is always deleted after this long (0 = no such limit) |
+| `PSTV_SILENT_HOURS` | 24 | desktop app: a tab that is still open but has been put to sleep by the browser keeps its file this long |
 | `PSTV_UPLOAD_STALL_MINUTES` | 30 | an unfinished upload that receives nothing for this long is deleted |
 | `PSTV_MAX_FILE_GB` | 0 | the biggest file people may upload; the home page states it and points bigger files to the desktop app. 0 means no fixed limit (only free space limits the size, and no number is shown) |
 | `PSTV_DISK_RESERVE_GB` | 2 | free space always kept on the disk |
-| `PSTV_SPACE_FACTOR` | 2.2 | disk space needed per byte of upload (file plus what is read from it) |
+| `PSTV_SPACE_FACTOR` | 2.2 | disk space needed per byte of upload (file plus what is read from it). The desktop app reads the file where it lies and asks for 0.7 of its size (1.2 for an .ost of Outlook 2013 or later, which is stored packed); if this is set, for 1 less than it says. Reading stops, and says so, when less than half of `PSTV_DISK_RESERVE_GB` is left |
 | `PSTV_CHUNK_MB` | 16 | size of the upload pieces the browser sends |
 | `PSTV_READ_ALONG` | 2 (0 on Windows) | uploads that are read while they come in, at the same time (0 = every file is read after its upload) |
 | `PSTV_MAX_PARALLEL_JOBS` | 2 | files read at the same time; others wait their turn |

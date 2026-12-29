@@ -17,6 +17,13 @@ from typing import Callable
 
 DISK_FULL = "The server ran out of disk space while reading this file. Please try again later or ask IT."
 DISK_FULL_EXPORT = "The server ran out of disk space while preparing this download. Please try again later."
+NO_MEMORY = "The file needed more memory than this server allows."
+# The same on a person's own computer: there is no IT to ask, and they can do something about it.
+DISK_FULL_HERE = ("This computer's disk is full, so this file could not be read to the end. Free some space, then open the file "
+                  "again.")
+DISK_FULL_EXPORT_HERE = "This computer's disk is full, so this download could not be finished. Free some space, then try again."
+NO_MEMORY_HERE = ("This file needed more memory than this computer could give. Close other programs, then open the file again.")
+EXIT_DISK = 28              # how the reader ends when the disk is too full even to say so
 
 # Run (each in its own try/except) when the web server goes away, just before this child stops. The pre-index
 # child registers its docworker pool here, so no document reader is left running on its own.
@@ -170,13 +177,13 @@ def ingest_main(session_dir: str, memory_gb: float, original: str | None = None,
         drop_copy()
         write_json(d / "status.json", {"status": "failed", "message": str(exc)}, attempts=10)
         return
-    except MemoryError:
-        write_json(d / "status.json", {"status": "failed", "reason": "memory",
-                                       "message": "The file needed more memory than this server allows."}, attempts=10)
-        return
     except Exception as exc:
+        if isinstance(exc, MemoryError) and not str(exc).startswith("pypff"):   # libpff says so of a damaged file too
+            write_json(d / "status.json", {"status": "failed", "reason": "memory", "message": NO_MEMORY}, attempts=10)
+            return
         if _disk_full(exc):
-            write_json(d / "status.json", {"status": "failed", "reason": "disk", "message": DISK_FULL}, attempts=10)
+            if not write_json(d / "status.json", {"status": "failed", "reason": "disk", "message": DISK_FULL}, attempts=10):
+                os._exit(EXIT_DISK)
             return
         traceback.print_exc(file=sys.stderr)
         write_json(d / "status.json", {"status": "failed",
@@ -187,7 +194,7 @@ def ingest_main(session_dir: str, memory_gb: float, original: str | None = None,
     write_json(d / "status.json", {"status": "ready", "stats": stats}, attempts=10)
 
 
-def export_main(session_dir: str, export_id: str, fmt: str, params: dict, title: str, memory_gb: float) -> None:
+def export_main(session_dir: str, export_id: str, fmt: str, params: dict, title: str, memory_gb: float, mode: str = "server") -> None:
     _limit_resources(memory_gb)
     d = Path(session_dir)
     out = d / "exports" / f"{export_id}.zip"
@@ -206,7 +213,8 @@ def export_main(session_dir: str, export_id: str, fmt: str, params: dict, title:
             out.unlink(missing_ok=True)
         except OSError:
             pass
-        write_json(state, {"status": "failed", "message": DISK_FULL_EXPORT if _disk_full(exc)
+        full = DISK_FULL_EXPORT if mode == "server" else DISK_FULL_EXPORT_HERE
+        write_json(state, {"status": "failed", "message": full if _disk_full(exc)
                            else "The download could not be prepared."}, attempts=10)
         return
     write_json(state, {"status": "ready", **result}, attempts=10)

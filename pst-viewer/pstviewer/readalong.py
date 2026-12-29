@@ -358,6 +358,10 @@ class Arrived:
     def get_size(self) -> int:
         return self.length
 
+    def again(self) -> Arrived:
+        """The same file once more, with a place of its own to read at."""
+        return Arrived(self.folder, self.length, Path(self.f.name), wait=self.wait, on_wait=self.on_wait)
+
     def close(self) -> None:
         self.f.close()
         self.marks.close()

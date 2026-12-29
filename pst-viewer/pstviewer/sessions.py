@@ -22,7 +22,8 @@ from typing import Callable, Protocol
 
 from . import (askjob, askrules, askstore, config, docsahead, indexdb, llm, memory, preindex, ratelimit, readalong, textutil, worker, workfolder,
                workspace)
-from .worker import DISK_FULL, export_main, ingest_main, read_json, write_json
+from .presence import SLEEP_GAP, pages
+from .worker import DISK_FULL, DISK_FULL_HERE, EXIT_DISK, NO_MEMORY_HERE, export_main, ingest_main, read_json, write_json
 
 log = logging.getLogger("pstviewer.sessions")
 _ID = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
@@ -39,6 +40,7 @@ DRAINING = ("The viewer is about to be restarted for maintenance, so it is not t
             "Please try again in a few minutes.")
 
 
+NO_LIMIT = 10 * 365 * 24 * 3600  # seconds: longer than any viewer runs
 SIZE_STEP = 256 * 1024 * 1024   # website space checks round file sizes up to this step
 
 
@@ -308,6 +310,8 @@ class Session:
     ask_proc: ProcLike | None = None  # the AI child, when it is answering one of this file's questions
     ask_running: str | None = None
     ask_started: float = 0.0
+    packed: bool = False              # its content is stored packed (.ost of Outlook 2013 and later)
+    slept: float = 0.0                # how long the computer was asleep since the file was opened: it does not count
     asks: dict[str, AskInfo] = field(default_factory=dict)
 
     @property
@@ -329,20 +333,39 @@ class Session:
 
     @property
     def space_factor(self) -> float:
-        return config.SPACE_FACTOR - 1 if self.in_place else config.SPACE_FACTOR
+        if not self.in_place:
+            return config.SPACE_FACTOR
+        return config.SPACE_FACTOR_PACKED if self.packed else config.SPACE_FACTOR_IN_PLACE
 
     @property
     def db_path(self) -> Path:
         return self.dir / "mail.db"
 
+    def hard_end(self) -> float:
+        return self.created + self.slept + (config.MAX_HOURS * 3600 if config.MAX_HOURS > 0 else NO_LIMIT)
+
     def expires_at(self) -> float:
-        hard = self.created + config.MAX_HOURS * 3600
+        hard = self.hard_end()
         if self.state == "uploading":
             # an upload that stops sending data is removed, whatever else the browser does
             return min(self.last_progress + config.UPLOAD_STALL_MINUTES * 60, hard)
         if self.state in ("queued", "processing"):
             return hard
-        return min(self.last_seen + config.IDLE_MINUTES * 60, hard)
+        idle = config.IDLE_MINUTES * 60
+        if pages.open():                    # the desktop app: a page is open, though the browser may have put it to sleep
+            idle = max(idle, config.SILENT_HOURS * 3600)
+        return min(self.last_seen + idle, hard)
+
+    def shift(self, gap: float, now: float) -> None:
+        """The computer was asleep for `gap` seconds: nothing that is measured in time counts them."""
+        self.slept += gap
+        for name in ("last_seen", "last_progress", "started", "progress_at", "index_started", "index_progress_at", "index_stopping",
+                     "ask_started"):
+            t = getattr(self, name)
+            if t:
+                setattr(self, name, min(now, t + gap))
+        for e in self.exports.values():
+            e["created"] = min(now, e["created"] + gap)
 
 
 class Manager:
@@ -355,6 +378,7 @@ class Manager:
         self.run: workfolder.Run | None = None
         self.app_dir: Path | None = None
         self._last_watch = 0.0
+        self._beat = time.time()                 # when the scheduler or the janitor last had a turn (_awake)
         # Ask. Up to _ai_slots() AI children at once on the whole server, at most one per browser (its questions
         # are answered one after another); the queue and the running entries change under self.lock.
         self.ai_queue: list[AiEntry] = []
@@ -397,6 +421,7 @@ class Manager:
             except OSError:
                 pass
         self.ai_broken = None
+        self._beat = time.time()
         self._stop.clear()
         self._threads = []
         for target, name in ((self._scheduler, "pstv-scheduler"), (self._janitor, "pstv-janitor")):
@@ -599,14 +624,17 @@ class Manager:
                 if s.owner == owner and s.original == p and s.state != "failed":
                     return s
             self._check_limits(owner, client, upload=False)
-            ok, why, status, code = self.capacity_for(length, config.SPACE_FACTOR - 1)
+            packed = info.get("version") == 36
+            ok, why, status, code = self.capacity_for(
+                length, config.SPACE_FACTOR_PACKED if packed else config.SPACE_FACTOR_IN_PLACE)
             if not ok:
                 raise SessionError(why, status, code)
             sid = secrets.token_urlsafe(24)
             d = self.root / sid
             d.mkdir(mode=0o700)
             (d / "exports").mkdir(mode=0o700)
-            s = Session(id=sid, owner=owner, filename=p.name[:255], length=length, dir=d, original=p, client=client)
+            s = Session(id=sid, owner=owner, filename=p.name[:255], length=length, dir=d, original=p, client=client,
+                        packed=packed)
             s.offset = length
             (d / "triage.json").write_text(json.dumps(info))
             self.sessions[sid] = s
@@ -718,13 +746,14 @@ class Manager:
     def _scheduler(self) -> None:
         while not self._stop.wait(0.5):
             try:
+                self._awake()
                 self._tick()
             except Exception:
                 log.exception("scheduler error")
 
     def _exit_message(self, code: int | None) -> str:
-        if self.free_bytes() < config.DISK_RESERVE_GB * config.GB:
-            return DISK_FULL
+        if code == EXIT_DISK or self.free_bytes() < config.DISK_RESERVE_GB * config.GB:
+            return DISK_FULL if config.MODE == "server" else DISK_FULL_HERE
         if code is not None and code < 0:
             return ("Reading stopped unexpectedly: the reading program was stopped, or the computer ran out of "
                     "memory. Please try again. If it happens again, the file may be too large for this computer.")
@@ -743,7 +772,10 @@ class Manager:
             s.state = "queued"
             self.queue.append(s.id)
         else:
-            self._failed(s, st.get("message") or self._exit_message(code), f"reader exit code {code}")
+            told = st.get("message")
+            if config.MODE != "server":     # the reader does not know whose computer it runs on
+                told = {"disk": DISK_FULL_HERE, "memory": NO_MEMORY_HERE}.get(st.get("reason"), told)
+            self._failed(s, told or self._exit_message(code), f"reader exit code {code}")
 
     def _read(self, s: Session) -> None:
         """The mailbox is read whole."""
@@ -827,10 +859,15 @@ class Manager:
     def _watch(self, s: Session, now: float) -> None:
         """Stop a reader that takes far too long or stops making progress, so one bad file cannot hold
         a reading slot for hours."""
+        if self.free_bytes() < config.DISK_RESERVE_GB * config.GB / 2:
+            # stopped in time: a disk filled to the last byte stops everything else that runs there
+            self._stop_job(s, DISK_FULL if config.MODE == "server" else DISK_FULL_HERE, "disk space")
+            return
         limit = config.job_seconds(s.length)
         if now - (s.started or now) > limit:
             self._stop_job(s, f"Reading this file took longer than {limit // 60} minutes, so it was stopped. "
-                              "The file may be damaged, or too large for this server.", "time limit")
+                              "The file may be damaged, or too large for this "
+                              f"{'server' if config.MODE == 'server' else 'computer'}.", "time limit")
             return
         if config.STALL_MINUTES <= 0:
             return
@@ -861,6 +898,18 @@ class Manager:
             "status": "failed", "message": f"Preparing this download took longer than {limit // 60} minutes, "
                                            "so it was stopped. Try a smaller selection."}, attempts=10)
         log.info("session %s export stopped (time limit)", s.id[:6])
+
+    def _awake(self) -> None:
+        """Called every half second, and before anything is thrown away for its age. When the last call is long ago the computer
+        was asleep (a closed laptop): nobody could look at a file, and nothing could be read."""
+        with self.lock:
+            now = time.time()
+            gap, self._beat = now - self._beat, now
+            if gap > SLEEP_GAP:
+                for s in self.sessions.values():
+                    s.shift(gap, now)
+                pages.slept(gap)
+                log.info("the computer was asleep for %d seconds", gap)
 
     def _tick(self) -> None:
         now = time.time()
@@ -937,10 +986,11 @@ class Manager:
             free = self.available_bytes()
             used = sum(f.stat().st_size for f in s.dir.rglob("*") if f.is_file())
             if free < used:
-                raise SessionError("There is not enough free space on the server to prepare this download.", 507)
+                raise SessionError("There is not enough free space on "
+                                   f"{'the server' if config.MODE == 'server' else 'this computer'} to prepare this download.", 507)
             eid = secrets.token_urlsafe(12)
             p = _ctx.Process(target=export_main,
-                             args=(str(s.dir), eid, fmt, params, _title(s.filename), config.WORKER_MEMORY_GB),
+                             args=(str(s.dir), eid, fmt, params, _title(s.filename), config.WORKER_MEMORY_GB, config.MODE),
                              name=f"pstv-export-{eid[:6]}", daemon=True)
             s.exports[eid] = {"proc": p, "format": fmt, "created": time.time()}
             p.start()
@@ -1262,7 +1312,7 @@ class Manager:
 
     @staticmethod
     def _hard_end(s: Session) -> float:
-        return s.created + config.MAX_HOURS * 3600
+        return s.hard_end()
 
     def _deadline(self, s: Session) -> float:
         """An AI child must be finished by then (the hard expiry minus 2 minutes)."""
@@ -1987,6 +2037,7 @@ class Manager:
     def _janitor(self) -> None:
         while not self._stop.wait(20):
             try:
+                self._awake()
                 self._sweep()
             except Exception:
                 log.exception("janitor error")

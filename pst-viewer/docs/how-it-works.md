@@ -78,6 +78,9 @@ way: it is the same web process on the person's own computer, with the same chil
 3. **Extract.** A child process (`worker.py` → `extract.py`) reads every item with pypff into a new SQLite file,
    `mail.db`. `mapi.py` decodes Outlook's MAPI properties: categories, meeting places, contact fields and others.
    `htmlsafe.py` makes email HTML safe to show. Errors on single items are recorded, never fatal.
+   `blockcheck.py` compares what each email is made of with the checksums Outlook wrote beside it (libpff does not): an email or
+   attached file that is damaged in the file says so, the page says how many there are and lists them, and Ask is told. Checked for
+   the Unicode format of Outlook 2003 and later; an old ANSI file and an .ost of Outlook 2013 or later are read without this check.
 4. **View.** The viewer is usable as soon as `mail.db` is ready. Nothing here uses AI.
 5. **Pre-index** (started as soon as `mail.db` is ready, while the person looks at the mailbox; with
    `PSTV_PREINDEX_EARLY=0` or an Ask access code, when Ask is first opened). Another child (`preindex.py`) builds `index/index.db`. It holds:
@@ -90,8 +93,11 @@ way: it is the same web process on the person's own computer, with the same chil
 
    No AI is used for any of it.
 6. **Ask.** Each question runs in its own child process (section 7).
-7. **Cleanup.** A session is deleted 30 minutes after its browser tab closes and after 12 hours at most
-   (`PSTV_IDLE_MINUTES`, `PSTV_MAX_HOURS`). Everything below goes with it.
+7. **Cleanup.** On the website a session is deleted 30 minutes after its browser tab closes and after 12 hours at most
+   (`PSTV_IDLE_MINUTES`, `PSTV_MAX_HOURS`). The desktop app keeps a file as long as a page of it is open, and stops 10 minutes after
+   the last one was closed (`PSTV_EXIT_WHEN_IDLE_MINUTES`). A page says goodbye when it is closed; one that is only silent was put
+   to sleep by the browser and is still open (`presence.py`). Time the computer was asleep counts nowhere (`Manager._awake`).
+   Everything below goes with the session.
 
 ### The session folder
 

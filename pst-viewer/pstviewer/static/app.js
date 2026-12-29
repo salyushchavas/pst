@@ -208,6 +208,7 @@
     if (App.stopped) throw new ApiError(App.stopped, 401, "start_again");
     const opts = { method, headers: {}, credentials: "same-origin", cache: "no-store" };
     if (method !== "GET" && method !== "HEAD") opts.headers["X-PSTV"] = "1";
+    if (App.page) opts.headers["X-PSTV-Page"] = App.page;
     if (body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
@@ -320,7 +321,9 @@
   }
 
   // ================================================================ app state & routing
-  const App = { cfg: null, cleanup: null };
+  const App = { cfg: null, cleanup: null, page: "" };
+  // The desktop app stops a few minutes after its last page was closed: that is all the time there is then.
+  const keepMinutes = () => (App.cfg.exit_minutes > 0 ? Math.min(App.cfg.exit_minutes, App.cfg.idle_minutes) : App.cfg.idle_minutes);
 
   function parseHash() {
     const raw = location.hash.slice(1) || "/";
@@ -700,7 +703,7 @@
         ? (cfg.exit_minutes > 0 && cfg.exit_minutes < cfg.idle_minutes
           ? `What the viewer reads is kept only while you use it. About ${cfg.exit_minutes} minutes after you close this page the viewer stops by itself and deletes it. Your file itself is never changed.`
           : `What the viewer reads is kept only while you use it, and deleted ${cfg.idle_minutes} minutes after you close this page, or when the viewer stops. Your file itself is never changed.`)
-        : `Your file is deleted automatically ${cfg.idle_minutes} minutes after you close this page, and always within ${cfg.max_hours} hours. You can remove it yourself at any time.`;
+        : `Your file is deleted automatically ${cfg.idle_minutes} minutes after you close this page, and always within ${cfg.max_hours || 12} hours. You can remove it yourself at any time.`;
       setView(h("div", { class: "home" },
         h("h1", null, "Open an old Outlook file"),
         h("p", { class: "lead" }, "Read emails, calendar, contacts and attachments from a .pst or .ost file, without Outlook. Search, filter and sort everything, or download a readable copy."),
@@ -971,8 +974,8 @@
         if (st2.file && st2.file.password_protected) bits.push("password not needed");
         if (s.in_place) bits.push("read where it is, no copy made");
         status.textContent = bits.join(" · ");
-        status.append(h("br"), h("span", { class: "small" },
-          `${Removal.local() ? "Cleared" : "Erased from the server"} automatically at ${clockTime(s.expires_at)} unless you keep looking at it.`));
+        status.append(h("br"), h("span", { class: "small" }, Removal.local() ? "Stays open here until you close it, or close this page."
+          : `Erased from the server automatically at ${clockTime(s.expires_at)} unless you keep looking at it.`));
         actions.append(h("a", { class: "btn primary", href: `#/f/${s.id}`, dataset: k("open"), "aria-label": `Open “${name}”` }, "Open"), del());
       } else if (st === "failed") {
         progress.hidden = true;
@@ -1020,9 +1023,9 @@
   const FOLDER_ICONS = { root: "layers", inbox: "inbox", sent: "send", deleted: "trash", calendar: "calendar", contacts: "person", tasks: "task", notes: "note", journal: "note", recovered: "layers", outbox: "send", drafts: "note", search: "search" };
   const ITEM_ICONS = { appointment: "calendar", meeting: "calendar", contact: "person", distlist: "person", task: "task", note: "note", journal: "note" };
   const FILTER_KEYS = ["sender", "domain", "year", "month", "after", "before", "has_att", "att_kind", "unread", "flagged",
-    "important", "recovered", "direction", "tag", "topic", "category", "hide_dups"];
+    "important", "recovered", "damaged", "direction", "tag", "topic", "category", "hide_dups"];
   const PARAM_KEYS = ["q", "folder", "type", "sender", "domain", "year", "month", "after", "before", "has_att", "att_kind",
-    "unread", "flagged", "important", "recovered", "direction", "tag", "topic", "category", "hide_dups", "thread", "sort"];
+    "unread", "flagged", "important", "recovered", "damaged", "direction", "tag", "topic", "category", "hide_dups", "thread", "sort"];
   /** The browser's time zone, sent with every list, count and copy so dates are the user's own days (an email sent
    *  at 9 PM on May 31 in New York is May 31, as the list shows it): its name, so daylight saving is read for each
    *  date, and its offset now (minutes east of UTC), for a server with no zone data. Never in the address. */
@@ -1111,7 +1114,7 @@
       if (!this.sid) return;
       try {
         const r = await api(`/api/sessions/${this.sid}/ping`, { method: "POST" });
-        if (this.el.expiry) this.el.expiry.textContent = `Auto-delete: ${App.cfg.idle_minutes} min after you close this page`;
+        if (this.el.expiry) this.el.expiry.textContent = `Auto-delete: ${keepMinutes()} min after you close this page`;
         return r;
       } catch (e) {
         if (e.status === 404) this.gone();
@@ -1153,8 +1156,8 @@
         this.partial = false;
         this.timers.forEach(clearInterval);
         this.timers = [setInterval(() => this.ping(), 60000)];
-        this.el.banner.hidden = true;
         toast("The whole file has been read.");
+        this.damageBanner();
         this.el.title.lastChild.textContent = this.subtitle();
         await Promise.all([this.loadFolders(), this.reload(true)]);
       } else if (s.state === "failed") {
@@ -1165,6 +1168,20 @@
       } else {
         this.fillBanner();
       }
+    },
+
+    /** What of the file could not be read is said where the emails are, not only in the overview. */
+    damageBanner() {
+      const st = (this.s && this.s.stats) || {}, lost = st.unreadable || 0, part = st.damaged || 0, b = this.el.banner;
+      const short = st.file && st.file.stated_size > st.file.size;
+      b.hidden = !(lost || part) || this.damageSeen === this.sid;
+      if (b.hidden) return;
+      b.className = "banner warn";
+      b.replaceChildren(h("span", null, short ? `Only ${size(st.file.size)} of ${size(st.file.stated_size)} of this file are here: it was not copied to the end. ` : "This file is damaged. ",
+        lost ? `${plural(lost, "item")} could not be read at all. ` : "",
+        part ? `${plural(part, "item")} ${part === 1 ? "is" : "are"} shown but may have missing or wrong parts.` : ""),
+        part ? h("button", { class: "btn small", type: "button", onclick: () => { this.params = { damaged: "1" }; this.changed(); } }, "Show them") : null,
+        h("button", { class: "btn small ghost", type: "button", onclick: () => { this.damageSeen = this.sid; b.hidden = true; } }, "Close"));
     },
 
     fillBanner() {
@@ -1227,7 +1244,7 @@
           h("button", { class: "btn ghost icon-only", type: "button", title: "Help", "aria-label": "Help", onclick: () => Help.open() },
             icon("help"), h("span", { class: "lbl-short", "aria-hidden": "true" }, "Help"))));
       el.banner = h("div", { class: "banner info", hidden: !this.partial });
-      if (this.partial) this.fillBanner();
+      if (this.partial) this.fillBanner(); else this.damageBanner();
 
       el.sideTabs = h("div", { class: "side-tabs", role: "tablist", "aria-label": "Folders or filters" });
       el.sideBody = h("div", { class: "side-body", role: "tabpanel" });
@@ -1769,6 +1786,7 @@
       if (p.flagged) chip("Flagged", ["flagged"]);
       if (p.important) chip("Important", ["important"]);
       if (p.recovered) chip("Recovered items", ["recovered"]);
+      if (p.damaged) chip("Damaged items", ["damaged"]);
       if (p.hide_dups) chip("Duplicates hidden", ["hide_dups"]);
       if (p.direction) chip(DIRECTION_LABELS[p.direction] || p.direction, ["direction"]);
       if (p.tag) chip(TAG_LABELS[p.tag] || p.tag, ["tag"]);
@@ -2310,6 +2328,7 @@
         add("Items read and shown", num(st.read));
         if (st.skipped) add("Outlook system items left out", num(st.skipped));
         if (st.unreadable) add("Damaged items that could not be read", num(st.unreadable));
+        if (st.damaged) add("Items shown with damaged parts", num(st.damaged));
         if (st.recovered_items) add("Deleted items recovered", num(st.recovered_items));
         if (st.duplicates) add("Duplicate copies", num(st.duplicates));
       } else {
@@ -4645,7 +4664,7 @@
       el.error = h("p", { class: "small chat-error", role: "alert" });
       el.keepX = h("button", { class: "chat-link", type: "button", onclick: () => { this.keepSeen(true); this.renderDock(); this.el.input.focus(); } }, "Got it");
       el.keep = h("p", { class: "chat-keep small", hidden: true }, icon("info"),
-        h("span", null, `Keep this tab open and the computer awake. If it is closed for ${App.cfg.idle_minutes} minutes, the file and its answers are deleted. `, el.keepX));
+        h("span", null, `${Removal.local() ? "Keep this tab open." : "Keep this tab open and the computer awake."} If it is closed for ${keepMinutes()} minutes, the file and its answers are deleted. `, el.keepX));
       // the day's AI allowance, shared by everyone on the site: a quiet bar, explained on hover or tap
       el.usageFill = h("i");
       el.usageTrack = h("span", { class: "chat-usage-track", "aria-hidden": "true" }, el.usageFill);
@@ -6468,7 +6487,7 @@
             h("li", null, "To keep one email, open it and choose “Save email” or “Print / PDF”. Each attachment has its own download button, and “Download all” saves them together in one .zip file.")),
           h("h3", null, "What happens to my file?"),
           h("ul", null,
-            h("li", null, `It is kept only while you use it, and deleted automatically ${App.cfg.idle_minutes} minutes after you close the page (always within ${App.cfg.max_hours} hours).`),
+            h("li", null, `It is kept only while you use it, and deleted automatically ${keepMinutes()} minutes after you close the page${App.cfg.max_hours ? ` (always within ${App.cfg.max_hours} hours)` : ""}.`),
             h("li", null, Removal.local()
               ? "“Close file” clears what the viewer read at once. Your file itself is never changed."
               : "“Remove file” erases your uploaded copy from the server at once. Nothing is ever deleted from your own file."),
@@ -6486,11 +6505,28 @@
   };
 
   // ================================================================ start
+  // Desktop app: a tab the browser has put to sleep says nothing for hours and is still open, so the app only takes a page as
+  // closed when the page says so itself. The name stays with the tab, also when the browser reloads it on waking it up.
+  function sayGoodbye() {
+    let id = "";
+    try { id = sessionStorage.getItem("pstv-page") || ""; } catch (e) { /* storage blocked */ }
+    if (!id) id = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
+    try { sessionStorage.setItem("pstv-page", id); } catch (e) { /* storage blocked */ }
+    App.page = id;
+    const hello = () => api("/api/config").catch(() => {});
+    window.addEventListener("pagehide", () => {
+      fetch("/api/bye", { method: "POST", keepalive: true, headers: { "X-PSTV": "1", "X-PSTV-Page": id } }).catch(() => {});
+    });
+    window.addEventListener("pageshow", (e) => { if (e.persisted) hello(); });
+    hello();
+  }
+
   async function start() {
     $("#help-btn").addEventListener("click", () => Help.open());
     try {
       App.cfg = await api("/api/config");
       Resume.sweep(App.cfg.max_hours);
+      if (App.cfg.mode === "local") sayGoodbye();
     } catch (e) {
       if (App.stopped) return;
       setView(h("div", { class: "gate" }, h("h1", null, "The viewer is not reachable"), h("p", { class: "muted" }, e.message)));

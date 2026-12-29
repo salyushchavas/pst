@@ -31,6 +31,7 @@ from typing import Callable, Iterable
 
 from . import askbrief, askchat, asklist, askwork, claims, classify, closest, config, docrows, documents, doctext, evidence, funnel, indexdb, llm, mails, prompts, rowfind, search, sheetdates, textutil, units, values
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
+from .blockcheck import FILE_DAMAGED
 from .files import _EXTS as _FILE_EXTS
 from .llm import estimate_tokens
 from .mask import Masker
@@ -1151,9 +1152,9 @@ def _in_part(status, pages_read, pages_total) -> str:
 
 
 def _short_copy(note) -> bool:
-    """Did the mailbox give less than the file's size (extract: "Only 300,000 of 1,000,000 bytes …")? Its stored
-    copy, and the text read from it, may be incomplete."""
-    return isinstance(note, str) and note.startswith("Only ") and " bytes of this file" in note
+    """Did the mailbox give less than the file's size (extract: "Only 300,000 of 1,000,000 bytes …"), or is what it gave not what
+    was written (its checksums do not match)? Its stored copy, and the text read from it, may be incomplete."""
+    return isinstance(note, str) and (note.startswith("Only ") and " bytes of this file" in note or FILE_DAMAGED in note)
 
 
 SHORT_COPY = "incomplete: the mailbox held only part of this file"
@@ -3859,6 +3860,11 @@ class Mailbox:
 
     def _showed(self, ids: list[int]) -> None:
         """Emails whose own text a RESULT shows: read again only by asking for what is still to come."""
+        broken = [i for (i,) in self.conn.execute(
+            "SELECT id FROM items WHERE damaged = 1 AND id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(ids),))]
+        if broken:
+            self.app.append(f"Damaged inside the mailbox file: {_ids(broken)}. Words, details or files of {'it' if len(broken) == 1 else 'them'} may be "
+                            "missing or wrong: say so where the answer rests on it.")
         self.opened += [i for i in ids if i not in self.opened]
         self.texts += [i for i in ids if i not in self.texts]
 

@@ -2138,3 +2138,30 @@ Whether the AI then lists them right is not measured.
 
 **Two questions with the real AI on this mailbox** ($0.05) were ended by the limit of the test, so neither counts as an answer. The first (somebody's rate, since when, vendor, client) had all four right in its last draft and one wrong
 sentence beside them: a company that only got the paperwork, called an earlier vendor. The second (what is owed to one firm) had both open invoices before it.
+
+## The desktop app without internet (29 December)
+
+The Mac download was used with its internet cut: whole mailboxes, a file of 110 GB, damaged files, accidents. Found by this, and mended:
+
+| What happened | Before | Now |
+|---|---|---|
+| A part of the file is damaged | an attached file came out with 0 bytes, others and a text with wrong content, and nobody was told | each one says so, the page counts and lists them. Of 5 damaged copies every email that differed from the sound one was marked (118 of 118; 3 more were marked that did not differ in what was compared). No false alarm in 426,224 blocks of a sound mailbox. 1.6 of 93 seconds |
+| The laptop sleeps longer than the idle time | the open file was deleted when it woke up | kept, and reading goes on |
+| The browser puts the tab to sleep | the app stopped after 10 minutes and deleted the file | stays; a tab that is closed still ends it |
+| The file is open for more than 12 hours | deleted | no limit on one's own computer |
+| A file of 110 GB | refused unless 132 GB were free | 77 GB (two real mailboxes took 0.36 and 0.52 of their size) |
+| The disk fills up | "Reading stopped unexpectedly. The file may be damaged." | says that the disk is full, and stops before it is |
+| The USB drive is pulled out | "ready" with 2,675 of 6,261 emails | says that the drive is gone |
+| A question without internet | "The AI service is busy" | says that there is no internet, and goes on when there is |
+| Some badly damaged files | "needed more memory" | "may be damaged" |
+| Far down a list of 300,000 emails | 2.9 s | 0.9 s, the same lists |
+
+400 copies damaged at random: no crash and nothing stuck. 300,000 made-up emails: the last step of reading takes 19 s, searches and filters 0.01 to 1.5 s.
+
+A copy or download that was broken off now says how much of it is here, and to copy it again.
+
+With the download built from this: the file of 110 GB in 125 s (307 MB of memory), two such files at once in 177 s (463 MB), a copy of a whole mailbox of 3 GB as web pages (26,192 files) in 39 s. The Intel version for the
+Mac starts and reads. Ask has 300,000 emails ready after 375 s. The very first start takes 15 to 25 s: macOS checks each program file once; the window says so.
+
+**Not known:** Windows. Nothing of this was run on it. Also a real mailbox of more than 3 GB of content (the file of 110 GB held 3 GB, spread out).
+
