@@ -190,7 +190,8 @@ def test_second_launch_opens_the_running_copy(tmp_path):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     p = subprocess.Popen([sys.executable, "-m", "pstviewer", "--no-browser", "--port", str(port)], cwd=ROOT, env=env,
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
     try:
         link = None
         deadline = time.time() + 30
@@ -219,7 +220,8 @@ def test_second_launch_opens_the_running_copy(tmp_path):
         for f in tmp_path.rglob("*") if os.name != "nt" else ():        # (on Windows the folder of the user is)
             assert f.stat().st_mode & 0o077 == 0, f
     finally:
-        p.send_signal(signal.SIGTERM)
+        # asked to stop: on Windows SIGTERM is no question, it ends the program on the spot
+        p.send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
         p.wait(timeout=20)
     assert [x.name for x in (tmp_path / workfolder.APP_FOLDER).iterdir()] == [workfolder.MARKER]
 

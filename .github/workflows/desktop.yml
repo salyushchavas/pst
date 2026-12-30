@@ -94,7 +94,9 @@ jobs:
         if: always()
         run: |
           say() { printf '::%s title=%s::%s\n' "$1" "$2" "$(tail -c 3800 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"; }
+          set +e +o pipefail      # nothing to tell is no failure
           f=again.txt; test -e $f || f=out.txt
+          grep -E "^(FAILED|ERROR)" out.txt | cut -c1-190 | say notice "Failed at first ${{ matrix.part }}"
           grep -hE "[0-9]+ (passed|failed)|^[0-9.]+s (call|setup)" out.txt $f | sort -u | say notice "Result ${{ matrix.part }}"
           grep -E "^(FAILED|ERROR)" $f | cut -c1-190 > bad.txt || true
           head -n 20 bad.txt | say notice "Failed ${{ matrix.part }} a"

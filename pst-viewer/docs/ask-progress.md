@@ -2204,4 +2204,6 @@ was in the tests themselves.
 
 **32 known tricks of hostile emails** (scripts, forms, hidden pictures, links that run something) in three wordings each: none gets through the cleaning in a browser of today.
 
-**Not known:** the program for Windows from start to end until its run on GitHub is green; a file with truly 100 GB of emails; the 1997-2002 format and the .ost of 2013 with such a list (tested with made-up blocks only).
+**The finished downloads on GitHub's machines** (Windows Server 2022 and the newest, a Mac with Intel, Linux): each passed every step, from unpacking to what a killed program leaves behind; on Windows also a mailbox that Outlook holds open.
+
+**Not known:** a real office PC with its virus scanner and the warning Windows shows for a program without a paid signature; a file with truly 100 GB of emails; the 1997-2002 format and the .ost of 2013 with such a list (tested with made-up blocks only).
