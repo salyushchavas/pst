@@ -3,6 +3,7 @@ helpers now and the Python sandbox later. Every case is made up."""
 
 from __future__ import annotations
 
+import sys
 import time
 
 import pytest
@@ -139,6 +140,7 @@ def _slow_search(seconds: float) -> tuple[float, str]:
     return time.monotonic() - t, clock.mode
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such alarm")
 def test_a_clock_stops_a_running_search_on_the_main_thread():
     import signal
     before = signal.getsignal(signal.SIGALRM)

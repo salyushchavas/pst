@@ -1,6 +1,6 @@
 """Try a finished download the way a person uses it, on the system it is made for: Windows, Mac or Linux.
 
-    python packaging/try_download.py dist/downloads/PST-Viewer-1.0-Windows.zip mailbox.pst --items 409
+    python packaging/try_download.py dist/downloads/PST-Viewer-1.0-Windows.zip mailbox.pst --items 766
 
 It unpacks the download into a folder with spaces and letters that are not English, starts it with its own starter, opens the
 mailbox, reads, searches and saves emails, does what goes wrong in an office (a file that is no mailbox, one Outlook has
@@ -16,6 +16,7 @@ import http.cookiejar
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -71,8 +72,9 @@ class App:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("PSTV_", "PYTHON")) and k != "GROQ_API_KEY"}
         env["PSTV_WORK_DIR"] = str(work)
         starter = next(p for p in folder.iterdir() if p.name.lower().startswith("start"))
-        self.cmd = (["cmd", "/c", str(starter)] if WINDOWS else ["/bin/bash", str(starter)]) \
-            + ["--no-browser", "--port", str(self.port)]
+        # on Windows in the words a double click uses: the whole line once more in quotes
+        self.cmd = f'cmd.exe /d /s /c ""{starter}" --no-browser --port {self.port}"' if WINDOWS \
+            else ["/bin/bash", str(starter), "--no-browser", "--port", str(self.port)]
         self.env = env
         began = time.time()
         self.p = self.start(self.logfile)
@@ -191,9 +193,10 @@ def export(app: App, sid: str, kind: str) -> bytes:
     eid, end = e.get("id") or e.get("eid"), time.time() + 180
     while eid and time.time() < end:
         s = app.call(f"/api/sessions/{sid}/exports/{eid}")
-        if s.get("state") in ("ready", "done", "failed") or s.get("http"):
+        if s.get("status") in ("ready", "failed") or s.get("http"):
             break
         time.sleep(0.2)
+    check(f"saving as {kind} does not take minutes", eid and time.time() < end)
     return app.call(f"/api/sessions/{sid}/exports/{eid}/download", raw=True) if eid else b""
 
 
@@ -222,6 +225,15 @@ def main() -> int:
     return 1 if failed else 0
 
 
+def knows_the_clock(folder: Path, env: dict) -> bool:
+    """Does the download know by itself when it is summer in New York? Windows has no such table to lend it."""
+    arm = platform.machine().lower() in ("arm64", "aarch64")
+    python = next(p for p in folder.glob("**/python/python.exe" if WINDOWS else "**/python/bin/python3") if ("arm64" in str(p.relative_to(folder))) == arm)
+    ask = "import datetime as d, zoneinfo as z; z.reset_tzpath(to=[]); print(d.datetime(2024,7,1,tzinfo=z.ZoneInfo('America/New_York')).utcoffset())"
+    r = subprocess.run([long_path(python) if WINDOWS else str(python), "-I", "-c", ask], capture_output=True, text=True, env=env, timeout=120)
+    return r.stdout.strip() == "-1 day, 20:00:00" or print(r.stdout, r.stderr[-300:])
+
+
 def try_it(args, folder: Path, home: Path) -> None:
     box = home / "Größe – Archiv 2024.pst"
     shutil.copyfile(args.mailbox, box)
@@ -231,6 +243,7 @@ def try_it(args, folder: Path, home: Path) -> None:
 
     app = App(folder, work, home / "log.txt")
     check("it starts from a folder with other letters", True, f"{app.took} s")
+    check("it knows summer time by itself", knows_the_clock(folder, app.env))
     check("its page is there", b"<title" in app.call("/", raw=True).lower())
 
     s = app.open(box)

@@ -30,7 +30,7 @@ class CannotTell(Exception):
     """The file's own tables cannot be followed here."""
 
 
-def _checksum(data: bytes) -> int:
+def checksum(data: bytes) -> int:
     return zlib.crc32(data, 0xFFFFFFFF) ^ 0xFFFFFFFF
 
 
@@ -68,7 +68,7 @@ class Blocks:
         if len(p) < PAGE:
             raise CannotTell("a page outside the file")
         n, size, level = p[488], p[490], p[491]
-        if size < 24 or n * size > 488 or level > 8 or _checksum(p[:496]) != struct.unpack_from("<I", p, 500)[0]:
+        if size < 24 or n * size > 488 or level > 8 or checksum(p[:496]) != struct.unpack_from("<I", p, 500)[0]:
             raise CannotTell("a damaged page")
         rows = [_ENTRY.unpack_from(p, i * size) for i in range(n)]
         got = ([r[0] for r in rows], rows, level)
@@ -108,7 +108,7 @@ class Blocks:
         held, _sig, crc, own = _TRAILER.unpack_from(b, whole - TRAILER)
         if held != size or own & ~1 != bid:
             return None
-        if _checksum(b[:size]) != crc:
+        if checksum(b[:size]) != crc:
             self.wrong += 1
             return None
         return b[:size]

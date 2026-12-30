@@ -25,8 +25,8 @@ defaults:
 
 env:
   PYTHONUTF8: "1"
-  MAILBOX: https://huggingface.co/datasets/intellekthq/enron-ferc-pst/resolve/1c6490b25d3a16b71a070cbbef87d8fe394c3df3/data/zl_quenet-j_000.pst
-  MAILBOX_SHA256: e0b36b165bc11862cfda4e64be36af4514e367e9b0d0ffdb3411c01f218072ed
+  MAILBOX: https://huggingface.co/datasets/intellekthq/enron-ferc-pst/resolve/1c6490b25d3a16b71a070cbbef87d8fe394c3df3/data/zl_pereira-s_000.pst
+  MAILBOX_SHA256: 875c5f24c6b83604025d2ff2fb2e3c7c906efa01e394dc987ebb24a21b853b51
 
 jobs:
   download:
@@ -58,7 +58,7 @@ jobs:
           set -o pipefail
           curl -fsSL --retry 3 -o mailbox.pst "$MAILBOX"
           python -c "import hashlib,os; assert hashlib.sha256(open('mailbox.pst','rb').read()).hexdigest() == os.environ['MAILBOX_SHA256']"
-          python packaging/try_download.py out/PST-Viewer-* mailbox.pst --items 409 2>&1 | tee out.txt
+          python packaging/try_download.py out/PST-Viewer-* mailbox.pst --items 766 2>&1 | tee out.txt
       - name: What it found, where anyone can read it
         if: always()
         run: |

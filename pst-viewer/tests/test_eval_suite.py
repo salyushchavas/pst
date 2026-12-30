@@ -328,6 +328,7 @@ def test_the_earlier_messages_of_a_request_count_in_what_it_can_cost(tmp_path):
         m.chat(ChatRequest("agent", "s", "u", "agent", {}, 100, turns=({"role": "user", "content": "x" * 120_000},)))
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the lock of the evaluation is one of Mac and Linux")
 def test_only_one_run_spends_from_a_ledger(tmp_path):
     first = only_run(tmp_path / "l.jsonl")
     with pytest.raises(SystemExit):

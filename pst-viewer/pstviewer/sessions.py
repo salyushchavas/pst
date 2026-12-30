@@ -469,12 +469,21 @@ class Manager:
                 "busy": sum(1 for st in states if st in ("uploading", "queued", "processing"))}
 
     # ------------------------------------------------------------------ capacity
-    def free_bytes(self) -> int:
+    def _free(self) -> int | None:
+        """None: the disk does not say (a drive that is away for a moment)."""
         try:
             where = self.run.path if self.run is not None and not self.run.closed else config.WORK_DIR
             return shutil.disk_usage(where).free
         except OSError:
-            return 0
+            return None
+
+    def free_bytes(self) -> int:
+        return self._free() or 0
+
+    def _disk_low(self, share: float = 1.0) -> bool:
+        """Less room than is kept free. Not known is no full disk: a reading was stopped and called that when only the question had failed."""
+        free = self._free()
+        return free is not None and free < config.DISK_RESERVE_GB * config.GB * share
 
     def _own_bytes(self) -> int:
         """Disk space taken by this viewer's own files (uploads and what was read from them)."""
@@ -752,7 +761,7 @@ class Manager:
                 log.exception("scheduler error")
 
     def _exit_message(self, code: int | None) -> str:
-        if code == EXIT_DISK or self.free_bytes() < config.DISK_RESERVE_GB * config.GB:
+        if code == EXIT_DISK or self._disk_low():
             return DISK_FULL if config.MODE == "server" else DISK_FULL_HERE
         if code is not None and code < 0:
             return ("Reading stopped unexpectedly: the reading program was stopped, or the computer ran out of "
@@ -859,7 +868,7 @@ class Manager:
     def _watch(self, s: Session, now: float) -> None:
         """Stop a reader that takes far too long or stops making progress, so one bad file cannot hold
         a reading slot for hours."""
-        if self.free_bytes() < config.DISK_RESERVE_GB * config.GB / 2:
+        if self._disk_low(0.5):
             # stopped in time: a disk filled to the last byte stops everything else that runs there
             self._stop_job(s, DISK_FULL if config.MODE == "server" else DISK_FULL_HERE, "disk space")
             return

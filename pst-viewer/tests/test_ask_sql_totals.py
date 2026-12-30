@@ -93,6 +93,36 @@ def test_nothing_is_said_of_a_query_that_is_right(tmp_path, query):
     assert "letter by letter" not in _sql(_work(tmp_path, [RATES]), query)[1]
 
 
+STARTS = ("Starts.xlsx", sheet("Main", [["Name", "Since", "Left"], ["Lena Moreau", "2025-03-01", "2025-06-01"], ["Kenji Sato", "03/09/2025", "2025-06-30"], ["Priya Nair", "3/24/2025", "2025-07-01"],
+                                        ["Omar Haddad", "4/2/2025", "2025-07-02"]]))
+NAME, SINCE, LEFT = CELL.format("Name"), CELL.format("Since"), CELL.format("Left")
+
+
+@pytest.mark.parametrize("query,gives", [
+    (f"SELECT {NAME} AS n, _src FROM sheet_records WHERE {SINCE} LIKE '2025-03%'", "3 rows, here 1"),
+    (f"SELECT {NAME} AS n FROM sheet_records WHERE coalesce({SINCE}, {LEFT}) BETWEEN '2025-03-01' AND '2025-03-31';", "3 rows, here 1"),
+    (f"SELECT {NAME} AS n FROM sheet_records WHERE substr({SINCE}, 1, 7) = '2025-03' ORDER BY n", "3 rows, here 1"),
+    (f"SELECT count(*) AS n FROM sheet_records WHERE {SINCE} >= '2025-03-01' AND {SINCE} < '2025-04-01'", "other values than here"),
+    (f"WITH s AS (SELECT {NAME} AS n, {SINCE} AS since FROM sheet_records) SELECT s.n FROM s WHERE s.since < '2025-04-01' -- until April", "3 rows, here 2"),
+    (f"SELECT {NAME} AS n FROM sheet_records WHERE strftime('%Y-%m', {SINCE}) = '2025-04'", "1 rows, here 0"),          # and where nothing was found
+])
+def test_days_written_in_two_ways_and_compared_as_text(tmp_path, query, gives):
+    """3 of 11 starts were listed: the others were written another way, and no word was said."""
+    notes = _sql(_work(tmp_path, [STARTS]), query)[1]
+    assert f"With each read as a day this query gives {gives}. This result is wrong: compare iso_date(x)" in notes, notes
+
+
+@pytest.mark.parametrize("query", [
+    f"SELECT {NAME} AS n FROM sheet_records WHERE iso_date({SINCE}) LIKE '2025-03%'",
+    f"SELECT {NAME} AS n FROM sheet_records WHERE {LEFT} LIKE '2025-06%'",                            # all written one way
+    f"SELECT {NAME} AS n FROM sheet_records WHERE {SINCE} LIKE '%2025%'",
+    f"SELECT 'since = ''2025-03''' AS n, {SINCE} AS s FROM sheet_records",
+    "SELECT subject FROM emails WHERE date >= '2020-01-01' AND month > '2020-03'",
+])
+def test_nothing_is_said_of_days_compared_rightly(tmp_path, query):
+    assert "read as a day" not in _sql(_work(tmp_path, [STARTS], [(OMAR, "One")]), query)[1]
+
+
 def test_a_join_that_repeats_the_rows_it_adds(tmp_path):
     work = _work(tmp_path, [("Invoices.xlsx", sheet("Main", [["From", "Amount"], ["omar@bluepeak.test", 1000], ["rhea@northwind.test", 50]]))], [(OMAR, "One"), (OMAR, "Two"), (OMAR, "Three")])
     joined = "SELECT SUM(num(cell(s.cells, s.header, 'Amount'))) AS t FROM sheet_records s JOIN emails e ON e.sender_email = cell(s.cells, s.header, 'From')"

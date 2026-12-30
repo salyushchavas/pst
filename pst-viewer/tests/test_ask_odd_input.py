@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import random
+import sqlite3
 
 import pytest
 
@@ -63,3 +64,14 @@ def test_a_row_that_ends_in_empty_cells_says_which():
         assert askagent._empty_ends(as_it_is) == as_it_is
     wide = "[Sheet: W]\n" + " | ".join(f"Heading number {n}" for n in range(30)) + "\n" + "\n".join("a | b" for _ in range(200))
     assert askagent._empty_ends(wide) == wide                    # more marks than text: left as it is
+
+
+def test_a_lookup_the_database_refuses_is_in_the_log_without_what_was_asked(conn, caplog):
+    box = _box(conn)
+
+    def gone(*_a):
+        raise sqlite3.OperationalError("no such column: castellan")
+    box.read = gone
+    out = box.run(askagent._normal({"step": "read", "ids": [1]}))
+    assert "could not be looked up" in out
+    assert [r.getMessage() for r in caplog.records] == ["lookup step read failed in the database: no such column"]

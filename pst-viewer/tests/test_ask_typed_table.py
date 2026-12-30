@@ -3,6 +3,8 @@ without a source and past every check, and people prepared for an interview stoo
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from pstviewer import askwork
@@ -23,7 +25,7 @@ def session(session_copy, indexed_small, monkeypatch):
     return session_copy(indexed_small)
 
 
-@pytest.mark.parametrize("step", [{"step": "sql", "query": SQL, "name": "placed"}, {"step": "python", "code": CODE}])
+@pytest.mark.parametrize("step", [{"step": "sql", "query": SQL, "name": "placed"}, pytest.param({"step": "python", "code": CODE}, marks=pytest.mark.skipif(sys.platform == "win32", reason="no Python for the AI on Windows"))])
 def test_a_table_the_ai_typed_is_not_drawn_and_goes_back_for_its_emails(session, step):
     prov = Script({"step": "search", "query": "java"}, step, *[SHOW] * 6)
     _, _, answer, _ = _ask(session, "list the people who got a job, with client and date", prov)

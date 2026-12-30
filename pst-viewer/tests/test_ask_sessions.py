@@ -6,6 +6,7 @@ decides (it writes the ask's state.json as the child would). No real process is 
 import json
 import shutil
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
@@ -663,6 +664,7 @@ def test_deleting_asks_cleans_the_chat_memory(env):
 
 
 # ---------------------------------------------------------------------------------------------- kill and expiry
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no process groups")
 def test_kill_clears_queue_and_killpgs_only_after_sigkill(env, monkeypatch):
     m = env.manager
     calls: list[tuple[int, int]] = []
@@ -688,6 +690,7 @@ def test_kill_clears_queue_and_killpgs_only_after_sigkill(env, monkeypatch):
     assert stubborn.killed and calls == [(4242, sessions.signal.SIGKILL)]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no process groups")
 def test_killed_preindex_child_stops_its_readers(env, monkeypatch):
     m = env.manager
     calls = []

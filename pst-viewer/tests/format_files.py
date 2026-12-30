@@ -315,6 +315,9 @@ def mixed_pdf(pages: list, w: int = 600, h: int = 800, shown: float = 1.0) -> by
 def fake_tesseract(folder: Path, script: str) -> Path:
     """A fake `tesseract` program (a shell script) in folder; script is its body. It reads the picture on stdin
     like the real one is called (tesseract stdin stdout)."""
+    if os.name == "nt":
+        import pytest
+        pytest.skip("a shell script stands in for tesseract")
     folder.mkdir(parents=True, exist_ok=True)
     exe = folder / "tesseract"
     exe.write_text("#!/bin/sh\n" + script + "\n")

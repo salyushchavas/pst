@@ -396,11 +396,12 @@ def test_only_readable_owner_settings_are_caps(monkeypatch, raw, counted):
 ])
 def test_ignored_settings_really_are_ignored(env, value, want):
     # config reads the environment once, at import: check in a fresh interpreter.
+    import os
     import subprocess
     import sys
     from pathlib import Path
     code = f"from pstviewer import config; print(config.{want[0]})"
-    out = subprocess.run([sys.executable, "-c", code], env={"PATH": "/usr/bin:/bin", env: value},
+    out = subprocess.run([sys.executable, "-c", code], env={**{k: v for k, v in os.environ.items() if not k.startswith("PSTV_")}, env: value},
                          cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     assert int(out.stdout.strip()) == want[1]

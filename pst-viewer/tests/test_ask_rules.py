@@ -94,5 +94,5 @@ def test_the_page_keeps_an_answers_rules_once():
             # an old answer opened again brings nothing back
             'p.keepRules("a1", {add: ["One", "Two"], drop: []}); out.push(p.rules());'
             'kept["pstv-ask-rules"] = "broken"; out.push(p.rules()); console.log(JSON.stringify(out));')
-    got = json.loads(subprocess.run(["node", "-e", code], capture_output=True, text=True, timeout=30, check=True).stdout)
+    got = json.loads(subprocess.run(["node", "-"], input=code, capture_output=True, encoding="utf-8", timeout=30, check=True).stdout)
     assert got == [[], ["One", "Two"], ["Two", "Three"], ["Two", "Three"], []]

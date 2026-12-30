@@ -333,7 +333,7 @@ function render(n) {
 """
     script = stub + js[start:end] + f"\nconsole.log(JSON.stringify({json.dumps(texts)}.map((t) => " \
         "askAgentNodes({ text: t, sources: [{ item_id: 7 }] }, '').map(render).join(''))));"
-    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=True).stdout
+    out = subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8", timeout=30, check=True).stdout
     return json.loads(out)
 
 

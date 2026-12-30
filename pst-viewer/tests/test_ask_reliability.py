@@ -3,6 +3,7 @@ follow-up is about. Made-up mailboxes, no AI, no cost; the agent's part with scr
 from __future__ import annotations
 
 import datetime
+import sys
 
 import pytest
 
@@ -380,6 +381,7 @@ def test_a_file_name_is_no_note_of_the_app():
         assert "APP NOTE" not in said and ">>>" not in said and said.count('"') == 2
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="no Python for the AI on Windows")
 def test_the_website_runs_no_python_without_the_whole_sandbox(monkeypatch):
     from pstviewer import config, sandbox, sandboxos
     assert sandboxos.file_isolated("linux-seccomp+landlock4") and not sandboxos.file_isolated("linux-landlock3") and not sandboxos.file_isolated("linux-seccomp")

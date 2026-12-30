@@ -54,6 +54,7 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import threading
 import time
 import urllib.parse
@@ -540,6 +541,19 @@ def _pid_alive(pid: int | None) -> bool:
         return False
     if pid == os.getpid():
         return True
+    if sys.platform == "win32":                # os.kill(pid, 0) is Ctrl+C there, and says nothing of a program that is gone
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype, k.OpenProcess.argtypes = wintypes.HANDLE, (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k.GetExitCodeProcess.argtypes, k.CloseHandle.argtypes = (wintypes.HANDLE, wintypes.LPDWORD), (wintypes.HANDLE,)
+        handle = k.OpenProcess(0x1000, False, int(pid))         # to ask about it, nothing more
+        if not handle:
+            return ctypes.get_last_error() == 5                 # another user's
+        code = wintypes.DWORD()
+        asked = k.GetExitCodeProcess(handle, ctypes.byref(code))
+        k.CloseHandle(handle)
+        return not asked or code.value == 259                   # still running
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:
@@ -1463,6 +1477,7 @@ class SqlResult:
     capped: bool = False
     provenance: str = ""                        # "_src" | "email_id" | "sheet ids" | "file_id" | ""
     notes: list[str] = field(default_factory=list)     # the app's own notes on this query (masked), for APP NOTEs
+    read: set[str] = field(default_factory=set)         # the emails and files it rests on, also of a total ("e:12", "f:<blob>", "s:<blob>")
 
 
 class _Guard:
@@ -2484,12 +2499,13 @@ ADDED_NOTE = ("The end of the RESULT says which sheets' rows were added up. A co
               "(read and read_file open many at once) and add those up.")
 
 
-def _rests_on(ws: "Workspace", conn: sqlite3.Connection, query: str, info: "ResultInfo") -> str:
-    """What the result rests on (evidence.py), from its rows' own sources, else from the rows the query reads."""
+def _rests_on(ws: "Workspace", conn: sqlite3.Connection, query: str, info: "ResultInfo", read: set[str]) -> str:
+    """What the result rests on (evidence.py), from its rows' own sources, else from the rows the query reads: these are added to read."""
     if not info.n_rows:
         return ""
     try:
         refs = evidence.refs_of(ws.iter_rows(info.name)) if info.stats.get("rows_with_src") else evidence.refs_read(conn, query)
+        read |= {":".join(r.split(":")[:2]) for r in refs}
         said = evidence.label(conn, refs, bool(re.search(r"\bcount\s*\(\s*(?!distinct\b)", filerows._bare(query), re.I)), "mail.")
     except (sqlite3.Error, WorkspaceError):
         return ""
@@ -2761,6 +2777,90 @@ def _first_item(bare: str) -> int:
 _FROM_TABLE = re.compile(r"(?:^|\bjoin\b|,)\s*([A-Za-z_]\w*)(?:\s+(?:as\s+)?(?!(?:where|join|left|right|inner|cross|full|natural|on|using|as)\b)([A-Za-z_]\w*))?", re.I)
 
 
+_DAY_ASKED = re.compile(r"(?:\b(?:not\s+)?(?:like|glob|between|in\s*\()|==?|!=|<>|<=|>=|<|>)\s*'(?:19|20)\d\d(?:-\d\d){0,2}-?[%*]?'", re.I)
+_DAY_PART = re.compile(r"\s*(?:(?:substr|substring)\s*\((?P<a>.*),\s*1\s*,\s*\d+\s*\)|strftime\s*\(\s*'[^']*'\s*,(?P<b>.*)\)|(?:date|datetime)\s*\((?P<c>[^,]*(?:\(.*\))?)\))\s*", re.I | re.S)
+
+
+def _day_filter_note(conn: sqlite3.Connection, query: str) -> str:
+    """Days compared as they are written, in a column that writes them in more than one way: LIKE '2025-03%' keeps 2025-03-01 and drops 03/09/2025.
+    The query is asked again with each such day read as a day, and only a result that then differs is spoken of: of 11 starts of two months 3 were given."""
+    bare, wrap = filerows._bare(query), {}
+    for m in _DAY_ASKED.finditer(query):
+        if bare[m.start()] == "\x01":
+            continue                                   # inside a text in quotes
+        hi = len(bare[:m.start()].rstrip())
+        lo = hi
+        if bare[hi - 1:hi] == ")":
+            depth = 0
+            while lo > 0:
+                lo -= 1
+                depth += {")": 1, "(": -1}.get(bare[lo], 0)
+                if not depth:
+                    break
+        elif bare[hi - 1:hi] == '"':
+            lo = bare.rfind('"', 0, hi - 1)
+        while lo > 0 and re.match(r'[\w."]', bare[lo - 1]):       # the function's name, or the column's with its table
+            lo -= 1
+        x = query[lo:hi]
+        if part := _DAY_PART.fullmatch(x):
+            k = next(k for k in "abc" if part[k])
+            lo, hi, x = lo + part.start(k), lo + part.end(k), part[k]
+        if re.search(r"[A-Za-z_]", x) and not re.search(r"\b(?:iso_\w+|email_day|excel_date|strftime|date|datetime)\s*\(", x, re.I):
+            wrap[lo, hi] = x.strip()
+    if not wrap:
+        return ""
+    read = query
+    for (lo, hi), x in sorted(wrap.items(), reverse=True):
+        read = f"{read[:lo]} (CASE WHEN {x} GLOB '[12][0-9][0-9][0-9]-[01][0-9]*' THEN {x} ELSE coalesce(iso_date({x}), {x}) END) {read[hi:]}"
+    a, b = (re.sub(r"[;\s]+\Z", "", q) + "\n" for q in (read, query))
+    rows, had, other, gone = conn.execute(
+        f"WITH a_ AS MATERIALIZED (SELECT * FROM ({a})), b_ AS MATERIALIZED (SELECT * FROM ({b})) SELECT (SELECT count(*) FROM a_), (SELECT count(*) FROM b_), "
+        "(SELECT count(*) FROM (SELECT * FROM a_ EXCEPT SELECT * FROM b_)), (SELECT count(*) FROM (SELECT * FROM b_ EXCEPT SELECT * FROM a_))").fetchone()
+    if not other and not gone:
+        return ""
+    of = " and ".join(dict.fromkeys(x if len(x) <= 80 else x[:79] + "…" for x in wrap.values()))
+    return (f"{of} holds days written in other ways too (such as 3/9/2025), and the filter compares them letter by letter. With each read as a day this query gives "
+            + (f"{rows:,} rows, here {had:,}" if rows != had else "other values than here") + ". This result is wrong: compare iso_date(x) in place of x")
+
+
+def _with_sources(conn: sqlite3.Connection, query: str) -> str:
+    """The query with its rows' evidence kept where it was forgotten and can be: a list of rows, or groups of a spreadsheet's rows. Without it a row has no
+    email to open, and nothing is said of the newer emails about its list: 11 of 26 real queries had left it out. Any other query as it is."""
+    parts = _of_select(query)
+    if parts is None or re.search(r"\b_src\b", query, re.I):
+        return query
+    before, cols, rest, tail = parts
+    flat, named = filerows.top_level(cols), filerows.top_level(rest)
+    grouped = bool(re.match(r"\s*group\s+by\b", filerows.top_level(tail), re.I))
+    if re.match(r"\s*distinct\b", flat, re.I):
+        return query
+    for m in () if grouped else _AGG_CALL.finditer(flat):
+        end = _inside(flat, m.end())
+        if not re.match(r"\)\s*(?:filter\b.*?\)\s*)?over\b", flat[end:], re.I | re.S) and not (m.group(0)[:3].lower() in ("min", "max") and _first_item(flat[m.end():end]) < end - m.end()):
+            return query                           # one row of many: a total
+    while (inner := re.sub(r"\([^()]*\)", lambda m: "\x01" * len(m.group(0)), named)) != named:
+        named = inner
+    of = [(m.group(1).lower(), m.group(2) or m.group(1)) for m in _FROM_TABLE.finditer(re.split(r"\bwhere\b", named, maxsplit=1, flags=re.I)[0])]
+    kept = []
+    for view, name in of[:4]:
+        if grouped and view not in evidence._LINES:
+            continue                               # the sources of a group of a million emails cost more than its count
+        try:
+            conn.execute(f"{before}SELECT {name}._src FROM {rest}\n LIMIT 0")
+            kept.append(f"{f'src_union({name}._src)' if grouped else f'{name}._src'} AS _src")
+        except (sqlite3.Error, sqlite3.Warning):
+            continue                               # a table with no evidence of its own
+    if not kept:
+        return query
+    whole = f"{before}SELECT {cols.rstrip()}, {', '.join(kept)}\nFROM {rest}{tail}"
+    try:
+        had, has = (conn.execute("SELECT * FROM (" + re.sub(r"[;\s]+\Z", "", q) + "\n) LIMIT 0").description for q in (query, whole))
+    except (sqlite3.Error, sqlite3.Warning):
+        return query
+    names = [c[0].lower() for c in had]
+    return query if _provenance(names)[2] or len(has) != len(had) + len(kept) else whole
+
+
 def _twice_joined_note(conn: sqlite3.Connection, query: str) -> str:
     """A sum over joined tables whose rows the join repeats: one invoice joined to three emails of its sender was added three times."""
     parts = _of_select(query)
@@ -3014,6 +3114,7 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
                 query, whole = filerows.read_whole(conn, query)
             except sqlite3.Error:           # an index without sheets
                 whole = ""
+            query = _with_sources(conn, query)
             cur = conn.execute(query)
         except (sqlite3.Error, sqlite3.Warning) as exc:
             text = hide(_error_text(exc, guard, seconds) + _right_name(conn, query, str(exc)))
@@ -3088,16 +3189,17 @@ def _run_sql(ws: Workspace, query: str, guard: _Guard, started: float, seconds: 
         guard.deadline = clock.deadline = max(guard.deadline, time.monotonic() + NOTES_SECONDS)
         none = evidence.explain(conn, query, info, _of_select(query), _quoted_name)
         added = _added_up(conn, query) if info.n_rows and not none else ""
+        read: set[str] = set()
         text = hide(_ai_text(info, preview, summaries, took, prov, capped) + (f"\n{none.result}" if none and none.result else "") + _repeat_warning(conn, query) +
-                    _column_hint(conn, query) + added + _rests_on(ws, conn, query, info) + _copies_left_out(conn, query))
-        notes = [hide(n) for n in [none.note if none else "", whole, *(_checked(make, conn, *what) if info.n_rows else "" for make, *what in (
+                    _column_hint(conn, query) + added + _rests_on(ws, conn, query, info, read) + _copies_left_out(conn, query))
+        notes = [hide(n) for n in [none.note if none else "", whole, _checked(_day_filter_note, conn, query), *(_checked(make, conn, *what) if info.n_rows else "" for make, *what in (
             (_summed_note, query), (_text_math_note, query), (_twice_joined_note, query), (_names_put_together_note, query),
             (_each_period_note, written, query), (docrows.notes, query))), *_sheet_notes(conn, query),
                                    _empty_note(conn, query, info), ADDED_NOTE if added else "", evidence.TWO_SETS if evidence.MIXED in text else "",
                                    NOTES_CUT if guard.timed_out or guard.stopped else ""] if n]
         log.info("workspace %s: sql saved result %d (%d rows) in %.2f s", ws.chat_id[:6], info.id, info.n_rows, took)
         return SqlResult(ok=True, text=text, info=info, columns=list(info.columns), preview=preview,
-                         summaries=summaries, seconds=took, capped=capped, provenance=prov, notes=notes)
+                         summaries=summaries, seconds=took, capped=capped, provenance=prov, notes=notes, read=read)
     except (sqlite3.Error, sqlite3.Warning) as exc:
         if writer is not None:
             writer.abort()

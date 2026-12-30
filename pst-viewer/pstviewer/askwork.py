@@ -24,11 +24,12 @@ import math
 import re
 import sqlite3
 import time
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from . import (agentadapters, askbrief, askreadall, askrules, charts, chatmemory, comparing, config, indexdb, memory, people, prompts, readability, tablecheck,
-               units, workspace)
+               units, values, workspace)
 from .aitypes import AuthFailed, ProviderUnavailable, QuotaExhausted, Stopped, TlsFailed
 from .values import plain_number
 
@@ -275,6 +276,7 @@ class AgentWork:
         self.debug = bool(debug)            # the job's debug (local mode, PSTV_ASK_DEBUG): tracebacks in the log
         self.earlier_questions = [str(q) for q in earlier_questions if str(q).strip()][-3:]
         self.question = str(question or "")             # the user's message this ask answers, as typed
+        self.read_from: dict[str, set[str]] = {}        # the emails and files each result of this answer rests on
         self.session_dir = Path(session_dir)
         self.ask_dir = Path(ask_dir)
         self.ask = ask
@@ -493,6 +495,7 @@ class AgentWork:
             self.remember_step("sql", args, {"error": res.text}, preview=res.text, state="error")
             return res.text
         name = res.info.name if res.info is not None else ""
+        self.read_from[name] = res.read
         if cm is not None and name:
             try:
                 cm.log_calc("sql", query, inputs, outputs=[name], stdout=res.text, params=params, ask=self.ask,
@@ -504,7 +507,7 @@ class AgentWork:
             self._show_table_note(name)
             self._label("Running a query…", rows=int(res.info.n_rows))
         # the app's own notes on the data read (outside DATA), kept with the result for when it is used again
-        notes = [n for n in [*(getattr(res, "notes", None) or []), self._literals_nowhere(query, res.info), self._named_for_the_month(query),
+        notes = [n for n in [*(getattr(res, "notes", None) or []), self._literals_nowhere(query, res.info), self._named_for_the_month(query), self._other_sheets_of_the_month(query, res.read),
                              self._two_versions(name) if name else "", self._not_complete(name)] if n]
         self.app += notes
         if notes and name:
@@ -573,6 +576,41 @@ class AgentWork:
                 f"but emailed on other days, so not in these rows: {'; '.join(found[:8])}"
                 + (f"; and {len(found) - 8:,} more" if len(found) > 8 else "") + ". Ask again by file_name or sheet, or give two such files "
                 "to compare.")
+
+    def _other_sheets_of_the_month(self, query: str, read: set[str]) -> str:
+        """An APP NOTE for a query that takes a month from the name of a sheet while other sheets of that workbook hold rows with a day in it: asked who started in
+        two months, the AI read the sheet named for the one, and four who started then stood in the sheets of the months before."""
+        said = [t.strip("%*") for t in re.findall(r"\bsheet\s*\)?\s*(?:=|like|glob|in\s*\()\s*'([^']*)'", query, re.I)]
+        blobs = sorted({r.split(":")[1] for r in read if r[:2] in ("f:", "s:")})
+        if not said or not 1 <= len(blobs) <= 4 or not indexdb.has_index(self.conn):
+            return ""
+        out = []
+        for blob in blobs:
+            tabs = {int(t): str(n or "") for t, n in self.conn.execute("SELECT tab, name FROM ix.sheet_tabs WHERE blob = ? AND tab >= 0", (blob,))}
+            asked = {t for t, n in tabs.items() if any(w and w.casefold() in n.casefold() for w in said)}
+            years = {y for t in asked for y, _m in _months_named(tabs[t])} or {int(y) for y in re.findall(r"20\d\d", query)}
+            months = {m for t in asked for m in _months_named(tabs[t])} | {m for w in said for y in years for m in _months_named(f"{w} {y}")}
+            if not months or len(asked) == len(tabs):
+                continue
+            found: dict[str, Counter] = defaultdict(Counter)
+            columns = set()
+            for tab, header, cells in self.conn.execute("SELECT r.tab, t.header, r.cells FROM ix.sheet_rows r JOIN ix.sheet_tables t USING (blob, tab, seg) "
+                                                        "WHERE r.blob = ? AND r.role = 'data' LIMIT 20000", (blob,)):
+                try:
+                    row = list(zip(json.loads(header or "[]"), json.loads(cells or "[]")))
+                except ValueError:
+                    continue
+                for name, v in row:
+                    if name and re.match(r"\s*\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}", str(v or "")) and (day := values.to_date(v)) and (int(day[:4]), int(day[5:7])) in months:
+                        if tab in asked:
+                            columns.add(name)
+                        else:
+                            found[name][tab] += 1
+            most = max((c for c in found if c in columns), key=lambda c: found[c].total(), default=None)
+            if most is not None:
+                out.append(f"{prompts.quoted(self.mask(most), 60)} in " + ", ".join(f"{prompts.quoted(self.mask(tabs[t]), 40)} ({n:,} row{'' if n == 1 else 's'})" for t, n in found[most].most_common(8)))
+        return ("This query takes the period from a sheet's name. Rows with a day of that same period stand in other sheets of the workbook too: " + "; ".join(out) + ". A sheet is named "
+                "for when it was made up, not for the day in each of its rows: where the question goes by that day, take the rows of all sheets by it (iso_month of that column).") if out else ""
 
     # ------------------------------------------------------------------------------------------ compare
     def _side(self, ref: str) -> comparing.Side:
@@ -667,6 +705,9 @@ class AgentWork:
                 refs.update(":".join(x.split(":")[:2]) for x in r.src if isinstance(x, str) and x[:2] in ("e:", "f:", "s:"))
                 if k >= 2000 or len({x.split(":")[1] for x in refs}) > 2 * most:
                     return []
+            refs = refs or self.read_from.get(name, refs)          # a total has no rows of its own: what it read
+            if len({x.split(":")[1] for x in refs}) > 2 * most:
+                return []
             blobs = sorted({x.split(":")[1] for x in refs if x[:2] in ("f:", "s:")})
             files = self.conn.execute("SELECT a.blob, a.item_id, a.filename, i.date FROM attachments a JOIN items i ON i.id = a.item_id "
                                       f"WHERE a.blob IN ({','.join('?' * len(blobs))}) ORDER BY i.date, i.id", blobs).fetchall() if blobs else []

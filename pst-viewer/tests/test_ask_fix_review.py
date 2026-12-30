@@ -197,7 +197,7 @@ def test_the_page_reads_s_no_names_with_the_same_rule():
     heads = SNO + NOT_SNO
     script = js[start:end] + f"\nconsole.log(JSON.stringify({json.dumps(heads)}.map((x) => " \
         "[askSnoHead(x), askOwnSno([x, 'Vendor'], [['1', 'a'], ['2)', 'b'], ['**3**', 'c']])])));"
-    out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30,
+    out = json.loads(subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8", timeout=30,
                                     check=True).stdout)
     want = [[askagent.sno_head(x), askagent.own_sno(x, ["1", "2)", "**3**"])] for x in heads]
     assert out == want
@@ -396,7 +396,7 @@ function render(n) {
 """
     script = stub + a + b + f"\nconsole.log(JSON.stringify({json.dumps(answers)}.map((x) => " \
         "askAnswerNodes(x, '').map(render).join(''))));"
-    return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30,
+    return json.loads(subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8", timeout=30,
                                      check=True).stdout)
 
 

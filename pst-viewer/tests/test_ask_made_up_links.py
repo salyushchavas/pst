@@ -36,7 +36,7 @@ def _render(href: str, words: str, unseen: list[str]) -> dict:
     ans = {"checks": {"links_not_in_results": unseen}}
     script = h + m.group(0) + f"\nconsole.log(JSON.stringify(askLink({json.dumps(words)}, {json.dumps(href)}, " \
                               f"{json.dumps(ans)})));"
-    return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30,
+    return json.loads(subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8", timeout=30,
                                      check=True).stdout)
 
 

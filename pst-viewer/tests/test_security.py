@@ -175,7 +175,7 @@ def test_local_open_errors_do_not_reveal_what_exists(site, tmp_path):
     locked.write_bytes(b"!BDN" + b"\0" * 600)
     locked.chmod(0)
     answers = set()
-    for p in (tmp_path / "missing.pst", tmp_path / "folder.pst", locked,
+    for p in (tmp_path / "missing.pst", tmp_path / "folder.pst", *([locked] if os.name != "nt" else []),        # (chmod locks nothing on Windows)
               config.WORK_DIR / workfolder.APP_FOLDER / "x.pst"):
         r = c.post("/api/local/open", json={"path": str(p)}, headers=H)
         answers.add((r.status_code, r.json()["error"]))
@@ -216,7 +216,7 @@ def test_second_launch_opens_the_running_copy(tmp_path):
         assert browser.get(again).status_code == 200
         assert browser.get("/api/config").json()["mode"] == "local"
         # everything it writes is private to this user
-        for f in tmp_path.rglob("*"):
+        for f in tmp_path.rglob("*") if os.name != "nt" else ():        # (on Windows the folder of the user is)
             assert f.stat().st_mode & 0o077 == 0, f
     finally:
         p.send_signal(signal.SIGTERM)

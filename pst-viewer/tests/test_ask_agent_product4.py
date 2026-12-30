@@ -273,7 +273,7 @@ def _js_want(cases: list[tuple[str, str]]) -> list:
     stub = "function askZipHolds() { return true; }\n"
     infos = [{"a": {"request": t}, "d": {"route": r}} for t, r in cases]
     script = stub + js[start:end] + f"\nconsole.log(JSON.stringify({json.dumps(infos)}.map((i) => askWantFor(i))));"
-    return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30,
+    return json.loads(subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8", timeout=30,
                                      check=True).stdout)
 
 
@@ -456,7 +456,7 @@ function askWantFor(info) { return info.want || null; }
 
 
 def _node(script: str):
-    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
+    out = subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8", timeout=30)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 

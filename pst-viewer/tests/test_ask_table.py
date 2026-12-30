@@ -10,6 +10,7 @@ from pstviewer import askstore, table, verify
 from pstviewer.askstore import AskStore, Block, Fact, ItemMeta, Row, Unit
 from pstviewer.textutil import name_key
 
+REFERENCE = 0.019     # seconds the little loop of _slower takes on the machine the limits were set on
 PLACED = ["offer_accepted", "placed", "start"]
 
 
@@ -759,6 +760,16 @@ def _cold_cpu_seconds(fn, runs: int = 3):
     return out, best
 
 
+def _slower() -> float:
+    """How many times slower than the machine the limits were set on this one is (GitHub's are), never less than 1."""
+    def once():
+        t, d = time.process_time(), {}
+        for i in range(300_000):
+            d[i % 5000] = str(i)
+        return time.process_time() - t
+    return max(1.0, min(once() for _ in range(3)) / REFERENCE)
+
+
 def test_two_thousand_rows_and_twenty_ops_under_300ms(ask):
     store, b = ask(date_from="2024-01-01", date_to="2024-12-31")
     _bulk(store, b, 2000)
@@ -769,7 +780,7 @@ def test_two_thousand_rows_and_twenty_ops_under_300ms(ask):
     v = table.apply_local(store, 1, _twenty_ops(first["columns"], ids))
     m, elapsed = _cold_cpu_seconds(lambda: table.materialize(store, v, "answer", limit=100))
     assert m["total"] == 2000 - 5 - 4
-    assert elapsed < 0.3, elapsed
+    assert elapsed < 0.3 * _slower(), elapsed
 
 
 def test_twenty_thousand_directory_rows_under_1500ms(new_ask):
@@ -863,7 +874,7 @@ def test_row_ops_with_many_unknown_ids_stay_fast(ask):
     bogus = list(range(10_000_000, 10_000_500))
     v = table.apply_local(store, 1, [{"op": "delete_rows", "rows": bogus}, {"op": "exclude_rows", "rows": bogus}])
     m, elapsed = _cold_cpu_seconds(lambda: table.materialize(store, v, "answer", limit=100))
-    assert elapsed < 0.3, elapsed
+    assert elapsed < 0.3 * _slower(), elapsed
     assert m["total"] == 2000 and m.get("skipped") == 1000
 
 

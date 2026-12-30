@@ -2165,3 +2165,43 @@ Mac starts and reads. Ask has 300,000 emails ready after 375 s. The very first s
 
 **Not known:** Windows. Nothing of this was run on it. Also a real mailbox of more than 3 GB of content (the file of 110 GB held 3 GB, spread out).
 
+
+## Emails that were there and not shown, and other finds (30 December, $0.96 of AI, $1.00 allowed)
+
+**Emails refused by libpff.** 24 mailboxes of the public Enron collection hold 63,205 emails; 1,119 of them (1.8%) came out as "could not be read". The files are sound. When an attached file is removed from an email, Outlook lowers the number of
+parts in a list and leaves the room behind; libpff wants number and room to agree and refuses the whole email. `pstfile.py` now hands such a list on with the room counted and emptied, only when its checksum is right, and never writes to the file.
+
+| 10 of these mailboxes, read again | Before | Now |
+|---|---|---|
+| Emails shown | 9,541 of 9,919 | 9,919 |
+| Could not be read | 378 | 0 |
+| Said to be damaged (they were not) | 50 | 0 |
+
+In the five that were compared email by email no email went away and none changed but the four with a false note. The two mailboxes of the owner have none of this. It costs about 1 second per 400 MB. The same emails come out of a file of 110 GB, and out
+of the finished Mac download. The other 14 mailboxes were not read again.
+
+**The live version against this one** (commit dcc5b5b): three public mailboxes read by both, and the large one as already read: every table, 920 searches, the counts beside the filters and 996 emails saved as files are the same, but for the finds
+above. (22 saved emails have no id of their own and get a new one each time.) Every address of the old API is still there.
+
+**Real AI on the large mailbox.** The first 8 questions ran on a copy prepared by older code, which hid part of the data from the AI; they do not count for or against. Then 11 questions, with mends in between:
+
+- Two about one person or firm: right. One could not be graded: what I had taken for the truth was an assumption.
+- The same question eight times, who was placed in two months (12 people: 11 in the newest sheet, 1 only in a later email): 11, 11, 11 and 11 of 12, 8 and 8 of 12, once 5 right people were struck off by the check, once no answer (service busy and
+  the test's limit). **Never all 12.** Two runs had the 12th person and lost others.
+
+Why, and what was mended without the AI (what these mends do to its answers is not measured, the money was used up):
+
+- The check struck people off with words it did not have. An objection now counts only when the words it quotes stand in the very email or file it names.
+- Days in a sheet are written in several ways (804 of 7,014 in another way than the rest). A filter on them as text lost rows without a word; the AI is now told how many, and how to ask.
+- A month taken from a sheet's name: the AI is told which other sheets have rows with a day in that month.
+- Emails of the same form that came after a list are opened before the answer stands. Names are looked for in the first 8 columns.
+- 11 of 26 real results had lost the emails they came from; they keep them, totals too.
+
+**Windows** (GitHub's machines, first time): the program there had no table of time zones, so a summer email near midnight could be filed under the wrong day; and what a crashed program left was never cleaned up. Both mended. The rest of what failed
+was in the tests themselves.
+
+**A false alarm of 29 December:** where a system does not say how much room a disk has, "the disk is full" was shown. Mended.
+
+**32 known tricks of hostile emails** (scripts, forms, hidden pictures, links that run something) in three wordings each: none gets through the cleaning in a browser of today.
+
+**Not known:** the program for Windows from start to end until its run on GitHub is green; a file with truly 100 GB of emails; the 1997-2002 format and the .ost of 2013 with such a list (tested with made-up blocks only).

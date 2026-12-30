@@ -25,8 +25,7 @@ def _slice(start: str, end: str) -> str:
 
 def _node(code: str):
     src = _slice("  const ASK_V2_MARK", '  /** "12 KB') + _slice("  /** A value as its format writes it", "  const askV2Len")
-    out = subprocess.run(["node", "-e", src + "\nconsole.log(JSON.stringify(" + code + "));"],
-                         capture_output=True, text=True, timeout=30, check=True).stdout
+    out = subprocess.run(["node", "-"], input=src + "\nconsole.log(JSON.stringify(" + code + "));", capture_output=True, encoding="utf-8", timeout=30, check=True).stdout
     return json.loads(out)
 
 

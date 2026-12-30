@@ -39,6 +39,7 @@ REQUIREMENTS = [
     "idna==3.21", "uvicorn==0.56.0", "h11==0.16.0", "click==8.5.1", "httptools==0.9.0",
     "libpff-python==20261030", "nh3==0.3.8", "striprtf==0.0.35", "compressed-rtf==1.0.7", "lark==1.3.1",
     "pypdf==7.3.1", "xlrd==2.0.2",
+    "tzdata==2026.6",               # Windows gives Python no time zones: summer emails were filed by the winter's hour
 ]
 # RTFDE only needs oletools' codepage table; their full dependency list drags in cryptography and other unused parts.
 NO_DEPS = ["RTFDE==0.1.2.2", "oletools==0.60.2"]

@@ -3,6 +3,7 @@ counted for two customers, a long conversation opened email by email, and a phon
 from __future__ import annotations
 
 import re
+import sqlite3
 
 import pytest
 
@@ -113,3 +114,38 @@ def test_a_draft_signed_with_a_made_up_phone_number_is_put_right_once(mailbox, p
     prov = Cites(ASKED, {"content": draft})
     _, a = _ask(mailbox, "draft a mail to ravi asking for the payment of 2207, my phone is +44 20 1234 5678", prov)
     assert not a["checks"].get("contacts_not_in_results") and not any("Nothing read or said gives" in r.user for r in prov.requests)
+
+
+STARTS = [["No", "State", "Start", "Paid by", "Skills", "Consultant"], [1, "Working", "2025-05-05", "Northwind", "Java", "Ravi Kumar"], [2, "Working", "2025-06-02", "Contoso", "Payroll", "Lena Moreau"],
+          [3, "Working", "2025-06-09", "Northwind", "Testing", "Omar Haddad"], [4, "Working", "2025-06-16", "Bluepeak", "Testing", "Kenji Sato"]]
+
+
+@pytest.mark.parametrize("tracker, resume", [(0, 0), (1, 0), (1, 1)])
+def test_who_came_after_a_list_in_the_same_form_is_named_under_it(tmp_path, tracker, resume):
+    """Starts are confirmed one by one, each by an email of one form. The one confirmed after the list was sent stands in no list, and nothing led to it: he was left out."""
+    mb = Mailbox(tmp_path / "mb")
+    told = "A start of a consultant is confirmed: "
+    mb.mail("START CONFIRMED ---- PRIYA NAIR", told + "Priya Nair, long ago.", sender=US, date="2025-04-01T10:00:00Z")
+    mb.mail("Staff list June", "The list of June.", sender=US, date="2025-06-10T10:00:00Z", files=[("Staff.xlsx", "xlsx", xlsx(sheet("June 2025", STARTS)))])
+    for who, day in (("OMAR HADDAD", 20), ("ARJUN MEHTA", 21), ("KENJI SATO", 22)):
+        mb.mail(f"START CONFIRMED ---- {who}", told + who.title() + ", working with Bluepeak.", sender=US, date=f"2025-06-{day}T10:00:00Z")
+    mb.mail("Re: START CONFIRMED ---- ARJUN MEHTA", "Thank you.", sender=RHEA, date="2025-06-21T09:00:00Z")
+    mb.mail("Start of the summer party confirmed", "At six.", sender=US, date="2025-06-23T10:00:00Z")
+    box = _box(mb, tmp_path, "who started in june")
+    with sqlite3.connect(tmp_path / "mb" / "index" / "index.db") as db:
+        db.execute("UPDATE att_text SET is_tracker = ?, is_resume = ?", (tracker, resume))
+    said = box.run({"tool": "read_file", "ids": [1]})
+    newer = next(x for x in said.split("\n") if x.startswith("Newer emails"))
+    first, others = newer.split("and of the same form, about whom or what does not stand in the file: ")
+    assert "OMAR HADDAD" in first and "KENJI SATO" in first and "ARJUN" not in first
+    assert others.count("ARJUN MEHTA") == 1 and "PRIYA" not in newer and "summer" not in newer
+    assert int(re.search(r"#(\d+)", others)[1]) in box.ids
+
+
+def test_one_email_of_a_form_is_no_form(tmp_path):
+    mb = Mailbox(tmp_path / "mb")
+    mb.mail("Staff list June", "The list of June.", sender=US, date="2025-06-10T10:00:00Z", files=[("Staff.xlsx", "xlsx", xlsx(sheet("June 2025", STARTS)))])
+    mb.mail("Lunch with Omar Haddad", "Working lunch, java too.", sender=US, date="2025-06-20T10:00:00Z")
+    mb.mail("Lunch with Arjun Mehta", "Working lunch, java too.", sender=US, date="2025-06-21T10:00:00Z")
+    said = _box(mb, tmp_path, "who started in june").run({"tool": "read_file", "ids": [1]})
+    assert "Omar Haddad" in said.partition("Newer emails")[2] and "of the same form" not in said

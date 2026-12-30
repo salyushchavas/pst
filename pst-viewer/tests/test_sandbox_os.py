@@ -110,6 +110,7 @@ def test_landlock_rights_follow_the_abi():
     assert all(r & ~O.landlock_fs_mask(3) == 0 for r in rules.values())
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the layers of Mac and Linux")
 def test_the_seatbelt_profile_denies_by_default(tmp_path):
     work = tmp_path / "work"
     work.mkdir()
@@ -132,6 +133,7 @@ def test_the_seatbelt_profile_denies_by_default(tmp_path):
         O.seatbelt_profile(str(tmp_path / "bad\nname"), [], [])
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the layers of Mac and Linux")
 def test_lookup_paths_follows_every_link(tmp_path):
     (tmp_path / "a").mkdir()
     (tmp_path / "a" / "real").mkdir()
@@ -150,6 +152,7 @@ def test_expected_layer_by_platform():
     assert O.expected() == want
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the layers of Mac and Linux")
 def test_the_file_rule_judges_where_a_path_really_goes(tmp_path):
     work = tmp_path / "work"
     (work / "sub").mkdir(parents=True)
@@ -271,6 +274,7 @@ def test_the_program_loader_is_read_from_the_elf_header():
     assert O.elf_interpreter(b"") is None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the layers of Mac and Linux")
 def test_the_seatbelt_profile_for_sandbox_exec_runs_only_the_interpreter(tmp_path):
     work = tmp_path / "work"
     work.mkdir()

@@ -177,7 +177,9 @@ def test_saved_results_are_queried_by_name_and_keep_sources_and_lineage(ws):
     assert sorted(got[0].src) == ["e:1", "e:2"] and sorted(got[2].src) == ["e:5", "e:6", "e:8"]
     top = W.run_sql(ws, "SELECT m.month, b.n FROM mail m JOIN by_month b USING (month) WHERE m.id = 1")
     assert top.info.parents == ["mail", "by_month"]
-    assert "keep no sources" in top.text and next(ws.iter_rows(top.info.name)).src == []
+    assert sorted(next(ws.iter_rows(top.info.name)).src) == ["e:1", "e:2"]          # not asked for, and kept
+    none = W.run_sql(ws, "SELECT DISTINCT month FROM mail")
+    assert "keep no sources" in none.text and next(ws.iter_rows(none.info.name)).src == []
     assert "mail" in ws.catalog_text() and "made by sql" in ws.catalog_text()
 
 
@@ -336,6 +338,7 @@ def test_only_this_sessions_databases_are_attached(ws, box):
 
 
 # ---------------------------------------------------------------------------------------------- size
+@pytest.mark.skipif(sys.platform == "win32", reason="memory is measured another way there")
 def test_a_million_rows_are_saved_whole_with_bounded_memory(box):
     """The whole output is kept (no row cap but the safety cap) while memory stays flat: rows stream to disk."""
     code = textwrap.dedent(f"""
@@ -560,6 +563,7 @@ def test_the_email_body_helper_inflates_within_the_length_limit(monkeypatch):
     assert W._body("plain text", b"not zlib") == "plain text"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="memory is measured another way there")
 def test_wide_rows_stop_at_the_time_limit_with_bounded_memory(box):
     """V2: fetches and the writer's buffer were 2,000 rows whatever their size, and the deadline was checked once a
     batch: 60 rows of 8 MB with a 2 s limit ran 21 s and grew memory by 2,400 MB.
@@ -572,6 +576,7 @@ def test_wide_rows_stop_at_the_time_limit_with_bounded_memory(box):
     assert float(took) < 6 and int(grew) < 400, (took, grew)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="memory is measured another way there")
 def test_wide_rows_are_saved_whole_with_bounded_memory(box):
     ok, took, grew, said = _run_measured(box, "chatWIDE02", """
         r = W.run_sql(ws, "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 30) "
@@ -592,6 +597,7 @@ def test_long_text_rows_stop_at_the_time_limit(ws):
     assert ws.catalog() == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="memory is measured another way there")
 def test_a_row_too_big_for_memory_fails_clearly(box):
     """One row of many 30 MB values is built whole by SQLite before any check of ours runs: SQLite's heap limit
     stops it (here lowered to 200 MB in a fresh process; the limit is process-wide and can only be lowered)."""

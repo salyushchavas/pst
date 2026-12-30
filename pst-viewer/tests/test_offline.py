@@ -391,6 +391,12 @@ def test_times_without_a_limit_can_be_sent_to_the_page(desktop):
 
 
 # ------------------------------------------------------------------------------------------------ space
+def test_a_disk_that_does_not_say_is_not_full(desktop, monkeypatch):
+    m = desktop.manager
+    monkeypatch.setattr(sessions.shutil, "disk_usage", lambda _p: (_ for _ in ()).throw(OSError("gone")))
+    assert m._free() is None and m.free_bytes() == 0 and not m._disk_low()
+
+
 def test_a_file_read_where_it_lies_needs_less_than_its_size(desktop, tmp_path, monkeypatch):
     """A file of 110 GB was refused unless 132 GB were free; two real mailboxes took 0.36 and 0.52 of their size."""
     m = desktop.manager
@@ -420,10 +426,11 @@ def test_reading_stops_before_the_disk_is_full(env, monkeypatch, mode, disk):  #
     monkeypatch.setattr(config, "MODE", mode)
     m, s = env.manager, env.session()
     s.state, s.started = "processing", time.time()
-    monkeypatch.setattr(m, "free_bytes", lambda: int(config.DISK_RESERVE_GB * config.GB))
-    m._watch(s, time.time())
-    assert s.state == "processing"
-    monkeypatch.setattr(m, "free_bytes", lambda: int(config.DISK_RESERVE_GB * config.GB / 2) - 1)
+    for free in (int(config.DISK_RESERVE_GB * config.GB), None):        # None: the disk does not say, as a drive that is away for a moment
+        monkeypatch.setattr(m, "_free", lambda free=free: free)
+        m._watch(s, time.time())
+        assert s.state == "processing"
+    monkeypatch.setattr(m, "_free", lambda: int(config.DISK_RESERVE_GB * config.GB / 2) - 1)
     m._watch(s, time.time())
     assert s.state == "failed" and s.message == disk
 

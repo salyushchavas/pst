@@ -414,7 +414,7 @@ def _plain_dates(texts: list[str]) -> list[str]:
                     grab(r"  function plainDates\(text\) \{[\s\S]*?\n  \}\n")])
     script = (code + f"\nconsole.log(JSON.stringify({json.dumps(texts)}.map((t) => plainDates(t))));")
     env = {**os.environ, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "TZ": "UTC"}
-    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=True,
+    out = subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8", timeout=30, check=True,
                          env=env).stdout
     return json.loads(out)
 

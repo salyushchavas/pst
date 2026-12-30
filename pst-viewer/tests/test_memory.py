@@ -379,7 +379,7 @@ def test_a_writer_killed_mid_run_resumes_with_no_duplicates_and_nothing_lost(ses
         seen += 1
         if seen >= 15:
             break
-    os.kill(p.pid, signal.SIGKILL)
+    p.kill()
     p.wait()
     with Memory(session) as m:
         done = m.store.done_batches("crash:")

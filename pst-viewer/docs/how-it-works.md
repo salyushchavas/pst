@@ -78,6 +78,8 @@ way: it is the same web process on the person's own computer, with the same chil
 3. **Extract.** A child process (`worker.py` → `extract.py`) reads every item with pypff into a new SQLite file,
    `mail.db`. `mapi.py` decodes Outlook's MAPI properties: categories, meeting places, contact fields and others.
    `htmlsafe.py` makes email HTML safe to show. Errors on single items are recorded, never fatal.
+   `pstfile.py` stands between the file and pypff: an email a part was taken away from is refused by libpff though Outlook shows it;
+   the list of its parts is handed on in the form libpff accepts. The file itself is only read.
    `blockcheck.py` compares what each email is made of with the checksums Outlook wrote beside it (libpff does not): an email or
    attached file that is damaged in the file says so, the page says how many there are and lists them, and Ask is told. Checked for
    the Unicode format of Outlook 2003 and later; an old ANSI file and an .ost of Outlook 2013 or later are read without this check.

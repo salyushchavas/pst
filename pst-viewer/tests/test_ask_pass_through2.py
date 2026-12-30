@@ -196,7 +196,7 @@ const q = (shown, file, agent = true) => askWantFor({ a: { shown }, d: { request
 console.log(JSON.stringify([q("what is html", "none"), q("say it in one word", null), q("as excel", "none"),
   q("anything", "xlsx"), q("anything", "zip"), q("as pdf", "pdf", false),
   q("vendors in 2024\\nExport the answer as Excel.", "none"), q("send it as excel please", "none")]));"""
-    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=True).stdout
+    out = subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8", timeout=30, check=True).stdout
     # the answer-format menu's own Excel choice (the exact line it adds) starts Excel; words typed never do
     assert json.loads(out) == [None, None, None, "xlsx", "emails", None, "xlsx", None]
 
@@ -351,7 +351,7 @@ function render(n) {
     src = json.dumps([{"item_id": 7 + k} for k in range(sources)])
     script = stub + js[start:end] + f"\nconsole.log(JSON.stringify({json.dumps(texts)}.map((t) => " \
         f"askAgentNodes({{ text: t, sources: {src} }}, '').map(render).join(''))));"
-    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30, check=True).stdout
+    out = subprocess.run(["node", "-"], input=script, capture_output=True, encoding="utf-8", timeout=30, check=True).stdout
     return json.loads(out)
 
 

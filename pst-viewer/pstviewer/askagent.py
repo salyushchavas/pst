@@ -29,7 +29,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Callable, Iterable
 
-from . import askbrief, askchat, asklist, askwork, claims, classify, closest, config, docrows, documents, doctext, evidence, funnel, indexdb, llm, mails, prompts, rowfind, search, sheetdates, textutil, units, values
+from . import askbrief, askchat, asklist, askwork, claims, classify, closest, config, docrows, documents, doctext, evidence, funnel, indexdb, llm, mails, prompts, rowfind, search, sheetdates, textutil, units, values, workspace
 from .aitypes import BadOutput, ChatRequest, ChatResult, OutputTruncated, Refused, RequestTooLarge
 from .blockcheck import FILE_DAMAGED
 from .files import _EXTS as _FILE_EXTS
@@ -1025,8 +1025,10 @@ COVER_CHARS = 600           # of the words of the email that brought a file
 _GOODBYE = re.compile(r"(?:^|[\s,.!]+)(?:--\s*)?(?:(?:many|warm|kind|best) )?(?:thanks|thank you|regards)(?:\s*(?:&|and|,)\s*(?:warm |best |kind )?regards)?[\s,.!]*$", re.I)
 BESIDE_CHARS = 2600         # with the newer emails about it
 NEWER_CODES = 80            # codes of a file looked for in newer emails, within NEWER_SECONDS
-NEWER_NAMES = 60            # and names of its rows
+NEWER_NAMES = 200           # and names of its rows, the last ones first
+NAME_COLUMNS = 8            # a list's names stand in one of its first columns
 NEWER_WORDS = 140           # of a newer email's own words
+SAME_FORM = 12              # newer emails of one form, about others than those in the file
 NEWER_SECONDS = 2.0
 WORD_TOO_MANY = 25      # more emails than this without one word of a query: the word was needed
 LATER_OF = 5                # conversations of a search's emails whose later emails are named
@@ -1094,7 +1096,7 @@ def _names_in(text: str) -> list[tuple[str, set[str]]]:
     for sheet_ in re.split(r"(?m)^\[Sheet: .*$", text):
         rows = [[c.strip() for c in ln.split(" | ")] for ln in sheet_.split("\n") if " | " in ln][1:]      # the first is its header
         rows = [r for r in rows if not _NO_ROW_NAME.search(r[0])]
-        for k in range(min(4, max((len(r) for r in rows), default=0))):
+        for k in range(min(NAME_COLUMNS, max((len(r) for r in rows), default=0))):
             vals = [r[k] for r in rows if k < len(r) and r[k]]
             named = [v for v in vals if len(v) <= 60 and _ROW_NAME.fullmatch(v) and sum(w[:1].isupper() for w in v.split()) >= 2]
             if len(named) < 2 or len(named) * 10 < len(vals) * 6 or len(set(named)) * 10 < len(named) * 6:
@@ -1247,6 +1249,7 @@ class Mailbox:
         self.same_named: list[tuple[str, set[int]]] = []     # what was said of two people of one name, and the emails of each (weigh)
         self._pairs: set[tuple[str, str]] = set()   # names looked for in lists of people (_same_names)
         self._beside_told: set[str] = set()         # files whose newer emails were named under a query's rows (_beside_rows)
+        self.after_a_list: dict[int, None] = {}     # emails about those a list cannot know of (_same_form), the newest of each list first
         self._entire: tuple[str, list[int]] | None = None      # the whole of a small mailbox (entire)
         self._pieces: dict[int, tuple[str, list[str], str]] = {}        # each of its emails: header, every line, files
         self._opened_conv: dict[str, int] = {}      # conversations opened email by email: how many steps (_around)
@@ -3622,8 +3625,9 @@ class Mailbox:
         tail += beside
         if part == 1 and self.size.steps > _FREE_STEPS:
             tail += self._versions_beside(int(r["item_id"]), str(r["blob"] or ""))
-            tail += self._with_its_email(int(r["item_id"]), chunks[0], COVER_CHARS // 3 if room or len(chunks) == 1 and hold - len(text) < BESIDE_CHARS else COVER_CHARS,
-                                         bool(r["is_resume"]))
+            # a list's names are read off its rows as they are kept, all of them: as they are shown here every cell has its heading before it, and no name was found
+            tail += self._with_its_email(int(r["item_id"]), self.mask(r["text"][:200_000]) if " | " in chunks[0] else chunks[0], COVER_CHARS // 3 if room or len(chunks) == 1 and hold - len(text) < BESIDE_CHARS else COVER_CHARS,
+                                         bool(r["is_resume"] and not r["is_tracker"]))        # a list of people with their skills is no resume
             tail += _two_orders(chunks[0])
         came = self._came_before([ids[0]]).get(ids[0]) if self.size.steps > _FREE_STEPS else None
         if came:
@@ -3691,7 +3695,7 @@ class Mailbox:
             {f.replace("''", "'") for f in re.findall(r"(?i)\bfile_name\s*(?:=|like)\s*'%?((?:[^'%]|'')+)%?'", query)}
         if len(files) != 1:
             return ""
-        r = self.conn.execute("SELECT a.blob, a.item_id, i.date, t.text, t.is_resume FROM attachments a JOIN items i ON i.id = a.item_id JOIN ix.att_text t "
+        r = self.conn.execute("SELECT a.blob, a.item_id, i.date, t.text, t.is_resume AND NOT t.is_tracker AS is_resume FROM attachments a JOIN items i ON i.id = a.item_id JOIN ix.att_text t "
                               "ON t.blob = a.blob WHERE a.filename = ? AND t.text IS NOT NULL ORDER BY i.date DESC, i.id DESC LIMIT 1", (next(iter(files)),)).fetchone()
         if r is None or r["is_resume"] or r["blob"] in self._beside_told or " | " not in r["text"]:
             return ""
@@ -3708,7 +3712,7 @@ class Mailbox:
         word of what the file or that row is about ("Gala money from Orrin Pace", for the list of the gala's pledges)."""
         found: dict[int, list] = {}
         codes = _codes_in(text, strict=True)[:NEWER_CODES]
-        names = _names_in(text)[:NEWER_NAMES]
+        names = _names_in(text)[::-1][:NEWER_NAMES]
         after = dict(self.conn.execute("SELECT id, date FROM items WHERE date > ?", (day,)).fetchall()) if codes or names else {}
         after.pop(item, None)
         end = time.monotonic() + NEWER_SECONDS
@@ -3759,6 +3763,7 @@ class Mailbox:
                         found[i][1].append(name)
                     else:
                         found[i] = [r, [name]]
+        others = self._same_form(after, found, [n for n, _ in _names_in(text)]) if names and time.monotonic() < end else []
         best = sorted(found.values(), key=lambda x: (str(x[0]["date"]), x[0]["id"]), reverse=True)[:most]
         self.ids.update(r["id"] for r, _codes in best)
 
@@ -3767,7 +3772,47 @@ class Mailbox:
             return f", says {prompts.quoted(self.mask(words), NEWER_WORDS + 20)}" if len(words) >= 12 and not words.startswith("(no words of its own") else ""
         out = [f"#{r['id']} {self._day(r['date'])} {prompts.quoted(self.mask(r['subject'] or ''), 60)} ({', '.join(map(self.mask, codes[:4]))}{own(r)})"
                + (f", then {later[0].partition(': ')[2]}" if (later := self._later([r["id"]], each=1)) else "") for r, codes in best]
-        return out + ([f"and {len(found) - len(best):,} more"] if len(found) > len(best) else [])
+        return out + ([f"and {len(found) - len(best):,} more"] if len(found) > len(best) else []) + (
+            [f"and of the same form, about whom or what does not stand in the file: {', '.join(others)}"] if others else [])
+
+    def _same_form(self, after: dict[int, str], found: dict[int, list], listed: list[str]) -> list[str]:
+        """Emails after a list's day in the very form in which others tell of two who stand in it ("Order confirmed: Yard 7"), about somebody or something that does not
+        stand there: a list knows nothing of who came after it, and the names in it lead to none of them."""
+        def of(text: str) -> list[str]:
+            return [w for w in re.findall(r"[^\W_]+", textutil.fold(text)) if w not in ("re", "fw", "fwd")]
+        forms: dict[tuple, set[str]] = defaultdict(set)
+        for r, said in found.values():
+            subject = of(r["subject"] or "")
+            for name in said:
+                own = set(of(name))
+                if len(own) > 1 and own <= set(subject):
+                    at = [k for k, w in enumerate(subject) if w in own]
+                    forms[tuple(subject[:at[0]]), tuple(subject[at[-1] + 1:])].add(name)
+        forms = {f: who for f, who in forms.items() if len(who) > 1 and 2 <= len(f[0] + f[1]) <= 8}         # what stands before the name, and after it
+        if not forms:
+            return []
+        known, out, told, hits = [set(of(n)) for n in listed], [], set(), set()
+        for before, behind in forms:
+            try:
+                hits |= {i for (i,) in self.conn.execute("SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY rowid DESC LIMIT 5000",
+                                                         (f"subject : ({' AND '.join(map(closest._quoted, dict.fromkeys(before + behind)))})",)) if i in after}
+            except sqlite3.Error:
+                continue
+        for r in self.conn.execute(f"SELECT i.id, i.date, i.subject FROM items i WHERE i.id IN (SELECT value FROM json_each(?)) AND {mails._BASE} "
+                                   "ORDER BY i.date DESC, i.id DESC", (json.dumps(sorted(hits)),)):
+            subject = of(r["subject"] or "")
+            for before, behind in forms:
+                rest = tuple(subject[len(before):len(subject) - len(behind)])
+                if r["id"] in found or rest in told or not 1 <= len(rest) <= 6 or tuple(subject) != before + rest + behind or any(n <= set(rest) for n in known):
+                    continue
+                told.add(rest)
+                self.ids.add(r["id"])
+                self.after_a_list[r["id"]] = None
+                out.append(f"#{r['id']} {self._day(r['date'])} {prompts.quoted(self.mask(r['subject'] or ''), 90)}")
+                break
+            if len(out) == SAME_FORM:
+                break
+        return out
 
     def _rows_not_in_text(self, att_id: int, blob: str, status: str | None, told: bool = False) -> str:
         """What a spreadsheet holds that its text does not show (hidden sheets, rows past what one text keeps), and where it is read:
@@ -4139,7 +4184,8 @@ class Mailbox:
             return f"The search box could not read that query ({e}). Write it another way."
         except BadCall as e:
             return f"That call could not be run: {e}."
-        except sqlite3.Error:
+        except sqlite3.Error as e:
+            log.warning("lookup step %s failed in the database: %s", tool if tool in TOOLS else "?", _db_reason(e))
             return "That could not be looked up. Try another way."
         except (KeyError, TypeError, ValueError, IndexError, OverflowError) as e:
             # a backstop: what the checks above missed is still a RESULT, never an ask that fails
@@ -10224,6 +10270,8 @@ def _run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: s
                     continue
             unopened = [] if checked else _never_opened(steps, box, draft_)
             later = [] if came or unopened else _came_later(box, draft_)
+            fresh = [] if came or unopened else [i for i in box.after_a_list if i not in box.texts][:MOST_LATER]
+            later = fresh + [i for i in later if i not in fresh][:MOST_LATER - len(fresh)]
             # and those that name whom or what the question names: the word that changes it stands in an email no search showed
             named = [] if came or unopened or gathered or not any(map(_looks_up, steps)) else _left_of_the_named(box, draft_, {*box.texts, *later})[:max(0, config.ASK_NAMED - len(later))]
             if not came and not unopened and not gathered and (one := _whole_of(box, draft_, steps)):
@@ -10240,7 +10288,8 @@ def _run(call: Callable[[ChatRequest], ChatResult], box: Mailbox, *, question: s
             rest_ = [] if came or unopened or gathered or not (later or named or claims.several(draft_)) else _shown_only(box, [*later, *named])
             if later or named or rest_:
                 came, whole_ = True, False
-                whose_ = "of the same people or things" if named else "written later by the same people" if later else "which your searches showed"
+                whose_ = ("some of them about people or things that came after the list you read and stand in none of its rows, each to be taken in where the question asks for such" if fresh
+                          else "of the same people or things") if named or fresh else "written later by the same people" if later else "which your searches showed"
                 both, rest_ = (later + named, rest_) if later or named else (rest_, [])
                 days = dict(box.conn.execute("SELECT id, COALESCE(date, '') FROM items WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(both),)).fetchall())
                 later = sorted(both, key=lambda i: (days.get(i, ""), i))
@@ -10471,6 +10520,12 @@ def _same(a: dict) -> str:
     return json.dumps(key + ([then, brief] if then or brief else []))
 
 
+def _db_reason(e: sqlite3.Error) -> str:
+    """Why the database refused, for the log: never what was searched, which its message may quote."""
+    m = re.match(r"no such (?:column|table)|database (?:is locked|or disk is full|disk image is malformed)|disk I/O error|interrupted", str(e))
+    return m[0] if m else type(e).__name__
+
+
 def _shown_name(name) -> str:
     """A function name the model made up, as told back to it: letters and _ only, short."""
     return re.sub(r"[^A-Za-z_.]", "", str(name or ""))[:30] or "?"
@@ -10666,6 +10721,7 @@ def _never_opened(steps: list[dict], box: Mailbox, answer: str) -> list[int]:
 
 
 MOST_RECORDS = 60   # emails read whose values an answer is held against
+MOST_OF_A_FILE = 2_000_000  # characters of a file looked at for words quoted from it
 MOST_LATER = 5      # later emails the app opens before an answer stands
 
 
@@ -10846,15 +10902,20 @@ def _second_look(call: Callable[[ChatRequest], ChatResult], box: Mailbox, questi
     """What in the opened emails makes a statement of a draft wrong, as lines "#id | words | instead"; "" when it holds or nothing usable came.
     The AI had "his first day is behind him" and "I took one line off" in front of it and answered from the older list; asked by itself, in a short request
     without rules and tools, it named the place in 5 of 16 such answers whole and in 3 in part, and let 15 of 19 good ones stand (28 December 2026).
-    Only lines that name an email or a file a RESULT showed count."""
+    Only lines that name an email or a file a RESULT showed count, and only when the words they quote were in a RESULT and stand in that very email or file: of
+    its 31 useful lines 27 do, and those that quoted the draft, or a name with "not in the list", struck right people off a list (30 December 2026)."""
     if "[[" in draft or not 20 <= len(draft) <= 6000 or not any(map(_looks_up, steps)):
         return ""
     def tool(s: dict) -> str:
         return (s.get("action") or {}).get("tool") or ""
     good = [s for s in steps if not s.get("note") and not s.get("draft") and s.get("result")]
+    # what the draft names comes first and uncut: the last rows of the very sheet it was read off were cut away here, and the check said of a person in them
+    # that no such row exists; of two emails it did not see, that there are none
+    named = set(re.findall(r"[#@]\d+", draft))
+    rests = {id(s) for s in good if named & set(re.findall(r"(?m)^[#@]\d+(?= )|(?<=attached to )#\d+", str(s["result"])))}
     text, room = [], max(MOST_CHECKED, *(len(str(s["result"])) + 8_000 for s in good if s.get("whole")), 0)
-    for s in [s for s in good if tool(s) not in ("search", "files", "count")] + [s for s in good if tool(s) in ("search", "files", "count")]:
-        piece = str(s["result"])[:room if s.get("whole") else min(16_000, room)]
+    for s in sorted(good, key=lambda s: (id(s) not in rests, tool(s) in ("search", "files", "count"))):
+        piece = str(s["result"])[:room if s.get("whole") or id(s) in rests else min(16_000, room)]
         if len(piece) < 200 and len(piece) < len(str(s["result"])):
             break
         text.append(piece)
@@ -10867,12 +10928,37 @@ def _second_look(call: Callable[[ChatRequest], ChatResult], box: Mailbox, questi
                                est_input_tokens=estimate_tokens(_SECOND_LOOK + user, 3.2) + 120, tools=_NO_CALL, tool_choice="none")).data or {}
     except (BadOutput, OutputTruncated, Refused, RequestTooLarge):
         return ""
-    lines = []
+    lines, shown = [], "\n".join(str(s["result"]) for s in good)
     for line in str(got.get("content") or got.get("answer") or "").replace("\u202f", " ").splitlines():
         ids = [int(i) for i in re.findall(r"[#@](\d+)", line.split("|")[0])]
-        if line.count("|") >= 2 and any(i in box.ids or i in box.atts for i in ids):
+        if line.count("|") >= 2 and any(i in box.ids or i in box.atts for i in ids) and _quotes(line, shown, _text_of(box, line.split("|")[0])):
             lines.append(line.strip()[:500])
     return "\n".join(lines[:5])
+
+
+def _text_of(box: Mailbox, place: str) -> str:
+    """The whole text of the emails and files a line names ("#12 @34"), with those that came with them."""
+    ids, atts = ([int(i) for i in re.findall(rf"{mark}(\d+)", place)][:20] for mark in "#@")
+    marks = ",".join("?" * len(ids)), ",".join("?" * len(atts))
+    own = [f"{subject}\n{workspace._body(text, full) or ''}\n{names}" for subject, text, full, names in box.conn.execute(
+        f"SELECT COALESCE(subject, ''), body_text, body_full, COALESCE(att_names, '') FROM items WHERE id IN ({marks[0]})", ids)]
+    if box.has_ix:
+        own += [str(t or "")[:MOST_OF_A_FILE] for (t,) in box.conn.execute(f"SELECT t.text FROM attachments a JOIN ix.att_text t ON t.blob = a.blob WHERE a.item_id IN ({marks[0]}) "
+                                                                          f"OR a.id IN ({marks[1]}) LIMIT 60", [*ids, *atts])]
+    return box.mask("\n".join(own))
+
+
+def _quotes(line: str, shown: str, own: str) -> bool:
+    """A line "place | words | instead" copies its words from what was shown: those in quotation marks, else all between the first and the last bar. And they are the
+    words of the place it names (nine in ten of them, as a sheet's rows are shown in another layout): a name with "not in this list" proves nothing by the name.
+    A passage of some length proves itself, also with the number of the email next to it."""
+    words = line.split("|", 1)[1].rsplit("|", 1)[0]
+    has = set(re.findall(asklist.WORD, own.casefold()))
+    for w in re.findall(r"[“\"]([^”\"]+)[”\"]", words) or [words]:
+        want = set(re.findall(asklist.WORD, w.casefold()))
+        if (len(want) > 5 or len(want & has) >= 0.9 * len(want)) and asklist.stands_in(w, shown):
+            return True
+    return False
 
 
 # the calls that look for emails: in a mailbox shown whole they find nothing more

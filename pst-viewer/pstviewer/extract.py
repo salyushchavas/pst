@@ -20,7 +20,7 @@ from typing import Callable
 
 import pypff
 
-from . import blockcheck, classify, htmlsafe, store, triage
+from . import blockcheck, classify, htmlsafe, pstfile, store, triage
 from .blockcheck import FILE_DAMAGED, ITEM_DAMAGED
 from .mapi import (PS_PUBLIC_STRINGS, PSETID_ADDRESS, PSETID_APPOINTMENT, PSETID_COMMON,
                    PSETID_NOTE, PSETID_TASK, NamedMap, Props, Recurrence, TimeZone, codec_for, date_only,
@@ -162,7 +162,7 @@ class Extractor:
         self.unreadable = 0
         self.damaged = 0        # items shown that say something of them could not be read whole
         self.blocks: blockcheck.Blocks | None = None
-        self._own_file = None
+        self._own_file = self._read_from = None
         self.search_folder_items = 0
         self.orphans_unreadable = 0
         self._pending_members: list[tuple[int, int]] = []
@@ -190,9 +190,11 @@ class Extractor:
         try:
             try:
                 if self.arriving is not None:
-                    self.pff.open_file_object(self.arriving)
+                    given = pstfile.Outlook(self.arriving, self.arriving.get_size())
                 else:
-                    self.pff.open(str(self.source))
+                    self._read_from = open(self.source, "rb", buffering=0)      # noqa: SIM115 - closed below
+                    given = pstfile.Outlook(self._read_from, os.fstat(self._read_from.fileno()).st_size)
+                self.pff.open_file_object(given)
             except Exception as exc:
                 raise UserFacingError(
                     triage.cut_short(info) or "The file could not be opened. It may be damaged or not a complete Outlook data file.") from exc
@@ -208,6 +210,9 @@ class Extractor:
             except Exception:
                 pass
             self.pff = None
+            if self._read_from is not None:
+                self._read_from.close()
+                self._read_from = None
             try:
                 self.db.close()
             except Exception:
